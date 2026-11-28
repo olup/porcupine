@@ -58,7 +58,7 @@ Follow [tenant provisioning](reference/tenants.md#provision-a-tenant-from-a-priv
 
 ## Keep data and resources safe
 
-Review [persistent storage and memory settings](reference/hosting-options.md#persistent-storage-and-resources). Follow the [readiness and delivery checks](reference/instance-status.md#verify-delivery-before-routing-traffic) before routing traffic. To monitor the deployment, follow the [Prometheus, Grafana, and visibility probe setup](reference/observability.md).
+Review [persistent storage and memory settings](reference/hosting-options.md#persistent-storage-and-resources). Follow the [readiness and delivery checks](reference/instance-status.md#verify-delivery-before-routing-traffic) before routing traffic. To monitor the deployment, follow the [metrics and visibility probe setup](reference/observability.md).
 
 ## Upgrade
 

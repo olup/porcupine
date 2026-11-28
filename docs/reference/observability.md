@@ -1,9 +1,10 @@
 # Monitor a Porcupine deployment
 
-Porcupine provides an opt-in Prometheus listener, a Grafana dashboard,
-and the `visibility-probe` command. Prometheus scrapes each server process,
-and Grafana displays the measurements. Run the probe in a dedicated synthetic
-project to measure the time from capture acknowledgment to SQL visibility.
+Porcupine exposes Prometheus metrics on a private, opt-in listener. Scrape
+each server process with Prometheus or use an OpenTelemetry Collector to
+send metrics to your observability backend. Run the `visibility-probe`
+command in a dedicated synthetic project to measure the time from capture
+acknowledgment to SQL visibility.
 [CLI installation](../../cli/README.md#install)
 
 ## Enable the private metrics listener
@@ -27,14 +28,14 @@ variables are `PORCUPINE_METRICS_ENABLED` and `PORCUPINE_METRICS_LISTEN`.
 
 `GET /metrics` uses a separate listener with no application authentication.
 The server accepts an IP address and port on loopback, an RFC 1918 network, or
-an IPv6 unique local network. Keep the listener on loopback if Prometheus
-shares the network namespace. If Prometheus runs elsewhere, bind to the
+an IPv6 unique local network. Keep the listener on loopback if the scraper
+shares the network namespace. If the scraper runs elsewhere, bind to the
 worker's private IP, such as `10.10.2.14:9464`, and allow only the scraper to
 reach that port. Exclude the port from your public proxy, load balancer, and
-container port mappings. For containers on a private network, give Prometheus
-direct access to each worker on that network.
+container port mappings. Scrape each worker directly. Scraping a load-balanced
+address mixes samples from different processes and gives incorrect counter rates.
 
-## Connect Prometheus and Grafana
+## Scrape with Prometheus
 
 Add a scrape job to Prometheus. This example assumes Prometheus shares the
 server's network namespace. In a hosted fleet, use service discovery or list
@@ -50,21 +51,50 @@ scrape_configs:
 ```
 
 After reloading Prometheus, check that `up{job="porcupine"}` returns 1 for each
-worker. Scraping a load-balanced address mixes samples from different
-processes under one target and gives incorrect counter rates. [Prometheus
-scrape configuration](https://prometheus.io/docs/prometheus/latest/configuration/configuration/#scrape_config)
+worker. [Prometheus scrape configuration](https://prometheus.io/docs/prometheus/latest/configuration/configuration/#scrape_config)
 
-Add the Prometheus data source to Grafana and set its scrape interval to match
-the target interval. Download
-[porcupine-operator.json](../../deployment/observability/porcupine-operator.json).
-In Grafana, open **Dashboards**, choose **New**, then **Import dashboard**.
-Upload the JSON and select the Prometheus data source. The dashboard defaults to the
-`porcupine` server job and the `porcupine-visibility-probe` probe job. Change
-the job names from the dashboard if your deployment uses other names. Use
-**Worker** to narrow server panels to one or more scrape targets. [Grafana
-dashboard import](https://grafana.com/docs/grafana/latest/visualizations/dashboards/build-dashboards/import-dashboards/)
+## Route metrics through OpenTelemetry
 
-## Read the dashboard
+Use a Collector distribution with the Prometheus receiver, such as
+`otelcol-contrib`. Save the configuration below as `collector.yaml`. The
+receiver scrapes Porcupine and the exporter sends metrics to an OTLP/HTTP
+destination. [Prometheus receiver](https://opentelemetry.io/docs/platforms/kubernetes/collector/components/#prometheus-receiver)
+
+```yaml
+receivers:
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: porcupine
+          scrape_interval: 15s
+          metrics_path: /metrics
+          static_configs:
+            - targets: ["127.0.0.1:9464"]
+
+exporters:
+  otlp_http:
+    endpoint: https://otlp.example.com
+
+service:
+  pipelines:
+    metrics:
+      receivers: [prometheus]
+      exporters: [otlp_http]
+```
+
+Replace the scrape target with each worker's private address if the Collector
+runs in a separate network namespace. Set `endpoint` to the destination's
+OTLP/HTTP base URL and supply any credentials it requires. For a destination
+that uses a different protocol, configure its metrics exporter and name it
+under `service.pipelines.metrics.exporters`. [Collector exporters](https://opentelemetry.io/docs/collector/components/exporter/)
+
+Start the Collector and confirm that the destination receives Porcupine metrics.
+
+```sh
+otelcol-contrib --config=collector.yaml
+```
+
+## Interpret metrics
 
 The counters and histograms belong to one server process and reset when it
 restarts. A fresh series can have gaps until Prometheus has enough scrapes to
@@ -72,12 +102,12 @@ calculate a rate. Fleet rates sum the per-target rates. Fleet percentiles
 combine histogram bucket rates before calculating a quantile. [Prometheus
 histograms](https://prometheus.io/docs/practices/histograms/)
 
-Queue depth, bytes, and oldest age are snapshots. Check the per-worker panels
-for uneven pressure. Standalone samples the SQLite queue every five seconds.
-A growing sample age means the dashboard may still show an old snapshot. The
-hosted snapshot includes work in flight. Interpret admission and commit
+Queue depth, bytes, and oldest age are snapshots. Check each worker for
+uneven pressure. Standalone samples the SQLite queue every five seconds.
+Use `porcupine_queue_sample_timestamp_seconds` to check how recent the
+standalone snapshot is. The hosted snapshot includes work in flight. Interpret admission and commit
 counters using [storage and acknowledgment by profile](../storage.md#deployment-profiles).
-The dashboard cannot count work lost before a worker reports it. Read durable
+A worker can lose work before reporting it in its process metrics. Read durable
 consumption and storage measurements in the authenticated [usage report](usage.md).
 
 | Symptom | What to check |
@@ -177,7 +207,7 @@ and the deletion and quarantine checks. Outcomes are `acquired`, `fenced`,
 `quarantined`, `timeout`, `cancelled`, and `error`. An `acquired` guard
 still needs to pass the in-memory capacity check.
 
-The query panels group operations as `sql`, `catalog`, and `profile`.
+Query metrics group operations as `sql`, `catalog`, and `profile`.
 Catalog covers event discovery, including recent event listings that read
 DuckLake. Admission includes reserving capacity and recording the durable
 usage start. Backend time stops when the backend returns, even if the
@@ -202,8 +232,9 @@ Collect stderr from each serving process with a JSON log parser. Filter by
 `transport` and `operation`. Keep your supervisor's worker identity so you
 can find the process that produced a metric spike. The server uses bounded
 labels for metrics and omits request bodies, query text, and credentials
-from its request telemetry. Use the dashboard for successful requests and
-4xx rates. Background failures can include opaque project and batch IDs.
+from its request telemetry. Use `porcupine_http_requests_total` to calculate
+rates for successful requests and 4xx responses. Background failures can
+include opaque project and batch IDs.
 Startup failure entries include a safe `reason` when Porcupine recognizes
 the cause, such as `address_in_use` or `bootstrap_token_required`.
 
@@ -257,8 +288,9 @@ and up to five seconds for an individual HTTP request. It waits 250 milliseconds
 between polls that return no match.
 
 For continuous measurement, add `--interval 30s` to wait 30 seconds between
-runs. Add the probe's listener under your existing Prometheus `scrape_configs`.
-The listener defaults to `127.0.0.1:9465` and can be set with
+runs. Add the probe's listener under `scrape_configs` in Prometheus or in the
+Collector's Prometheus receiver. The listener defaults to
+`127.0.0.1:9465` and can be set with
 `--metrics-listen`. Keep the listener private using the same network
 restrictions as the server metrics listener.
 
@@ -271,4 +303,5 @@ restrictions as the server metrics listener.
 
 The visibility histogram contains successful runs. Use the run outcomes
 alongside latency to see timeouts, ingestion errors, and query errors.
-Use the scrape panel to verify that Prometheus reaches the probe.
+In Prometheus, check `up{job="porcupine-visibility-probe"}` to verify that the
+scraper reaches the probe.
