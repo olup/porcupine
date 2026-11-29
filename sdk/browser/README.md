@@ -76,9 +76,9 @@ have already received. Delay initialization until your app allows capture.
 The SDK holds events in memory and sends fetch requests without credentials or
 a referrer. It uses no cookies, browser storage, or client-side fingerprinting,
 and collects no URL, page title, campaign tags, or referrer automatically.
-Porcupine estimates daily visitors using a pseudonym based on the project,
-client IP, and HTTP User-Agent. Pass only the custom properties you intend to
-send.
+By default, Porcupine estimates daily visitors using a pseudonym based on the
+project, client IP, and HTTP User-Agent. Pass only the custom properties you
+intend to send.
 
 `capture` returns `true` when it queues the event locally. The SDK sends
 batches of at most 20 events and 48 KiB, normally starting within a second.
@@ -93,6 +93,53 @@ client errors drop the active batch.
 A standalone server acknowledges after it commits to its journal. A hosted
 server acknowledges admission to its in-memory buffer. Events can take
 additional time to appear in SQL in either profile.
+
+## Evaluate feature flags
+
+Use `feature_flags: true` to evaluate flags when the client starts. Opting in
+replaces the default server-assigned daily cookieless pseudonym with one ID for
+both evaluations and analytics events. Without a supplied ID, the SDK generates
+a random ID in memory for each client. Reloading the page with a new client
+creates a new ID. Pass a stable ID from your app to keep assignments and
+analytics identity consistent across page loads.
+
+```js
+const analytics = initCloud('pc_ci_YOUR_KEY', {
+  feature_flags: {
+    distinct_id: account.id,
+    person_properties: { plan: account.plan },
+  },
+})
+
+await analytics.ready()
+const variant = analytics.getFeatureFlag('checkout')
+if (variant === 'new') {
+  showNewCheckout(analytics.getFeatureFlagPayload('checkout'))
+}
+```
+
+Both initializers send flag requests to `/flags/?v=2` on the capture host
+using the same public key. Pass only the person properties needed for targeting.
+`getFeatureFlag` returns a variant string for a multivariate flag and a boolean
+for a boolean flag. Use `isFeatureEnabled` for a boolean check and
+`getFeatureFlagPayload` for its decoded JSON payload. Reads return `undefined`
+while evaluation is unavailable. After a complete evaluation, a missing flag
+returns `false` and a missing payload returns `undefined`.
+
+When the user or their properties change, call
+`setFeatureFlagContext({ distinct_id, person_properties })` and await the
+result before making decisions. Calling it with no arguments switches to a new
+anonymous ID. Call `reloadFeatureFlags()` to re-evaluate the current context.
+An invalid distinct ID or person properties that cannot be serialized as JSON
+cause `init`, `initCloud`, or `setFeatureFlagContext` to throw synchronously.
+The evaluation promises resolve to `true` when a response is available,
+including a partial response, or `false` when the evaluation fails or is
+superseded. A failed reload keeps the last result for the current context.
+
+Reading an evaluated flag with `getFeatureFlag` or `isFeatureEnabled` queues
+one `$feature_flag_called` event per identity, key, and returned value for the
+lifetime of the client. `getFeatureFlagPayload` reads the payload without
+tracking an exposure. Each accepted exposure counts toward live analytics usage.
 
 ## Capture exceptions
 

@@ -6,17 +6,40 @@ export interface BrowserOptions {
   capture_pageview?: boolean
   /** Capture window errors and unhandled promise rejections. Defaults to false. */
   capture_exceptions?: boolean
+  /** Load flags at startup. Defaults to false. Pass a context to supply an initial identity. */
+  feature_flags?: boolean | FeatureFlagContext
   build_id?: string
   release?: string
 }
 
 export type CloudBrowserOptions = Omit<BrowserOptions, 'api_host'>
+export type FeatureFlagValue = boolean | string
+export type FeatureFlagPayload = null | boolean | number | string | FeatureFlagPayload[] | { [key: string]: FeatureFlagPayload }
+
+export interface FeatureFlagContext {
+  /** Omit to generate an anonymous ID for this client. */
+  distinct_id?: string
+  person_properties?: Readonly<Record<string, unknown>>
+}
 
 export interface BrowserClient {
   /** Return whether the event entered the local queue. */
   capture(event: string, properties?: Readonly<Record<string, unknown>>): boolean
   /** Return whether the exception entered the local queue. */
   captureException(error: unknown): boolean
+  getFeatureFlag(key: string): FeatureFlagValue | undefined
+  isFeatureEnabled(key: string): boolean | undefined
+  /** Read the decoded payload without tracking an exposure. */
+  getFeatureFlagPayload(key: string): FeatureFlagPayload | undefined
+  /** Wait for the current evaluation. Resolves false if it fails or is superseded. */
+  ready(): Promise<boolean>
+  /** Re-evaluate the current context, sharing any active request for it. */
+  reloadFeatureFlags(): Promise<boolean>
+  /**
+   * Replace the evaluation context and reload. Omit the context to switch to a new anonymous ID.
+   * Throws synchronously for an invalid ID or properties that cannot be serialized as JSON.
+   */
+  setFeatureFlagContext(context?: FeatureFlagContext): Promise<boolean>
   /** Drop pending events and stop this client. */
   disable(): void
 }
@@ -35,7 +58,11 @@ const retryJitterMs = 250
 const quotaCooldownMs = 60_000
 const maxExceptionsPerWindow = 10
 const exceptionWindowMs = 60_000
-const browserEvents = new Set(['$pageview', '$pageleave', '$autocapture', '$screen', '$exception'])
+const browserEvents = new Set(['$pageview', '$pageleave', '$autocapture', '$screen', '$exception', '$feature_flag_called'])
+const cookieless = '$posthog_cookieless'
+
+type Flag = { value: FeatureFlagValue; payload?: string }
+type FlagSnapshot = { flags: Map<string, Flag>; requestId: string; partial: boolean }
 
 type QueuedEvent = { json: string; bytes: number; expiresAt: number }
 type RetryBatch = { count: number; retries: number }
@@ -48,7 +75,7 @@ type Delivery =
 
 type Outcome = 'accepted' | 'refused' | 'quota' | 'retry'
 
-function batchEndpoint(apiHost: string): string {
+function browserEndpoint(apiHost: string, path: string, search = ''): string {
   const message = 'api_host must be an absolute HTTP(S) base URL without credentials, a query, or a fragment'
   let url: URL
   try {
@@ -59,8 +86,28 @@ function batchEndpoint(apiHost: string): string {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.href.includes('?') || url.href.includes('#')) {
     throw new TypeError(message)
   }
-  url.pathname = url.pathname.replace(/\/+$/, '') + '/batch/'
+  url.pathname = url.pathname.replace(/\/+$/, '') + path
+  url.search = search
   return url.href
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function flagSnapshot(value: unknown): FlagSnapshot | undefined {
+  if (!isRecord(value) || !isRecord(value.flags) || typeof value.requestId !== 'string' ||
+      typeof value.errorsWhileComputingFlags !== 'boolean') return undefined
+  const flags = new Map<string, Flag>()
+  for (const [key, flag] of Object.entries(value.flags)) {
+    if (!isRecord(flag) || flag.key !== key || typeof flag.enabled !== 'boolean' ||
+        (flag.variant !== undefined && typeof flag.variant !== 'string')) return undefined
+    const payload = isRecord(flag.metadata) && typeof flag.metadata.payload === 'string'
+      ? flag.metadata.payload
+      : undefined
+    flags.set(key, { value: flag.enabled ? (flag.variant ?? true) : false, payload })
+  }
+  return { flags, requestId: value.requestId, partial: value.errorsWhileComputingFlags }
 }
 
 function eventUUID(): string {
@@ -120,7 +167,8 @@ export function init(publicKey: string, options: BrowserOptions): BrowserClient 
   if (typeof publicKey !== 'string' || !/^pc_ci_[a-zA-Z0-9_-]{1,128}$/.test(publicKey)) {
     throw new TypeError('A public pc_ci_ ingestion key is required')
   }
-  const endpoint = batchEndpoint(options?.api_host)
+  const endpoint = browserEndpoint(options?.api_host, '/batch/')
+  const flagsEndpoint = options.feature_flags ? browserEndpoint(options.api_host, '/flags/', '?v=2') : undefined
   const encoder = new TextEncoder()
   const keyJson = JSON.stringify(publicKey)
   const envelopeBytes = encoder.encode(batchBody('2000-01-01T00:00:00.000Z', '')).length
@@ -140,6 +188,103 @@ export function init(publicKey: string, options: BrowserOptions): BrowserClient 
   let exceptionWindowEnds = 0
   let exceptionCount = 0
   let capturingException = false
+  let distinctId = cookieless
+  let flagsBody = ''
+  let snapshot: FlagSnapshot | undefined
+  let flagRequest: { controller: AbortController; result: Promise<boolean> } | undefined
+  let flagResult = Promise.resolve(false)
+  const exposures = new Map<string, Map<string, Set<FeatureFlagValue>>>()
+
+  function reloadFeatureFlags(): Promise<boolean> {
+    if (!flagsEndpoint || !enabled) return Promise.resolve(false)
+    if (flagRequest) return flagRequest.result
+    const controller = new AbortController()
+    const body = flagsBody
+    flagResult = Promise.resolve().then(() => loadFlags(flagsEndpoint, controller, body))
+    flagRequest = { controller, result: flagResult }
+    return flagResult
+  }
+
+  async function loadFlags(url: string, controller: AbortController, body: string): Promise<boolean> {
+    if (controller.signal.aborted) return false
+    const timeout = setTimeout(() => controller.abort(), requestTimeoutMs)
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body,
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
+        redirect: 'error',
+        signal: controller.signal,
+      })
+      if (!response.ok) {
+        void response.body?.cancel().catch(() => {})
+        return false
+      }
+      const next = flagSnapshot(await response.json())
+      if (controller.signal.aborted || !next) return false
+      snapshot = next
+      return true
+    } catch {
+      return false
+    } finally {
+      clearTimeout(timeout)
+      if (flagRequest?.controller === controller) flagRequest = undefined
+    }
+  }
+
+  function setFeatureFlagContext(context?: FeatureFlagContext): Promise<boolean> {
+    if (!flagsEndpoint || !enabled) return Promise.resolve(false)
+    const nextId = context?.distinct_id ?? eventUUID()
+    if (typeof nextId !== 'string' || !nextId.trim() || nextId === cookieless || encoder.encode(nextId).length > 255) {
+      throw new TypeError('The feature flag distinct ID must be a non-blank identifier up to 255 bytes')
+    }
+    const properties = context?.person_properties
+    if (properties !== undefined && !isRecord(properties)) throw new TypeError('person_properties must be an object')
+    const nextBody = JSON.stringify({ api_key: publicKey, distinct_id: nextId, person_properties: properties })
+    if (nextBody === flagsBody) return reloadFeatureFlags()
+    flagRequest?.controller.abort()
+    flagRequest = undefined
+    snapshot = undefined
+    distinctId = nextId
+    flagsBody = nextBody
+    return reloadFeatureFlags()
+  }
+
+  function readFlag(key: string): Flag | undefined {
+    const flag = snapshot?.flags.get(key)
+    if (!flag || !snapshot) return undefined
+    let flags = exposures.get(distinctId)
+    if (!flags) exposures.set(distinctId, flags = new Map())
+    let values = flags.get(key)
+    if (!values) flags.set(key, values = new Set())
+    if (!values.has(flag.value) && capture('$feature_flag_called', {
+      $feature_flag: key,
+      $feature_flag_response: flag.value,
+      $feature_flag_request_id: snapshot.requestId,
+    })) values.add(flag.value)
+    return flag
+  }
+
+  function getFeatureFlag(key: string): FeatureFlagValue | undefined {
+    return readFlag(key)?.value ?? (snapshot && !snapshot.partial ? false : undefined)
+  }
+
+  function isFeatureEnabled(key: string): boolean | undefined {
+    const value = getFeatureFlag(key)
+    return value === undefined ? undefined : value !== false
+  }
+
+  function getFeatureFlagPayload(key: string): FeatureFlagPayload | undefined {
+    const payload = snapshot?.flags.get(key)?.payload
+    if (payload === undefined) return undefined
+    try {
+      return JSON.parse(payload)
+    } catch {
+      return undefined
+    }
+  }
 
   function batchBody(sentAt: string, events: string): string {
     return `{"api_key":${keyJson},"sent_at":"${sentAt}","batch":[${events}]}`
@@ -312,7 +457,7 @@ export function init(publicKey: string, options: BrowserOptions): BrowserClient 
       // The PostHog endpoint treats this field as another credential.
       delete props.token
       if (typeof props.toJSON === 'function') delete props.toJSON
-      json = JSON.stringify({ event, uuid: eventUUID(), distinct_id: '$posthog_cookieless', timestamp, properties: props })
+      json = JSON.stringify({ event, uuid: eventUUID(), distinct_id: distinctId, timestamp, properties: props })
     } catch {
       return false
     }
@@ -369,6 +514,11 @@ export function init(publicKey: string, options: BrowserOptions): BrowserClient 
 
   function disable(): void {
     enabled = false
+    flagRequest?.controller.abort()
+    flagRequest = undefined
+    flagResult = Promise.resolve(false)
+    snapshot = undefined
+    exposures.clear()
     analytics.disable()
     exceptions.disable()
     pageWindow?.removeEventListener('error', onError)
@@ -377,6 +527,7 @@ export function init(publicKey: string, options: BrowserOptions): BrowserClient 
     pageDocument?.removeEventListener('visibilitychange', onVisibilityChange)
   }
 
+  if (flagsEndpoint) setFeatureFlagContext(isRecord(options.feature_flags) ? options.feature_flags : undefined)
   if (options.capture_exceptions === true) {
     pageWindow?.addEventListener('error', onError)
     pageWindow?.addEventListener('unhandledrejection', onUnhandledRejection)
@@ -385,5 +536,8 @@ export function init(publicKey: string, options: BrowserOptions): BrowserClient 
   pageDocument?.addEventListener('visibilitychange', onVisibilityChange)
   if (pageWindow && pageDocument && options.capture_pageview !== false) capture('$pageview')
 
-  return { capture, captureException, disable }
+  return {
+    capture, captureException, disable, getFeatureFlag, getFeatureFlagPayload, isFeatureEnabled,
+    ready: () => flagResult, reloadFeatureFlags, setFeatureFlagContext,
+  }
 }

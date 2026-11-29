@@ -68,7 +68,7 @@ type AccessKey struct {
 	ServiceClientID string   `json:"service_client_id,omitempty" doc:"Owning machine client for a static service key."`
 	Audience        string   `json:"audience,omitempty" doc:"API or MCP resource for a static service key."`
 	ID              string   `json:"id"`
-	Kind            string   `json:"kind" enum:"access,client_ingestion" doc:"Credential type. Client ingestion keys are public and valid only on capture routes."`
+	Kind            string   `json:"kind" enum:"access,client_ingestion" doc:"Credential type. Client ingestion keys are public and valid for project capture and browser feature flag evaluation."`
 	Name            string   `json:"name"`
 	SourceID        string   `json:"source_id,omitempty" doc:"Credential-bound logical producer for ingestion; blank uses protocol defaults."`
 	Permissions     []string `json:"permissions"`
@@ -333,6 +333,7 @@ Queries see only this project's delivered logical events. The optional time_rang
 	s.registerTenantServiceCredentials(api, op)
 	s.registerImportUploads(api, op)
 	s.registerSourceMaps(api, op)
+	s.registerFeatureFlags(api, op)
 	s.registerExports(api, op)
 	s.registerOAuthClients(api, op)
 	s.registerServiceKeys(api, op)

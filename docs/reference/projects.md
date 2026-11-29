@@ -38,7 +38,7 @@ The command returns the existing active browser key and creates one only when
 there is none. Previously issued hash-only keys continue working until revoked
 separately.
 
-Anyone with the public key can submit events to its project. Porcupine applies
+Anyone with the public key can submit events and [evaluate flags](../feature-flags.md) for its project. Porcupine applies
 no rate limit per public key. Unwanted events can exhaust a tenant's configured
 [monthly ingestion allowance](tenants.md#monthly-ingestion-allowance), which is
 shared by all its projects. By default, capture accepts requests from any
@@ -57,7 +57,7 @@ or an instance operator.
 3. Run `porcupine ensure-client-ingestion-key --id PROJECT_ID` to get a new key.
 4. Update and redeploy the browser configuration with the new key.
 
-Clients using the revoked key cannot submit new events until they load the new
+Clients using the revoked key cannot submit new events or evaluate flags until they load the new
 configuration. Replacing the key leaves recorded usage intact, and the
 replacement key is public too.
 

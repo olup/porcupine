@@ -41,6 +41,15 @@ type durableAcceptance struct {
 	wakeDelivery    func()
 }
 
+func isAnalyticsEventName(name string) bool {
+	switch name {
+	case "$pageview", "$pageleave", "$autocapture", "$screen", "$exception", "$feature_flag_called":
+		return true
+	default:
+		return !strings.HasPrefix(name, "$")
+	}
+}
+
 func prepareLiveBatch(projectID, source string, batch eventBatch, receiptTime time.Time, metrics *operationalMetrics) (acceptance.Batch, error) {
 	received := receiptTime.Format(time.RFC3339Nano)
 	events := make([]acceptance.Input, 0, len(batch))
@@ -57,7 +66,7 @@ func prepareLiveBatch(projectID, source string, batch eventBatch, receiptTime ti
 		if strings.TrimSpace(e.Event) == "" || len(e.Event) > 500 || !identityapi.IsControl(e.Event) && (e.ingestion == nil && strings.TrimSpace(e.DistinctID) == "" || len(e.DistinctID) > 1000) {
 			return acceptance.Batch{}, errors.New("event and distinct_id are required and must fit limits")
 		}
-		if strings.HasPrefix(e.Event, "$") && !identityapi.IsControl(e.Event) && e.Event != "$pageview" && e.Event != "$pageleave" && e.Event != "$autocapture" && e.Event != "$screen" && e.Event != "$exception" {
+		if !identityapi.IsControl(e.Event) && !isAnalyticsEventName(e.Event) {
 			return acceptance.Batch{}, errors.New("unsupported reserved control event")
 		}
 		if e.UUID == "" && e.ingestion == nil {

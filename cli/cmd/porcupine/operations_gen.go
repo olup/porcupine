@@ -195,6 +195,14 @@ var operations = []operation{
 		},
 	},
 	{
+		ID: "delete-feature-flag", Method: "DELETE", Path: "/api/v1/projects/{id}/feature-flags/{key}",
+		Summary: "Delete a feature flag definition",
+		Params: []parameter{
+			{Name: "id", In: "path", Type: "string", Description: "Project identifier", Required: true},
+			{Name: "key", In: "path", Type: "string", Description: "Stable flag key used by the SDK.", Required: true},
+		},
+	},
+	{
 		ID: "delete-pipeline", Method: "DELETE", Path: "/api/v1/projects/{id}/pipelines/{pipeline_id}",
 		Summary: "Delete a pipeline and its retained delivery metadata",
 		Params: []parameter{
@@ -502,6 +510,13 @@ var operations = []operation{
 		},
 	},
 	{
+		ID: "list-feature-flags", Method: "GET", Path: "/api/v1/projects/{id}/feature-flags",
+		Summary: "List the current feature flag definitions for a project",
+		Params: []parameter{
+			{Name: "id", In: "path", Type: "string", Description: "Project identifier", Required: true},
+		},
+	},
+	{
 		ID: "list-human-identities", Method: "GET", Path: "/api/v1/humans/{id}/identities",
 		Summary: "List upstream sign-in identity bindings for a human; deployment operator only",
 		Params: []parameter{
@@ -637,6 +652,23 @@ var operations = []operation{
 		Params: []parameter{
 			{Name: "id", In: "path", Type: "string", Description: "", Required: true},
 			{Name: "pipeline_id", In: "path", Type: "string", Description: "", Required: true},
+		},
+	},
+	{
+		ID: "put-feature-flag", Method: "PUT", Path: "/api/v1/projects/{id}/feature-flags/{key}",
+		Summary: "Create or replace a flag definition with ordered targeting rules, rollout percentages and optional variants",
+		Params: []parameter{
+			{Name: "id", In: "path", Type: "string", Description: "Project identifier", Required: true},
+			{Name: "key", In: "path", Type: "string", Description: "Stable flag key used by the SDK.", Required: true},
+		},
+		ContentType: "application/json", BodyRequired: true,
+		BodyFields: []string{
+			"active (boolean, required)",
+			"early_exit (boolean)",
+			"groups (array of object)",
+			"key (string)",
+			"payloads (object)",
+			"variants (array of object)",
 		},
 	},
 	{

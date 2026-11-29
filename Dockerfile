@@ -32,6 +32,8 @@ EOF
 
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
 COPY --from=build /porcupine /porcupine
+COPY --from=build /src/internal/featureflags/LICENSE.posthog /licenses/posthog.txt
+COPY --from=build /src/internal/featureflags/LICENSE.posthog-go /licenses/posthog-go.txt
 COPY --from=build --chown=65532:65532 /data /data
 COPY --from=build /root/.duckdb/extensions /home/nonroot/.duckdb/extensions
 ENV HOME=/home/nonroot

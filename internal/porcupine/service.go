@@ -29,6 +29,7 @@ import (
 	"github.com/olup/porcupine/internal/apierr"
 	"github.com/olup/porcupine/internal/auth"
 	"github.com/olup/porcupine/internal/catalog"
+	"github.com/olup/porcupine/internal/featureflags"
 	ingestfmt "github.com/olup/porcupine/internal/ingest"
 	lakeapi "github.com/olup/porcupine/internal/lake"
 	"github.com/olup/porcupine/internal/observability"
@@ -114,6 +115,8 @@ type Service struct {
 	standaloneReader      query.Reader
 	hostedReader          query.HostedReader
 	captureSlots          chan struct{}
+	flagSlots             chan struct{}
+	featureFlags          featureflags.Store
 	importSlots           chan struct{}
 	sourceMapUploadSlots  chan struct{}
 	sourceMapReadSlots    chan struct{}
@@ -179,6 +182,7 @@ func newServiceRuntime(c Config, interactiveConfig query.InteractiveQueryConfig)
 	}
 	s.queries = query.New(interactiveConfig, func() time.Time { return s.clock() }, registry)
 	s.captureSlots = make(chan struct{}, 32)
+	s.flagSlots = make(chan struct{}, 32)
 	s.deliveryMaxEvents = 100
 	s.deliveryMaxBytes = 4 << 20
 	s.importSlots = make(chan struct{}, 2)
@@ -486,6 +490,10 @@ func problem(w http.ResponseWriter, status int, message string) {
 const maxBodyBytes = 1 << 20
 
 func readBody(w http.ResponseWriter, r *http.Request, allowUnmarkedGzip bool) ([]byte, bool) {
+	return readBodyBounded(w, r, allowUnmarkedGzip, maxBodyBytes, "1 MiB")
+}
+
+func readBodyBounded(w http.ResponseWriter, r *http.Request, allowUnmarkedGzip bool, maxBytes int, limitLabel string) ([]byte, bool) {
 	encoding := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
 	compression := r.URL.Query().Get("compression")
 	beacon := compression == "base64"
@@ -494,16 +502,16 @@ func readBody(w http.ResponseWriter, r *http.Request, allowUnmarkedGzip bool) ([
 		problem(w, 415, "unsupported body encoding")
 		return nil, false
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
-	if len(raw) > maxBodyBytes {
-		problem(w, 413, "body exceeds 1 MiB")
+	raw, err := io.ReadAll(io.LimitReader(r.Body, int64(maxBytes)+1))
+	if len(raw) > maxBytes {
+		problem(w, 413, "body exceeds "+limitLabel)
 		return nil, false
 	}
 	if err != nil {
 		problem(w, 400, "invalid body")
 		return nil, false
 	}
-	invalidBody, oversizedBody := "invalid gzip body", "decompressed body exceeds 1 MiB"
+	invalidBody, oversizedBody := "invalid gzip body", "decompressed body exceeds "+limitLabel
 	// posthog-js sends /e/ gzip bytes as text/plain without an encoding marker.
 	browserGzip := allowUnmarkedGzip && encoding == "" &&
 		strings.EqualFold(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]), "text/plain") &&
@@ -531,7 +539,7 @@ func readBody(w http.ResponseWriter, r *http.Request, allowUnmarkedGzip bool) ([
 			codec = base64.StdEncoding
 		}
 		raw, err = codec.DecodeString(data)
-		invalidBody, oversizedBody = "invalid base64 body", "decoded body exceeds 1 MiB"
+		invalidBody, oversizedBody = "invalid base64 body", "decoded body exceeds "+limitLabel
 	} else if encoding == "gzip" || compression == "gzip-js" || browserGzip {
 		reader, gzipErr := gzip.NewReader(bytes.NewReader(raw))
 		if gzipErr != nil {
@@ -539,9 +547,9 @@ func readBody(w http.ResponseWriter, r *http.Request, allowUnmarkedGzip bool) ([
 			return nil, false
 		}
 		defer reader.Close()
-		raw, err = io.ReadAll(io.LimitReader(reader, maxBodyBytes+1))
+		raw, err = io.ReadAll(io.LimitReader(reader, int64(maxBytes)+1))
 	}
-	if len(raw) > maxBodyBytes {
+	if len(raw) > maxBytes {
 		problem(w, 413, oversizedBody)
 		return nil, false
 	}
@@ -681,6 +689,13 @@ func (s *Service) Handler() http.Handler {
 	api := s.registerManagement(m)
 	m.Handle("/mcp", s.mcpHandler(api.OpenAPI(), m))
 	captureHeaders := s.registerCaptureRoutes(m)
+	evaluateFlags := limitConcurrent(s.flagSlots, s.evaluateFeatureFlags)
+	m.HandleFunc("POST /flags", evaluateFlags)
+	m.HandleFunc("POST /flags/{$}", evaluateFlags)
+	flagHeaders := []string{"Content-Type", "Content-Encoding"}
+	captureHeaders["/flags"] = flagHeaders
+	captureHeaders["/flags/"] = flagHeaders
+	m.HandleFunc("GET /array/{token}/config", s.servePostHogFlagConfig)
 	m.HandleFunc("GET /ingest/v1/schema", s.serveNativeInputSchema)
 	return s.observeHTTP(captureHeaders, s.ingestionCORS(captureHeaders, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/oauth/") {
