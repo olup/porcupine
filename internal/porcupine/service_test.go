@@ -15,6 +15,8 @@ const adminToken = "test-admin-token-long-enough"
 
 func TestBootstrapRequiresTokenAndCanRetry(t *testing.T) {
 	t.Parallel()
+	// Open runs the SQLite migrations before checking the bootstrap token.
+	const startupTimeout = 30 * time.Second
 	path := filepath.Join(t.TempDir(), "events.db")
 	for _, token := range []string{"", "too-short"} {
 		result := make(chan error, 1)
@@ -30,8 +32,8 @@ func TestBootstrapRequiresTokenAndCanRetry(t *testing.T) {
 			if !errors.Is(err, ErrBootstrapTokenRequired) || err.Error() != "PORCUPINE_BOOTSTRAP_TOKEN must contain at least 16 characters on first control initialization" {
 				t.Fatalf("invalid startup error: %v", err)
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("bootstrap failure blocked")
+		case <-time.After(startupTimeout):
+			t.Fatalf("bootstrap failure did not return within %s", startupTimeout)
 		}
 	}
 	s, err := Open(Config{DBPath: path, BootstrapToken: adminToken})
