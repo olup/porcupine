@@ -26,7 +26,7 @@ func CookielessDistinctID(secret []byte, project string, ip netip.Addr, userAgen
 func CookielessProperties(raw json.RawMessage, id, day string) json.RawMessage {
 	var properties map[string]any
 	// These properties were decoded and marshaled during request validation.
-	if err := json.Unmarshal(raw, &properties); err != nil {
+	if err := ingest.DecodeJSON(raw, &properties); err != nil {
 		panic(err)
 	}
 	for _, key := range []string{"$device_id", "$user_id", "$anon_distinct_id", "$session_id", "$window_id", "$ip", "ip", "ip_address", "client_ip", "remote_addr", "x-forwarded-for"} {

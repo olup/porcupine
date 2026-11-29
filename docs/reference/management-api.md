@@ -230,6 +230,8 @@ and eventual consistency. All three require one permitted project per request.
 Use [set-catalog-description](event-discovery.md#document-an-event-or-property)
 to edit optional event and property descriptions in the catalog.
 
+Porcupine v0.26.0 supports [SQL property corrections](../events.md#correct-event-properties-with-sql).
+
 `delete-events` accepts a SQL `where` predicate, optional `parameters` and
 `time_range`, and a required `idempotency_key`. Send `dry_run: true` for the
 matching count and a UUID sample. Confirmation requires `expected_count` and

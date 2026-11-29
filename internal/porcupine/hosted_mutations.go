@@ -22,10 +22,14 @@ type hostedMutationAuthority func(context.Context, *sql.Tx, string, string, stri
 func (s *Service) authorizeHostedMutation(ctx context.Context, tx *sql.Tx, project, tenant, operation string) error {
 	a := principal(ctx)
 	allows := func(actor auth.Principal) bool {
-		if operation == "delete-events" {
+		switch operation {
+		case "delete-events":
 			return auth.Authorize(actor, "events:read", project) && auth.Authorize(actor, "events:delete", project)
+		case "edit-events":
+			return auth.Authorize(actor, "events:read", project) && auth.Authorize(actor, "events:edit", project)
+		default:
+			return auth.Authorize(actor, "events:"+operation, project)
 		}
-		return auth.Authorize(actor, "events:"+operation, project)
 	}
 	if !allows(a) {
 		return apierr.New(403, "credential cannot mutate this project")
@@ -104,6 +108,139 @@ func hostedMutationError(err error) error {
 	default:
 		return apierr.New(503, "hosted mutation storage unavailable")
 	}
+}
+
+func hostedMutationBatchError(err error) error {
+	if errors.Is(err, errHostedProjectFenced) {
+		return apierr.New(404, "project not found")
+	}
+	return hostedMutationError(err)
+}
+
+type hostedMutationBatch struct {
+	expected uint64
+	count    int
+	body     func(revision uint64) lakeapi.HostedMutationInput
+}
+
+func (b hostedMutationBatch) input(i hostedMutationIntent) lakeapi.HostedMutationInput {
+	input := b.body(uint64(i.revision))
+	input.Scope, input.TenantID, input.MutationID, input.ExpectedRevision = i.scope, i.tenant, i.id, b.expected
+	return input
+}
+
+func (f *hostedLiveFlusher) acceptHostedMutationBatch(ctx context.Context, project, operation, keyHash, requestHash, rollbackDigest string, selectBatch func(context.Context) (hostedMutationBatch, error), authority hostedMutationAuthority) (hostedMutationIntent, error) {
+	var accepted hostedMutationIntent
+	if authority == nil {
+		return accepted, apierr.New(503, "hosted mutation authority unavailable")
+	}
+	err := f.withHostedMutationProject(ctx, project, func(ctx context.Context, session *lakeapi.ProjectWriteSession, scope lakeapi.HostedProjectScope, tenant string) error {
+		authorize := func(ctx context.Context, tx *sql.Tx) error {
+			if err := lockActiveHostedMutationProject(ctx, tx, project, tenant); err != nil {
+				return err
+			}
+			return authority(ctx, tx, project, tenant, operation+"-events")
+		}
+		if err := session.RunControlTx(ctx, authorize); err != nil {
+			return err
+		}
+		i, err := hostedMutationBy(ctx, f.publisher.control, scope, tenant, "key_hash", keyHash)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil {
+			if i.requestHash != requestHash || i.rollbackDigest != rollbackDigest || i.operation != operation || !i.matchedCount.Valid {
+				return errHostedMutationConflict
+			}
+			if i.state != "staging" {
+				accepted = i
+				return nil
+			}
+		}
+		fence := session.Fence(scope.StreamID)
+		if err := f.native.AdvanceWriteFence(ctx, fence); err != nil {
+			return err
+		}
+		if err := f.reconcileHostedWrites(ctx, session, scope, fence, tenant); err != nil {
+			return err
+		}
+		if i.id == "" {
+			if err := session.RunControlTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+				cutoff := time.Now().UTC().Add(-hostedMutationStagingLifetime).Format(time.RFC3339Nano)
+				return retireHostedMutationStagingTx(ctx, tx, scope, tenant, cutoff)
+			}); err != nil {
+				return err
+			}
+		}
+		batch, err := selectBatch(ctx)
+		if err != nil {
+			return err
+		}
+		if batch.expected >= math.MaxInt64 {
+			return errHostedMutationCapacity
+		}
+		if i.id != "" {
+			fingerprint, err := lakeapi.HostedMutationFingerprint(batch.input(i))
+			if err != nil {
+				return err
+			}
+			if fingerprint != i.body.SHA256 {
+				// Staging keeps its object charge and authorizes no native write.
+				if err := session.RunControlTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+					return abortHostedMutationStagingTx(ctx, tx, i)
+				}); err != nil {
+					return err
+				}
+				i = hostedMutationIntent{}
+			}
+		}
+		if i.id == "" {
+			counter, err := hostedMutationProjectRevision(ctx, f.publisher.control, scope, tenant)
+			if err != nil {
+				return err
+			}
+			latest := max(counter, int64(batch.expected))
+			if latest == math.MaxInt64 {
+				return errHostedMutationCapacity
+			}
+			i = hostedMutationIntent{
+				scope: scope, tenant: tenant, id: eventapi.NewID(), state: "staging", keyHash: keyHash,
+				requestHash: requestHash, actorHash: hash(principal(ctx).ID), operation: operation, rollbackDigest: rollbackDigest,
+				expected: int64(batch.expected), revision: latest + 1, matchedCount: sql.NullInt64{Int64: int64(batch.count), Valid: true},
+				createdAt: time.Now().UTC().Format(time.RFC3339Nano),
+			}
+		}
+		body := batch.input(i)
+		if !i.matchesInput(body) {
+			return errHostedMutationConflict
+		}
+		i, err = f.stageHostedMutation(ctx, session, i, body)
+		if err != nil {
+			return err
+		}
+		accepted, err = commitHostedMutationIntent(ctx, session, i, authorize)
+		return err
+	})
+	return accepted, hostedMutationBatchError(err)
+}
+
+func (f *hostedLiveFlusher) withHostedMutationBatchStatus(ctx context.Context, project, id, operation string, read func(context.Context, hostedMutationIntent) error) error {
+	err := f.withHostedMutationProject(ctx, project, func(ctx context.Context, session *lakeapi.ProjectWriteSession, scope lakeapi.HostedProjectScope, tenant string) error {
+		if err := session.RunControlTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			return lockActiveHostedMutationProject(ctx, tx, project, tenant)
+		}); err != nil {
+			return err
+		}
+		i, err := hostedMutationBy(ctx, f.publisher.control, scope, tenant, "mutation_id", id)
+		if err != nil {
+			return err
+		}
+		if i.operation != operation || !i.matchedCount.Valid || i.state == "staging" || i.state == "aborted" {
+			return sql.ErrNoRows
+		}
+		return read(ctx, i)
+	})
+	return hostedMutationBatchError(err)
 }
 
 func (f *hostedLiveFlusher) acceptHostedMutation(ctx context.Context, project, uuid, operation, keyHash, requestHash string, expected uint64, snapshot *EventSnapshot, authority hostedMutationAuthority) (MutationResponse, error) {
@@ -206,6 +343,9 @@ func (f *hostedLiveFlusher) stageHostedMutation(ctx context.Context, session *la
 	if err != nil {
 		return i, err
 	}
+	if input.Correction != nil && int64(len(raw)) > lakeapi.MaxImmutableEffectObjectBytes {
+		return i, apierr.Detailed(413, "event_correction_body_limit", "Correction body exceeds 8 MiB", "Narrow where or time_range and retry.", "where")
+	}
 	objects := f.publisher.objects
 	described, prefix, err := objects.DescribeImmutableMutationObject(i.scope, i.id, raw)
 	if err != nil {
@@ -265,20 +405,30 @@ func (p *hostedEffectPublisher) readHostedMutation(ctx context.Context, i hosted
 		return input, err
 	}
 	described, prefix, err := p.objects.DescribeImmutableMutationObject(i.scope, i.id, raw)
-	if err != nil || described.Key != i.body.Key || prefix != i.prefix || fingerprint != i.body.SHA256 ||
-		input.Scope != i.scope || input.TenantID != i.tenant || input.MutationID != i.id || input.ExpectedRevision != uint64(i.expected) ||
-		i.matchedCount.Valid != (input.Deletion != nil) {
-		return input, errHostedMutationConflict
-	}
-	if input.Deletion != nil {
-		if i.operation != "delete" || input.Deletion.Revision != uint64(i.revision) || len(input.Deletion.Targets) != int(i.matchedCount.Int64) || !input.Deletion.Valid(input.ExpectedRevision) {
-			return input, errHostedMutationConflict
-		}
-	} else if input.Projection.ProjectID != i.scope.Key.ProjectID || input.Projection.Revision != uint64(i.revision) ||
-		input.Projection.IsDeleted != (i.operation == "delete") || !lakeapi.ValidStoredEventUUID(input.Projection.UUID) {
+	if err != nil || described.Key != i.body.Key || prefix != i.prefix || fingerprint != i.body.SHA256 || !i.matchesInput(input) {
 		return input, errHostedMutationConflict
 	}
 	return input, nil
+}
+
+func (i hostedMutationIntent) matchesInput(input lakeapi.HostedMutationInput) bool {
+	if input.Scope != i.scope || input.TenantID != i.tenant || input.MutationID != i.id || input.ExpectedRevision != uint64(i.expected) {
+		return false
+	}
+	project, revision, count := i.scope.Key.ProjectID, uint64(i.revision), int(i.matchedCount.Int64)
+	switch {
+	case input.Deletion != nil && input.Correction != nil:
+		return false
+	case input.Deletion != nil:
+		return i.operation == "delete" && i.matchedCount.Valid && input.Deletion.Revision == revision &&
+			len(input.Deletion.Targets) == count && input.Deletion.Valid(input.ExpectedRevision)
+	case input.Correction != nil:
+		return i.operation == "edit" && i.matchedCount.Valid && input.Correction.Revision == revision &&
+			len(input.Correction.Targets) == count && input.Correction.Valid(project, input.ExpectedRevision)
+	default:
+		return !i.matchedCount.Valid && input.Projection.ProjectID == project && input.Projection.Revision == revision &&
+			input.Projection.IsDeleted == (i.operation == "delete") && lakeapi.ValidStoredEventUUID(input.Projection.UUID)
+	}
 }
 
 func (f *hostedLiveFlusher) currentHostedEvent(ctx context.Context, project, uuid string) (lakeapi.EventProjection, bool, error) {
@@ -301,6 +451,13 @@ func (f *hostedLiveFlusher) currentHostedEvent(ctx context.Context, project, uui
 					if target.UUID == uuid {
 						projection = lakeapi.EventProjection{Event: eventapi.Event{ProjectID: project, UUID: uuid}, Revision: input.Deletion.Revision, IsDeleted: true}
 						pending = true
+						return nil
+					}
+				}
+			} else if input.Correction != nil {
+				for _, target := range input.Correction.Targets {
+					if target.Projection.UUID == uuid {
+						projection, pending = target.Projection, true
 						return nil
 					}
 				}

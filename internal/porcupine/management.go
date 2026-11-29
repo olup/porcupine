@@ -323,6 +323,7 @@ Queries see only this project's delivered logical events. The optional time_rang
 	huma.Register(api, deleteEventsOp, s.deleteEvents)
 	previewResponse.Schema = deleteEventsOp.Responses["202"].Content["application/json"].Schema
 	huma.Register(api, op("get-event-deletion", "GET", "/api/v1/projects/{id}/event-deletions/{mutation_id}", "Read the state and counts of a deletion queued by delete-events", auth.OperationAccess{Permission: "events:read", ProjectParameter: "id"}, 200), s.getEventDeletion)
+	s.registerEventCorrections(api, op)
 	if s.hosted == nil {
 		s.registerQuarantine(api, op)
 	}

@@ -36,8 +36,14 @@ type QueryExecutionLimits struct {
 	TimeRange      *QueryTimeRange
 	// InternalParameter identifies an optional larger server-supplied parameter.
 	InternalParameter string
-	// EventSelectionMax makes the SQL input a deletion predicate and sets its match cap.
-	EventSelectionMax int
+	// EventSelection makes the SQL input a mutation predicate.
+	EventSelection *EventSelectionLimits
+}
+
+type EventSelectionLimits struct {
+	MaxMatches int
+	// PropertiesSQL selects correction mode when supplied and computes the replacement for each match.
+	PropertiesSQL *string
 }
 
 func DefaultQueryExecutionLimits() QueryExecutionLimits {

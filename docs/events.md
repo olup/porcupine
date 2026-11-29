@@ -1,6 +1,6 @@
 # Event correction and deletion API
 
-To change one event, read its revision with `get-event`, then submit `edit-event` or `delete-event` with an idempotency key. Poll `get-event-mutation` for the result. To delete events that match a SQL predicate, use `delete-events` and poll `get-event-deletion`. The same operation names work in the CLI and through the MCP call tool.
+To change one event, read its revision with `get-event`, then submit `edit-event` or `delete-event` with an idempotency key. Poll `get-event-mutation` for the result. Use `delete-events` to delete events that match a SQL predicate. The same operation names work in the CLI and through the MCP call tool.
 
 Event mutations require project-scoped permissions. Standalone queues them durably in SQLite. Hosted records a durable PostgreSQL intent with an immutable S3 input. A `202` response confirms durable acceptance. Analytical projection happens asynchronously.
 
@@ -49,6 +49,41 @@ DuckLake has no result cache. SQL executes against projected state; it does not 
 Edits preserve the private original accepted snapshot. Readers cannot select it through SQL or discover it in the schema. Corrections do not create identified-person links. A cookieless event's resolved distinct ID cannot change; server-owned cookieless markers and identity day remain enforced, and the usual cookieless property removal still applies. Other events cannot acquire those markers through an edit. The `token` property is removed.
 
 Mutations require a configured analytical backend. Disabled delivery returns `503`. The event must be recoverable from the local queue or analytical store.
+
+## Correct event properties with SQL
+
+Available from v0.26.0.
+
+| Operation ID | Endpoint | Permission | Success |
+| --- | --- | --- | --- |
+| `edit-events` | `POST /api/v1/projects/{id}/event-corrections` | `events:read` and `events:edit` | `200` preview, `202` confirmation |
+| `get-event-correction` | `GET /api/v1/projects/{id}/event-corrections/{mutation_id}` | `events:read` | `200` |
+| `undo-event-correction` | `POST /api/v1/projects/{id}/event-corrections/{mutation_id}/undo` | `events:read` and `events:edit` | `202` |
+
+To rename `plan` to `billing_plan` on historical checkout events, send this body to `edit-events`.
+
+```json
+{
+	"where": "event = $name AND json_type(properties, '$.plan') = 'VARCHAR' AND NOT json_exists(properties, '$.billing_plan')",
+	"properties_sql": "json_merge_patch(properties, json_object('billing_plan', json_extract(properties, '$.plan'), 'plan', NULL))",
+	"parameters": {"name": "checkout_completed"},
+	"time_range": {"from": "2026-11-01T00:00:00Z", "to": "2026-11-21T00:00:00Z"},
+	"dry_run": true,
+	"include_rollback": true
+}
+```
+
+`properties_sql` returns a complete JSON object for every selected event. Start from `properties` when you want to keep other keys. In a JSON merge patch, a null patch value removes a key. Use an explicit JSON object expression when you need to write a JSON null. The selector uses the read-only SQL policy, project scope, and time and result limits of `query-events`. The optional time range uses the event's occurrence time. Exclude already-correct events in `where` to leave more room for changes.
+
+1. Review `matched_count` and the before-and-after samples. Events whose properties would stay the same are skipped. Save `rollback` from the preview if you may need to undo the change. Request a narrower batch if the rollback data exceeds 512 KiB.
+2. With the credential that ran the preview, send the same SQL, parameters, and time range with `dry_run: false`, the returned `preview_digest`, and a project-scoped `idempotency_key`. Omit `include_rollback` on confirmation. A different credential or a change in target revisions or values returns `409` and queues no edits. Run a fresh preview with the credential you will use to confirm.
+3. Poll `get-event-correction` using the returned `mutation_id`. When the state is `applied`, `changes` lists each edited event's UUID and new revision. Retry an uncertain confirmation with the same request and key.
+
+Porcupine applies the existing event correction rules for reserved properties. The event name, ID, UUID, timestamp, and distinct ID stay the same. Hosted applies the batch in one DuckLake transaction. Standalone durably accepts all rows together and can project them in multiple batches.
+
+To undo an applied job, send its saved `rollback` array unchanged to `undo-event-correction` with a new `idempotency_key`. The server verifies the array belongs to the job. Every event must still be at the revision the job wrote. A newer correction or deletion causes `409` for the entire undo. Undo creates a new correction job with its own ID. To reapply the change later, run a fresh SQL preview. Store the rollback array as you would the original event data.
+
+A selector can return up to 1,000 events, including rows whose properties are already correct. Narrow the predicate or time range on `422 event_correction_match_limit`, `429` from interactive limits, or `413` from a batch, snapshot, or rollback byte limit. A full mutation queue can return `503`.
 
 ## Deletion
 

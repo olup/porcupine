@@ -76,7 +76,7 @@ Native requests can contain one object or a batch of up to 1,000 objects, within
 
 ## Check delivery and identity
 
-For native capture, standalone returns `durability: "durable"` after SQLite commits. Hosted returns `durability: "buffered"` after admitting the event to bounded worker memory. A worker failure before the DuckLake commit can lose a buffered event. [Acknowledgment contract](reference/native-event-contract.md#acknowledgment-metadata)
+For native capture, standalone returns `durability: "durable"` after SQLite commits. Hosted defaults to `durability: "buffered"` after admitting the request to bounded worker memory. A worker failure before the DuckLake commit can lose pending buffered events. With durable admission enabled, hosted returns `durability: "durable"` after the worker's local SQLite journal commits the whole request. Pending events survive a restart with the same journal. Permanent volume loss discards those events. [Acknowledgment contract](reference/native-event-contract.md#acknowledgment-metadata) · [Durable admission](reference/shared-deployment.md#durable-admission)
 
 To check delivery on standalone, wait for `delivery.pending` to reach zero. On hosted, `delivery.pending_unknown` can be true across workers. [Query for the expected event](query-events.md) to confirm delivery.
 

@@ -34,9 +34,19 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 	defer release()
 	prepare := nativequery.PrepareQuery
 	maxRows := limits.MaxRows
-	if limits.EventSelectionMax > 0 {
+	selection := limits.EventSelection
+	correction := selection != nil && selection.PropertiesSQL != nil
+	if selection != nil {
+		if selection.MaxMatches <= 0 {
+			return AnalyticsResult{}, apierr.New(500, "invalid event selection limits")
+		}
 		prepare = nativequery.PrepareEventSelection
-		maxRows = min(maxRows, limits.EventSelectionMax)
+		if correction {
+			prepare = func(ctx context.Context, db *sql.DB, predicate string, params map[string]string) (string, []any, nativequery.Statement, error) {
+				return nativequery.PrepareEventCorrectionSelection(ctx, db, predicate, *selection.PropertiesSQL, params)
+			}
+		}
+		maxRows = min(maxRows, selection.MaxMatches)
 	} else if limits.InternalParameter != "" {
 		prepare = func(ctx context.Context, db *sql.DB, raw string, params map[string]string) (string, []any, nativequery.Statement, error) {
 			return nativequery.PrepareQueryWithInternalParameter(ctx, db, raw, params, limits.InternalParameter)
@@ -61,9 +71,24 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 		return AnalyticsResult{}, DuckLakeQueryError(ctx, err)
 	}
 	defer conn.Close()
-	columns, types, err := duckLakeResultColumns(ctx, conn, prefix, canonical, args)
-	if err != nil {
-		return AnalyticsResult{}, DuckLakeQueryError(ctx, err)
+	var columns []AnalyticsResultColumn
+	var types []duckdb.TypeInfo
+	columnAliases := ""
+	if correction {
+		// The trusted projection fixes these types even when parameter-driven
+		// overloads leave DuckDB's prepared statement metadata unresolved.
+		columns = []AnalyticsResultColumn{
+			{Name: "uuid", Type: "VARCHAR"},
+			{Name: "revision", Type: "VARCHAR"},
+			{Name: "new_properties", Type: "JSON"},
+		}
+		// Apply output names outside the selector so WHERE only sees event columns.
+		columnAliases = "(uuid,revision,new_properties)"
+	} else {
+		columns, types, err = duckLakeResultColumns(ctx, conn, prefix, canonical, args)
+		if err != nil {
+			return AnalyticsResult{}, DuckLakeQueryError(ctx, err)
+		}
 	}
 	alias := "_pc_result"
 	for suffix := 0; ; suffix++ {
@@ -85,13 +110,16 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 	if bytes > limits.MaxResultBytes {
 		return AnalyticsResult{}, apierr.Detailed(429, "result_byte_limit", "analytics result byte limit reached", "Select fewer columns or use create-event-export for a larger result.", "")
 	}
-	rows, err := conn.QueryContext(ctx, prefix+"SELECT CAST(to_json("+alias+") AS VARCHAR) FROM ("+canonical+") AS "+alias+" LIMIT "+strconv.Itoa(maxRows+1), args...)
+	rows, err := conn.QueryContext(ctx, prefix+"SELECT CAST(to_json("+alias+") AS VARCHAR) FROM ("+canonical+") AS "+alias+columnAliases+" LIMIT "+strconv.Itoa(maxRows+1), args...)
 	if err != nil {
 		return AnalyticsResult{}, DuckLakeQueryError(ctx, err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		if limits.EventSelectionMax > 0 && len(result.Data) >= limits.EventSelectionMax {
+		if selection != nil && len(result.Data) >= selection.MaxMatches {
+			if correction {
+				return AnalyticsResult{}, apierr.Detailed(422, "event_correction_match_limit", "Too many events match the correction query", "Narrow where or time_range and retry.", "where")
+			}
 			return AnalyticsResult{}, apierr.Detailed(422, "event_deletion_match_limit", "Too many events match the deletion query", "Narrow where or time_range and retry.", "where")
 		}
 		if len(result.Data) >= maxRows {
@@ -117,10 +145,13 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 			if !ok {
 				return AnalyticsResult{}, apierr.New(503, "invalid DuckLake result")
 			}
-			row[column.Name], err = duckLakeResultValue(value, types[i], 0)
-			if err != nil {
-				return AnalyticsResult{}, apierr.New(400, "unsupported analytics result value")
+			if !correction {
+				value, err = duckLakeResultValue(value, types[i], 0)
+				if err != nil {
+					return AnalyticsResult{}, apierr.New(400, "unsupported analytics result value")
+				}
 			}
+			row[column.Name] = value
 		}
 		encoded, err := json.Marshal(row)
 		if err != nil {
