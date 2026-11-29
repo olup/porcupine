@@ -385,6 +385,64 @@ func (s *DuckLakeStore) Load(ctx context.Context, project, uuid string) (EventPr
 	return loadEventProjection(ctx, tx, project, uuid)
 }
 
+// ErrEventCorrectionSelectionTooLarge indicates that the selected payloads exceed the read budget.
+var ErrEventCorrectionSelectionTooLarge = errors.New("event correction selection exceeds the projection byte limit")
+
+const maxEventCorrectionSelectionBytes = 16 << 20
+
+// LoadEventProjections reads the visible physical heads of the given events in one snapshot.
+func (s *DuckLakeStore) LoadEventProjections(ctx context.Context, project string, uuids []string) (map[string]EventProjection, error) {
+	if len(uuids) == 0 {
+		return map[string]EventProjection{}, nil
+	}
+	lease := s.LeaseProject
+	if s.SharedCatalog != nil {
+		lease = s.leaseHostedProjectExisting
+	}
+	p, release, err := lease(ctx, project)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return loadEventProjections(ctx, p.DB, project, uuids, nil)
+}
+
+const duckLakeProjectionColumns = `e.id,e.project_id,e.uuid,e.event,e.distinct_id,e.properties,e.timestamp,e.received_at,e.revision,
+ e.source_id,e.message_id,e.event_type,e.context,e.is_imported,e.identity_snapshot,e.original_snapshot`
+
+func loadEventProjections(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, project string, uuids []string, revisions []uint64) (map[string]EventProjection, error) {
+	batchJoin := `SEMI JOIN UNNEST(CAST(? AS VARCHAR[])) AS batch(uuid) ON e.uuid=batch.uuid`
+	args := []any{uuids}
+	if revisions != nil {
+		batchJoin = `SEMI JOIN (SELECT unnest(CAST(? AS VARCHAR[])) AS uuid, unnest(CAST(? AS UBIGINT[])) AS revision) AS batch
+ ON e.uuid=batch.uuid AND e.revision=batch.revision`
+		args = append(args, revisions)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT `+duckLakeProjectionColumns+` FROM lake.current_events e
+ `+batchJoin+`
+ JOIN lake.heads h ON h.uuid=e.uuid AND h.event_id=e.id AND h.revision=e.revision AND h.received_at=e.received_at
+ WHERE e.project_id=? AND e.identity_snapshot='' AND NOT h.is_deleted`, append(args, project)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	projections := make(map[string]EventProjection, len(uuids))
+	remaining := maxEventCorrectionSelectionBytes
+	for rows.Next() {
+		projection, err := scanEventProjection(rows, &remaining)
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := projections[projection.UUID]; exists {
+			return nil, errors.New("duplicate stored DuckLake projection")
+		}
+		projections[projection.UUID] = projection
+	}
+	return projections, rows.Err()
+}
+
 func loadEventProjection(ctx context.Context, tx *sql.Tx, project, uuid string) (EventProjection, error) {
 	var revision uint64
 	var id int64
@@ -400,22 +458,35 @@ func loadEventProjection(ctx context.Context, tx *sql.Tx, project, uuid string) 
 	if deleted {
 		return EventProjection{Event: event.Event{ID: id, ProjectID: project, UUID: uuid, ReceivedAt: received}, Revision: revision, IsDeleted: true}, nil
 	}
-	var e event.Event
-	var properties, context, original string
-	var storedRevision uint64
-	var imported uint8
-	err = tx.QueryRowContext(ctx, `SELECT id,project_id,uuid,event,distinct_id,properties,timestamp,received_at,revision,
- source_id,message_id,event_type,context,is_imported,identity_snapshot,original_snapshot FROM lake.current_events WHERE uuid=?`, uuid).Scan(
-		&e.ID, &e.ProjectID, &e.UUID, &e.Event, &e.DistinctID, &properties, &e.Timestamp, &e.ReceivedAt, &storedRevision,
-		&e.SourceID, &e.MessageID, &e.EventType, &context, &imported, &e.IdentitySnapshot, &original)
+	projection, err := scanEventProjection(tx.QueryRowContext(ctx, `SELECT `+duckLakeProjectionColumns+` FROM lake.current_events e WHERE e.uuid=?`, uuid), nil)
 	if err != nil {
 		return EventProjection{}, err
 	}
-	if e.ProjectID != project || e.ID != id || storedRevision != revision || !json.Valid([]byte(properties)) || !json.Valid([]byte(context)) {
+	if projection.ProjectID != project || projection.ID != id || projection.Revision != revision {
 		return EventProjection{}, errors.New("invalid stored DuckLake projection")
 	}
-	e.Properties, e.Context, e.Imported = json.RawMessage(properties), json.RawMessage(context), imported == 1
-	return EventProjection{Event: e, Revision: revision, OriginalSnapshot: original}, nil
+	return projection, nil
+}
+
+func scanEventProjection(row interface{ Scan(...any) error }, remaining *int) (EventProjection, error) {
+	var p EventProjection
+	var properties, contextJSON string
+	var imported uint8
+	if err := row.Scan(&p.ID, &p.ProjectID, &p.UUID, &p.Event.Event, &p.DistinctID, &properties, &p.Timestamp, &p.ReceivedAt, &p.Revision,
+		&p.SourceID, &p.MessageID, &p.EventType, &contextJSON, &imported, &p.IdentitySnapshot, &p.OriginalSnapshot); err != nil {
+		return EventProjection{}, err
+	}
+	if remaining != nil {
+		*remaining -= len(properties) + len(contextJSON) + len(p.OriginalSnapshot)
+		if *remaining < 0 {
+			return EventProjection{}, ErrEventCorrectionSelectionTooLarge
+		}
+	}
+	p.Properties, p.Context, p.Imported = json.RawMessage(properties), json.RawMessage(contextJSON), imported == 1
+	if !json.Valid(p.Properties) || !json.Valid(p.Context) {
+		return EventProjection{}, errors.New("invalid stored DuckLake projection")
+	}
+	return p, nil
 }
 
 // KnownEvents returns the event IDs of the given UUIDs already projected in a

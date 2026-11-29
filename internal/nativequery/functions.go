@@ -15,7 +15,7 @@ var functions = strings.Fields(`
 	left right starts_with ends_with contains strpos position replace reverse
 	string_split split_part regexp_matches regexp_full_match regexp_extract regexp_replace
 	json_extract json_extract_string json_value json_type json_valid json_array_length
-	json_keys json_contains json_exists json_array json_object to_json
+	json_keys json_contains json_exists json_merge_patch json_array json_object to_json
 	date_trunc date_part extract date_diff date_sub date_add strftime strptime try_strptime
 	timezone epoch epoch_ms epoch_us epoch_ns make_date make_timestamp make_timestamptz
 	year quarter month week day dayofweek dayofyear hour minute second

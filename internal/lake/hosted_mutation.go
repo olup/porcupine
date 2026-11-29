@@ -11,7 +11,11 @@ import (
 
 var ErrHostedMutationConflict = errors.New("native mutation input conflicts with the original operation")
 
-const MaxHostedEventDeletionTargets = 1000
+const (
+	maxHostedEventMutationTargets   = 1000
+	MaxHostedEventDeletionTargets   = maxHostedEventMutationTargets
+	MaxHostedEventCorrectionTargets = maxHostedEventMutationTargets
+)
 
 type HostedMutationInput struct {
 	Scope            HostedProjectScope
@@ -19,7 +23,8 @@ type HostedMutationInput struct {
 	MutationID       string
 	ExpectedRevision uint64
 	Projection       EventProjection
-	Deletion         *HostedEventDeletion `json:",omitempty"`
+	Deletion         *HostedEventDeletion   `json:",omitempty"`
+	Correction       *HostedEventCorrection `json:",omitempty"`
 }
 
 type HostedEventDeletion struct {
@@ -32,6 +37,16 @@ type HostedEventDeletionTarget struct {
 	ExpectedRevision uint64
 }
 
+type HostedEventCorrection struct {
+	Revision uint64
+	Targets  []HostedEventCorrectionTarget
+}
+
+type HostedEventCorrectionTarget struct {
+	ExpectedRevision uint64
+	Projection       EventProjection
+}
+
 type HostedMutationOutcome struct {
 	Revision     uint64
 	Deleted      bool
@@ -41,7 +56,7 @@ type HostedMutationOutcome struct {
 
 func (o HostedMutationOutcome) valid() bool {
 	return o.Revision > 0 && o.Revision <= math.MaxInt64 && (o.ErrorCode == "" || o.ErrorCode == "head_conflict") &&
-		(o.MatchedCount == nil || o.Deleted && *o.MatchedCount >= 0 && *o.MatchedCount <= MaxHostedEventDeletionTargets)
+		(o.MatchedCount == nil || *o.MatchedCount >= 0 && *o.MatchedCount <= maxHostedEventMutationTargets)
 }
 
 // HostedMutationFingerprint identifies the exact immutable intent bytes.
@@ -89,7 +104,16 @@ func (s *DuckLakeStore) CommitHostedMutation(ctx context.Context, fence ProjectW
 		return NativeCommitEvidence{}, errors.New("invalid native mutation input")
 	}
 	var prepared PreparedLakeProjection
-	if input.Deletion == nil {
+	switch {
+	case input.Correction != nil:
+		if input.Deletion != nil || !input.Correction.Valid(scope.Key.ProjectID, input.ExpectedRevision) {
+			return NativeCommitEvidence{}, errors.New("invalid native event correction")
+		}
+	case input.Deletion != nil:
+		if !input.Deletion.Valid(input.ExpectedRevision) {
+			return NativeCommitEvidence{}, errors.New("invalid native event deletion")
+		}
+	default:
 		if projection.ProjectID != scope.Key.ProjectID || !ValidStoredEventUUID(projection.UUID) || projection.Revision <= input.ExpectedRevision || projection.Revision > math.MaxInt64 || projection.IdentitySnapshot != "" {
 			return NativeCommitEvidence{}, errors.New("invalid native mutation projection")
 		}
@@ -98,8 +122,6 @@ func (s *DuckLakeStore) CommitHostedMutation(ctx context.Context, fence ProjectW
 		if err != nil {
 			return NativeCommitEvidence{}, err
 		}
-	} else if !input.Deletion.Valid(input.ExpectedRevision) {
-		return NativeCommitEvidence{}, errors.New("invalid native event deletion")
 	}
 	fingerprint, err := HostedMutationFingerprint(input)
 	if err != nil {
@@ -181,6 +203,23 @@ func (d HostedEventDeletion) Valid(expected uint64) bool {
 	return latest == expected
 }
 
+func (c HostedEventCorrection) Valid(project string, expected uint64) bool {
+	if project == "" || c.Revision <= expected || c.Revision > math.MaxInt64 || len(c.Targets) > MaxHostedEventCorrectionTargets {
+		return false
+	}
+	seen := make(map[string]struct{}, len(c.Targets))
+	var latest uint64
+	for _, target := range c.Targets {
+		p := target.Projection
+		if _, duplicate := seen[p.UUID]; duplicate || !ValidStoredEventUUID(p.UUID) || p.ID <= 0 || p.ProjectID != project || p.Revision != c.Revision || p.IsDeleted || p.IdentitySnapshot != "" {
+			return false
+		}
+		seen[p.UUID] = struct{}{}
+		latest = max(latest, target.ExpectedRevision)
+	}
+	return latest == expected
+}
+
 func applyHostedMutation(ctx context.Context, tx *sql.Tx, input HostedMutationInput, prepared PreparedLakeProjection) (HostedMutationOutcome, error) {
 	project, projection := input.Scope.Key.ProjectID, input.Projection
 	if d := input.Deletion; d != nil {
@@ -192,16 +231,68 @@ func applyHostedMutation(ctx context.Context, tx *sql.Tx, input HostedMutationIn
 		}
 		return outcome, err
 	}
+	if c := input.Correction; c != nil {
+		count := len(c.Targets)
+		outcome := HostedMutationOutcome{Revision: c.Revision, MatchedCount: &count}
+		matched, err := applyHostedEventCorrection(ctx, tx, project, *c)
+		if !matched {
+			outcome.ErrorCode = "head_conflict"
+		}
+		return outcome, err
+	}
 	outcome := HostedMutationOutcome{Revision: projection.Revision, Deleted: projection.IsDeleted}
 	old, err := loadEventProjection(ctx, tx, project, projection.UUID)
 	if err != nil && !errors.Is(err, ErrEventNotFound) {
 		return outcome, err
 	}
-	if errors.Is(err, ErrEventNotFound) || old.IsDeleted || old.IdentitySnapshot != "" || old.ID != projection.ID || old.Revision != input.ExpectedRevision || old.ReceivedAt != prepared.projection.ReceivedAt {
+	if errors.Is(err, ErrEventNotFound) || !hostedMutationHeadMatches(old, prepared, input.ExpectedRevision) {
 		outcome.ErrorCode = "head_conflict"
 		return outcome, nil
 	}
-	return outcome, applyHostedMutationProjection(ctx, tx, old, prepared)
+	row, err := hostedMutationProjectionRow(old, prepared)
+	if err != nil {
+		return outcome, err
+	}
+	return outcome, applyHostedMutationProjections(ctx, tx, []lakeProjectionRow{row})
+}
+
+func hostedMutationHeadMatches(old EventProjection, edited PreparedLakeProjection, expected uint64) bool {
+	return !old.IsDeleted && old.IdentitySnapshot == "" && old.ID == edited.projection.ID && old.Revision == expected && old.ReceivedAt == edited.projection.ReceivedAt
+}
+
+func applyHostedEventCorrection(ctx context.Context, tx *sql.Tx, project string, correction HostedEventCorrection) (bool, error) {
+	if len(correction.Targets) == 0 {
+		return true, nil
+	}
+	uuids := make([]string, len(correction.Targets))
+	revisions := make([]uint64, len(correction.Targets))
+	for i, target := range correction.Targets {
+		uuids[i], revisions[i] = target.Projection.UUID, target.ExpectedRevision
+	}
+	heads, err := loadEventProjections(ctx, tx, project, uuids, revisions)
+	if err != nil || len(heads) != len(uuids) {
+		return false, err
+	}
+	prepared := make([]PreparedLakeProjection, len(correction.Targets))
+	for i, target := range correction.Targets {
+		edited, err := PrepareLakeProjection(target.Projection)
+		if err != nil {
+			return false, err
+		}
+		if !hostedMutationHeadMatches(heads[uuids[i]], edited, target.ExpectedRevision) {
+			return false, nil
+		}
+		prepared[i] = edited
+	}
+	rows := make([]lakeProjectionRow, len(prepared))
+	for i, edited := range prepared {
+		row, err := hostedMutationProjectionRow(heads[uuids[i]], edited)
+		if err != nil {
+			return false, err
+		}
+		rows[i] = row
+	}
+	return true, applyHostedMutationProjections(ctx, tx, rows)
 }
 
 func applyHostedEventDeletion(ctx context.Context, tx *sql.Tx, project string, deletion HostedEventDeletion) (bool, error) {
@@ -242,24 +333,38 @@ func requireHostedMutationCatalog(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-func applyHostedMutationProjection(ctx context.Context, tx *sql.Tx, old EventProjection, edited PreparedLakeProjection) error {
+func hostedMutationProjectionRow(old EventProjection, edited PreparedLakeProjection) (lakeProjectionRow, error) {
 	row := edited.row()
 	if row.Deleted {
 		row.EventTime, row.TimestampMS = "1970-01-01T00:00:00Z", 0
-	} else {
-		original := old.OriginalSnapshot
-		if original == "" {
-			var err error
-			original, err = OriginalSnapshot(old.Event)
-			if err != nil {
-				return err
-			}
-		}
-		if row.OriginalSnapshot != original || row.SourceID != old.SourceID || row.MessageID != old.MessageID || row.EventType != old.EventType || row.Imported != boolByte(old.Imported) || !bytes.Equal(edited.projection.Context, old.Context) {
-			return errors.New("native mutation changed immutable event metadata")
+		return row, nil
+	}
+	original := old.OriginalSnapshot
+	if original == "" {
+		var err error
+		original, err = OriginalSnapshot(old.Event)
+		if err != nil {
+			return lakeProjectionRow{}, err
 		}
 	}
-	raw, err := json.Marshal([]lakeProjectionRow{row})
+	storedContext := old.Context
+	if !bytes.Equal(edited.projection.Context, storedContext) {
+		// The immutable intent's encoding can compact and escape raw context.
+		encodedContext, err := json.Marshal(storedContext)
+		if err != nil {
+			return lakeProjectionRow{}, err
+		}
+		storedContext = encodedContext
+	}
+	if row.OriginalSnapshot != original || row.SourceID != old.SourceID || row.MessageID != old.MessageID || row.EventType != old.EventType || row.Imported != boolByte(old.Imported) || !bytes.Equal(edited.projection.Context, storedContext) {
+		return lakeProjectionRow{}, errors.New("native mutation changed immutable event metadata")
+	}
+	row.Context = string(old.Context)
+	return row, nil
+}
+
+func applyHostedMutationProjections(ctx context.Context, tx *sql.Tx, rows []lakeProjectionRow) error {
+	raw, err := json.Marshal(rows)
 	if err != nil {
 		return err
 	}

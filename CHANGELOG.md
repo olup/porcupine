@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Preview and apply SQL-computed event property corrections by project through HTTP, CLI, or MCP. Save rollback data to undo a batch while its revisions are current. DuckDB queries also allow `json_merge_patch`. [SQL property corrections](docs/events.md#correct-event-properties-with-sql)
+- Startup applies SQLite journal migration 13 or PostgreSQL control migration 32. [Upgrade from v0.25.0](docs/hosting.md#upgrade-from-v0250-to-a-development-build-with-sql-corrections)
+
 ## 0.25.0
 
 - Hosted workers can acknowledge live ingestion after committing to a dedicated persistent SQLite journal. Each worker replays pending batches after restart and keeps the published DuckLake result idempotent. [Hosted durable admission](https://github.com/olup/porcupine/blob/v0.25.0/docs/reference/shared-deployment.md#durable-admission)

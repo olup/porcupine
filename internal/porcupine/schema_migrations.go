@@ -76,6 +76,8 @@ ALTER TABLE mutation_audit ADD COLUMN deletion_id TEXT REFERENCES event_deletion
 CREATE INDEX mutation_audit_deletion_members ON mutation_audit(deletion_id,seq) WHERE deletion_id IS NOT NULL;`,
 	// 12: count accepted exceptions within the monthly event ledger.
 	tenantExceptionUsageSchema + tenantExceptionBudgetSchema,
+	// 13: group standalone SQL property corrections in the mutation journal.
+	journalEventCorrectionSchema,
 }, adopt: func(ctx context.Context, tx *sql.Tx) (bool, error) {
 	return sqliteMetadataHas(ctx, tx, "journal_layout", "separate-control-v1")
 }}
@@ -210,6 +212,7 @@ FOR EACH ROW WHEN (OLD.generation IS DISTINCT FROM NEW.generation) EXECUTE FUNCT
 	sourceMapSchema,
 	errorIssueSchema,
 	tenantExceptionControlSchema,
+	hostedEventCorrectionSchema,
 }
 
 // sqliteMetadataHas reports whether metadata holds key, and value when one is given.

@@ -29,6 +29,12 @@ type EventSnapshot struct {
 	Timestamp  string         `json:"timestamp"`
 }
 
+// UnmarshalJSON keeps event properties exact through the API decoder.
+func (s *EventSnapshot) UnmarshalJSON(raw []byte) error {
+	type snapshot EventSnapshot
+	return ingestfmt.DecodeJSON(raw, (*snapshot)(s))
+}
+
 type EventGetInput struct {
 	ID   string `path:"id"`
 	UUID string `path:"uuid"`
@@ -286,7 +292,7 @@ func prepareMutation(current lakeapi.EventProjection, pending bool, operation st
 		return eventTombstone(projection), nil
 	} else {
 		var originalProperties map[string]any
-		if json.Unmarshal(current.Properties, &originalProperties) != nil {
+		if ingestfmt.DecodeJSON(current.Properties, &originalProperties) != nil {
 			return lakeapi.EventProjection{}, apierr.New(503, "event storage unavailable")
 		}
 		if current.SourceID != "posthog" && snapshot.Event != current.Event.Event && lakeapi.EventWithMetadata(eventapi.Event{Event: snapshot.Event}).EventType != current.EventType {
@@ -419,7 +425,7 @@ type journalMutation struct {
 	projection                                              lakeapi.EventProjection
 	id, actorID, operation, keyHash, requestHash, createdAt string
 	expected                                                uint64
-	deletionID                                              *string
+	batchID                                                 *string
 }
 
 func checkJournalMutationHead(ctx context.Context, tx *sql.Tx, project, uuid string, expected uint64) error {
@@ -437,7 +443,7 @@ func checkJournalMutationHead(ctx context.Context, tx *sql.Tx, project, uuid str
 
 func (s *Service) appendJournalMutation(ctx context.Context, tx *sql.Tx, mutation journalMutation, bytes *int64) (int64, error) {
 	projection := mutation.projection
-	result, err := tx.ExecContext(ctx, `INSERT INTO mutation_audit(mutation_id,project_id,uuid,actor_id,operation,idempotency_key_hash,request_hash,expected_revision,state,created_at,deletion_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'pending',$9,$10)`, mutation.id, projection.ProjectID, projection.UUID, mutation.actorID, mutation.operation, mutation.keyHash, mutation.requestHash, int64(mutation.expected), mutation.createdAt, mutation.deletionID)
+	result, err := tx.ExecContext(ctx, `INSERT INTO mutation_audit(mutation_id,project_id,uuid,actor_id,operation,idempotency_key_hash,request_hash,expected_revision,state,created_at,batch_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'pending',$9,$10)`, mutation.id, projection.ProjectID, projection.UUID, mutation.actorID, mutation.operation, mutation.keyHash, mutation.requestHash, int64(mutation.expected), mutation.createdAt, mutation.batchID)
 	if err != nil {
 		return 0, apierr.New(503, "mutation storage unavailable")
 	}
@@ -488,7 +494,7 @@ func replayJournalMutation(ctx context.Context, query oauthQueryer, project, key
 		return nil, apierr.New(503, "mutation storage unavailable")
 	}
 	var used bool
-	if err := query.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM event_deletions WHERE project_id=$1 AND idempotency_key_hash=$2)`, project, key).Scan(&used); err != nil {
+	if err := query.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM event_mutation_batches WHERE project_id=$1 AND idempotency_key_hash=$2)`, project, key).Scan(&used); err != nil {
 		return nil, apierr.New(503, "mutation storage unavailable")
 	}
 	if used {

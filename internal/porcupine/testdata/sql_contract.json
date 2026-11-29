@@ -84,6 +84,7 @@
       "json_extract",
       "json_extract_string",
       "json_keys",
+      "json_merge_patch",
       "json_object",
       "json_type",
       "json_valid",

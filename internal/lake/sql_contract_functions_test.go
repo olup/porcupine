@@ -74,6 +74,7 @@ var sqlContractExamples = map[string]string{
 	"json_extract":          `json_extract(JSON '{"a":7}', '$.a') = JSON '7'`,
 	"json_extract_string":   `json_extract_string(JSON '{"a":7}', '$.a') = '7'`,
 	"json_keys":             `list_extract(json_keys(JSON '{"a":7}'), 1) = 'a'`,
+	"json_merge_patch":      `json_merge_patch(JSON '{"a":7,"b":0}', JSON '{"b":null}') = JSON '{"a":7}'`,
 	"json_object":           `json_object('a', 7) = JSON '{"a":7}'`,
 	"json_type":             `json_type(JSON '[7]') = 'ARRAY'`,
 	"json_valid":            `json_valid('[7]')`,

@@ -231,6 +231,24 @@ var operations = []operation{
 		},
 	},
 	{
+		ID: "edit-events", Method: "POST", Path: "/api/v1/projects/{id}/event-corrections",
+		Summary: "Preview or queue SQL-computed event property corrections",
+		Params: []parameter{
+			{Name: "id", In: "path", Type: "string", Description: "Project identifier", Required: true},
+		},
+		ContentType: "application/json", BodyRequired: true,
+		BodyFields: []string{
+			"dry_run (boolean) Preview the count, sample and digest of the proposed corrections without writing events.",
+			"idempotency_key (string) Required on confirmation. Reuse the key when retrying the same request.",
+			"include_rollback (boolean) Dry run only. Return the previous properties for every changed event so the caller can undo the correction.",
+			"parameters (object) Bound DuckDB scalar parameters for either expression.",
+			"preview_digest (string) Required on confirmation. Use the digest returned by the dry run.",
+			"properties_sql (string, required) One read-only DuckDB expression returning a complete JSON properties object for each selected event.",
+			"time_range (object) Inclusive from and exclusive to in RFC3339 occurrence time.",
+			"where (string, required) One read-only DuckDB predicate over the project's projected events.",
+		},
+	},
+	{
 		ID: "ensure-client-ingestion-key", Method: "POST", Path: "/api/v1/projects/{id}/client-ingestion-key",
 		Summary: "Get or create the active public client ingestion key for a mixed project in a tenant administered by this caller",
 		Params: []parameter{
@@ -299,6 +317,14 @@ var operations = []operation{
 		Summary: "Read the catalogue refresh status without executing an analytical query",
 		Params: []parameter{
 			{Name: "id", In: "path", Type: "string", Description: "Project identifier", Required: true},
+		},
+	},
+	{
+		ID: "get-event-correction", Method: "GET", Path: "/api/v1/projects/{id}/event-corrections/{mutation_id}",
+		Summary: "Read the state, counts, and applied event revisions of a property correction",
+		Params: []parameter{
+			{Name: "id", In: "path", Type: "string", Description: "", Required: true},
+			{Name: "mutation_id", In: "path", Type: "string", Description: "", Required: true},
 		},
 	},
 	{
@@ -773,6 +799,19 @@ var operations = []operation{
 			"action (string, required) [acknowledge mute unmute resolve reopen link unlink]",
 			"expected_revision (integer, required) Revision of the current issue, or zero for an untracked fingerprint. For link, use the target issue revision.",
 			"issue_id (string) Target stable issue ID, required for link.",
+		},
+	},
+	{
+		ID: "undo-event-correction", Method: "POST", Path: "/api/v1/projects/{id}/event-corrections/{mutation_id}/undo",
+		Summary: "Queue restoration from a saved rollback array if every corrected event is still at the revision written by the job",
+		Params: []parameter{
+			{Name: "id", In: "path", Type: "string", Description: "", Required: true},
+			{Name: "mutation_id", In: "path", Type: "string", Description: "", Required: true},
+		},
+		ContentType: "application/json", BodyRequired: true,
+		BodyFields: []string{
+			"idempotency_key (string, required)",
+			"rollback (array of object, required) The rollback array saved from the original preview.",
 		},
 	},
 	{

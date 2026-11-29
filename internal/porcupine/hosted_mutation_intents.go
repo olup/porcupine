@@ -54,6 +54,12 @@ CREATE UNIQUE INDEX hosted_mutation_one_unresolved
 const hostedEventDeletionSchema = `ALTER TABLE hosted_mutation_intents ADD COLUMN matched_count INTEGER
 CHECK (matched_count IS NULL OR (operation='delete' AND matched_count BETWEEN 0 AND 1000));`
 
+const hostedEventCorrectionSchema = `ALTER TABLE hosted_mutation_intents
+DROP CONSTRAINT hosted_mutation_intents_check2,
+ADD CONSTRAINT hosted_mutation_intents_matched_count_check CHECK (matched_count IS NULL OR matched_count BETWEEN 0 AND 1000),
+ADD COLUMN rollback_digest TEXT NOT NULL DEFAULT ''
+CHECK (rollback_digest='' OR (operation='edit' AND matched_count IS NOT NULL AND rollback_digest ~ '^[0-9a-f]{64}$'));`
+
 const hostedMutationProjectCapacity int64 = 128 << 20
 const hostedMutationInstanceCapacity int64 = 8 << 30
 const hostedMutationTenantCapacity int64 = 1 << 30
@@ -66,6 +72,7 @@ type hostedMutationIntent struct {
 	scope                                             lakeapi.HostedProjectScope
 	tenant, id, keyHash, requestHash, actorHash       string
 	operation, state, createdAt, appliedAt, errorCode string
+	rollbackDigest                                    string
 	revision, expected                                int64
 	order                                             sql.NullInt64
 	matchedCount                                      sql.NullInt64
@@ -74,7 +81,7 @@ type hostedMutationIntent struct {
 }
 
 const hostedMutationColumns = `source_id,project_id,catalog_id,stream_id,tenant_id,mutation_id,key_hash,request_hash,actor_hash,
-operation,state,created_at,applied_at,error_code,revision,expected_revision,acceptance_order,body_key,body_sha256,body_bytes,body_version,body_prefix,matched_count`
+operation,state,created_at,applied_at,error_code,revision,expected_revision,acceptance_order,body_key,body_sha256,body_bytes,body_version,body_prefix,matched_count,rollback_digest`
 
 type hostedMutationQuery interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
@@ -83,7 +90,7 @@ type hostedMutationQuery interface {
 func scanHostedMutation(row *sql.Row) (hostedMutationIntent, error) {
 	var i hostedMutationIntent
 	err := row.Scan(&i.scope.Key.SourceID, &i.scope.Key.ProjectID, &i.scope.CatalogID, &i.scope.StreamID, &i.tenant, &i.id, &i.keyHash, &i.requestHash, &i.actorHash,
-		&i.operation, &i.state, &i.createdAt, &i.appliedAt, &i.errorCode, &i.revision, &i.expected, &i.order, &i.body.Key, &i.body.SHA256, &i.body.Bytes, &i.body.VersionID, &i.prefix, &i.matchedCount)
+		&i.operation, &i.state, &i.createdAt, &i.appliedAt, &i.errorCode, &i.revision, &i.expected, &i.order, &i.body.Key, &i.body.SHA256, &i.body.Bytes, &i.body.VersionID, &i.prefix, &i.matchedCount, &i.rollbackDigest)
 	return i, err
 }
 
@@ -140,9 +147,9 @@ WHERE source_id=$1 AND project_id=$2 AND state IN ('staging','ready'))`, i.scope
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO hosted_mutation_intents
 (source_id,project_id,tenant_id,catalog_id,stream_id,mutation_id,key_hash,request_hash,actor_hash,operation,
-expected_revision,revision,state,body_key,body_sha256,body_bytes,body_prefix,created_at,matched_count)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'staging',$13,$14,$15,$16,$17,$18)`,
-		i.scope.Key.SourceID, i.scope.Key.ProjectID, i.tenant, i.scope.CatalogID, i.scope.StreamID, i.id, i.keyHash, i.requestHash, i.actorHash, i.operation, i.expected, i.revision, i.body.Key, i.body.SHA256, i.body.Bytes, i.prefix, i.createdAt, i.matchedCount); err != nil {
+expected_revision,revision,state,body_key,body_sha256,body_bytes,body_prefix,created_at,matched_count,rollback_digest)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'staging',$13,$14,$15,$16,$17,$18,$19)`,
+		i.scope.Key.SourceID, i.scope.Key.ProjectID, i.tenant, i.scope.CatalogID, i.scope.StreamID, i.id, i.keyHash, i.requestHash, i.actorHash, i.operation, i.expected, i.revision, i.body.Key, i.body.SHA256, i.body.Bytes, i.prefix, i.createdAt, i.matchedCount, i.rollbackDigest); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE hosted_mutation_projects SET revision=$3,retained_bytes=retained_bytes+$4
@@ -206,11 +213,25 @@ WHERE source_id=$1 AND project_id=$2 AND mutation_id=$3 AND state='staging' AND 
 }
 
 func (i hostedMutationIntent) response(uuid string) MutationResponse {
-	state := i.state
-	if state == "ready" {
-		state = "pending"
+	return MutationResponse{MutationID: i.id, ProjectID: i.scope.Key.ProjectID, UUID: uuid, Revision: strconv.FormatInt(i.revision, 10), Operation: i.operation, State: i.responseState(), CreatedAt: i.createdAt, AppliedAt: i.appliedAt, ErrorCode: i.errorCode}
+}
+
+func (i hostedMutationIntent) responseState() string {
+	if i.state == "ready" {
+		return "pending"
 	}
-	return MutationResponse{MutationID: i.id, ProjectID: i.scope.Key.ProjectID, UUID: uuid, Revision: strconv.FormatInt(i.revision, 10), Operation: i.operation, State: state, CreatedAt: i.createdAt, AppliedAt: i.appliedAt, ErrorCode: i.errorCode}
+	return i.state
+}
+
+func (i hostedMutationIntent) batchCounts() (matched, applied, failed int) {
+	matched = int(i.matchedCount.Int64)
+	switch i.state {
+	case "applied":
+		applied = matched
+	case "failed":
+		failed = matched
+	}
+	return matched, applied, failed
 }
 
 func finishHostedMutationTx(ctx context.Context, tx *sql.Tx, i hostedMutationIntent, evidence lakeapi.NativeCommitEvidence) error {

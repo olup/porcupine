@@ -146,8 +146,8 @@ Renaming requires `management:write` on that project. Permanent deletion require
 
 Mutating operations are available to suitably scoped access tokens. Access key
 creation returns a one-time secret. Mixed project creation returns a public browser key, also available through `get-client-ingestion-key` with project `management:read`. Event
-corrections require `events:edit`, and deletions require `events:delete`. Their
-`body` includes an idempotency key and expected revision, including for DELETE. Key
+corrections require `events:edit`, and deletions require `events:delete`. Single-event
+`edit-event` and `delete-event` requests include an idempotency key and expected revision. Key
 listing returns metadata only. There is no separate MCP permission system or
 MCP-only permission vocabulary. Registered OAuth client creation, listing,
 and revocation are also available through the same tools when permitted.
@@ -184,7 +184,11 @@ enforce the same `events:read` scope, SQL restrictions, and result limits. Read
 because delivery is eventual. `get-event` reflects pending accepted corrections;
 SQL and catalog results show projected state. Use `delete-events` to preview
 or confirm query deletion with both `events:read` and `events:delete` on the
-project. Poll `get-event-deletion` with the returned ID. [Event mutations](../events.md)
+project. Poll `get-event-deletion` with the returned ID.
+
+When `porcupine_docs` lists `edit-events`, agents can preview, confirm, and undo
+SQL-computed property changes. Use the same credential for preview and confirmation.
+[SQL property correction steps and required fields](../events.md#correct-event-properties-with-sql)
 
 Analytical storage, its S3 endpoint, and engine budgets are operator deployment configuration. They have no MCP management operations. Project delivery pipelines use separate scoped destination inputs. Administrator access tokens still execute read-only SQL and cannot change storage through it.
 

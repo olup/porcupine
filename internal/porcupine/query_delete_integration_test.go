@@ -214,7 +214,7 @@ WHEN (SELECT count(*) FROM mutation_outbox)=1 BEGIN SELECT RAISE(FAIL,'simulated
 	if count := mutationCount(t, s, "mutation_audit"); count != 1 {
 		t.Fatalf("failed batch changed the audit count to %d", count)
 	}
-	if count := mutationCount(t, s, "event_deletions"); count != 0 {
+	if count := mutationCount(t, s, "event_mutation_batches"); count != 0 {
 		t.Fatalf("failed batch left %d deletion records", count)
 	}
 	if count := mutationCount(t, s, "webhook_members"); count != 2 {
