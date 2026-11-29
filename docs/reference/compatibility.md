@@ -20,6 +20,8 @@ posthog.capture('article_opened', { section: 'news' })
 
 Set `porcupineOrigin` to your instance origin, for example `https://analytics.example.com`. The cookieless profile disables autocapture and browser storage. Porcupine derives a project-specific daily pseudonym when the SDK sends the cookieless sentinel. To link a returning browser at login, choose `identifiedBrowserProfile` and call `posthog.identify()`. For backend events, use the Node profile or the [native ingestion endpoint](native-and-segment-ingestion.md). [Identity and privacy](../data-and-identity.md)
 
+To opt in to flag evaluation with a unique visitor ID, see [feature flags](../feature-flags.md#evaluate-in-the-browser).
+
 ## Configure backend capture
 
 For a mixed project, install `posthog-node@5.63.1` and copy the same [profile definitions](../../compat/profiles.mjs) into your application. Set `PORCUPINE_URL` to the instance origin and `PORCUPINE_WRITE_KEY` to the project's public ingestion key.
@@ -84,7 +86,7 @@ is in `context.geoip.country_code`. [Eligibility and privacy](../data-and-identi
 
 ## Test coverage and limitations
 
-The matrix covers Node retry deduplication, a browser batch with gzip, persistent-ID and reset behavior, cookie-free browser capture, identified capture, page-leave beacon delivery, clock correction, and offline queuing in Chromium. Browser retries after HTTP errors, independent new-tab sessions, and XHR transport remain outside the tested contract. Autocapture, feature flags, replay, surveys, group updates and general aliasing are outside the supported profile. Review the [compatibility matrix](../../compat/matrix.json) before changing your SDK configuration.
+The matrix covers browser feature flag evaluation, Node retry deduplication, a browser batch with gzip, persistent-ID and reset behavior, cookie-free browser capture, identified capture, page-leave beacon delivery, clock correction, and offline queuing in Chromium. Browser retries after HTTP errors, independent new-tab sessions, and XHR transport remain outside the tested contract. Autocapture, replay, surveys, group updates and general aliasing are outside the supported profile. Review the [compatibility matrix](../../compat/matrix.json) before changing your SDK configuration.
 
 With `capture_pageleave` and `request_batching` enabled, `posthog-js` sends
 `$pageleave` and pending events through `navigator.sendBeacon` on page exit.

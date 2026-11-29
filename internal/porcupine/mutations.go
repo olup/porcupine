@@ -113,7 +113,7 @@ func validateEventSnapshotActor(snapshot EventSnapshot, allowEmpty bool) (EventS
 	if snapshot.DistinctID == ingestfmt.CookielessSentinel {
 		return snapshot, apierr.New(400, "event edits require a resolved distinct_id")
 	}
-	if strings.HasPrefix(snapshot.Event, "$") && snapshot.Event != "$pageview" && snapshot.Event != "$pageleave" && snapshot.Event != "$autocapture" && snapshot.Event != "$screen" && snapshot.Event != "$exception" {
+	if !isAnalyticsEventName(snapshot.Event) {
 		return snapshot, apierr.New(400, "unsupported reserved control event")
 	}
 	stamp, err := time.Parse(time.RFC3339Nano, snapshot.Timestamp)

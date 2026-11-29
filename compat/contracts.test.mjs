@@ -329,6 +329,128 @@ contract('browser.capture-cors', async () => {
   assert.equal(saved.properties.$lib, 'web');
   assert.equal(saved.properties.$lib_version, versions['posthog-js']);
 });
+contract('browser.feature-flags', async () => {
+  const scoped = await management('/api/v1/projects', { method: 'POST', body: { name: 'Browser feature flags contract' } });
+  const token = scoped.ingest_token;
+  const key = 'compact-layout';
+  const distinctId = 'browser-feature-flag-visitor';
+  const payload = { example: true };
+  const personProperties = { plan: 'pro' };
+  const putRollout = percentage => management(`/api/v1/projects/${scoped.project.id}/feature-flags/${key}`, {
+    method: 'PUT',
+    body: {
+      active: true,
+      groups: [{
+        rollout_percentage: percentage,
+        properties: [{ key: 'plan', operator: 'exact', value: 'pro' }],
+      }],
+      variants: [{ key: 'compact', rollout_percentage: 100 }],
+      payloads: { compact: payload },
+    },
+  });
+  await putRollout(10);
+
+  const configPath = `/array/${token}/config`;
+  const isolated = await browser.newContext({ serviceWorkers: 'block' });
+  try {
+    await isolated.route('**/*', route => routeBrowser(route, [configPath, '/flags/', '/batch/', ...posthogBrowserPaths]));
+    const tab = await isolated.newPage();
+    tab.on('requestfailed', request => browserFailures.push(new URL(request.url()).pathname.replace(token, '<browser-key>')));
+    await tab.goto(origin);
+
+    const waitForResponse = (path, method) => tab.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.origin === api && url.pathname === path && response.request().method() === method;
+    }, { timeout: 10000 });
+    async function assertResponse(pending) {
+      const response = await pending;
+      assert.equal(response.status(), 200);
+      assert.equal(await response.headerValue('access-control-allow-origin'), '*');
+      return response;
+    }
+    async function assertEvaluation(pending, tokenField, expectedPlan) {
+      const response = await assertResponse(pending);
+      const url = new URL(response.url());
+      assert.equal(url.searchParams.get('v'), '2');
+      const request = response.request();
+      assert.equal(await request.headerValue('origin'), origin);
+      const body = decodeWire({ headers: request.headers(), body: request.postDataBuffer(), query: Object.fromEntries(url.searchParams) });
+      assert.ok(body[tokenField] === token, 'client sends the project browser key');
+      assert.equal(body.distinct_id, distinctId);
+      assert.equal(body.person_properties?.plan, expectedPlan);
+      return (await response.json()).requestId;
+    }
+
+    await Promise.all([
+      assertResponse(waitForResponse(configPath, 'GET')),
+      assertEvaluation(waitForResponse('/flags/', 'POST'), 'token'),
+      tab.evaluate(({ host, token, profile, distinctId }) => {
+        window.posthog.init(token, {
+          ...profile, api_host: host, advanced_disable_flags: false, bootstrap: { distinctID: distinctId },
+        });
+      }, { host: api, token, profile: browserProfile, distinctId }),
+    ]);
+    await tab.waitForFunction(key => window.posthog.getFeatureFlag(key, { send_event: false }) === false, key, { timeout: 5000 });
+    await Promise.all([
+      assertEvaluation(waitForResponse('/flags/', 'POST'), 'token', personProperties.plan),
+      tab.evaluate(properties => window.posthog.setPersonPropertiesForFlags(properties), personProperties),
+    ]);
+    await tab.waitForFunction(key => window.posthog.getFeatureFlag(key, { send_event: false }) === 'compact', key, { timeout: 5000 });
+    assert.deepEqual(await tab.evaluate(key => ({
+      variant: window.posthog.getFeatureFlag(key, { send_event: false }),
+      enabled: window.posthog.isFeatureEnabled(key, { send_event: false }),
+      payload: window.posthog.getFeatureFlagPayload(key),
+    }), key), { variant: 'compact', enabled: true, payload });
+
+    await tab.addScriptTag({ path: join(root, 'sdk/browser/dist/porcupine.js') });
+    const [requestId, result] = await Promise.all([
+      assertEvaluation(waitForResponse('/flags/', 'POST'), 'api_key', personProperties.plan),
+      tab.evaluate(async ({ host, token, distinctId, key, personProperties }) => {
+        const client = window.porcupineFlagsClient = window.Porcupine.init(token, {
+          api_host: host, capture_pageview: false, feature_flags: { distinct_id: distinctId, person_properties: personProperties },
+        });
+        const ready = await client.ready();
+        return { ready, variant: client.getFeatureFlag(key), enabled: client.isFeatureEnabled(key), payload: client.getFeatureFlagPayload(key) };
+      }, { host: api, token, distinctId, key, personProperties }),
+    ]);
+    assert.deepEqual(result, { ready: true, variant: 'compact', enabled: true, payload });
+    assert.ok(requestId, 'evaluation returns a request ID');
+    const [exposure] = await event('$feature_flag_called', 1, scoped.project.id);
+    assert.equal(exposure.distinct_id, distinctId);
+    assert.equal(exposure.properties.$feature_flag, key);
+    assert.equal(exposure.properties.$feature_flag_response, 'compact');
+    assert.equal(exposure.properties.$feature_flag_request_id, requestId);
+    await tab.evaluate(key => window.posthog.getFeatureFlag(key), key);
+    const [, postHogExposure] = await event('$feature_flag_called', 2, scoped.project.id);
+    assert.equal(postHogExposure.distinct_id, distinctId);
+    assert.equal(postHogExposure.properties.$feature_flag, key);
+    assert.equal(postHogExposure.properties.$feature_flag_response, 'compact');
+    assert.equal(postHogExposure.properties.$lib_version, versions['posthog-js']);
+
+    await putRollout(0);
+    assert.deepEqual(await tab.evaluate(key => [
+      window.posthog.getFeatureFlag(key, { send_event: false }),
+      window.porcupineFlagsClient.getFeatureFlag(key),
+    ], key), ['compact', 'compact']);
+
+    await Promise.all([
+      assertEvaluation(waitForResponse('/flags/', 'POST'), 'token', personProperties.plan),
+      tab.evaluate(() => window.posthog.reloadFeatureFlags()),
+    ]);
+    await tab.waitForFunction(key => window.posthog.getFeatureFlag(key, { send_event: false }) === false, key, { timeout: 5000 });
+    const [, refreshed] = await Promise.all([
+      assertEvaluation(waitForResponse('/flags/', 'POST'), 'api_key', personProperties.plan),
+      tab.evaluate(async key => ({
+        ready: await window.porcupineFlagsClient.reloadFeatureFlags(),
+        value: window.porcupineFlagsClient.getFeatureFlag(key),
+      }), key),
+    ]);
+    assert.deepEqual(refreshed, { ready: true, value: false });
+    const [, , disabledExposure] = await event('$feature_flag_called', 3, scoped.project.id);
+    assert.equal(disabledExposure.properties.$feature_flag_response, false);
+  } finally { await isolated.close(); }
+});
+
 contract('browser.batch-compression', async () => {
   const start = browserWires.length;
   await page.evaluate(({ host, token, profile }) => {

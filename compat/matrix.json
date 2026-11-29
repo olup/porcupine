@@ -44,6 +44,13 @@
       "configuration": "browserProfile (local-ID/session diagnostics; person_profiles never)"
     },
     {
+      "id": "browser.feature-flags",
+      "required": true,
+      "status": "implemented",
+      "scope": "Pinned PostHog JS in Chromium evaluates an exact property filter before and after setting the targeting property. The Porcupine browser SDK supplies that property in its initial context. Both return the same variant and payload, persist exposures, and refresh after a rule change.",
+      "configuration": "browserProfile with flags enabled, a bootstrap ID and setPersonPropertiesForFlags, and the Porcupine browser SDK with feature_flags enabled and the same ID and targeting property"
+    },
+    {
       "id": "browser.batch-compression",
       "required": true,
       "status": "implemented",
@@ -159,7 +166,7 @@
   "unsupported": [
     "identified-to-identified person merging",
     "alias/group control events",
-    "remote configuration and feature flags",
+    "PostHog remote configuration beyond the feature flag startup response",
     "session replay",
     "autocapture",
     "surveys",

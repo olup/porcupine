@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.27.0
+
+- Manage project feature flags through HTTP, CLI, and MCP. PostHog JS and Porcupine JS share an evaluation endpoint for classic percentage rollouts, property rules, variants, and JSON payloads. Workers cache rules by revision. [Feature flags](docs/feature-flags.md)
+- Startup applies SQLite control migration 14 or PostgreSQL control migration 33. [Upgrade from v0.26.0](docs/hosting.md#upgrade-from-v0260)
+
 ## 0.26.0
 
 - Preview and apply SQL-computed event property corrections by project through HTTP, CLI, or MCP. Save rollback data to undo a batch while its revisions are current. DuckDB queries also allow `json_merge_patch`. [SQL property corrections](docs/events.md#correct-event-properties-with-sql)

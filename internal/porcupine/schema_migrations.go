@@ -9,6 +9,7 @@ import (
 	"strconv"
 
 	"github.com/olup/porcupine/internal/catalog"
+	"github.com/olup/porcupine/internal/featureflags"
 	lakeapi "github.com/olup/porcupine/internal/lake"
 	"github.com/olup/porcupine/internal/output"
 	"github.com/olup/porcupine/internal/usage"
@@ -139,7 +140,8 @@ WHERE kind='client_ingestion' AND revoked_at IS NULL;`
 // 11: private source maps.
 // 12: durable error issues and fingerprint mappings.
 // 13: monthly exception usage.
-var localControlSchema = schemaStore{name: "control", steps: []string{controlSchema + localControlSchemaV1, tenantDeletionSchema, managedArtifactOwnershipSchema, restoredArtifactHoldSchema, externalAuthSQLiteTriggers, usage.ControlSchema, catalogDescriptionSchema, credentialOwnerSchema, clientIngestionKeySchema, catalog.ControlSchema, sourceMapSchema, errorIssueSchema, tenantExceptionControlSchema}, adopt: func(ctx context.Context, tx *sql.Tx) (bool, error) {
+// 14: per-project feature flag definitions.
+var localControlSchema = schemaStore{name: "control", steps: []string{controlSchema + localControlSchemaV1, tenantDeletionSchema, managedArtifactOwnershipSchema, restoredArtifactHoldSchema, externalAuthSQLiteTriggers, usage.ControlSchema, catalogDescriptionSchema, credentialOwnerSchema, clientIngestionKeySchema, catalog.ControlSchema, sourceMapSchema, errorIssueSchema, tenantExceptionControlSchema, featureflags.Schema}, adopt: func(ctx context.Context, tx *sql.Tx) (bool, error) {
 	return sqliteMetadataHas(ctx, tx, "local_control_source_id", "")
 }}
 
@@ -167,6 +169,8 @@ var hostedImportSchema string
 // 29: private source maps.
 // 30: durable error issues and fingerprint mappings.
 // 31: monthly exception usage.
+// 32: SQL event corrections.
+// 33: per-project feature flag definitions.
 var sharedControlSteps = []string{
 	controlSchema + sharedControlSchema,
 	tenantDeletionSchema,
@@ -213,6 +217,7 @@ FOR EACH ROW WHEN (OLD.generation IS DISTINCT FROM NEW.generation) EXECUTE FUNCT
 	errorIssueSchema,
 	tenantExceptionControlSchema,
 	hostedEventCorrectionSchema,
+	featureflags.Schema,
 }
 
 // sqliteMetadataHas reports whether metadata holds key, and value when one is given.

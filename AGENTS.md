@@ -29,7 +29,7 @@ Agents connecting to a running instance should start with the
   access secrets as hashes and encrypt recoverable pipeline credentials. Public
   `pc_ci_` browser keys are the exception. Keep the raw value of an active browser
   key for authorized retrieval. Authenticate the key by hash and restrict it to
-  capture for one `mixed` project.
+  capture and public feature flag evaluation for one `mixed` project.
 - Keep PostHog compatibility explicit: supported payloads, SDK versions, and control
   events need contract tests. Receiving an event is not proof of identity semantics.
 - Test authorization boundaries, atomic batches, stable-ID retries, and recovery with

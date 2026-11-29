@@ -176,6 +176,9 @@ func (w *observedResponse) FlushError() error {
 }
 
 func requestGroup(path string, captureHeaders map[string][]string) string {
+	if path == "/flags" || path == "/flags/" {
+		return "feature_flags"
+	}
 	if _, capture := captureHeaders[path]; capture {
 		return "ingestion"
 	}

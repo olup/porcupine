@@ -19,7 +19,7 @@ const (
 
 type ClientIngestionKeyOutput struct {
 	Body struct {
-		Key string `json:"key" doc:"Public key for this project's capture routes."`
+		Key string `json:"key" doc:"Public key for this project's capture and browser feature flag routes."`
 	}
 }
 

@@ -144,6 +144,108 @@ test('Cloud initialization honors pageview opt-out', async t => {
   ])
 })
 
+function evaluatedFlags(flags, requestId = 'evaluation-1', errorsWhileComputingFlags = false) {
+  return Response.json({ flags, requestId, errorsWhileComputingFlags })
+}
+
+test('fetches opt-in flags and queues one exposure per identity, key, and value read', async t => {
+  let variant = 'alternate'
+  const { calls, connect, tick } = page(t, ({ payload, url }, callNumber) => url.endsWith('/flags/?v=2')
+    ? evaluatedFlags({
+      checkout: { key: 'checkout', enabled: true, variant, metadata: { payload: '{"layout":"wide"}' } },
+      off: { key: 'off', enabled: false },
+      unused: { key: 'unused', enabled: true },
+    }, 'request-' + callNumber)
+    : durable(payload.batch.length))
+  const client = connect({ api_host: api_host + '/proxy/', feature_flags: true })
+  assert.equal(client.getFeatureFlag('checkout'), undefined)
+  assert.equal(await client.ready(), true)
+  assert.equal(calls[0].url, api_host + '/proxy/flags/?v=2')
+  assert.equal(calls[0].options.method, 'POST')
+  assert.equal(calls[0].options.credentials, 'omit')
+  assert.deepEqual(calls[0].payload, { api_key: key, distinct_id: calls[0].payload.distinct_id })
+  assert.match(calls[0].payload.distinct_id, uuidV4)
+  const payload = client.getFeatureFlagPayload('checkout')
+  assert.deepEqual(payload, { layout: 'wide' })
+  payload.layout = 'changed'
+  assert.deepEqual(client.getFeatureFlagPayload('checkout'), { layout: 'wide' })
+  await tick(1000)
+  assert.equal(calls.length, 1, 'payload reads do not send exposures')
+
+  assert.equal(client.getFeatureFlag('checkout'), 'alternate')
+  assert.equal(client.isFeatureEnabled('checkout'), true)
+  assert.equal(client.isFeatureEnabled('off'), false)
+  assert.equal(client.isFeatureEnabled('missing'), false)
+  assert.equal(client.capture('checkout_started'), true)
+  await tick(1000)
+  assert.deepEqual(calls[1].payload.batch.map(event => [event.event, event.distinct_id, event.properties]), [
+    ['$feature_flag_called', calls[0].payload.distinct_id, {
+      $feature_flag: 'checkout', $feature_flag_response: 'alternate', $feature_flag_request_id: 'request-1',
+    }],
+    ['$feature_flag_called', calls[0].payload.distinct_id, {
+      $feature_flag: 'off', $feature_flag_response: false, $feature_flag_request_id: 'request-1',
+    }],
+    ['checkout_started', calls[0].payload.distinct_id, {}],
+  ])
+
+  variant = 'control'
+  const reloading = client.reloadFeatureFlags()
+  assert.equal(client.reloadFeatureFlags(), reloading)
+  assert.equal(await reloading, true)
+  assert.equal(client.getFeatureFlag('checkout'), 'control')
+  variant = 'alternate'
+  assert.equal(await client.reloadFeatureFlags(), true)
+  assert.equal(client.getFeatureFlag('checkout'), 'alternate')
+  await tick(1000)
+  assert.deepEqual(calls[4].payload.batch.map(event => event.properties), [{
+    $feature_flag: 'checkout', $feature_flag_response: 'control', $feature_flag_request_id: 'request-3',
+  }])
+})
+
+test('supersedes stale flag responses and keeps exposures scoped to the evaluated identity', async t => {
+  let finishOldRequest
+  const oldResponse = new Promise(resolve => { finishOldRequest = resolve })
+  const { calls, connect, tick } = page(t, ({ url, payload }) => {
+    if (url.endsWith('/batch/')) return durable(payload.batch.length)
+    if (payload.distinct_id === 'old-user') return oldResponse
+    return evaluatedFlags({ checkout: { key: 'checkout', enabled: true, variant: 'new' } }, 'new-request')
+  })
+  const client = connect({ feature_flags: { distinct_id: 'old-user' } })
+  const oldReady = client.ready()
+  await setImmediate()
+  const properties = { plan: 'pro' }
+  const newReady = client.setFeatureFlagContext({ distinct_id: 'new-user', person_properties: properties })
+  properties.plan = 'changed'
+  assert.equal(client.ready(), newReady)
+  assert.equal(client.getFeatureFlag('checkout'), undefined)
+  assert.equal(calls[0].options.signal.aborted, true)
+  assert.equal(await newReady, true)
+  assert.deepEqual(calls[1].payload, { api_key: key, distinct_id: 'new-user', person_properties: { plan: 'pro' } })
+  finishOldRequest(evaluatedFlags({ checkout: { key: 'checkout', enabled: true, variant: 'old' } }))
+  assert.equal(await oldReady, false)
+  assert.equal(client.getFeatureFlag('checkout'), 'new')
+  assert.equal(await client.setFeatureFlagContext({ distinct_id: 'other-user' }), true)
+  assert.equal(client.getFeatureFlag('checkout'), 'new')
+  await tick(1000)
+  assert.deepEqual(calls[3].payload.batch.map(event => event.distinct_id), ['new-user', 'other-user'])
+  client.disable()
+  assert.equal(client.getFeatureFlag('checkout'), undefined)
+  assert.equal(await client.reloadFeatureFlags(), false)
+})
+
+test('uses evaluated entries from partial responses and preserves the snapshot when reload fails', async t => {
+  const { connect } = page(t, (_, callNumber) => callNumber === 1
+    ? evaluatedFlags({ known: { key: 'known', enabled: true, metadata: { payload: 'null' } } }, 'partial', true)
+    : new Response(null, { status: 503 }))
+  const client = connect({ feature_flags: true })
+  assert.equal(await client.ready(), true)
+  assert.equal(client.getFeatureFlag('known'), true)
+  assert.equal(client.getFeatureFlagPayload('known'), null)
+  assert.equal(client.getFeatureFlag('missing'), undefined)
+  assert.equal(await client.reloadFeatureFlags(), false)
+  assert.equal(client.getFeatureFlag('known'), true)
+})
+
 test('honors opt-out, rejects invalid input, and sends an explicit view when the page hides', async t => {
   const { calls, connect, document, window, tick } = page(t)
   const client = connect()
