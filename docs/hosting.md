@@ -1,6 +1,6 @@
 # Host Porcupine
 
-Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.25.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
+Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.26.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
 
 <a id="choose-a-storage-mode"></a>
 
@@ -64,11 +64,11 @@ Review [persistent storage and memory settings](reference/hosting-options.md#per
 
 Follow the steps for your installed version.
 
-### Upgrade from v0.25.0 to a development build with SQL corrections
+### Upgrade from v0.25.0
 
 Startup applies SQLite journal migration 13 in standalone mode or PostgreSQL control migration 32 in hosted mode. Both preserve existing mutation and deletion records.
 
-Pause producers and drain all workers before stopping the deployment. Take a complete recovery point for your profile, including the analytical data and any persistent worker journals. Start the newer server, wait for readiness, and verify SQL visibility on a test event before resuming producers. [Backup and recovery methods](backup-and-restore.md#choose-a-method)
+Pause producers and drain all workers before stopping the deployment. Take a complete recovery point for your profile, including the analytical data and any persistent worker journals. Start v0.26.0, wait for readiness, and verify SQL visibility on a test event before resuming producers. [Backup and recovery methods](backup-and-restore.md#choose-a-method)
 
 To roll back, drain and stop the newer deployment. Restore the pre-upgrade recovery point before restarting v0.25.0. Reconcile writes accepted after the upgrade before resuming producers.
 

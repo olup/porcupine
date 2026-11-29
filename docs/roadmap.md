@@ -14,8 +14,9 @@ Then verify that a separate service can provision tenants, set budgets, and read
 
 ## Hosted reliability
 
-- Run sustained ingestion with many quiet tenants and one busy tenant while queries and maintenance run. Measure capture-to-query delay, backpressure, memory, and storage growth. Measure recovery and acknowledged event loss during worker replacement, incomplete drains, and PostgreSQL or S3 outages. [Hosted architecture](design/hosted-architecture.md) · [Visibility probe](reference/observability.md#measure-live-query-visibility)
-- Evaluate a tenant-wide ingestion rate limit across workers, separate from monthly budgets. Test whether an optional disk spool can replay pending events when a worker restarts on a surviving volume.
+- Run sustained ingestion with many quiet tenants and one busy tenant while queries and maintenance run. Measure capture-to-query delay, backpressure, memory, and storage growth. [Hosted architecture](design/hosted-architecture.md) · [Visibility probe](reference/observability.md#measure-live-query-visibility)
+- Measure recovery time and acknowledged event loss in both admission modes during worker replacement, incomplete drains, and PostgreSQL or S3 outages. Include worker restarts with the same SQLite journal and permanent volume loss in durable-mode trials. [Durable admission](reference/shared-deployment.md#durable-admission)
+- Evaluate a tenant-wide ingestion rate limit across workers, separate from monthly budgets.
 - Test DuckLake on larger, representative datasets. Profile JSON extraction before considering typed columns for common properties. Preserve source timestamp precision.
 
 <a id="later-decisions"></a>

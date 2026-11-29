@@ -4,7 +4,7 @@ Porcupine runs ingestion, queries, and management in one Go server. The standalo
 
 ## From an event to a query
 
-In a SQLite-journal deployment, the following steps take an event from ingestion to query.
+In standalone, the following steps take an event from ingestion to query.
 
 1. A native, PostHog, or Segment adapter validates and normalizes the input. The credential selects the project.
 2. SQLite commits the event, stable-ID receipt, identity changes, and planned webhook work before capture succeeds.
@@ -24,7 +24,9 @@ Standalone stores analytical data on local SSD or S3 and keeps operational state
 
 The two files have matching persistent identities and must be restored together.
 
-The opt-in [hosted profile](reference/shared-deployment.md#configuration) uses PostgreSQL control and DuckLake catalogs and S3 analytical storage. Live requests acknowledge bounded memory admission. Shared upload checkpoints and mutation intents survive worker replacement. Worker crashes can lose acknowledged live data that has yet to commit.
+The hosted profile uses PostgreSQL for control state and DuckLake catalogs and S3 for analytical storage. Shared upload checkpoints and mutation intents survive worker replacement. [Hosted configuration](reference/shared-deployment.md#configuration)
+
+By default, workers acknowledge live requests after admission to bounded memory. A worker crash can lose pending events. With durable admission enabled, each worker acknowledges live requests after its local SQLite journal commits the request. The worker replays pending events when it restarts with the same journal. Permanent volume loss discards the pending events on that volume. [Durable admission](reference/shared-deployment.md#durable-admission)
 
 ## Boundaries in the code
 
@@ -40,7 +42,7 @@ This map follows the source checkout. See [storage profiles](storage.md) for dep
 | `internal/auth` | Principals, grant/consent policy, OAuth validation, provider verification, browser OTP/OIDC sign-in, temporary sessions, and login/email admission |
 | `internal/event` | Canonical event model and IDs, independent of storage and adapters |
 | `internal/ingest` | Native/Segment live input decoding, normalization, traits, and privacy filtering |
-| `internal/acceptance` | Validated live batches and acknowledgment types. Owns the hosted memory buffer, flush scheduling, retries, and drain. |
+| `internal/acceptance` | Validated live batches and acknowledgment types. Owns the hosted memory buffer, SQLite journal queue, flush scheduling, retries, and drain. |
 | `internal/importer` | Historical decoding, manifests, bounded JSONL parsing, and shared import row decisions |
 | `internal/delivery` | Webhook destination and DNS policy, HTTP delivery, and CSV/JSONL row encoding |
 | `internal/identity` | Parse and evaluate event identity controls against the current links and profiles |
@@ -51,7 +53,7 @@ This map follows the source checkout. See [storage profiles](storage.md) for dep
 | `internal/apierr`, `internal/syncx` | Error representation and locking utilities |
 | `internal/exportstore` | Export object storage |
 
-In standalone, the service attaches webhook enqueue and cancellation to the caller's SQLite transaction. In the hosted profile, the service commits buffered batches to DuckLake and reconciles retained proofs into shared output jobs and usage. The output stores own their attempt and retry transactions. [Hosted flush protocol](design/hosted-architecture.md#flush-and-publication)
+In standalone, the service attaches webhook enqueue and cancellation to the caller's SQLite transaction. In the hosted profile, the service commits pending batches to DuckLake and reconciles retained proofs into shared output jobs and usage. The output stores own their attempt and retry transactions. [Hosted flush protocol](design/hosted-architecture.md#flush-and-publication)
 
 Authentication policy and provider verification live in `internal/auth`; the service still owns control-database identity linking, consent issuance, revocation transactions, and login-version checks. No authentication mode was removed. See the [simplification proposal](design/auth-simplification.md) for decisions still open. The [native boundary design](design/native-only-architecture.md) records these invariants.
 

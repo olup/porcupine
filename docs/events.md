@@ -52,7 +52,7 @@ Mutations require a configured analytical backend. Disabled delivery returns `50
 
 ## Correct event properties with SQL
 
-Available in development builds after v0.25.0.
+Available from v0.26.0.
 
 | Operation ID | Endpoint | Permission | Success |
 | --- | --- | --- | --- |

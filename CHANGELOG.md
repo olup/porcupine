@@ -1,9 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.26.0
 
 - Preview and apply SQL-computed event property corrections by project through HTTP, CLI, or MCP. Save rollback data to undo a batch while its revisions are current. DuckDB queries also allow `json_merge_patch`. [SQL property corrections](docs/events.md#correct-event-properties-with-sql)
-- Startup applies SQLite journal migration 13 or PostgreSQL control migration 32. [Upgrade from v0.25.0](docs/hosting.md#upgrade-from-v0250-to-a-development-build-with-sql-corrections)
+- Startup applies SQLite journal migration 13 or PostgreSQL control migration 32. [Upgrade from v0.25.0](docs/hosting.md#upgrade-from-v0250)
 
 ## 0.25.0
 

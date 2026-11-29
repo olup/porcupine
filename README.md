@@ -12,7 +12,7 @@ PostHog, OpenPanel, and Pug inspired it. I wanted a lightweight service with dir
 
 The rest of this readme is LLM generated.
 
-[Agent quickstart](https://olup.github.io/porcupine/llms.txt) · [Local setup](#local-setup) · [Documentation](docs/README.md) · [Release downloads](https://github.com/olup/porcupine/releases/tag/v0.25.0)
+[Agent quickstart](https://olup.github.io/porcupine/llms.txt) · [Local setup](#local-setup) · [Documentation](docs/README.md) · [Release downloads](https://github.com/olup/porcupine/releases/tag/v0.26.0)
 
 ## Quickstart
 
@@ -25,7 +25,7 @@ Paste this into your coding agent:
 The example runs one Porcupine server with embedded DuckDB and DuckLake on your laptop. You’ll need Git, curl, OpenSSL, jq and Docker Compose 2.24.4 or newer. Install the [standalone CLI](cli/README.md) and run this in a POSIX shell.
 
 ```sh
-git clone --branch v0.25.0 https://github.com/olup/porcupine.git
+git clone --branch v0.26.0 https://github.com/olup/porcupine.git
 cd porcupine
 docker compose -f compose.yaml -f compose.release.yaml --profile setup run --rm init
 docker compose -f compose.yaml -f compose.release.yaml --profile tools run --rm config-check
@@ -46,7 +46,7 @@ Run `docker compose -f compose.yaml -f compose.release.yaml down` to stop the se
 
 Porcupine embeds DuckDB and DuckLake. See [standalone and hosted storage](docs/storage.md#deployment-profiles), [team setup](docs/reference/tenant-access.md), and [upgrades](docs/hosting.md#upgrade).
 
-Hosted ingestion can lose acknowledged events if a worker crashes before committing them to DuckLake.
+Hosted ingestion defaults to a memory buffer. A worker crash can lose acknowledged events still in the buffer. Optional durable admission commits requests to worker-local SQLite before acknowledging them. Pending events survive a restart on the same volume and are lost if the volume is lost. [Durable admission](docs/reference/shared-deployment.md#durable-admission)
 
 [Send events](docs/collect-events.md) with PostHog JS, the Segment Node SDK, the Porcupine browser SDK, or native HTTP. Use the CLI to [import history](docs/imports.md).
 
