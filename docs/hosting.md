@@ -1,6 +1,6 @@
 # Host Porcupine
 
-Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.26.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
+Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.27.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
 
 <a id="choose-a-storage-mode"></a>
 
@@ -63,6 +63,19 @@ Review [persistent storage and memory settings](reference/hosting-options.md#per
 ## Upgrade
 
 Follow the steps for your installed version.
+
+### Upgrade from v0.26.0
+
+Startup adds project feature flag definitions in SQLite control migration 14
+or PostgreSQL control migration 33. Existing project keys can evaluate flags
+in their own mixed project.
+
+Pause producers and drain workers before the upgrade. Take a recovery point
+that covers the control database, analytical storage, and persistent worker
+journals. Start v0.27.0, wait for readiness, and verify ingestion and SQL
+visibility before resuming producers. To return to v0.26.0, restore the
+pre-upgrade recovery point and reconcile writes accepted since the upgrade.
+[Backup and recovery methods](backup-and-restore.md#choose-a-method)
 
 ### Upgrade from v0.25.0
 
