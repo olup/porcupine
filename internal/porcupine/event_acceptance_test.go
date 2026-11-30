@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -37,7 +38,13 @@ func TestLiveAcceptanceParticipantFailureRollsBackAllState(t *testing.T) {
 				}
 			}
 			now := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
-			rules := &eventRules{receipts: s.receipts, clock: func() time.Time { return now }, queueMax: 20, queueMaxBytes: DefaultQueueMaxBytes}
+			rules := &eventRules{
+				receipts:      s.eventRules.receipts,
+				statements:    s.eventRules.statements,
+				clock:         func() time.Time { return now },
+				queueMax:      20,
+				queueMaxBytes: DefaultQueueMaxBytes,
+			}
 			prepared, err := prepareLiveBatch(projectID, "", eventBatch{
 				{UUID: "identify", Event: "$identify", DistinctID: "person", Properties: map[string]any{"$anon_distinct_id": "browser", "$set": map[string]any{"plan": "new"}}},
 				{UUID: "page", Event: "$pageview", DistinctID: ingestfmt.CookielessSentinel, Properties: map[string]any{"$current_url": "https://example.test"}},
@@ -84,6 +91,52 @@ func TestLiveAcceptanceParticipantFailureRollsBackAllState(t *testing.T) {
 				t.Fatal("failed participant consumed queue capacity")
 			}
 		})
+	}
+}
+
+func TestStandaloneLiveAndHistoricalDedupAcrossRestart(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "events.db")
+	s, err := Open(Config{DBPath: path, BootstrapToken: adminToken})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if s != nil {
+			if err := s.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	projectID, ingest := project(t, s)
+	importEvent := func(s *Service, uuid string) ImportRowResult {
+		row := fmt.Sprintf(`{"uuid":%q,"event":"archived","distinct_id":"user-1","timestamp":"2024-01-01T00:00:00Z","properties":{}}`, uuid)
+		return importRowsForTest(t, s, projectID, "events", row)[0]
+	}
+	if got := request(t, s, "POST", "/capture/", "", captureBody(ingest, "live-first"), 200); got["accepted"] != float64(1) {
+		t.Fatalf("initial live acceptance = %v", got)
+	}
+	if got := importEvent(s, "import-first"); got != (ImportRowResult{Accepted: 1}) {
+		t.Fatalf("initial historical acceptance = %+v", got)
+	}
+	err = s.Close()
+	s = nil
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s, err = Open(Config{DBPath: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := request(t, s, "POST", "/capture/", "", captureBody(ingest, "import-first"), 200); got["accepted"] != float64(0) || got["duplicates"] != float64(1) {
+		t.Fatalf("live retry of imported UUID = %v", got)
+	}
+	if got := importEvent(s, "live-first"); got != (ImportRowResult{Duplicates: 1}) {
+		t.Fatalf("historical retry of live UUID = %+v", got)
+	}
+	if count := eventCount(t, s); count != 2 {
+		t.Fatalf("journal contains %d events after both retries, want 2", count)
 	}
 }
 

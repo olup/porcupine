@@ -290,6 +290,7 @@ func open(c Config, buffer acceptance.BufferConfig) (*Service, error) {
 		if s.exports != nil {
 			s.exports.Close()
 		}
+		s.eventRules.statements.Close()
 		db.Close()
 		if s.control != nil && s.control != db {
 			s.control.Close()
@@ -298,6 +299,10 @@ func open(c Config, buffer acceptance.BufferConfig) (*Service, error) {
 		return nil, err
 	}
 	if err := migrateSQLite(context.Background(), db, journalSchema); err != nil {
+		return fail(err)
+	}
+	s.eventRules.statements, err = prepareJournalStatements(context.Background(), db)
+	if err != nil {
 		return fail(err)
 	}
 	if err := initializeLocalControl(context.Background(), control, c.BootstrapToken, interactiveConfig, s.externalAuthEnabled()); err != nil {
@@ -437,7 +442,7 @@ func (s *Service) Close() error {
 	if s.control != s.db {
 		controlErr = s.control.Close()
 	}
-	return errors.Join(lakeErr, controlErr, s.db.Close(), s.projectionGuard.close())
+	return errors.Join(lakeErr, controlErr, s.eventRules.statements.Close(), s.db.Close(), s.projectionGuard.close())
 }
 func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 
