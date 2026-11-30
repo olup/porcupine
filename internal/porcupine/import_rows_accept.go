@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/olup/porcupine/internal/acceptance"
 	"github.com/olup/porcupine/internal/importer"
 	ingestfmt "github.com/olup/porcupine/internal/ingest"
 	lakeapi "github.com/olup/porcupine/internal/lake"
@@ -62,10 +61,13 @@ func saveImportedPerson(ctx context.Context, tx *sql.Tx, project, distinct strin
 // known holds events found in DuckLake by receipt admission before the transaction.
 func (rules *eventRules) AcceptHistoricalTx(ctx context.Context, tx *sql.Tx, project string, row importer.Row, known map[string]int64) (ImportRowResult, error) {
 	var result ImportRowResult
+	if rules == nil || rules.statements == nil {
+		return result, errJournalStatementsUnavailable
+	}
 	if row.Kind != "events" && row.Kind != "persons" {
 		return result, importer.ErrRow
 	}
-	duplicate, err := acceptance.HasLocalReceipt(ctx, tx, project, row.Event.UUID)
+	duplicate, err := rules.statements.hasLocalReceipt(ctx, tx, project, row.Event.UUID)
 	if err != nil {
 		return result, err
 	}
@@ -107,7 +109,7 @@ func (rules *eventRules) AcceptHistoricalTx(ctx context.Context, tx *sql.Tx, pro
 	if pending >= int64(rules.queueMax) || queueEventBytes(event) > rules.queueMaxBytes-pendingBytes {
 		return result, errors.New("import ingestion queue is full")
 	}
-	event.ID, err = insertAcceptedEvent(ctx, tx, event)
+	event.ID, err = rules.statements.insertAcceptedEvent(ctx, tx, event)
 	if err != nil {
 		return result, err
 	}

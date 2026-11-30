@@ -23,6 +23,7 @@ import (
 type eventRules struct {
 	usage             *usage.Recorder
 	receipts          *acceptance.SQLiteReceipts
+	statements        *journalStatements
 	clock             func() time.Time
 	queueMax          int
 	queueMaxBytes     int64
@@ -125,6 +126,9 @@ func prepareLiveBatch(projectID, source string, batch eventBatch, receiptTime ti
 func (*durableAcceptance) Durability() acceptance.Durability { return acceptance.Durable }
 
 func (a *durableAcceptance) Accept(ctx context.Context, batch acceptance.Batch, peer acceptance.Peer, withReceipts bool) (acceptance.Result, error) {
+	if a.rules == nil || a.rules.statements == nil {
+		return nil, errJournalStatementsUnavailable
+	}
 	uuids := make([]string, 0, len(batch.Events))
 	for _, input := range batch.Events {
 		uuids = append(uuids, input.Event.UUID)
@@ -178,7 +182,7 @@ func (a *durableAcceptance) Accept(ctx context.Context, batch acceptance.Batch, 
 	var webhookEvents []eventapi.Event
 	for _, input := range batch.Events {
 		e := input.Event
-		exists, lookupErr := acceptance.HasLocalReceipt(ctx, tx, batch.ProjectID, e.UUID)
+		exists, lookupErr := a.rules.statements.hasLocalReceipt(ctx, tx, batch.ProjectID, e.UUID)
 		if lookupErr != nil {
 			return nil, &acceptance.Failure{Message: "storage unavailable"}
 		}
@@ -221,7 +225,7 @@ func (a *durableAcceptance) Accept(ctx context.Context, batch acceptance.Batch, 
 		if err := room.check(int64(accepted)+1, acceptedBytes+size); err != nil {
 			return nil, err
 		}
-		e.ID, err = insertAcceptedEvent(ctx, tx, e)
+		e.ID, err = a.rules.statements.insertAcceptedEvent(ctx, tx, e)
 		if err != nil {
 			return nil, &acceptance.Failure{Message: "storage unavailable"}
 		}
@@ -276,12 +280,4 @@ func (a *durableAcceptance) Accept(ctx context.Context, batch acceptance.Batch, 
 		a.wakeDelivery()
 	}
 	return acceptance.DurableResult{Accepted: accepted, Duplicates: duplicates, IdentityIgnored: identityIgnored, Receipts: receipts}, nil
-}
-
-func insertAcceptedEvent(ctx context.Context, tx *sql.Tx, event eventapi.Event) (int64, error) {
-	args := []any{event.ProjectID, event.UUID, event.Event, event.DistinctID, string(event.Properties), event.Timestamp, event.ReceivedAt, encodeIngestionMetadata(event), event.Imported}
-	query := `INSERT INTO events(project_id,uuid,event,distinct_id,properties,timestamp,received_at,ingestion_metadata,is_imported) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`
-	var id int64
-	err := tx.QueryRowContext(ctx, query, args...).Scan(&id)
-	return id, err
 }

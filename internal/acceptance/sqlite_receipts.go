@@ -94,9 +94,17 @@ func (r *SQLiteReceipts) coldKnown(ctx context.Context, project string, uuids []
 	return lookup(ctx, project, unique)
 }
 
+// HasLocalReceiptSQL checks every local journal table that can hold an event UUID.
+const HasLocalReceiptSQL = `SELECT EXISTS(SELECT 1 FROM events WHERE project_id=$1 AND uuid=$2) OR EXISTS(SELECT 1 FROM event_receipts WHERE project_id=$3 AND uuid=$4) OR EXISTS(SELECT 1 FROM event_heads WHERE project_id=$5 AND uuid=$6) OR EXISTS(SELECT 1 FROM mutation_outbox WHERE project_id=$7 AND uuid=$8)`
+
+// HasLocalReceiptArgs returns the bindings for HasLocalReceiptSQL.
+func HasLocalReceiptArgs(project, uuid string) []any {
+	return []any{project, uuid, project, uuid, project, uuid, project, uuid}
+}
+
 func HasLocalReceipt(ctx context.Context, tx *sql.Tx, project, uuid string) (bool, error) {
 	var found bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM events WHERE project_id=$1 AND uuid=$2) OR EXISTS(SELECT 1 FROM event_receipts WHERE project_id=$3 AND uuid=$4) OR EXISTS(SELECT 1 FROM event_heads WHERE project_id=$5 AND uuid=$6) OR EXISTS(SELECT 1 FROM mutation_outbox WHERE project_id=$7 AND uuid=$8)`, project, uuid, project, uuid, project, uuid, project, uuid).Scan(&found)
+	err := tx.QueryRowContext(ctx, HasLocalReceiptSQL, HasLocalReceiptArgs(project, uuid)...).Scan(&found)
 	return found, err
 }
 
