@@ -1,11 +1,29 @@
 package lake
 
 import (
+	"cmp"
 	"errors"
 	"time"
 )
 
-const DefaultDuckLakeMemoryMB = 512
+// Standalone engine defaults favor a few query-heavy resident projects.
+const (
+	DefaultDuckLakeMemoryMB        = 512
+	DefaultDuckLakeThreads         = 2
+	DefaultDuckLakeMaxOpenProjects = 4
+)
+
+// Hosted engine defaults keep many active projects resident on a small
+// worker. Reopening an engine costs more CPU than a small flush, and a second
+// thread raised the measured CPU per accepted event.
+const (
+	DefaultHostedDuckLakeMemoryMB        = 128
+	DefaultHostedDuckLakeThreads         = 1
+	DefaultHostedDuckLakeMaxOpenProjects = MaxDuckLakeOpenProjects
+)
+
+// MaxDuckLakeOpenProjects bounds resident engines per process.
+const MaxDuckLakeOpenProjects = 64
 
 // DuckLakeConfig selects native resource limits, a local working directory and
 // optional shared PostgreSQL metadata with S3 analytical data.
@@ -31,6 +49,22 @@ type DuckLakeConfig struct {
 	PostgresURL            string
 	SharedSourceID         string
 	MetadataTimeoutSeconds int
+}
+
+// ApplyResourceDefaults fills unset engine resources with the profile default
+// and reports whether the result is within the accepted ranges.
+func (c *DuckLakeConfig) ApplyResourceDefaults() error {
+	memory, threads, open := DefaultDuckLakeMemoryMB, DefaultDuckLakeThreads, DefaultDuckLakeMaxOpenProjects
+	if c.Hosted {
+		memory, threads, open = DefaultHostedDuckLakeMemoryMB, DefaultHostedDuckLakeThreads, DefaultHostedDuckLakeMaxOpenProjects
+	}
+	c.MemoryLimitMB = cmp.Or(c.MemoryLimitMB, memory)
+	c.Threads = cmp.Or(c.Threads, threads)
+	c.MaxOpenProjects = cmp.Or(c.MaxOpenProjects, open)
+	if c.MemoryLimitMB < 64 || c.MemoryLimitMB > 32768 || c.Threads < 1 || c.Threads > 4 || c.MaxOpenProjects < 1 || c.MaxOpenProjects > MaxDuckLakeOpenProjects {
+		return errors.New("invalid DuckLake resource configuration")
+	}
+	return nil
 }
 
 type AnalyticalWindow struct {

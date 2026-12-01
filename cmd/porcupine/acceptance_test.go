@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	lakeapi "github.com/olup/porcupine/internal/lake"
 	"github.com/olup/porcupine/internal/porcupine"
 )
 
@@ -221,5 +222,43 @@ func TestStandaloneConfigurationRefusesPostgresButAllowsS3(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestHostedEngineResourceConfiguration(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name, resources       string
+		memory, threads, open int
+	}{
+		{"profile defaults", ``, lakeapi.DefaultHostedDuckLakeMemoryMB, lakeapi.DefaultHostedDuckLakeThreads, lakeapi.DefaultHostedDuckLakeMaxOpenProjects},
+		{"explicit values", `"memory_mb":512,"threads":2,"max_open_projects":4,`, 512, 2, 4},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			s, err := readSettings(strings.NewReader(strings.Replace(hostedConfigurationJSON, `"ducklake":{`, `"ducklake":{`+test.resources, 1)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, config, err := s.serviceConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			lake := *config.DuckLake
+			lake.Hosted = true
+			if err := lake.ApplyResourceDefaults(); err != nil {
+				t.Fatal(err)
+			}
+			if lake.MemoryLimitMB != test.memory || lake.Threads != test.threads || lake.MaxOpenProjects != test.open {
+				t.Fatalf("hosted resources = %d MiB, %d threads, %d engines", lake.MemoryLimitMB, lake.Threads, lake.MaxOpenProjects)
+			}
+		})
+	}
+	s, err := readSettings(strings.NewReader(strings.Replace(hostedConfigurationJSON, `"ducklake":{`, `"ducklake":{"max_open_projects":65,`, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.serviceConfig(); err == nil || !strings.Contains(err.Error(), "PORCUPINE_DUCKLAKE_MAX_OPEN_PROJECTS") {
+		t.Fatal("resident engine ceiling was not enforced", err)
 	}
 }

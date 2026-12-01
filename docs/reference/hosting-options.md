@@ -52,16 +52,18 @@ The default Compose server has a 2 GiB container memory limit. Two CPU cores and
 
 DuckDB's memory setting is per resident project engine and is shared by that engine's work. It does not cap total process RSS. The number of resident project engines, their memory settings, native allocations, SQLite, and the Go heap all contribute to container memory. A container limit can terminate the process under pressure; durable accepted work retries after restart.
 
-Native resource settings are deployment controls:
+Native resource settings are deployment controls. The configuration file uses `ducklake.memory_mb`, `ducklake.threads`, `ducklake.max_open_projects` and `ducklake.maintenance_interval`. An explicit value overrides the profile default.
 
-| Setting | Default | Accepted range |
-| --- | --- | --- |
-| `PORCUPINE_DUCKLAKE_MEMORY_MB` | 512 MiB | 64 through 32,768 MiB per resident project engine |
-| `PORCUPINE_DUCKLAKE_THREADS` | 2 | 1 through 4 per engine |
-| `PORCUPINE_DUCKLAKE_MAX_OPEN_PROJECTS` | 4 | 1 through 64 resident engines |
-| `PORCUPINE_DUCKLAKE_MAINTENANCE_INTERVAL` | 2 seconds | 1 second through 24 hours |
+| Setting | Standalone default | Hosted default | Accepted range |
+| --- | --- | --- | --- |
+| `PORCUPINE_DUCKLAKE_MEMORY_MB` | 512 MiB | 128 MiB | 64 through 32,768 MiB per resident project engine |
+| `PORCUPINE_DUCKLAKE_THREADS` | 2 | 1 | 1 through 4 per engine |
+| `PORCUPINE_DUCKLAKE_MAX_OPEN_PROJECTS` | 4 | 64 | 1 through 64 resident engines |
+| `PORCUPINE_DUCKLAKE_MAINTENANCE_INTERVAL` | 2 seconds | [Hosted maintenance](ducklake-cleanup.md#hosted-profile) | 1 second through 24 hours |
 
 These ranges validate configuration; they are not safe combined sizing recommendations. Keep the total engine budgets below the host's available memory with room for other allocations.
+
+Standalone defaults favor a few query-heavy projects. [Hosted defaults](shared-deployment.md#resident-project-engines) keep many active projects resident on a small worker, at the cost of less memory and one thread for each query.
 
 Maintenance flushes small inlined writes and compacts files concurrently with serialized event projection. See the [compaction policy and measurements](../design/ducklake-maintenance-soak.md) and [history cleanup settings](ducklake-cleanup.md#deployment-policy).
 
