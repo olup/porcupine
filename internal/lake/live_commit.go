@@ -98,7 +98,12 @@ func (s *DuckLakeStore) commitLive(ctx context.Context, fence ProjectWriteFence,
 	defer p.write.Unlock()
 	var result LiveCommitResult
 	err = retryNativeTransaction(ctx, func() error {
-		tx, err := p.DB.BeginTx(ctx, nil)
+		conn, err := p.DB.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		tx, err := conn.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
@@ -199,7 +204,7 @@ func (s *DuckLakeStore) commitLive(ctx context.Context, fence ProjectWriteFence,
 			return err
 		}
 		started = time.Now()
-		err = insertCanonicalEvents(ctx, tx, selected)
+		err = insertLiveEventRows(ctx, conn, tx, selected)
 		observe.since(LiveCommitEventRows, started)
 		if err != nil {
 			return err
@@ -340,12 +345,15 @@ func insertCanonicalEvents(ctx context.Context, tx *sql.Tx, events []PreparedLak
 	if _, err := tx.ExecContext(ctx, lakeStageProjections, string(encoded)); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO lake.heads (uuid,event_id,revision,is_deleted,received_at) SELECT uuid,id,0,false,received_at FROM _pc_incoming;
-INSERT INTO lake.current_events (id,project_id,uuid,event,distinct_id,properties,timestamp,timestamp_ms,event_time,received_at,received_at_ms,revision,source_id,message_id,event_type,context,is_imported,identity_snapshot,original_snapshot)
- SELECT id,project_id,uuid,event,distinct_id,properties,timestamp,timestamp_ms,event_time,received_at,received_at_ms,0,source_id,message_id,event_type,context,is_imported,identity_snapshot,'' FROM _pc_incoming;
-DROP TABLE _pc_incoming`)
+	_, err = tx.ExecContext(ctx, insertCanonicalEventRows)
 	return err
 }
+
+const insertCanonicalEventRows = `INSERT INTO lake.heads (uuid,event_id,revision,is_deleted,received_at) SELECT uuid,id,0,false,received_at FROM _pc_incoming;
+INSERT INTO lake.current_events (id,project_id,uuid,event,distinct_id,properties,timestamp,timestamp_ms,event_time,received_at,received_at_ms,revision,source_id,message_id,event_type,context,is_imported,identity_snapshot,original_snapshot)
+ SELECT id,project_id,uuid,event,distinct_id,properties,timestamp,timestamp_ms,event_time,received_at,received_at_ms,0,source_id,message_id,event_type,context,is_imported,identity_snapshot,'' FROM _pc_incoming;
+DROP TABLE _pc_incoming`
+
 func updateNativeSourceTotals(ctx context.Context, tx *sql.Tx, sequence int64, at time.Time, live, imported int64) ([]NativeSourceTotals, error) {
 	day := at.UTC().Format("2006-01-02T00:00:00Z")
 	total := NativeSourceTotals{Day: day, Revision: sequence}
