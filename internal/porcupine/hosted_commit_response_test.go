@@ -215,7 +215,7 @@ func (t hostedNativeBoundaryTx) Commit() error {
 		return e
 	}
 	if t.c.proof && t.c.loseCommit.CompareAndSwap(true, false) {
-		return errors.New("injected lost real native commit response")
+		return errors.Join(errors.New("injected lost real native commit response"), context.DeadlineExceeded)
 	}
 	return nil
 }
