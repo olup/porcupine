@@ -18,6 +18,13 @@ const (
 	// files, which a 1 MiB filter never merged. Larger files gain little and
 	// would waste the single candidate group DuckLake allows per table.
 	hostedMergeFileSize = 4 << 20
+	// A merge reads every input Parquet file. On a 2 vCPU worker with remote
+	// S3, a pass that merged 241 small files took 12 s, about 50 ms per file,
+	// while live flushes give up after 5 s. Keep one unit near 2 s there.
+	hostedMergeUnitFiles = 32
+	// Start no further unit once a pass has run this long, so the last unit
+	// finishes well before hostedCompactionTimeout.
+	hostedCompactionBudget = 10 * time.Second
 )
 
 func (s *DuckLakeStore) claimHostedMaintenance(ctx context.Context, registry *postgresNativeRegistry, table string, at, next time.Time) (nativeCleanupAttempt, error) {
@@ -66,10 +73,10 @@ func (s *DuckLakeStore) CompactHostedDue(ctx context.Context, now time.Time, coo
 		key := ProjectWriteKey{SourceID: registry.source, ProjectID: attempt.ProjectID}
 		var stats DuckLakeMaintenanceStats
 		stats, err = runHostedCompaction(ctx, coordinator, key, run)
-		if err == nil && stats.FilesProcessed > 0 {
-			// Another group may be eligible. Recheck the new layout on the next
-			// tick: one group per table every interval cannot keep up with a
-			// busy project. Claims favour the least recently attempted project.
+		if err == nil && (stats.FilesProcessed > 0 || stats.More) {
+			// Another group may be eligible, or the pass yielded to a writer.
+			// Recheck the new layout on the next tick. Claims favour the least
+			// recently attempted project.
 			layout, next = 0, now
 		}
 	}
@@ -140,6 +147,43 @@ SELECT greatest(coalesce((SELECT max(greatest(begin_snapshot,end_snapshot)) FROM
 	EXISTS(SELECT 1 FROM deletes WHERE end_snapshot IS NULL)
 	OR EXISTS(SELECT 1 FROM data WHERE end_snapshot IS NULL AND file_size_bytes<=$1 GROUP BY table_id HAVING count(*)>1)`, hostedMergeFileSize).Scan(&layout, &work)
 	return layout, work && layout != checked, err
+}
+
+// hostedMergeWindow bounds the input of one merge unit. DuckLake has no limit
+// on input files, but older_than restricts candidates to files whose begin
+// snapshot precedes the first snapshot at or after that time. Candidates are
+// the files DuckLake would consider, in its begin snapshot order. limited is
+// false when every candidate fits in window. Otherwise older admits at most
+// window candidates, assuming snapshot times follow commit order, as they do
+// for writers serialized by the project coordinator. older is invalid when no
+// earlier snapshot boundary exists inside the window.
+func (r *postgresNativeRegistry) hostedMergeWindow(ctx context.Context, schema string, window int) (older sql.NullTime, limited bool, err error) {
+	ctx, cancel := r.metadataContext(ctx)
+	defer cancel()
+	// schema is quoted from a checked catalog ID, never request input. The
+	// boundary is the last surviving snapshot at or before the first excluded
+	// candidate; expiry may have removed the candidate's own snapshot.
+	var nonEmpty bool
+	err = r.db.QueryRowContext(ctx, `WITH candidates AS (
+	SELECT d.begin_snapshot,d.data_file_id FROM `+schema+`.ducklake_data_file d
+	WHERE d.end_snapshot IS NULL AND d.file_size_bytes<$1 AND NOT EXISTS(
+		SELECT 1 FROM `+schema+`.ducklake_delete_file x WHERE x.data_file_id=d.data_file_id AND x.end_snapshot IS NULL)
+), bound AS (
+	SELECT (SELECT max(snapshot_id) FROM `+schema+`.ducklake_snapshot WHERE snapshot_id<=c.begin_snapshot) AS id
+	FROM candidates c ORDER BY c.begin_snapshot,c.data_file_id OFFSET $2 LIMIT 1
+)
+SELECT coalesce(b.id>(SELECT min(begin_snapshot) FROM candidates),false),
+	coalesce((SELECT snapshot_time+interval '1 microsecond' FROM `+schema+`.ducklake_snapshot WHERE snapshot_id<b.id ORDER BY snapshot_id DESC LIMIT 1),
+		(SELECT snapshot_time FROM `+schema+`.ducklake_snapshot WHERE snapshot_id=b.id))
+FROM bound b`, hostedMergeFileSize, window).Scan(&nonEmpty, &older)
+	if errors.Is(err, sql.ErrNoRows) {
+		return sql.NullTime{}, false, nil
+	}
+	if err != nil {
+		return sql.NullTime{}, false, err
+	}
+	older.Valid = older.Valid && nonEmpty
+	return older, true, nil
 }
 
 func (r *postgresNativeRegistry) finishHostedCompaction(ctx context.Context, attempt nativeCleanupAttempt, state string, next time.Time, layout int64) error {

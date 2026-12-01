@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -239,5 +240,147 @@ func TestSharedPostgresHostedCompactionClaims(t *testing.T) {
 	var layout int64
 	if err := db.QueryRowContext(ctx, `SELECT checked_layout_snapshot FROM pc_native_compaction WHERE source_id=$1`, r.source).Scan(&layout); err != nil || layout != 20 {
 		t.Fatal("stale claim altered successor state", layout, err)
+	}
+}
+
+// A live flush waits for the project with the live acquisition timeout while a
+// project with many small files is compacted. The pass yields after one bounded
+// unit, stays due, and later passes finish the layout without losing rows.
+func TestDuckLakeS3SharedPostgresHostedCompactionYieldsToLiveWriter(t *testing.T) {
+	t.Parallel()
+	skipInShort(t)
+	ctx, a, b, scope, pause := hostedMaintenanceExperiment(t)
+	control, coordinator := nativeFenceControl(t)
+	live, err := NewPostgresProjectCoordinator(control, DefaultProjectCoordinatorConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := acquireFenceSession(t, coordinator, scope.Key)
+	fence := owner.Fence(scope.StreamID)
+	if err := a.AdvanceWriteFence(ctx, fence); err != nil {
+		t.Fatal(err)
+	}
+	p := a.Projects[scope.Key.ProjectID]
+	const seeded = 2*hostedMergeUnitFiles + 8
+	for i := range seeded {
+		if err := fenceWitnessTx(ctx, p, fence, "seed-"+strconv.Itoa(i), nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := owner.Release(); err != nil {
+		t.Fatal(err)
+	}
+	before := maintenanceExperimentFiles(t, ctx, p)
+	if before < seeded {
+		t.Fatal("fixture did not write one file per commit", before)
+	}
+	next := func() time.Time {
+		t.Helper()
+		var at int64
+		if err := a.SharedCatalog.QueryRowContext(ctx, `SELECT next_attempt FROM pc_native_compaction WHERE source_id=$1 AND project_id=$2 AND state='ok'`, scope.Key.SourceID, scope.Key.ProjectID).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		return time.UnixMilli(at)
+	}
+
+	// Hold the first native Parquet PUT of the pass until a live writer waits.
+	pause.armed.Store(true)
+	held, passed := make(chan *ProjectWriteSession, 1), make(chan error, 1)
+	var first DuckLakeMaintenanceStats
+	at := time.Now()
+	go func() {
+		passed <- b.CompactHostedDue(ctx, at, coordinator, func(ctx context.Context, s *ProjectWriteSession) (DuckLakeMaintenanceStats, error) {
+			held <- s
+			stats, err := b.MaintainHostedProject(ctx, s)
+			first = stats
+			return stats, err
+		})
+	}()
+	var session *ProjectWriteSession
+	select {
+	case session = <-held:
+	case err := <-passed:
+		t.Fatal("compaction did not dispatch", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case <-pause.entered:
+	case err := <-passed:
+		t.Fatal("compaction returned before its native PUT", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	acquired := make(chan error, 1)
+	var writer *ProjectWriteSession
+	go func() {
+		var err error
+		writer, err = live.Acquire(ctx, scope.Key)
+		acquired <- err
+	}()
+	for {
+		waiting, err := session.Contended(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case err := <-acquired:
+			t.Fatal("live writer acquired a held project", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	pause.release()
+	select {
+	case err := <-acquired:
+		if err != nil {
+			t.Fatal("live writer timed out behind compaction", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := <-passed; err != nil {
+		t.Fatal(err)
+	}
+	if !first.Completed || !first.More || first.FilesProcessed < 2 || first.FilesProcessed > hostedMergeUnitFiles {
+		t.Fatal("compaction did not yield after one bounded unit", first)
+	}
+	if next().After(at) {
+		t.Fatal("a pass that yielded was not due again at once")
+	}
+	scope, err = a.LookupHostedProjectExisting(ctx, scope.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence = writer.Fence(scope.StreamID)
+	if err := a.AdvanceWriteFence(ctx, fence); err != nil {
+		t.Fatal(err)
+	}
+	if err := fenceWitnessTx(ctx, p, fence, "live", nil, nil, nil); err != nil {
+		t.Fatal("live write after yield", err)
+	}
+	if err := writer.Release(); err != nil {
+		t.Fatal(err)
+	}
+
+	for pass := 0; !next().After(at); pass++ {
+		if pass == 10 {
+			t.Fatal("compaction never reached an idle layout")
+		}
+		at = at.Add(5 * time.Second)
+		if err := b.CompactHostedDue(ctx, at, coordinator, b.MaintainHostedProject); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if after := maintenanceExperimentFiles(t, ctx, p); after > 2 {
+		t.Fatal("compaction left small files", before, after)
+	}
+	var count int
+	if err := p.DB.QueryRowContext(ctx, `SELECT count(*) FROM lake.heads`).Scan(&count); err != nil || count != seeded+1 {
+		t.Fatal("compaction changed logical rows", count, err)
 	}
 }

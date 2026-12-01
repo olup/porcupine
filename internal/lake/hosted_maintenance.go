@@ -13,19 +13,67 @@ import (
 // not call Release inside it. CleanupHostedProject owns history expiry.
 // One extra engine per store is allowed while cleanup is held. Its normal resource
 // limits apply, and its resident project lease prevents store close until it returns.
+//
+// The pass runs bounded units, each one guarded native transaction: merges of at
+// most about hostedMergeUnitFiles input files, then one rewrite of files with
+// deleted rows. Once the pass has changed files, it stops before the next unit
+// if another writer waits for the project or the pass budget is spent, and
+// reports More. A live flush therefore waits for at most one unit that changes
+// files. That first unit always runs, so constant ingestion cannot starve
+// compaction.
 func (s *DuckLakeStore) MaintainHostedProject(ctx context.Context, session *ProjectWriteSession) (stats DuckLakeMaintenanceStats, err error) {
-	err = s.runHostedMaintenance(ctx, session, func(ctx context.Context, p *ProjectLake, fence ProjectWriteFence, _ HostedProjectScope) error {
+	err = s.runHostedMaintenance(ctx, session, func(ctx context.Context, p *ProjectLake, fence ProjectWriteFence, scope HostedProjectScope) error {
+		registry, ok := s.registry.(*postgresNativeRegistry)
+		if !ok {
+			return ErrHostedProjectNotReady
+		}
 		started := time.Now()
-		for _, statement := range []string{
-			fmt.Sprintf("CALL ducklake_merge_adjacent_files('lake',max_compacted_files=>1,max_file_size=>%d)", hostedMergeFileSize),
-			"CALL ducklake_rewrite_data_files('lake',delete_threshold=>0,max_compacted_files=>1)",
-		} {
-			if err := p.hostedMaintenanceStatement(ctx, session, fence, statement, false, &stats); err != nil {
+		defer func() { stats.CompactMS = float64(time.Since(started)) / float64(time.Millisecond) }()
+		yield := func() (bool, error) {
+			if stats.FilesProcessed == 0 {
+				return false, nil
+			}
+			if time.Since(started) >= hostedCompactionBudget {
+				return true, nil
+			}
+			return session.Contended(ctx)
+		}
+		schema := `"` + SharedNativeSchema(scope.CatalogID) + `"`
+		for window := hostedMergeUnitFiles; ; {
+			if stop, err := yield(); err != nil || stop {
+				stats.More = err == nil
 				return err
 			}
+			older, limited, err := registry.hostedMergeWindow(ctx, schema, window)
+			if err != nil {
+				return err
+			}
+			processed := stats.FilesProcessed
+			if !limited || older.Valid {
+				statement := fmt.Sprintf("CALL ducklake_merge_adjacent_files('lake',max_compacted_files=>1,max_file_size=>%d", hostedMergeFileSize)
+				if limited {
+					statement += ",older_than=>TIMESTAMPTZ " + LakeLiteral(older.Time.UTC().Format(time.RFC3339Nano))
+				}
+				if err := p.hostedMaintenanceStatement(ctx, session, fence, statement+")", false, &stats); err != nil {
+					return err
+				}
+			}
+			if stats.FilesProcessed > processed {
+				window = hostedMergeUnitFiles
+				continue
+			}
+			if !limited {
+				break
+			}
+			// Nothing in the window could merge, for example one file per
+			// partition. Widen it rather than stall behind those files.
+			window *= 2
 		}
-		stats.CompactMS = float64(time.Since(started)) / float64(time.Millisecond)
-		return nil
+		if stop, err := yield(); err != nil || stop {
+			stats.More = err == nil
+			return err
+		}
+		return p.hostedMaintenanceStatement(ctx, session, fence, "CALL ducklake_rewrite_data_files('lake',delete_threshold=>0,max_compacted_files=>1)", false, &stats)
 	})
 	stats.Completed = err == nil
 	return stats, err
