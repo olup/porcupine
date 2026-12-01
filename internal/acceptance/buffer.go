@@ -28,6 +28,14 @@ type FlushFunc func(context.Context, FlushBatch) error
 // ErrBatchTooLarge requests a split and proves the batch never reached native commit.
 var ErrBatchTooLarge = errors.New("hosted live batch exceeds output limits")
 
+// ErrNativeFlushTimeout asks the next attempt to check the original batch's
+// outcome before trying smaller batches.
+var ErrNativeFlushTimeout = errors.New("hosted live native write timed out")
+
+// ErrSplitLiveBatch confirms that a successor fence and native history ruled
+// out any commit for the original batch.
+var ErrSplitLiveBatch = errors.New("hosted live batch can be split after recovery")
+
 // ErrProjectFenced marks a durable deletion fence for hosted writes.
 var ErrProjectFenced = errors.New("hosted project is fenced")
 
@@ -37,6 +45,7 @@ var ErrProjectQuarantined = &Failure{Message: "project ingestion is quarantined"
 type BufferedEvent struct {
 	Input      Input
 	AdmittedAt time.Time
+	bytes      int64
 	requestEnd bool
 }
 type FlushBatch struct {
@@ -44,6 +53,7 @@ type FlushBatch struct {
 	Events        []BufferedEvent
 	oldest        time.Time
 	bytes         int64
+	recoverFirst  bool
 }
 
 // Keep live IDs above historical UUIDs and import IDs so DuckLake can skip
@@ -61,6 +71,10 @@ func (b FlushBatch) CanSplit() bool {
 	return false
 }
 
+// RecoverBeforeSplit asks the writer to settle the original batch if committed
+// and return ErrSplitLiveBatch only after proving its native outcome absent.
+func (b FlushBatch) RecoverBeforeSplit() bool { return b.recoverFirst }
+
 // DailyKeyFunc resolves durable shared daily keys. The buffer does not retain
 // raw peer addresses, user agents, or daily secrets after admission.
 type DailyKeyFunc func(context.Context, string) ([]byte, error)
@@ -68,6 +82,7 @@ type DailyKeyFunc func(context.Context, string) ([]byte, error)
 type BufferConfig struct {
 	MaxBytes, ProjectMaxBytes, FlushBytes                int64
 	MaxEvents, ProjectMaxEvents, MaxProjects, MaxFlushes int
+	FlushEvents, FlushIdentityCommands                   int
 	FlushInterval, RetryMin, RetryMax                    time.Duration
 	Clock                                                func() time.Time
 	Metrics                                              *observability.Registry
@@ -80,10 +95,11 @@ type BufferConfig struct {
 func DefaultBufferConfig() BufferConfig {
 	return BufferConfig{MaxBytes: 64 << 20, ProjectMaxBytes: 8 << 20, FlushBytes: 5 << 20,
 		MaxEvents: 100000, ProjectMaxEvents: 10000, MaxProjects: 1024, MaxFlushes: 4,
+		FlushEvents: 4096, FlushIdentityCommands: ingestfmt.MaxMessages,
 		FlushInterval: 2 * time.Second, RetryMin: 100 * time.Millisecond, RetryMax: 5 * time.Second, Clock: time.Now}
 }
 func (c BufferConfig) validate() error {
-	if c.MaxBytes <= 0 || c.ProjectMaxBytes <= 0 || c.FlushBytes <= 0 || c.MaxEvents <= 0 || c.ProjectMaxEvents <= 0 || c.MaxProjects <= 0 || c.MaxFlushes <= 0 || c.FlushInterval <= 0 || c.RetryMin <= 0 || c.RetryMax < c.RetryMin || c.Clock == nil {
+	if c.MaxBytes <= 0 || c.ProjectMaxBytes <= 0 || c.FlushBytes <= 0 || c.MaxEvents <= 0 || c.ProjectMaxEvents <= 0 || c.MaxProjects <= 0 || c.MaxFlushes <= 0 || c.FlushEvents <= 0 || c.FlushIdentityCommands <= 0 || c.FlushInterval <= 0 || c.RetryMin <= 0 || c.RetryMax < c.RetryMin || c.Clock == nil {
 		return errors.New("buffer limits, flush interval, retry bounds and clock must be configured")
 	}
 	if c.ProjectMaxBytes > c.MaxBytes || c.ProjectMaxEvents > c.MaxEvents || c.FlushBytes > c.ProjectMaxBytes {
@@ -93,14 +109,15 @@ func (c BufferConfig) validate() error {
 }
 
 type bufferedProject struct {
-	pending      []BufferedEvent
-	pendingBytes int64
-	oldest       time.Time
-	ready        []*FlushBatch
-	running      bool
-	retryDelay   time.Duration
-	retryAt      time.Time
-	quarantine   string
+	pending         []BufferedEvent
+	pendingBytes    int64
+	pendingCommands int
+	oldest          time.Time
+	ready           []*FlushBatch
+	running         bool
+	retryDelay      time.Duration
+	retryAt         time.Time
+	quarantine      string
 }
 type BufferSnapshot struct {
 	Bytes                          int64
@@ -215,8 +232,9 @@ func (b *Buffer) Accept(ctx context.Context, batch Batch, peer Peer, withReceipt
 	if batch.Cookieless {
 		cookielessID = "cookieless_" + strings.Repeat("0", 64)
 	}
-	inputs := make([]Input, len(batch.Events))
+	owned := make([]BufferedEvent, len(batch.Events))
 	var size int64
+	var commands int
 	for i, input := range batch.Events {
 		if input.Event.ProjectID != batch.ProjectID || batch.ProjectID == "" || input.Event.ID != 0 || input.Event.Imported || input.Event.IdentitySnapshot != "" || identity.IsControl(input.Event.Event) != (input.Identity != nil) {
 			return nil, errors.New("invalid validated live batch scope or state")
@@ -232,14 +250,17 @@ func (b *Buffer) Accept(ctx context.Context, batch Batch, peer Peer, withReceipt
 			return nil, &Failure{Message: "buffer is full", Retry: true, Pressure: true}
 		}
 		size += charge
-		inputs[i] = input
+		if input.Identity != nil {
+			commands++
+		}
+		owned[i] = BufferedEvent{Input: input, AdmittedAt: admittedAt, bytes: charge, requestEnd: i == len(owned)-1}
 	}
-	if len(inputs) == 0 {
+	if len(owned) == 0 {
 		return nil, errors.New("empty validated live batch")
 	}
 	if batch.Cookieless {
 		b.mu.Lock()
-		_, _, err := b.checkCapacityLocked(batch.ProjectID, size, len(inputs))
+		_, _, err := b.checkCapacityLocked(batch.ProjectID, size, len(owned))
 		b.mu.Unlock()
 		if err != nil {
 			return nil, err
@@ -254,8 +275,8 @@ func (b *Buffer) Accept(ctx context.Context, batch Batch, peer Peer, withReceipt
 		cookielessID = CookielessDistinctID(secret, batch.ProjectID, peer.Address, peer.UserAgent)
 		for i, original := range batch.Events {
 			if original.Event.DistinctID == ingestfmt.CookielessSentinel && !identity.IsControl(original.Event.Event) {
-				inputs[i].Event.DistinctID = cookielessID
-				inputs[i].Event.Properties = CookielessProperties(original.Event.Properties, cookielessID, day)
+				owned[i].Input.Event.DistinctID = cookielessID
+				owned[i].Input.Event.Properties = CookielessProperties(original.Event.Properties, cookielessID, day)
 			}
 		}
 	}
@@ -277,18 +298,17 @@ func (b *Buffer) Accept(ctx context.Context, batch Batch, peer Peer, withReceipt
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	p, overhead, err := b.checkCapacityLocked(batch.ProjectID, size, len(inputs))
+	p, overhead, err := b.checkCapacityLocked(batch.ProjectID, size, len(owned))
 	if err != nil {
 		return nil, err
 	}
-	owned := make([]BufferedEvent, len(inputs))
 	var receipts []BufferedReceipt
 	if withReceipts {
-		receipts = make([]BufferedReceipt, len(inputs))
+		receipts = make([]BufferedReceipt, len(owned))
 	}
-	for i, input := range inputs {
-		input = cloneValidatedLiveEvent(input)
-		owned[i] = BufferedEvent{Input: input, AdmittedAt: admittedAt, requestEnd: i == len(inputs)-1}
+	for i := range owned {
+		input := cloneValidatedLiveEvent(owned[i].Input)
+		owned[i].Input = input
 		if withReceipts {
 			receipts[i] = BufferedReceipt{MessageID: input.Event.MessageID, UUID: input.Event.UUID}
 		}
@@ -307,10 +327,11 @@ func (b *Buffer) Accept(ctx context.Context, batch Batch, peer Peer, withReceipt
 	}
 	p.pending = append(p.pending, owned...)
 	p.pendingBytes += size
+	p.pendingCommands += commands
 	b.bytes += size + overhead
-	b.events += len(inputs)
+	b.events += len(owned)
 	b.wake()
-	return BufferedResult{Received: len(inputs), Receipts: receipts, Journaled: b.journal != nil}, nil
+	return BufferedResult{Received: len(owned), Receipts: receipts, Journaled: b.journal != nil}, nil
 }
 func bufferedInputBytes(input Input) int64 {
 	e := input.Event
@@ -389,6 +410,63 @@ func (b *Buffer) Drain(ctx context.Context) error {
 		return nil
 	}
 }
+
+type flushWork struct {
+	rows, commands int
+	bytes          int64
+}
+
+func (w flushWork) fits(c BufferConfig) bool {
+	return w.rows <= c.FlushEvents && w.commands <= c.FlushIdentityCommands && w.bytes <= c.FlushBytes
+}
+
+// Seal the longest bounded prefix of whole requests. An admitted request
+// larger than a flush target is allowed to run on its own.
+func (b *Buffer) sealPending(project string, p *bufferedProject) error {
+	var work, prefix flushWork
+	var requests int
+	for i, event := range p.pending {
+		work.rows = i + 1
+		work.bytes += event.bytes
+		if event.Input.Identity != nil {
+			work.commands++
+		}
+		if !event.requestEnd {
+			continue
+		}
+		fits := work.fits(b.config)
+		if requests != 0 && !fits {
+			break
+		}
+		prefix = work
+		requests++
+		if !fits {
+			break
+		}
+	}
+	batch := &FlushBatch{ID: newLiveBatchID(), ProjectID: project, Events: p.pending[:prefix.rows:prefix.rows], oldest: p.oldest, bytes: prefix.bytes}
+	if b.journal != nil {
+		if err := b.journal.seal(b.ctx, batch, requests); err != nil {
+			return err
+		}
+	}
+	p.ready = []*FlushBatch{batch}
+	if prefix.rows == len(p.pending) {
+		p.pending = nil
+		p.oldest = time.Time{}
+	} else {
+		// Release the shared backing array so a long-lived tail cannot retain
+		// a batch's payload after publication.
+		tail := append([]BufferedEvent(nil), p.pending[prefix.rows:]...)
+		clear(p.pending[prefix.rows:])
+		p.pending = tail
+		p.oldest = p.pending[0].AdmittedAt
+	}
+	p.pendingBytes -= prefix.bytes
+	p.pendingCommands -= prefix.commands
+	return nil
+}
+
 func (b *Buffer) run() {
 	defer func() {
 		if b.journal != nil {
@@ -401,7 +479,7 @@ func (b *Buffer) run() {
 		close(b.done)
 	}()
 	// Leave room for new requests while a batch commits, including when a request crosses the trigger.
-	flushEvents := max(1, b.config.ProjectMaxEvents/3)
+	flushEvents := min(b.config.FlushEvents, max(1, b.config.ProjectMaxEvents/3))
 	for {
 		b.mu.Lock()
 		stopping := b.ctx.Err() != nil
@@ -425,19 +503,12 @@ func (b *Buffer) run() {
 			}
 			if len(p.ready) == 0 && len(p.pending) > 0 {
 				due := p.oldest.Add(b.config.FlushInterval)
-				if b.draining || p.pendingBytes >= b.config.FlushBytes || len(p.pending) >= flushEvents || !now.Before(due) {
-					batch := &FlushBatch{ID: newLiveBatchID(), ProjectID: project, Events: p.pending, oldest: p.oldest, bytes: p.pendingBytes}
-					if b.journal != nil {
-						if err := b.journal.seal(b.ctx, batch); err != nil {
-							b.retryJournal(p, "seal")
-							wait = min(wait, p.retryDelay)
-							continue
-						}
+				if b.draining || p.pendingBytes >= b.config.FlushBytes || len(p.pending) >= flushEvents || p.pendingCommands >= b.config.FlushIdentityCommands || !now.Before(due) {
+					if err := b.sealPending(project, p); err != nil {
+						b.retryJournal(p, "seal")
+						wait = min(wait, p.retryDelay)
+						continue
 					}
-					p.ready = []*FlushBatch{batch}
-					p.pending = nil
-					p.pendingBytes = 0
-					p.oldest = time.Time{}
 				} else {
 					wait = min(wait, due.Sub(now))
 					continue
@@ -517,7 +588,7 @@ func (b *Buffer) complete(result flushCompletion) {
 	if b.config.ClassifyFlushError != nil && b.ctx.Err() == nil {
 		projectCode, requestCode = b.config.ClassifyFlushError(result.err)
 	}
-	if projectCode == "" && (requestCode != "" || errors.Is(result.err, ErrBatchTooLarge)) {
+	if projectCode == "" && (requestCode != "" || errors.Is(result.err, ErrBatchTooLarge) || errors.Is(result.err, ErrSplitLiveBatch)) {
 		if left, right, ok := splitBufferedLiveBatch(*p.ready[0]); ok {
 			if b.journal != nil {
 				if err := b.journal.split(b.ctx, result.id, left, right); err != nil {
@@ -556,6 +627,9 @@ func (b *Buffer) complete(result flushCompletion) {
 		p.quarantine = ""
 		observe("ok")
 	default:
+		if errors.Is(result.err, ErrNativeFlushTimeout) && p.ready[0].CanSplit() {
+			p.ready[0].recoverFirst = true
+		}
 		switch {
 		case projectCode != "" && p.quarantine != projectCode:
 			p.quarantine = projectCode
@@ -626,13 +700,14 @@ func splitBufferedLiveBatch(batch FlushBatch) (left, right *FlushBatch, ok bool)
 
 	first, second := batch, batch
 	first.ID, second.ID = newLiveBatchID(), newLiveBatchID()
+	first.recoverFirst, second.recoverFirst = false, false
 	first.Events = batch.Events[:cut:cut]
 	// The right child must not keep references to payloads released with the left.
 	second.Events = append([]BufferedEvent(nil), batch.Events[cut:]...)
 	second.oldest = second.Events[0].AdmittedAt
 	first.bytes = 0
 	for _, event := range first.Events {
-		first.bytes += bufferedInputBytes(event.Input)
+		first.bytes += event.bytes
 	}
 	second.bytes = batch.bytes - first.bytes
 	return &first, &second, true

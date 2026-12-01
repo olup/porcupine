@@ -80,7 +80,10 @@ func (s *DuckLakeStore) CommitLiveFromCheckpoint(ctx context.Context, fence Proj
 }
 
 func (s *DuckLakeStore) commitLive(ctx context.Context, fence ProjectWriteFence, batch LiveCommitBatch, reservation EventIDReservation, stager LiveEffectStager, checkpoint *NativeEffectCheckpoint, guard func(context.Context, func() error) error, observe LiveCommitObserver) (LiveCommitResult, error) {
-	fingerprint, err := validateLiveCommitBatch(fence, batch, reservation)
+	if !reservation.matches(fence, batch.ID, len(batch.Inputs)) {
+		return nil, errors.New("invalid hosted live event ID reservation")
+	}
+	fingerprint, err := validateLiveCommitBatch(fence, batch)
 	if err != nil {
 		return nil, err
 	}
@@ -117,15 +120,12 @@ func (s *DuckLakeStore) commitLive(ctx context.Context, fence ProjectWriteFence,
 			}
 		}
 		started := time.Now()
-		prior, found, err := readNativeCommitProof(ctx, tx, batch.Scope, batch.ID)
+		prior, found, err := readLiveBatchProof(ctx, tx, batch, fingerprint)
 		observe.since(LiveCommitProofLookup, started)
 		if err != nil {
 			return err
 		}
 		if found {
-			if prior.Kind != NativeCommitLive || prior.InputFingerprint != fingerprint || prior.TenantID != batch.TenantID {
-				return errors.New("native batch identity was reused with different validated input")
-			}
 			result = CommittedLiveBatch{Evidence: prior}
 			return nil
 		}
@@ -241,9 +241,9 @@ func (s *DuckLakeStore) liveCommitTime() time.Time {
 	}
 	return time.Now().UTC()
 }
-func validateLiveCommitBatch(fence ProjectWriteFence, batch LiveCommitBatch, reservation EventIDReservation) (string, error) {
-	if !validProjectWriteFence(fence) || batch.ID == "" || len(batch.ID) > 200 || batch.TenantID == "" || batch.Scope.Key != fence.Key || batch.Scope.StreamID != fence.StreamID || batch.Scope.CatalogID != SharedNativeCatalogID(fence.Key.SourceID, fence.Key.ProjectID) || len(batch.Inputs) == 0 || len(batch.Inputs) > 100000 || !reservation.matches(fence, batch.ID, len(batch.Inputs)) {
-		return "", errors.New("invalid hosted live batch scope or ID reservation")
+func validateLiveCommitBatch(fence ProjectWriteFence, batch LiveCommitBatch) (string, error) {
+	if !validProjectWriteFence(fence) || batch.ID == "" || len(batch.ID) > 200 || batch.TenantID == "" || batch.Scope.Key != fence.Key || batch.Scope.StreamID != fence.StreamID || batch.Scope.CatalogID != SharedNativeCatalogID(fence.Key.SourceID, fence.Key.ProjectID) || len(batch.Inputs) == 0 || len(batch.Inputs) > 100000 {
+		return "", errors.New("invalid hosted live batch scope or size")
 	}
 	for _, input := range batch.Inputs {
 		e := input.Event

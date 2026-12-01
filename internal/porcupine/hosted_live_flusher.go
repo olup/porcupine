@@ -125,9 +125,13 @@ FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p
 		for _, input := range b.Events {
 			batch.Inputs = append(batch.Inputs, lakeapi.LiveCommitInput{Event: input.Input.Event, Identity: input.Input.Identity, AdmittedAt: input.AdmittedAt})
 		}
-		recovery, e := f.needsLiveRecovery(ctx, scope, tenant)
-		if e != nil {
-			return e
+		recoverBeforeSplit := b.RecoverBeforeSplit()
+		recovery := recoverBeforeSplit
+		if !recovery {
+			recovery, e = f.needsLiveRecovery(ctx, scope, tenant)
+			if e != nil {
+				return e
+			}
 		}
 		if !recovery {
 			e = f.commitLiveBatch(ctx, session, fence, batch, b.CanSplit())
@@ -146,6 +150,20 @@ FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p
 		f.metrics.observeHostedFlushPhase("recovery", time.Since(started))
 		if e != nil {
 			return e
+		}
+		if recoverBeforeSplit {
+			seq, hash, e := f.publisher.checkpoint(ctx, scope, tenant)
+			if e != nil {
+				return e
+			}
+			committed, e := f.native.PublishedLiveBatch(ctx, fence, batch, lakeapi.NativeEffectCheckpoint{Sequence: seq, Fingerprint: hash})
+			if e != nil {
+				return e
+			}
+			if committed {
+				return nil
+			}
+			return acceptance.ErrSplitLiveBatch
 		}
 		return f.commitLiveBatch(ctx, session, fence, batch, b.CanSplit())
 	})
@@ -236,6 +254,9 @@ func (f *hostedLiveFlusher) commitLiveBatch(ctx context.Context, session *lakeap
 	}, observe)
 	f.metrics.observeHostedFlushPhase("native_write", time.Since(started)-outsideNative)
 	if err != nil {
+		if canSplit && (errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+			return errors.Join(acceptance.ErrNativeFlushTimeout, err, ctx.Err())
+		}
 		return err
 	}
 	switch v := result.(type) {

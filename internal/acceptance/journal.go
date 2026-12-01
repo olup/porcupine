@@ -90,8 +90,8 @@ func (j journal) load(ctx context.Context, b *Buffer) error {
 			if row.Identity != nil {
 				row.Identity.Set, row.Identity.SetOnce = row.IdentitySet, row.IdentitySetOnce
 			}
-			event := BufferedEvent{Input: row.Input, AdmittedAt: when, requestEnd: i == len(request)-1}
-			size := bufferedInputBytes(event.Input)
+			size := bufferedInputBytes(row.Input)
+			event := BufferedEvent{Input: row.Input, AdmittedAt: when, bytes: size, requestEnd: i == len(request)-1}
 			if batch != nil {
 				batch.Events = append(batch.Events, event)
 				batch.bytes += size
@@ -101,6 +101,9 @@ func (j journal) load(ctx context.Context, b *Buffer) error {
 				}
 				p.pending = append(p.pending, event)
 				p.pendingBytes += size
+				if event.Input.Identity != nil {
+					p.pendingCommands++
+				}
 			}
 			b.events++
 			b.bytes += size
@@ -109,8 +112,10 @@ func (j journal) load(ctx context.Context, b *Buffer) error {
 	return rows.Err()
 }
 
-func (j journal) seal(ctx context.Context, batch *FlushBatch) error {
-	_, err := j.db.ExecContext(ctx, `UPDATE requests SET batch_id=? WHERE project_id=? AND batch_id IS NULL`, batch.ID, batch.ProjectID)
+func (j journal) seal(ctx context.Context, batch *FlushBatch, requests int) error {
+	_, err := j.db.ExecContext(ctx, `UPDATE requests SET batch_id=? WHERE seq IN (
+		SELECT seq FROM requests WHERE project_id=? AND batch_id IS NULL ORDER BY seq LIMIT ?)`,
+		batch.ID, batch.ProjectID, requests)
 	return err
 }
 
