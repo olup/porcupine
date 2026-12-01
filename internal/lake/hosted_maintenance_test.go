@@ -112,3 +112,53 @@ func TestDuckLakeS3SharedPostgresHostedMaintenanceRetriesFreshGuard(t *testing.T
 		t.Fatal("maintenance leaked engine/lease", err)
 	}
 }
+
+// A live flush of a busy project writes one event file of 1-2 MB per table.
+// Those files must stay eligible, or every flush adds a permanent file.
+func TestDuckLakeS3SharedPostgresHostedMaintenanceMergesFlushSizedFiles(t *testing.T) {
+	t.Parallel()
+	skipInShort(t)
+	ctx, a, b, scope, _ := hostedMaintenanceExperiment(t)
+	_, coordinator := nativeFenceControl(t)
+	owner := acquireFenceSession(t, coordinator, scope.Key)
+	fence := owner.Fence(scope.StreamID)
+	if err := a.AdvanceWriteFence(ctx, fence); err != nil {
+		t.Fatal(err)
+	}
+	p := a.Projects[scope.Key.ProjectID]
+	const files, rows = 3, 30000
+	for i := range files {
+		tx, err := p.DB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.acquireHostedNativeWrite(ctx, tx, fence); err != nil {
+			t.Fatal(err)
+		}
+		// Hashes do not compress, so each file lands between 1 MiB and the filter.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO lake.heads SELECT md5(?||range::VARCHAR)||md5(range::VARCHAR||?),range,0,false,'2026-11-17T00:00:00Z' FROM range(?)`, i, i, rows); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var before, smallest, largest int64
+	if err := p.DB.QueryRowContext(ctx, `SELECT count(*),min(data_file_size_bytes),max(data_file_size_bytes) FROM ducklake_list_files('lake','heads')`).Scan(&before, &smallest, &largest); err != nil {
+		t.Fatal(err)
+	}
+	if before < files || smallest <= 1<<20 || largest >= 4<<20 {
+		t.Fatal("fixture files are not flush-sized", before, smallest, largest)
+	}
+	stats, err := b.MaintainHostedProject(ctx, owner)
+	if err != nil || !stats.Completed || stats.FilesProcessed < files {
+		t.Fatal(stats, err)
+	}
+	if after := maintenanceExperimentFiles(t, ctx, p); after > int(before)-files+1 {
+		t.Fatal("flush-sized files were not merged", before, after)
+	}
+	var count int
+	if err := p.DB.QueryRowContext(ctx, `SELECT count(*) FROM lake.heads WHERE revision=0 AND NOT is_deleted`).Scan(&count); err != nil || count != files*rows {
+		t.Fatal("compaction changed logical rows", count, err)
+	}
+}

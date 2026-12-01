@@ -161,6 +161,30 @@ func TestDuckLakeS3SharedPostgresHostedCompactionSchedule(t *testing.T) {
 	if after := maintenanceExperimentFiles(t, ctx, p); after >= before {
 		t.Fatal("scheduled maintenance did no work", before, after)
 	}
+	nextAttempt := func() time.Time {
+		t.Helper()
+		var next int64
+		if err := a.SharedCatalog.QueryRowContext(ctx, `SELECT next_attempt FROM pc_native_compaction WHERE source_id=$1 AND project_id=$2`, config.SharedSourceID, busy.ProjectID).Scan(&next); err != nil {
+			t.Fatal(err)
+		}
+		return time.UnixMilli(next)
+	}
+	// A pass that merged files leaves the project due for the next tick.
+	if next := nextAttempt(); next.After(at) {
+		t.Fatal("productive compaction waited a full interval", next.Sub(at))
+	}
+	// Once nothing is left to merge, the project waits a full interval again.
+	for pass := 0; !nextAttempt().After(at); pass++ {
+		if pass == 5 {
+			t.Fatal("compaction never reached an idle layout")
+		}
+		at = at.Add(5 * time.Second)
+		due(at, b, second, b.MaintainHostedProject)
+		state(busy.ProjectID, "ok")
+	}
+	if next := nextAttempt(); next.Before(at.Add(hostedCompactionInterval - time.Second)) {
+		t.Fatal("idle compaction did not wait a full interval", next.Sub(at))
+	}
 	var count int
 	if err := p.DB.QueryRowContext(ctx, `SELECT count(*) FROM lake.heads`).Scan(&count); err != nil || count != 4 {
 		t.Fatal("compaction changed logical rows", count, err)
