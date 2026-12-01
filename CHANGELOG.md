@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.27.1
+
+- Hosted live commits write identity changes once per batch instead of once per `$identify` or `$set`. A flush with many identity commands creates one Parquet object per identity table rather than one per command. On a 2-vCPU, 4-GB worker with durable admission and a 10-second flush interval, this sustained 1,000 events/s in a 6-minute test with every event delivered. The previous release could stop committing at that rate. At 175 events/s, it used 75% less CPU and 88% fewer S3 requests per event. (#213) [Hosted flush settings](docs/reference/shared-deployment.md)
+- Standalone durable acceptance and imports prepare their SQLite statements once, which speeds up accepting batches of events. (#212)
+- No migrations. [Upgrade from v0.27.0](docs/hosting.md#upgrade-from-v0270)
+
 ## 0.27.0
 
 - Manage project feature flags through HTTP, CLI, and MCP. PostHog JS and Porcupine JS share an evaluation endpoint for classic percentage rollouts, property rules, variants, and JSON payloads. Workers cache rules by revision. [Feature flags](docs/feature-flags.md)
