@@ -13,8 +13,6 @@ import (
 	"time"
 
 	"github.com/olup/porcupine/internal/event"
-	identityapi "github.com/olup/porcupine/internal/identity"
-	"github.com/olup/porcupine/internal/ingest"
 )
 
 // CommitLive owns the native transaction. It never acknowledges volatile input
@@ -143,18 +141,30 @@ func (s *DuckLakeStore) commitLive(ctx context.Context, fence ProjectWriteFence,
 		if err != nil {
 			return err
 		}
-		var exceptions int64
-		selected := make([]PreparedLakeProjection, 0, len(batch.Inputs))
-		eligible := make([]event.Event, 0, len(batch.Inputs))
+		positions := make([]int, 0, len(batch.Inputs))
 		for position, input := range batch.Inputs {
-			if known[input.Event.UUID] {
-				continue
+			if !known[input.Event.UUID] {
+				known[input.Event.UUID] = true
+				positions = append(positions, position)
 			}
-			known[input.Event.UUID] = true
+		}
+		if len(positions) == 0 {
+			result = DuplicateLiveBatch{}
+			return nil
+		}
+		identities, err := loadLiveIdentities(ctx, tx, batch.Inputs, positions)
+		if err != nil {
+			return err
+		}
+		var exceptions int64
+		selected := make([]PreparedLakeProjection, 0, len(positions))
+		eligible := make([]event.Event, 0, len(positions))
+		for _, position := range positions {
+			input := batch.Inputs[position]
 			canonical := input.Event
 			canonical.ID = reservation.ids[position]
 			if input.Identity != nil {
-				canonical, err = p.applyHostedIdentity(ctx, tx, canonical, *input.Identity)
+				canonical.IdentitySnapshot, err = identities.apply(ctx, canonical.ID, *input.Identity)
 				if err != nil {
 					return err
 				}
@@ -171,9 +181,8 @@ func (s *DuckLakeStore) commitLive(ctx context.Context, fence ProjectWriteFence,
 			}
 			selected = append(selected, prepared)
 		}
-		if len(selected) == 0 {
-			result = DuplicateLiveBatch{}
-			return nil
+		if err := identities.write(ctx, tx); err != nil {
+			return err
 		}
 		effects, err := stager.StageLiveEffects(ctx, SelectedLiveEffects{Scope: batch.Scope, TenantID: batch.TenantID, BatchID: batch.ID, Sequence: sequence, Events: eligible})
 		if err != nil {
@@ -308,60 +317,6 @@ func liveHeads(ctx context.Context, tx *sql.Tx, inputs []LiveCommitInput) (map[s
 	return known, nil
 }
 
-type nativeIdentityReader struct{ tx *sql.Tx }
-
-func (r nativeIdentityReader) Profile(ctx context.Context, id string) (identityapi.Profile, error) {
-	var raw string
-	var result identityapi.Profile
-	err := r.tx.QueryRowContext(ctx, "SELECT traits,is_identified FROM lake.identity_profiles WHERE identified_id=?", id).Scan(&raw, &result.Identified)
-	if errors.Is(err, sql.ErrNoRows) {
-		return identityapi.Profile{}, nil
-	}
-	if err != nil {
-		return identityapi.Profile{}, err
-	}
-	result.Traits = []byte(raw)
-	return result, nil
-}
-func (r nativeIdentityReader) Link(ctx context.Context, id string) (identityapi.Link, error) {
-	var result identityapi.Link
-	err := r.tx.QueryRowContext(ctx, "SELECT identified_id,version FROM lake.identity_links WHERE anonymous_id=?", id).Scan(&result.Target, &result.Version)
-	if errors.Is(err, sql.ErrNoRows) {
-		return identityapi.Link{}, nil
-	}
-	return result, err
-}
-func (p *ProjectLake) applyHostedIdentity(ctx context.Context, tx *sql.Tx, e event.Event, command identityapi.Command) (event.Event, error) {
-	decision, err := identityapi.Evaluate(ctx, command, nativeIdentityReader{tx})
-	if err != nil {
-		return event.Event{}, err
-	}
-	snapshot := emptyLiveIdentitySnapshot(fmt.Sprint(e.ID))
-	if !decision.Ignored {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM lake.identity_profiles WHERE identified_id=?`, decision.Target); err != nil {
-			return event.Event{}, err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO lake.identity_profiles (identified_id,version,traits,is_identified) VALUES(?,?,?,?)`, decision.Target, e.ID, string(decision.Traits), decision.Identified); err != nil {
-			return event.Event{}, err
-		}
-		snapshot.IdentifiedID, snapshot.Identified = decision.Target, decision.Identified
-		if err := ingest.DecodeJSON(decision.Traits, &snapshot.Traits); err != nil {
-			return event.Event{}, err
-		}
-		if link := decision.Link; link != nil {
-			version := link.Version
-			if link.Create {
-				version = uint64(e.ID)
-				if _, err := tx.ExecContext(ctx, `INSERT INTO lake.identity_links (anonymous_id,identified_id,version) VALUES(?,?,?)`, link.Anonymous, link.Target, version); err != nil {
-					return event.Event{}, err
-				}
-			}
-			snapshot.Links = append(snapshot.Links, IdentityLinkSnapshot{AnonymousID: link.Anonymous, IdentifiedID: link.Target, Version: fmt.Sprint(version)})
-		}
-	}
-	e.IdentitySnapshot, err = encodeNativeLiveSnapshot(snapshot)
-	return e, err
-}
 func boolToUint8(value bool) uint8 {
 	if value {
 		return 1
