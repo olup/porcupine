@@ -133,8 +133,17 @@ func (r *Runtime) admit(ctx context.Context, project string) (context.Context, I
 	if r.worker != "" {
 		localTenant = ""
 	}
-	releaseSlot, err := r.capacity.tryAcquire(localTenant, limits.MaxConcurrent)
+	var releaseSlot func()
+	if r.hosted != nil {
+		// Queue before acquiring the shared permit and project activity blocker.
+		releaseSlot, err = r.capacity.acquireHosted(ctx, min(hostedQueryMaxWait, limits.timeout()))
+	} else {
+		releaseSlot, err = r.capacity.tryAcquire(localTenant, limits.MaxConcurrent)
+	}
 	if err != nil {
+		if ctx.Err() != nil {
+			err = lake.DuckLakeQueryError(ctx, err)
+		}
 		return nil, InteractiveQueryConfig{}, reservation{}, err
 	}
 	var permit *permit
