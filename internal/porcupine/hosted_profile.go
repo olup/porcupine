@@ -126,6 +126,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	}
 	h.flusher.incarnation = inc
 	h.flusher.metrics = s.metrics
+	h.flusher.beginLiveFlush = s.queries.BeginLiveFlush
 	s.imports = newHostedImportManager(s.eventRules, h.flusher)
 	s.hostedMutations = h.flusher
 	s.sealHostedProject = h.flusher.sealProject

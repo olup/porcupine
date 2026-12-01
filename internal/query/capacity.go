@@ -1,6 +1,7 @@
 package query
 
 import (
+	"container/list"
 	"context"
 	"sync"
 
@@ -11,10 +12,13 @@ var errWorkerFull = apierr.New(429, "analytics query concurrency limit reached")
 var errTenantFull = apierr.Detailed(429, "tenant_query_concurrency_limit", "tenant interactive query concurrency limit reached", "Wait for another query in this tenant to finish, then retry.", "")
 
 type capacity struct {
-	mu       sync.Mutex
-	max      int
-	active   int
-	byTenant map[string]int
+	mu          sync.Mutex
+	max         int
+	active      int
+	byTenant    map[string]int
+	liveFlushes int
+	waiting     list.List
+	changed     chan struct{}
 }
 
 func (c *capacity) tryAcquire(tenant string, limit int) (func(), error) {
@@ -29,12 +33,15 @@ func (c *capacity) tryAcquire(tenant string, limit int) (func(), error) {
 	return c.reserve(tenant), nil
 }
 
-// Background jobs start only on an idle worker and occupy one analytical slot.
+// Background jobs start only when no query runs or waits, and occupy one
+// analytical slot. They yield to a live flush only for its reserved slot:
+// flushes can overlap back to back under sustained ingestion, so waiting for
+// none to run could starve outputs and exports indefinitely.
 func (r *Runtime) TryBackground(ctx context.Context) (func(), bool) {
 	c := &r.capacity
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if ctx.Err() != nil || c.active != 0 || c.max == 0 {
+	if ctx.Err() != nil || c.active != 0 || c.waiting.Len() != 0 || !c.hostedSlotAvailable() {
 		return nil, false
 	}
 	return c.reserve(""), true
@@ -55,6 +62,7 @@ func (c *capacity) reserve(tenant string) func() {
 				delete(c.byTenant, tenant)
 			}
 		}
+		c.notifyWaiters()
 	})
 }
 

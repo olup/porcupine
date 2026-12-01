@@ -25,6 +25,7 @@ type hostedLiveFlusher struct {
 	policy             hostedIngestionPolicy
 	incarnation        *hostedIncarnation
 	metrics            *operationalMetrics
+	beginLiveFlush     func() func()
 	returnedActivities sync.Map
 }
 
@@ -109,6 +110,10 @@ func (f *hostedLiveFlusher) FlushLive(ctx context.Context, b acceptance.FlushBat
 		_ = session.Release()
 		f.metrics.observeHostedFlushPhase("coordinator_held", time.Since(acquired))
 	}()
+	if f.beginLiveFlush != nil {
+		endLiveFlush := f.beginLiveFlush()
+		defer endLiveFlush()
+	}
 	var quarantined bool
 	err = f.runActiveHostedProject(ctx, session, key.ProjectID, func(ctx context.Context) error {
 		scope, e := f.native.LookupHostedProjectExisting(ctx, key)
