@@ -13,7 +13,11 @@ const (
 	hostedCompactionRetry    = time.Minute
 	hostedCompactionClaimTTL = 2 * time.Minute
 	hostedCompactionTimeout  = 30 * time.Second
-	hostedMergeFileSize      = 1 << 20
+	// Merge any file below half the 8 MB target. A live flush writes one file
+	// per table: at 230 events/s per project a 10 s flush wrote 1.3 MB event
+	// files, which a 1 MiB filter never merged. Larger files gain little and
+	// would waste the single candidate group DuckLake allows per table.
+	hostedMergeFileSize = 4 << 20
 )
 
 func (s *DuckLakeStore) claimHostedMaintenance(ctx context.Context, registry *postgresNativeRegistry, table string, at, next time.Time) (nativeCleanupAttempt, error) {
@@ -63,8 +67,10 @@ func (s *DuckLakeStore) CompactHostedDue(ctx context.Context, now time.Time, coo
 		var stats DuckLakeMaintenanceStats
 		stats, err = runHostedCompaction(ctx, coordinator, key, run)
 		if err == nil && stats.FilesProcessed > 0 {
-			// Another group may be eligible. Recheck the new layout next time.
-			layout = 0
+			// Another group may be eligible. Recheck the new layout on the next
+			// tick: one group per table every interval cannot keep up with a
+			// busy project. Claims favour the least recently attempted project.
+			layout, next = 0, now
 		}
 	}
 	switch {
