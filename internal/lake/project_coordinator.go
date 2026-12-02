@@ -72,7 +72,8 @@ type ProjectWriteSession struct {
 	cancel       context.CancelCauseFunc
 	done         chan struct{}
 	stopProbe    chan struct{}
-	operations   sync.Mutex
+	operations   *sync.Mutex
+	group        *ProjectWriteGroup
 	callsMu      sync.Mutex
 	nativeCalls  sync.WaitGroup
 	closing      bool
@@ -136,7 +137,7 @@ func (c *PostgresProjectCoordinator) acquire(parent context.Context, key Project
 		<-c.slots
 		return nil, acquireError(ErrProjectWriteSessionLost)
 	}
-	session := &ProjectWriteSession{owner: c, conn: conn, key: key, lock: projectAdvisoryKey(key), done: make(chan struct{}), stopProbe: make(chan struct{}), acquisition: event.NewID()}
+	session := &ProjectWriteSession{owner: c, conn: conn, key: key, lock: projectAdvisoryKey(key), operations: &sync.Mutex{}, done: make(chan struct{}), stopProbe: make(chan struct{}), acquisition: event.NewID()}
 	if err := session.configureSocket(ctx); err != nil {
 		return fail()
 	}
@@ -275,6 +276,9 @@ func (s *ProjectWriteSession) probe() {
 }
 
 func (s *ProjectWriteSession) Release() error {
+	if s.group != nil {
+		return s.group.Release()
+	}
 	s.release.Do(func() {
 		// Cancelling an active pgx query can discard its physical connection.
 		// Stop scheduling probes and join the bounded current probe before

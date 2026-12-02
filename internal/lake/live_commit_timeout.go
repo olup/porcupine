@@ -42,8 +42,17 @@ func (s *DuckLakeStore) PublishedLiveBatch(ctx context.Context, fence ProjectWri
 	if err != nil {
 		return false, err
 	}
-	if found && proof.Sequence > checkpoint.Sequence {
-		return false, ErrNativeEvidenceGap
+	if found {
+		if proof.Sequence > checkpoint.Sequence {
+			return false, ErrNativeEvidenceGap
+		}
+		return true, nil
 	}
-	return found, nil
+	// A direct duplicate-only batch has no native effect sequence. Its durable
+	// receipt still prevents replacing the original after a lost commit reply.
+	duplicate, found, err := readDirectDuplicateReceipt(ctx, s.SharedCatalog, batch.Scope, batch.ID)
+	if found && duplicate != fingerprint {
+		return false, errors.New("native batch identity was reused with different validated input")
+	}
+	return found, err
 }

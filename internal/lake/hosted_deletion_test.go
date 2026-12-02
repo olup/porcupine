@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -70,6 +71,33 @@ func TestDuckLakeS3SharedPostgresHostedDeletionInventoryAndDrop(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	directRoot := a.Remote.projectPath(scope.Key.ProjectID) + "main/heads/ducklake-"
+	orphanURI, lateURI := directRoot+"0195e082-c000-7000-8000-000000000001.parquet", directRoot+"0195e082-c000-7000-8000-000000000002.parquet"
+	attempt, err := a.registerDirectUploadIntent(ctx, scope, fence, []string{orphanURI, lateURI}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, uri := range []string{orphanURI, lateURI} {
+		if err := a.startDirectUpload(ctx, scope, fence, attempt, uri); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orphan, err := a.directUploadKey(scope, orphanURI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	late, err := a.directUploadKey(scope, lateURI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Remote.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(config.S3.Bucket), Key: aws.String(orphan), Body: strings.NewReader("direct writer orphan"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.markDirectUploadComplete(ctx, scope, fence, attempt, orphanURI); err != nil {
+		t.Fatal(err)
+	}
 	seal, err := a.SealHostedProject(ctx, fence)
 	if err != nil {
 		t.Fatal(err)
@@ -100,7 +128,8 @@ func TestDuckLakeS3SharedPostgresHostedDeletionInventoryAndDrop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(inventory.ParquetKeys) <= 1 || !slices.Contains(inventory.ParquetKeys, scheduled) || slices.Contains(inventory.ParquetKeys, sibling) || slices.Contains(inventory.ParquetKeys, neighbor) {
+	if len(inventory.ParquetKeys) <= 1 || !slices.Contains(inventory.ParquetKeys, scheduled) || !slices.Contains(inventory.ParquetKeys, orphan) ||
+		!slices.Contains(inventory.ParquetKeys, late) || slices.Contains(inventory.ParquetKeys, sibling) || slices.Contains(inventory.ParquetKeys, neighbor) {
 		t.Fatal("unexpected exact Parquet inventory", inventory.ParquetKeys)
 	}
 	if len(inventory.LiveManifests) != 1 || inventory.LiveManifests[0] != commit.Evidence.Effects.Manifest {
@@ -137,6 +166,9 @@ func TestDuckLakeS3SharedPostgresHostedDeletionInventoryAndDrop(t *testing.T) {
 	}
 	for _, object := range append(inventory.ParquetKeys, inventory.LiveManifests[0].Key) {
 		versions, err := a.HostedProjectObjectVersions(ctx, scope, object)
+		if object == late && err == nil && len(versions) == 0 {
+			continue
+		}
 		if err != nil || len(versions) != 1 {
 			t.Fatal("expected one exact object version", object, versions, err)
 		}
@@ -152,6 +184,33 @@ func TestDuckLakeS3SharedPostgresHostedDeletionInventoryAndDrop(t *testing.T) {
 	}
 	if err := a.DropSealedHostedProject(ctx, seal); err != nil {
 		t.Fatal("drop retry", err)
+	}
+	for _, uri := range []string{orphanURI, lateURI} {
+		if err := a.startDirectUpload(ctx, scope, fence, attempt, uri); !errors.Is(err, ErrProjectWriteFenceStale) {
+			t.Fatal("retired key was reusable after project drop", err)
+		}
+	}
+	b.Config.Hosted, b.Config.DisableCleanup = true, false
+	b.Config.RestoreWindow, b.Config.RestoreMaxReaderTime, b.Config.RestoreSafetyMargin = time.Second, time.Second, time.Second
+	b.Config.SnapshotRetention, b.Config.CleanupGrace = time.Second, 3*time.Second
+	now := time.Now().UTC()
+	if err := b.CleanupHostedRetiredDirectUploads(ctx, now, now); err != nil {
+		t.Fatal("retired intent should wait for the missing object", err)
+	}
+	if _, err := b.Remote.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(config.S3.Bucket), Key: aws.String(late), Body: strings.NewReader("interrupted direct PUT finished"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	later := now.Add(time.Hour)
+	for _, floor := range []time.Time{now, now, later} {
+		if err := b.CleanupHostedRetiredDirectUploads(ctx, later, floor); err != nil {
+			t.Fatal("reconcile deleted project", err)
+		}
+		appeared, err := b.Remote.directUploadAppeared(ctx, late)
+		if err != nil || appeared != floor.Equal(now) {
+			t.Fatal("interrupted object was removed before its witness passed the floor, or survived afterwards", appeared, err)
+		}
 	}
 	if err := a.DeleteProject(ctx, key.ProjectID); !errors.Is(err, ErrHostedNativeGuardRequired) {
 		t.Fatal("legacy retry could sweep project prefix", err)

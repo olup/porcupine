@@ -70,28 +70,42 @@ AND (SELECT count(*) FROM lake.hosted_write_guard)=1`,
 	if err != nil {
 		return HostedProjectDeletionInventory{}, err
 	}
-	result.ParquetKeys = keys
 	if err := registry.authorizeHostedDeletion(bounded, seal); err != nil {
 		return HostedProjectDeletionInventory{}, err
 	}
+	directKeys, err := s.inventorySealedDirectUploads(ctx, registry, scope)
+	if err != nil {
+		return HostedProjectDeletionInventory{}, err
+	}
+	keys = append(keys, directKeys...)
+	slices.Sort(keys)
+	result.ParquetKeys = slices.Compact(keys)
 	return result, nil
 }
 
 func (r *postgresNativeRegistry) authorizeHostedDeletion(ctx context.Context, seal HostedProjectSeal) error {
 	scope := seal.Scope
-	result, err := r.db.ExecContext(ctx, `INSERT INTO pc_native_hosted_deletion (source_id,project_id,stream_id,final_sequence)
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := lockDirectUploadProject(ctx, tx, scope); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `INSERT INTO pc_native_hosted_deletion (source_id,project_id,stream_id,final_sequence)
 SELECT source_id,project_id,$4,$5 FROM pc_native_projects WHERE source_id=$1 AND project_id=$2 AND catalog_id=$3 AND ready=1 AND deleted=0
 ON CONFLICT(source_id,project_id) DO UPDATE SET stream_id=excluded.stream_id
 WHERE pc_native_hosted_deletion.stream_id=excluded.stream_id AND pc_native_hosted_deletion.final_sequence=excluded.final_sequence`,
 		scope.Key.SourceID, scope.Key.ProjectID, scope.CatalogID, scope.StreamID, seal.FinalSequence)
-	if err != nil {
+	if err := directUploadRowCount(result, err, 1); err != nil {
 		return err
 	}
-	count, err := result.RowsAffected()
-	if err == nil && count != 1 {
-		return ErrProjectWriteFenceStale
+	if _, err := tx.ExecContext(ctx, `UPDATE pc_native_direct_uploads SET retired=true WHERE source_id=$1 AND project_id=$2`,
+		scope.Key.SourceID, scope.Key.ProjectID); err != nil {
+		return err
 	}
-	return err
+	return tx.Commit()
 }
 
 func (s *DuckLakeObjectStore) inventoryHostedDeletionProofs(ctx context.Context, tx *sql.Tx, scope HostedProjectScope, final int64, result *HostedProjectDeletionInventory) error {
@@ -381,6 +395,19 @@ FOR UPDATE OF p`, scope.Key.SourceID, project, scope.CatalogID, scope.StreamID, 
 		return nil
 	}
 	if _, err := tx.ExecContext(ctx, "DROP SCHEMA "+schema+" CASCADE"); err != nil {
+		return err
+	}
+	// A server might still be handling a disconnected PUT whose object was
+	// absent at inventory time. Leave its exact key attached to the tombstone.
+	if _, err := tx.ExecContext(ctx, `WITH uuids AS (
+ DELETE FROM pc_native_direct_live_uuids WHERE source_id=$1 AND project_id=$2
+), positions AS (
+ DELETE FROM pc_native_direct_live_positions WHERE source_id=$1 AND project_id=$2
+), duplicates AS (
+ DELETE FROM pc_native_direct_live_duplicates WHERE source_id=$1 AND project_id=$2
+)
+DELETE FROM pc_native_direct_uploads WHERE source_id=$1 AND project_id=$2
+AND (state<>'started' OR witnessed_at IS NOT NULL)`, scope.Key.SourceID, project); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE pc_native_projects SET deleted=1 WHERE source_id=$1 AND project_id=$2`, scope.Key.SourceID, project); err != nil {

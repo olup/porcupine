@@ -65,7 +65,8 @@ func pitrCreateHostedOutput(t *testing.T, worker pitrWorker, admin, project stri
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := flusher.FlushLive(ctx, acceptance.FlushBatch{ID: "pitr-flush", ProjectID: project,
+	flusher.directDedupWindow = s.hosted.flusher.directDedupWindow
+	if err := flushHostedFixtureBatch(ctx, flusher, acceptance.FlushBatch{ID: "pitr-flush", ProjectID: project,
 		Events: []acceptance.BufferedEvent{{Input: input, AdmittedAt: now}}}); err != nil {
 		t.Fatal(err)
 	}

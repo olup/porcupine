@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"syscall"
 	"time"
 
 	duckdb "github.com/duckdb/duckdb-go/v2"
@@ -13,6 +14,50 @@ import (
 	"github.com/olup/porcupine/internal/observability"
 	"github.com/olup/porcupine/internal/output"
 )
+
+func hostedDirectCPUTime() time.Duration {
+	var usage syscall.Rusage
+	if syscall.Getrusage(syscall.RUSAGE_SELF, &usage) != nil {
+		return 0
+	}
+	return time.Duration(usage.Utime.Nano() + usage.Stime.Nano())
+}
+
+func (m *operationalMetrics) observeDirectLiveCycle(batches []acceptance.FlushBatch, stats lake.DirectLiveCycleStats, elapsed, cpu time.Duration) {
+	if m == nil {
+		return
+	}
+	var events int
+	for _, batch := range batches {
+		events += len(batch.Events)
+	}
+	m.Add("porcupine_direct_live_cycles_total", 1)
+	m.Add("porcupine_direct_live_projects_total", uint64(len(batches)))
+	m.Add("porcupine_direct_live_events_total", uint64(events))
+	m.Add("porcupine_direct_live_parquet_bytes_total", uint64(stats.CompressedBytes))
+	m.Add("porcupine_direct_live_puts_total", uint64(stats.AttemptedPUTs))
+	m.Add("porcupine_direct_live_catalog_statements_total", uint64(stats.AttemptedPGStatements))
+	m.ObserveDuration("porcupine_direct_live_cycle_cpu_seconds", cpu)
+	m.ObserveDuration("porcupine_direct_live_cycle_duration_seconds", elapsed)
+	for _, phase := range []struct {
+		name string
+		took time.Duration
+	}{
+		{"prepare", stats.PrepareDuration},
+		{"upload", stats.UploadDuration},
+		{"commit", stats.CommitDuration},
+	} {
+		if phase.took > 0 {
+			m.ObserveDuration("porcupine_direct_live_phase_duration_seconds", phase.took, observability.Label{Name: "phase", Value: phase.name})
+		}
+	}
+}
+
+func (m *operationalMetrics) observeDirectLiveFallback(reason string) {
+	if m != nil {
+		m.Add("porcupine_direct_live_fallbacks_total", 1, observability.Label{Name: "reason", Value: reason})
+	}
+}
 
 func (m *operationalMetrics) observeHostedAdmissionGuard(contextErr, err error, elapsed time.Duration) {
 	if m == nil {

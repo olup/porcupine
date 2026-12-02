@@ -12,6 +12,7 @@ import (
 
 	"github.com/olup/porcupine/internal/acceptance"
 	eventapi "github.com/olup/porcupine/internal/event"
+	lakeapi "github.com/olup/porcupine/internal/lake"
 	"github.com/olup/porcupine/internal/syncx"
 )
 
@@ -134,6 +135,17 @@ func TestHostedJournalRestoresSplitBatches(t *testing.T) {
 func TestDuckLakeS3SharedPostgresHostedJournalCrashRecovery(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)
+	runHostedJournalCrashRecovery(t, "")
+}
+
+func TestDuckLakeS3SharedPostgresHostedDirectJournalCrashRecovery(t *testing.T) {
+	t.Parallel()
+	skipInShort(t)
+	runHostedJournalCrashRecovery(t, HostedLiveWriterDirect)
+}
+
+func runHostedJournalCrashRecovery(t *testing.T, writer HostedLiveWriter) {
+	t.Helper()
 	fixture := nativeS3Fixture(t)
 	dsn := sharedPostgresDSN(t)
 	server := filepath.Join(t.TempDir(), "porcupine-server")
@@ -146,7 +158,7 @@ func TestDuckLakeS3SharedPostgresHostedJournalCrashRecovery(t *testing.T) {
 	launch := func(interval string) *sharedJourneyProcess {
 		t.Helper()
 		return startHostedProfileBinary(t, server, dsn, t.TempDir(), fixture, func(config map[string]any) {
-			config["acceptance"] = map[string]string{"mode": "durable", "flush_interval": interval}
+			config["acceptance"] = map[string]string{"mode": "durable", "flush_interval": interval, "live_writer": string(writer)}
 			config["storage"].(map[string]string)["journal"] = journal
 		})
 	}
@@ -185,12 +197,37 @@ func TestDuckLakeS3SharedPostgresHostedJournalCrashRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	second := launch("1s")
 	control, err := sql.Open("pgx", dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer control.Close()
+	schemas := make(map[string]string, 2)
+	if writer == HostedLiveWriterDirect {
+		var source string
+		if err := control.QueryRow(`SELECT value FROM metadata WHERE key='shared_source_id'`).Scan(&source); err != nil {
+			t.Fatal(err)
+		}
+		// Savepoints can give rows different xmin values inside one commit.
+		// Capture the top-level transaction ID on each catalog insertion.
+		if _, err := control.Exec(`CREATE TABLE direct_live_test_xacts (catalog text, snapshot bigint, xid xid8);
+CREATE FUNCTION direct_live_test_capture() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ INSERT INTO direct_live_test_xacts VALUES (TG_TABLE_SCHEMA, NEW.snapshot_id, pg_current_xact_id());
+ RETURN NEW;
+END $$`); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{project, other} {
+			schema := lakeapi.SharedNativeSchema(lakeapi.SharedNativeCatalogID(source, id))
+			schemas[id] = schema
+			if _, err := control.Exec(`CREATE TRIGGER test_capture_live_snapshot AFTER INSERT ON ` + schema +
+				`.ducklake_snapshot FOR EACH ROW EXECUTE FUNCTION direct_live_test_capture()`); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	second := launch("1s")
 	usage := func(project string) int {
 		t.Helper()
 		var n int
@@ -210,6 +247,25 @@ func TestDuckLakeS3SharedPostgresHostedJournalCrashRecovery(t *testing.T) {
 		}
 	}
 	wait("recovered lots were not published", func() bool { return usage(project) == 1 && usage(other) == 1 })
+	if writer == HostedLiveWriterDirect {
+		catalogTransaction := func(project string) string {
+			t.Helper()
+			schema := schemas[project]
+			var xid string
+			err := control.QueryRow(`SELECT s.xid::text FROM direct_live_test_xacts s
+JOIN `+schema+`.ducklake_data_file d ON d.begin_snapshot=s.snapshot
+JOIN `+schema+`.ducklake_table t USING (table_id)
+WHERE s.catalog=$1 AND t.table_name='current_events' ORDER BY s.snapshot LIMIT 1`, schema).Scan(&xid)
+			if err != nil {
+				t.Fatal("read current_events snapshot transaction:", err)
+			}
+			return xid
+		}
+		first, second := catalogTransaction(project), catalogTransaction(other)
+		if first != second {
+			t.Fatalf("catalog snapshots committed in different PostgreSQL transactions: %s vs %s", first, second)
+		}
+	}
 	var sealed int
 	if err := db.QueryRow("SELECT count(DISTINCT batch_id) FROM requests").Scan(&sealed); err != nil || sealed != 2 {
 		t.Fatalf("published lots were not retained for replay: %d: %v", sealed, err)
@@ -227,9 +283,9 @@ func TestDuckLakeS3SharedPostgresHostedJournalCrashRecovery(t *testing.T) {
 		return rows == 0
 	})
 	for _, scope := range []struct{ project, key string }{{project, reader}, {other, otherReader}} {
-		result := sharedJourneyQuery(t, third.origin, scope.project, scope.key, "SELECT count(*) AS n FROM events WHERE event='journal event'", 200)
+		result := sharedJourneyQuery(t, third.origin, scope.project, scope.key, "SELECT project_id,count(*) AS n FROM events WHERE event='journal event' GROUP BY project_id", 200)
 		data := result["result"].(map[string]any)["data"].([]any)
-		if len(data) != 1 || data[0].(map[string]any)["n"] != "1" || usage(scope.project) != 1 {
+		if len(data) != 1 || data[0].(map[string]any)["n"] != "1" || data[0].(map[string]any)["project_id"] != scope.project || usage(scope.project) != 1 {
 			t.Fatalf("replay lost or duplicated an event or its usage for %s: %v", scope.project, data)
 		}
 	}

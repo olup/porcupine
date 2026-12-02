@@ -103,6 +103,8 @@ func hostedMutationError(err error) error {
 		return apierr.New(404, "event or mutation not found")
 	case errors.Is(err, errHostedMutationConflict):
 		return apierr.New(409, "idempotency_key was used for a different request")
+	case errors.Is(err, lakeapi.ErrEventHeadAmbiguous):
+		return apierr.New(409, "event UUID matches multiple stored events")
 	case errors.Is(err, errHostedMutationBusy):
 		return apierr.New(409, "a project mutation is already pending")
 	default:

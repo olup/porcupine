@@ -153,8 +153,15 @@ func hostedCleanupWrite(t *testing.T, s *Service, project, name string) string {
 	event := eventapi.Event{ProjectID: project, UUID: eventapi.NewID(), Event: name, DistinctID: "actor",
 		Properties: json.RawMessage(`{}`), Context: json.RawMessage(`{}`), Timestamp: at.Format(time.RFC3339Nano), ReceivedAt: at.Format(time.RFC3339Nano)}
 	batch := acceptance.FlushBatch{ID: eventapi.NewID(), ProjectID: project, Events: []acceptance.BufferedEvent{{Input: acceptance.Input{Event: event}, AdmittedAt: at}}}
-	if err := s.hosted.flusher.FlushLive(t.Context(), batch); err != nil {
+	if err := flushHostedFixtureBatch(t.Context(), s.hosted.flusher, batch); err != nil {
 		t.Fatal("commit hosted live event", err)
 	}
 	return event.UUID
+}
+
+func flushHostedFixtureBatch(ctx context.Context, flusher *hostedLiveFlusher, batch acceptance.FlushBatch) error {
+	if flusher.directDedupWindow > 0 {
+		return flusher.FlushLiveGroup(ctx, []acceptance.FlushBatch{batch})[0]
+	}
+	return flusher.FlushLive(ctx, batch)
 }

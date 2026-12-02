@@ -183,6 +183,46 @@ func TestHostedConfigurationRefusesUnsafeInputs(t *testing.T) {
 	}
 }
 
+func TestHostedLiveWriterConfiguration(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, profile, writer, window string
+		want                          bool
+	}{
+		{name: "default", profile: "hosted", want: true},
+		{name: "duckdb", profile: "hosted", writer: "duckdb", want: true},
+		{name: "direct", profile: "hosted", writer: "direct", window: "24h", want: true},
+		{name: "unknown", profile: "hosted", writer: "unknown"},
+		{name: "duckdb window", profile: "hosted", writer: "duckdb", window: "48h", want: true},
+		{name: "zero", profile: "hosted", writer: "direct", window: "0s"},
+		{name: "negative", profile: "hosted", writer: "direct", window: "-1h"},
+		{name: "standalone", profile: "standalone", writer: "direct"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw := strings.Replace(hostedConfigurationJSON, `"hosted"`, `"`+tc.profile+`"`, 1)
+			raw = strings.Replace(raw, `"mode":"buffered"`, `"mode":"buffered","live_writer":"`+tc.writer+`","live_dedup_window":"`+tc.window+`"`, 1)
+			settings, err := readSettings(strings.NewReader(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, config, err := settings.serviceConfig()
+			if err == nil {
+				err = porcupine.ValidateConfig(config)
+			}
+			if (err == nil) != tc.want {
+				t.Fatalf("configuration validity = %v, want %v: %v", err == nil, tc.want, err)
+			}
+			if tc.want && string(config.HostedLiveWriter) != tc.writer {
+				t.Fatalf("writer = %q, want %q", config.HostedLiveWriter, tc.writer)
+			}
+			if tc.window == "24h" && config.HostedLiveDedupWindow != 24*time.Hour {
+				t.Fatalf("deduplication window = %v, want 24h", config.HostedLiveDedupWindow)
+			}
+		})
+	}
+}
+
 func TestHostedDurableJournalConfiguration(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

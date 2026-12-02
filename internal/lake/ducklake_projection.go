@@ -436,7 +436,7 @@ func loadEventProjections(ctx context.Context, db interface {
 			return nil, err
 		}
 		if _, exists := projections[projection.UUID]; exists {
-			return nil, errors.New("duplicate stored DuckLake projection")
+			return nil, ErrEventHeadAmbiguous
 		}
 		projections[projection.UUID] = projection
 	}
@@ -448,12 +448,16 @@ func loadEventProjection(ctx context.Context, tx *sql.Tx, project, uuid string) 
 	var id int64
 	var deleted bool
 	var received string
-	err := tx.QueryRowContext(ctx, "SELECT event_id,revision,is_deleted,received_at FROM lake.heads WHERE uuid=?", uuid).Scan(&id, &revision, &deleted, &received)
+	var headCount int
+	err := tx.QueryRowContext(ctx, "SELECT event_id,revision,is_deleted,received_at,count(*) OVER () FROM lake.heads WHERE uuid=?", uuid).Scan(&id, &revision, &deleted, &received, &headCount)
 	if errors.Is(err, sql.ErrNoRows) {
 		return EventProjection{}, ErrEventNotFound
 	}
 	if err != nil {
 		return EventProjection{}, err
+	}
+	if headCount != 1 {
+		return EventProjection{}, ErrEventHeadAmbiguous
 	}
 	if deleted {
 		return EventProjection{Event: event.Event{ID: id, ProjectID: project, UUID: uuid, ReceivedAt: received}, Revision: revision, IsDeleted: true}, nil
