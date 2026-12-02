@@ -76,17 +76,32 @@ func prepareLiveMetadata(event *eventapi.Event, input eventInput, source string)
 		if source == "" && !keepClock {
 			return nil
 		}
-		enriched := lakeapi.EventWithMetadata(*event)
-		metadata = &ingestfmt.Metadata{MessageID: input.UUID, EventType: enriched.EventType, Context: enriched.Context, Protocol: "posthog"}
+		var context map[string]any
+		if event.Event == "$exception" {
+			context = lakeapi.PostHogContextFromJSON(event.Properties)
+		} else {
+			context = lakeapi.PostHogContext(input.Properties)
+		}
+		if keepClock {
+			if input.Timestamp != "" && len(input.Timestamp) <= 128 {
+				context["client_timestamp"] = input.Timestamp
+			}
+			if input.sentAt.raw != "" {
+				context["sent_at"] = input.sentAt.raw
+			}
+		}
+		raw, _ := json.Marshal(context)
+		if source == "" {
+			event.Context = raw
+			return nil
+		}
+		provenance := ingestfmt.Metadata{MessageID: input.UUID, EventType: lakeapi.PostHogEventType(event.Event), Context: raw, Protocol: "posthog"}
+		return prepareIngestionMetadata(event, &provenance, source)
 	}
 	if keepClock {
 		withClock := *metadata
 		withClock.Context = clockContext(metadata.Context, input.Timestamp, input.sentAt.raw)
 		metadata = &withClock
-	}
-	if input.ingestion == nil && source == "" {
-		event.Context = metadata.Context
-		return nil
 	}
 	return prepareIngestionMetadata(event, metadata, source)
 }

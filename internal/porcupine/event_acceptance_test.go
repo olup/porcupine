@@ -181,13 +181,43 @@ func TestLivePreparationPreservesSourceBoundPostHogResponse(t *testing.T) {
 	s := service(t, 10)
 	projectID, _ := project(t, s)
 	ingest := sourceKey(t, s, projectID, "web", "events:write")
-	response := request(t, s, "POST", "/capture/", "", captureBody(ingest, "message"), 200)
+	body := fmt.Sprintf(`{"api_key":%q,"event":"$pageview","uuid":"message","distinct_id":"actor",
+		"timestamp":"2026-01-02T03:04:05Z","sent_at":"2026-01-02T03:04:06Z",
+		"properties":{"$browser":"Firefox","$browser_version":9.007199254740993e15,"$device_type":123,
+			"$os":"Windows","$os_version":-0.00e+2,"$session_id":"session",
+			"$browser_language":"","$locale":"eu","locale":"fr","$pathname":false,"$path":"/café",
+			"$referrer":"https://referrer.test/","$search":"?a=1&b=2","$title":"café",
+			"$current_url":"https://example.test/?a=1&b=2"}}`, ingest)
+	response := request(t, s, "POST", "/capture/", "", body, 200)
 	if response["accepted"] != float64(1) || response["receipts"] != nil {
 		t.Fatal("source enrichment changed the SDK response flavor", response)
 	}
 	var metadata string
-	if err := s.db.QueryRow(`SELECT ingestion_metadata FROM events`).Scan(&metadata); err != nil || !json.Valid([]byte(metadata)) || !strings.Contains(metadata, `"source_id":"web"`) {
-		t.Fatal("authenticated source binding was not persisted", metadata, err)
+	if err := s.db.QueryRow(`SELECT ingestion_metadata FROM events`).Scan(&metadata); err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"source_id":"web","message_id":"message","event_type":"pageview","context":{"browser":{"name":"Firefox","version":"9.007199254740993e15"},"client_timestamp":"2026-01-02T03:04:05Z","locale":"eu","os":{"name":"Windows","version":"-0.00e+2"},"page":{"path":"/café","referrer":"https://referrer.test/","search":"?a=1\u0026b=2","title":"café","url":"https://example.test/?a=1\u0026b=2"},"sent_at":"2026-01-02T03:04:06Z","session_id":"session"}}`
+	if metadata != want {
+		t.Fatalf("stored source metadata = %s, want %s", metadata, want)
+	}
+}
+
+func TestLivePreparationDerivesExceptionContextAfterNormalization(t *testing.T) {
+	t.Parallel()
+	s := service(t, 10)
+	_, token := project(t, s)
+	body := fmt.Sprintf(`{"api_key":%q,"event":"$exception","uuid":"error","distinct_id":"actor",
+		"timestamp":"2026-01-02T03:04:05Z",
+		"properties":{"$current_url":"https://example.test/path?secret=private#fragment",
+			"$session_id":"invalid session id","$browser":"discarded"}}`, token)
+	request(t, s, "POST", "/capture/", "", body, 200)
+	var metadata string
+	if err := s.db.QueryRow(`SELECT ingestion_metadata FROM events WHERE uuid='error'`).Scan(&metadata); err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"context":{"client_timestamp":"2026-01-02T03:04:05Z","page":{"url":"https://example.test/path"}}}`
+	if metadata != want {
+		t.Fatalf("stored exception metadata = %s, want %s", metadata, want)
 	}
 }
 
