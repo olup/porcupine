@@ -252,12 +252,13 @@ func assertDirectLiveTestOrphanCleanup(t *testing.T, store *DuckLakeStore, coord
 			t.Fatalf("expected to remove %q: %v", key, err)
 		}
 	}
-	for pass := range 3 {
-		if _, err := store.CleanupHostedProject(t.Context(), session, now, now); err != nil {
+	for pass, floor := range []time.Time{now, time.Now().Add(-time.Hour), now, now} {
+		_, err := store.CleanupHostedProject(t.Context(), session, now, floor)
+		if err != nil && (pass != 1 || !errors.Is(err, ErrHostedCleanupGuard)) {
 			t.Fatal(err)
 		}
 		for _, object := range orphans {
-			assertObject(object, pass == 0)
+			assertObject(object, pass < 2)
 		}
 		for _, object := range registered {
 			assertObject(object, true)

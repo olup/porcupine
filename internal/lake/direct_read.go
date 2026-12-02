@@ -93,7 +93,7 @@ func (c *directCatalog) readFilteredRows(ctx context.Context, name string, selec
 
 func (c *directCatalog) visibleFiles(ctx context.Context, table *directTable, statCol any, filter directReadFilter) ([]directFile, error) {
 	rows, err := c.query(ctx, c.sql(`
-SELECT d.data_file_id,d.path,d.path_is_relative,d.record_count,d.file_size_bytes,
+SELECT d.data_file_id,d.path,d.path_is_relative,d.record_count,d.file_size_bytes,d.begin_snapshot,
        d.file_format,d.encryption_key,d.mapping_id,d.partial_max,s.min_value,s.max_value,
        coalesce(s.min_is_exact,false),coalesce(s.max_is_exact,false),
        df.delete_file_id,df.path,df.path_is_relative,df.delete_count,df.file_size_bytes,df.format,df.encryption_key,df.begin_snapshot
@@ -113,13 +113,13 @@ ORDER BY d.data_file_id,df.delete_file_id`), table.id, c.snapshot.id, statCol, f
 		f := directFile{table: table}
 		var relative, minExact, maxExact bool
 		var format string
-		var key, min, max sql.NullString
+		var key, minBound, maxBound sql.NullString
 		var mapping, partial sql.NullInt64
 		var deleteID, deleteCount, deleteSize, deleteBegin sql.NullInt64
 		var deletePath, deleteFormat, deleteKey sql.NullString
 		var deleteRelative sql.NullBool
-		if err := rows.Scan(&f.id, &f.path, &relative, &f.rows, &f.size, &format, &key, &mapping, &partial,
-			&min, &max, &minExact, &maxExact, &deleteID, &deletePath, &deleteRelative, &deleteCount, &deleteSize,
+		if err := rows.Scan(&f.id, &f.path, &relative, &f.rows, &f.size, &f.begin, &format, &key, &mapping, &partial,
+			&minBound, &maxBound, &minExact, &maxExact, &deleteID, &deletePath, &deleteRelative, &deleteCount, &deleteSize,
 			&deleteFormat, &deleteKey, &deleteBegin); err != nil {
 			return nil, err
 		}
@@ -131,7 +131,11 @@ ORDER BY d.data_file_id,df.delete_file_id`), table.id, c.snapshot.id, statCol, f
 		if partial.Valid && partial.Int64 > c.snapshot.id {
 			return nil, directUnsupported(directFallbackParquet, fmt.Sprintf("%s data file %d contains rows beyond the pinned snapshot", table.name, f.id))
 		}
-		if min.Valid && max.Valid && minExact && maxExact && filter.excludes(min.String, max.String) {
+		f.schemaSnapshot = f.begin
+		if partial.Valid {
+			f.schemaSnapshot = max(f.begin, partial.Int64)
+		}
+		if minBound.Valid && maxBound.Valid && minExact && maxExact && filter.excludes(minBound.String, maxBound.String) {
 			continue
 		}
 		if len(files) == 0 || files[len(files)-1].id != f.id {

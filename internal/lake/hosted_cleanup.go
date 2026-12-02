@@ -59,10 +59,10 @@ func (s *DuckLakeStore) CleanupHostedProject(ctx context.Context, session *Proje
 	}
 	err = s.runHostedMaintenance(ctx, session, func(ctx context.Context, p *ProjectLake, fence ProjectWriteFence, scope HostedProjectScope) error {
 		orphanFiles, moreUploads, err := s.reconcileDirectUploads(ctx, scope, fence, now, fileBefore)
+		stats.FilesDeleted = orphanFiles
 		if err != nil {
 			return err
 		}
-		stats.FilesDeleted = orphanFiles
 		moreUUIDs, err := registry.pruneHostedDirectLiveUUIDs(ctx, scope, now)
 		if err != nil {
 			return err

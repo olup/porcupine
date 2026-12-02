@@ -440,7 +440,7 @@ func (c *directCatalog) scanParquet(ctx context.Context, f directFile, fields []
 	for _, field := range fields {
 		if index, found := byFieldID[field.id]; found {
 			indices = append(indices, index)
-		} else if field.id != directDeleteSnapshotColumn.id {
+		} else if !f.allowsMissingColumn(field) {
 			return directUnsupported(directFallbackParquet, fmt.Sprintf("Parquet column %s is missing", field.name))
 		}
 	}
@@ -461,6 +461,9 @@ func (c *directCatalog) scanParquet(ctx context.Context, f directFile, fields []
 	for i, field := range fields {
 		idx, found := byID[strconv.FormatInt(int64(field.id), 10)]
 		if !found {
+			if !f.allowsMissingColumn(field) {
+				return directUnsupported(directFallbackParquet, fmt.Sprintf("projected Parquet column %s is missing", field.name))
+			}
 			selected[i] = -1
 			continue
 		}
@@ -508,4 +511,14 @@ func (c *directCatalog) scanParquet(ctx context.Context, f directFile, fields []
 		return errors.New("direct live writer Parquet scan ended early")
 	}
 	return nil
+}
+
+func (f directFile) allowsMissingColumn(column directColumn) bool {
+	if column.id == directDeleteSnapshotColumn.id {
+		return true
+	}
+	// Hosted schema 4 added tenant_id with a NULL default. A file whose
+	// newest row predates that column represents the tenant as SQL NULL.
+	return f.table != nil && f.table.name == "hosted_write_guard" && column.name == "tenant_id" &&
+		column.nullable && column.initialDefaultNull && f.schemaSnapshot < column.begin
 }

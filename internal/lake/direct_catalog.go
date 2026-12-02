@@ -82,10 +82,12 @@ type directTable struct {
 }
 
 type directColumn struct {
-	id       int32
-	name     string
-	kind     string
-	nullable bool
+	id                 int32
+	name               string
+	kind               string
+	nullable           bool
+	begin              int64
+	initialDefaultNull bool
 }
 
 type directPartition struct {
@@ -95,19 +97,20 @@ type directPartition struct {
 }
 
 type directFile struct {
-	id         int64
-	begin      int64
-	table      *directTable
-	path       string
-	uri        string
-	rows       int64
-	size       int64
-	footer     int64
-	groups     int
-	deletes    []directFile
-	partitions []string
-	stats      []directColumnStats
-	data       []byte
+	id             int64
+	begin          int64
+	schemaSnapshot int64
+	table          *directTable
+	path           string
+	uri            string
+	rows           int64
+	size           int64
+	footer         int64
+	groups         int
+	deletes        []directFile
+	partitions     []string
+	stats          []directColumnStats
+	data           []byte
 }
 
 type directColumnStats struct {
@@ -245,7 +248,8 @@ FROM meta.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1`)).Scan(&s.id, &s.
 func (c *directCatalog) loadTables(ctx context.Context) error {
 	rows, err := c.query(ctx, c.sql(`
 SELECT t.table_id,t.table_name,s.path,s.path_is_relative,t.path,t.path_is_relative,
-       col.column_id,col.column_name,col.column_type,col.nulls_allowed,col.parent_column,s.parent_schema_id
+       col.column_id,col.column_name,col.column_type,col.nulls_allowed,col.parent_column,s.parent_schema_id,
+       col.begin_snapshot,col.initial_default IS NULL
 FROM meta.ducklake_table t
 JOIN meta.ducklake_schema s ON s.schema_id=t.schema_id AND s.begin_snapshot <= $1 AND (s.end_snapshot IS NULL OR s.end_snapshot>$1)
 JOIN meta.ducklake_column col ON col.table_id=t.table_id AND col.begin_snapshot <= $1 AND (col.end_snapshot IS NULL OR col.end_snapshot>$1)
@@ -264,7 +268,8 @@ ORDER BY t.table_id,col.column_order`), c.snapshot.id)
 		var column directColumn
 		var parent, parentSchema sql.NullInt64
 		if err := rows.Scan(&tableID, &tableName, &schemaPath, &schemaRelative, &tablePath, &tableRelative,
-			&column.id, &column.name, &column.kind, &column.nullable, &parent, &parentSchema); err != nil {
+			&column.id, &column.name, &column.kind, &column.nullable, &parent, &parentSchema,
+			&column.begin, &column.initialDefaultNull); err != nil {
 			return err
 		}
 		if parent.Valid || parentSchema.Valid {
