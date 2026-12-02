@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.28.0
+
+- Hosted workers run up to 8 live flushes by default instead of 4. Set `acceptance.flush_concurrency` or `PORCUPINE_HOSTED_FLUSH_CONCURRENCY` from 1 through 16. Each flush seals whole requests up to 4,096 rows, 1,000 identity commands and 5 MiB, and inserts event rows through a typed DuckDB appender. A live flush reserves one query slot, and new readers queue for up to 2 seconds. Durable admission now defaults to a 30-second flush timer. Buffered admission keeps 2 seconds. (#215, #216, #217, #219, #221) [Hosted flush settings](docs/reference/shared-deployment.md#size-hosted-flush-concurrency)
+- A hosted flush that times out keeps its batch ID. It splits the batch only after recovery proves that the batch did not commit. This path is covered by local fault-injection tests. (#216)
+- Hosted compaction merges files below 4 MiB and runs again on the next tick after a productive pass. It works in units of at most 32 files and yields to a waiting live flush after its first unit. (#218, #220) [Hosted compaction](docs/reference/ducklake-cleanup.md#hosted-profile)
+- Hosted workers keep up to 64 project engines resident by default, with 256 MiB and one thread each. With S3 storage and more than four resident engines allowed, the worker closes the idle engine with the largest file cache while the reported caches exceed four times `memory_mb` in total, 1 GiB at the defaults. Explicit settings still apply, and standalone defaults are unchanged. (#219, #226) [Resident project engines](docs/reference/shared-deployment.md#resident-project-engines)
+- Hosted operators can opt in to a direct live writer with `acceptance.live_writer` or `PORCUPINE_HOSTED_LIVE_WRITER` set to `direct`. It commits groups of up to 16 projects in one PostgreSQL catalog transaction and writes Parquet directly. It supports only unencrypted DuckLake 1.1 catalogs and is still under validation. DuckDB remains the default writer. (#222, #224, #225) [Choose the hosted live writer](docs/reference/shared-deployment.md#choose-the-hosted-live-writer)
+- Updated `github.com/andybalholm/brotli` to v1.2.7 and `google.golang.org/grpc` to v1.83.1 for GO-2026-6888, GO-2026-6348 and GO-2026-6061. (#223)
+- Hosted startup applies PostgreSQL native registry migration 7, whichever live writer is selected. Standalone applies no migrations. [Upgrade from v0.27.1](docs/hosting.md#upgrade-from-v0271)
+
 ## 0.27.1
 
 - Hosted live commits write identity changes once per batch instead of once per `$identify` or `$set`. A flush with many identity commands creates one Parquet object per identity table rather than one per command. On a 2-vCPU, 4-GB worker with durable admission and a 10-second flush interval, this sustained 1,000 events/s in a 6-minute test with every event delivered. The previous release could stop committing at that rate. At 175 events/s, it used 75% less CPU and 88% fewer S3 requests per event. (#213) [Hosted flush settings](docs/reference/shared-deployment.md)
