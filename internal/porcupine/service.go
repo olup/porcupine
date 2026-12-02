@@ -206,22 +206,41 @@ func (s *Service) initializeDuckLake(config lakeapi.DuckLakeConfig) error {
 			s.lakeS3RequestTimeoutSeconds = 5
 		}
 	}
-	s.lakeMemoryMB = config.MemoryLimitMB
+	s.lakeMemoryMB = s.lake.Config.MemoryLimitMB
 	if config.PostgresURL != "" {
 		s.lakeMetadataTimeoutSeconds = config.MetadataTimeoutSeconds
 		if s.lakeMetadataTimeoutSeconds == 0 {
 			s.lakeMetadataTimeoutSeconds = 10
 		}
 	}
-	if s.lakeMemoryMB == 0 {
-		s.lakeMemoryMB = lakeapi.DefaultDuckLakeMemoryMB
-	}
 	s.deliveryMaxEvents = 1000
 	return nil
 }
 
+// DefaultHostedDurableFlushInterval is the hosted durable batch timer. A
+// durable worker acknowledges after its SQLite journal commit and replays the
+// journal after a process crash, so the longer wait mainly delays visibility.
+// Hosted buffered mode keeps the acceptance buffer default because a process
+// crash loses its pending events.
+const DefaultHostedDurableFlushInterval = 15 * time.Second
+
 func Open(c Config) (*Service, error) {
-	return open(c, acceptance.DefaultBufferConfig())
+	return open(c, defaultBufferConfig(c))
+}
+
+// defaultBufferConfig returns the acceptance buffer Open uses, including an
+// explicit hosted timer.
+func defaultBufferConfig(c Config) acceptance.BufferConfig {
+	buffer := acceptance.DefaultBufferConfig()
+	if c.Profile != ProfileHosted {
+		return buffer
+	}
+	if c.HostedFlushInterval != 0 {
+		buffer.FlushInterval = c.HostedFlushInterval
+	} else if c.AcceptanceMode == AcceptanceModeDurable {
+		buffer.FlushInterval = DefaultHostedDurableFlushInterval
+	}
+	return buffer
 }
 
 func open(c Config, buffer acceptance.BufferConfig) (*Service, error) {

@@ -36,7 +36,7 @@ The worker admits or rejects each request as a unit. Live requests have a 1 MiB 
 
 | Buffer setting | Default |
 | --- | --- |
-| Dispatch trigger | 2 seconds or 5 MiB for one project |
+| Dispatch trigger | 15 seconds in durable mode or 2 seconds in buffered mode, or 5 MiB for one project |
 | Per worker | 64 MiB, 100,000 rows, and 1,024 active projects |
 | Per project | 8 MiB and 10,000 rows |
 | Concurrent flushes per worker | 4 |
@@ -55,11 +55,33 @@ Scope the journal directory to the server user and protect the disk as event dat
 
 ### Tune the hosted flush timer
 
-In the hosted profile, set `acceptance.flush_interval` or `PORCUPINE_ACCEPTANCE_FLUSH_INTERVAL` to a duration from `1s` through `30s`. For example, use `"acceptance": {"mode": "buffered", "flush_interval": "10s"}`. Omit the setting to keep the 2-second timer. A batch becomes eligible to flush when the oldest pending event reaches that age, the pending batch reaches 5 MiB, or it reaches one-third of the project event capacity (3,333 events by default). The count trigger gives the worker room to accept more events while the first batch commits. Requests stay atomic and traffic bursts can still fill the buffer.
+In the hosted profile, set `acceptance.flush_interval` or `PORCUPINE_ACCEPTANCE_FLUSH_INTERVAL` to a duration from `1s` through `30s`. For example, use `"acceptance": {"mode": "buffered", "flush_interval": "10s"}`. When the setting is omitted, durable mode uses a 15-second timer and buffered mode uses a 2-second timer. A batch becomes eligible to flush when the oldest pending event reaches that age, the pending batch reaches 5 MiB, or it reaches one-third of the project event capacity (3,333 events by default). The count trigger gives the worker room to accept more events while the first batch commits. Requests stay atomic and traffic bursts can still fill the buffer.
 
-A longer timer can combine more events into each flush and reduce S3 requests. It also delays query visibility. In buffered mode it increases the time during which a worker crash can lose accepted events. Busy flush slots, provider latency, and retries can extend that time beyond the timer.
+A longer timer can combine more events into each flush and reduce S3 requests and CPU. It also delays query visibility. In durable mode, acknowledged requests are already in the SQLite journal and replay after a process restart. A longer timer keeps more pending rows in the journal and the worker buffer, and a permanently lost volume loses more of them. In buffered mode, it increases the time during which a worker crash can lose accepted events. For that reason, buffered mode keeps the 2-second default. Busy flush slots, provider latency, and retries can extend that time beyond the timer.
+
+The durable default comes from one OVH test with a 2 vCPU, 4 GB worker, a 2 GiB memory limit on the server container, and durable admission. With a 15-second timer, 128 MiB and one thread per engine, and all project engines resident, 20 small projects and 2 large projects at a combined 640 events/s ran without HTTP 503 responses. The oldest pending event reached 17 seconds and the 99th-percentile query visibility was 22 seconds. A 20-second timer used 22% less CPU per 1,000 events than a 10-second timer, but the 99th-percentile visibility rose to 93 seconds.
 
 In one hosted test, each case sent 24 HTTP events to one project at one event per second. With a 10-second timer, successful S3 PUTs fell from 55 to 15 without an event webhook and from 94 to 45 with a webhook. The 95th-percentile time from acknowledgment to successful flush rose from 2.147 to 10.148 seconds without a webhook and from 2.172 to 10.172 seconds with one. The test timed flush completion. Query visibility and webhook delivery were outside the measurement. [Measurement run](https://github.com/olup/porcupine/actions/runs/44723693790)
+
+## Resident project engines
+
+Each live flush writes through the project's DuckDB engine. A hosted worker keeps up to `ducklake.max_open_projects` engines open and closes the least recently used idle engine when it needs another. Reopening an engine is expensive. In the OVH test above, an isolated 25-event flush used 0.52 CPU-seconds with a resident engine and 1.94 CPU-seconds when the engine had to reopen.
+
+Hosted workers default to these engine settings. Explicit values override them.
+
+| Setting | Hosted default |
+| --- | --- |
+| `ducklake.memory_mb` or `PORCUPINE_DUCKLAKE_MEMORY_MB` | 128 MiB per engine |
+| `ducklake.threads` or `PORCUPINE_DUCKLAKE_THREADS` | 1 per engine |
+| `ducklake.max_open_projects` or `PORCUPINE_DUCKLAKE_MAX_OPEN_PROJECTS` | 64 engines, the accepted maximum |
+
+In the same test, 52 active projects sent events with a 10-second timer: 2 at 300 events/s and 50 at 2 events/s. With 4 resident engines, 24% of events were acknowledged and each flush used 2.45 combined CPU-seconds. With all 52 engines resident at 64 MiB and one thread, 85% were acknowledged and each flush used 0.47 CPU-seconds. With 35 small projects, a second thread per engine raised CPU per 1,000 events by 79% and reduced acknowledgments.
+
+The memory setting caps each engine's DuckDB buffer manager. It does not reserve memory, so the product of resident engines and the setting overstates use. At the defaults that product is 8 GiB. In the test, each additional resident engine added about 7 MiB of RSS at 64 MiB. With 50 small and 2 large projects at 128 MiB and one thread, engine RSS peaked at 819 MiB. Only engines doing work approach their setting: up to four concurrent live flushes per worker, interactive queries and exports within `query.max_concurrent`, and maintenance. Porcupine does not check the combined budget against the container limit. Measure RSS with your active projects and queries.
+
+The 128 MiB setting also applies to interactive queries and exports on that engine. DuckDB can spill to the engine's temporary directory up to 256 MiB. Raise `memory_mb` or `threads`, or lower `max_open_projects`, on workers that run large queries.
+
+Each resident hosted engine keeps a PostgreSQL metadata connection open. A worker also uses up to 16 control connections and up to `max_open_projects` plus 16 analytical registry connections. Projects have no fixed worker, so every worker can open an engine for each project it receives. Size PostgreSQL `max_connections` for all workers, or lower `max_open_projects`.
 
 ## Drain a worker
 

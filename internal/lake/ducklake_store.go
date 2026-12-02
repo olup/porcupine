@@ -75,17 +75,8 @@ func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
 	if config.Directory == "" {
 		return nil, errors.New("DuckLake directory is required")
 	}
-	if config.MemoryLimitMB == 0 {
-		config.MemoryLimitMB = DefaultDuckLakeMemoryMB
-	}
-	if config.Threads == 0 {
-		config.Threads = 2
-	}
-	if config.MaxOpenProjects == 0 {
-		config.MaxOpenProjects = 4
-	}
-	if config.MemoryLimitMB < 64 || config.MemoryLimitMB > 32768 || config.Threads < 1 || config.Threads > 4 || config.MaxOpenProjects < 1 || config.MaxOpenProjects > 64 {
-		return nil, errors.New("invalid DuckLake resource configuration")
+	if err := config.ApplyResourceDefaults(); err != nil {
+		return nil, err
 	}
 	root, err := filepath.Abs(config.Directory)
 	if err != nil {
