@@ -17,7 +17,9 @@ const (
 	hostedCompactionGroupFiles    = 256
 	hostedCompactionUnitBytes     = 32 << 20
 	hostedCompactionInputBytes    = hostedCompactionUnitBytes / 2
-	hostedCompactionTierTwoFiles  = 96
+	hostedCompactionTierOneFiles  = 16
+	hostedCompactionTierOneAge    = 10 * time.Minute
+	hostedCompactionTierTwoFiles  = 7
 	hostedCompactionEventsRows    = 100_000
 	hostedCompactionHeadsRows     = 300_000
 	hostedCompactionSweep         = 24 * time.Hour
@@ -36,34 +38,46 @@ type hostedCompactionUnit struct {
 	bytes   int64
 }
 
+type hostedCompactionRawSchedule struct {
+	pair      time.Time
+	singleton time.Time
+}
+
 // The planner reads catalog metadata only. It orders the groups by their
 // oldest input, so a busy month cannot keep an older eligible group waiting.
 // Tier-2 outputs are final. Native compaction outputs can join tier 2 when
 // DuckLake identifies them by their partial snapshot metadata.
-func (r *postgresNativeRegistry) planHostedCompaction(ctx context.Context, key ProjectWriteKey, at time.Time, sweep bool) (unit hostedCompactionUnit, exists bool, err error) {
+func (r *postgresNativeRegistry) planHostedCompaction(ctx context.Context, key ProjectWriteKey, at time.Time, sweep bool) (unit hostedCompactionUnit, raw hostedCompactionRawSchedule, err error) {
 	ctx, cancel := r.metadataContext(ctx)
 	defer cancel()
 	p, err := r.lookup(ctx, key.ProjectID)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && (!p.Ready || p.Deleted)) {
-		return unit, false, nil
+		return unit, raw, nil
 	}
 	if err != nil {
-		return unit, false, err
+		return unit, raw, err
 	}
 	schema := `"` + SharedNativeSchema(p.CatalogID) + `"`
 	var fileIDs []byte
+	var pairTime, singletonTime sql.NullTime
 	err = r.db.QueryRowContext(ctx, strings.ReplaceAll(hostedCompactionPlanSQL, "meta.", schema+"."), directCatalogArgs([]any{
 		hostedCompactionInputBytes, hostedCompactionUnitBytes, hostedCompactionEventsRows, hostedCompactionHeadsRows,
-		hostedMergeUnitFiles, sweep, at.Add(-hostedCompactionSweepAge), hostedCompactionTierTwoFiles,
-	})...).Scan(&unit.table, &unit.tier, &fileIDs, &unit.bytes)
-	if errors.Is(err, sql.ErrNoRows) {
-		return unit, false, nil
-	}
+		hostedCompactionTierOneFiles, at.Add(-hostedCompactionTierOneAge), hostedCompactionTierTwoFiles,
+		sweep, at.Add(-hostedCompactionSweepAge),
+	})...).Scan(&unit.table, &unit.tier, &fileIDs, &unit.bytes, &pairTime, &singletonTime)
 	if err != nil {
-		return unit, false, hostedCompactionInventoryError(err)
+		return unit, raw, hostedCompactionInventoryError(err)
 	}
-	err = json.Unmarshal(fileIDs, &unit.fileIDs)
-	return unit, err == nil, err
+	if pairTime.Valid {
+		raw.pair = pairTime.Time.Add(hostedCompactionTierOneAge)
+	}
+	if singletonTime.Valid {
+		raw.singleton = singletonTime.Time.Add(hostedCompactionTierOneAge)
+	}
+	if len(fileIDs) > 0 {
+		err = json.Unmarshal(fileIDs, &unit.fileIDs)
+	}
+	return unit, raw, err
 }
 
 // Engine work is reserved for catalog features outside the Go writer contract.
@@ -144,17 +158,18 @@ WITH active AS MATERIALIZED (
  WHERE a.table_name='current_events'
  GROUP BY v.table_id,v.data_file_id
 ), inputs AS (
- SELECT d.*,p.parts,($6 AND (s.snapshot_time IS NULL OR s.snapshot_time <= $7)) AS old
+ SELECT d.*,p.parts,s.snapshot_time,
+   d.tier=2 AND $8 AND (s.snapshot_time IS NULL OR s.snapshot_time <= $9) AS old_tier_two
  FROM active d
  LEFT JOIN partitions p USING(table_id,data_file_id)
- LEFT JOIN meta.ducklake_snapshot s ON $6 AND s.snapshot_id=d.begin_snapshot
+ LEFT JOIN meta.ducklake_snapshot s ON (d.tier=1 OR $8) AND s.snapshot_id=d.begin_snapshot
  WHERE (d.table_name='heads' AND d.partition_id IS NULL) OR
    (d.table_name='current_events' AND p.indexes=ARRAY[0,1]::bigint[]
     AND p.parts[1] ~ '^[0-9]{1,4}$' AND p.parts[2] ~ '^([1-9]|1[012])$'
     AND EXISTS(SELECT 1 FROM meta.ducklake_partition_info i
       WHERE i.table_id=d.table_id AND i.partition_id=d.partition_id AND i.end_snapshot IS NULL))
 ), ordered AS (
- SELECT inputs.*,CASE WHEN tier=1 THEN $5::bigint ELSE $8::bigint END AS max_files,
+ SELECT inputs.*,CASE WHEN tier=1 THEN $5::bigint ELSE $7::bigint END AS max_files,
    row_number() OVER files AS rank,
    sum(file_size_bytes) OVER files AS bytes_so_far,
    sum(record_count) OVER files AS rows_so_far
@@ -164,9 +179,9 @@ WITH active AS MATERIALIZED (
  SELECT table_name,tier,min(begin_snapshot) AS oldest,
    array_agg(data_file_id ORDER BY rank) FILTER (WHERE fits) AS files,
    sum(file_size_bytes) FILTER (WHERE fits)::bigint AS bytes,
-   count(*) FILTER (WHERE fits AND old) AS old_inputs,
-   array_agg(data_file_id ORDER BY rank) FILTER (WHERE fits AND old) AS sweep_files,
-   sum(file_size_bytes) FILTER (WHERE fits AND old)::bigint AS sweep_bytes,
+   array_agg(data_file_id ORDER BY rank) FILTER (WHERE fits AND old_tier_two) AS aged_files,
+   sum(file_size_bytes) FILTER (WHERE fits AND old_tier_two)::bigint AS aged_bytes,
+   min(coalesce(snapshot_time,$6)) FILTER (WHERE fits AND tier=1) AS raw_oldest,
    count(*) FILTER (WHERE fits)>= max(max_files) OR bool_or(NOT fits)
      OR sum(file_size_bytes) FILTER (WHERE fits)>= $2
      OR sum(record_count) FILTER (WHERE fits)>= max(max_rows) AS threshold
@@ -175,9 +190,16 @@ WITH active AS MATERIALIZED (
    FROM ordered
    WHERE rank <= max_files+1
  ) bounded GROUP BY table_name,partition_id,parts,tier
+), ready AS (
+ SELECT table_name,tier,to_json(CASE WHEN tier=1 OR threshold THEN files ELSE aged_files END) AS file_ids,
+   CASE WHEN tier=1 OR threshold THEN bytes ELSE aged_bytes END AS bytes
+ FROM groups
+ WHERE cardinality(files)>=2 AND (threshold OR raw_oldest<=$6 OR cardinality(aged_files)>=2)
+ ORDER BY oldest, table_name, tier, files[1] LIMIT 1
+), waiting AS (
+ SELECT min(raw_oldest) FILTER (WHERE cardinality(files)>=2 AND raw_oldest>$6) AS pair_time,
+   min(raw_oldest) FILTER (WHERE cardinality(files)=1) AS singleton_time
+ FROM groups
 )
-SELECT table_name,tier,to_json(CASE WHEN threshold THEN files ELSE sweep_files END),
-   CASE WHEN threshold THEN bytes ELSE sweep_bytes END
-FROM groups
-WHERE cardinality(files)>=2 AND (threshold OR old_inputs>=2)
-ORDER BY oldest, table_name, tier, files[1] LIMIT 1`
+SELECT coalesce(table_name,''),coalesce(tier,0),file_ids,coalesce(bytes,0),pair_time,singleton_time
+FROM waiting LEFT JOIN ready ON true`

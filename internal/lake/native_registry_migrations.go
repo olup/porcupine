@@ -71,7 +71,33 @@ CREATE TABLE pc_native_direct_live_duplicates (
 	nativeRegistryDirectUploadSeal,
 	hostedBookkeepingRegistryStep,
 	hostedCompactionRegistryStep,
+	hostedCompactionAgeRegistryStep,
 }
+
+const hostedCompactionAgeRegistryStep = `ALTER TABLE pc_native_compaction
+ ADD COLUMN raw_singleton_after bigint NOT NULL DEFAULT 0;
+CREATE OR REPLACE FUNCTION pc_native_note_compaction(source_key text, project_key text, admitted_rows bigint) RETURNS void
+LANGUAGE sql SET search_path FROM CURRENT AS $$
+ INSERT INTO pc_native_compaction AS schedule(source_id,project_id,attempt_id,next_attempt,last_attempt,state,
+   pending_files,pending_weight)
+ SELECT source_key,project_key,'',0,0,'ok',1,least(67108864,admitted_rows::numeric*672)::bigint
+ WHERE admitted_rows>0
+ ON CONFLICT (source_id,project_id) DO UPDATE SET
+   pending_files=least(16,schedule.pending_files+excluded.pending_files),
+   pending_weight=least(67108864,schedule.pending_weight+excluded.pending_weight),
+   next_attempt=CASE WHEN schedule.state='ok'
+     THEN least(schedule.next_attempt, CASE
+       WHEN schedule.pending_files+excluded.pending_files >=16 OR schedule.pending_weight+excluded.pending_weight >=67108864
+       THEN floor(extract(epoch FROM statement_timestamp())*1000)::bigint + mod(abs(hashtext(schedule.project_id)::bigint),60000)
+       WHEN schedule.raw_singleton_after>0 THEN greatest(schedule.raw_singleton_after,schedule.last_attempt+60000,
+         floor(extract(epoch FROM statement_timestamp())*1000)::bigint)
+       ELSE floor(extract(epoch FROM statement_timestamp())*1000)::bigint+600000 END)
+     ELSE schedule.next_attempt END;
+$$;
+UPDATE pc_native_compaction p SET next_attempt=least(p.next_attempt,
+  floor(extract(epoch FROM statement_timestamp())*1000)::bigint + mod(abs(hashtext(p.project_id)::bigint),60000))
+FROM pc_native_projects c
+WHERE p.source_id=c.source_id AND p.project_id=c.project_id AND p.state='ok' AND c.ready=1 AND c.deleted=0;`
 
 const hostedCompactionRegistryStep = `ALTER TABLE pc_native_compaction
  ADD COLUMN sweep_after bigint NOT NULL DEFAULT 0,

@@ -27,6 +27,7 @@ type hostedCompactionScheduleResult struct {
 	State         string `json:"state"`
 	Next          int64  `json:"next_attempt"`
 	Sweep         int64  `json:"sweep_after"`
+	RawSingleton  int64  `json:"raw_singleton_after"`
 	NativePending bool   `json:"native_pending"`
 }
 
@@ -69,7 +70,7 @@ func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Tim
 			continue
 		}
 		if !s.Config.Encrypted {
-			unit, work, err := registry.planHostedCompaction(ctx, key, now, sweep)
+			unit, raw, err := registry.planHostedCompaction(ctx, key, now, sweep)
 			if err != nil {
 				if errors.Is(err, ErrDirectLiveUnsupported) {
 					native[i] = true
@@ -78,7 +79,7 @@ func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Tim
 				}
 				continue
 			}
-			if work {
+			if len(unit.fileIDs) > 0 {
 				if groupBytes+unit.bytes > hostedCompactionGroupBytes || groupFiles+len(unit.fileIDs) > hostedCompactionGroupFiles {
 					results[i].stats.More = true
 					continue
@@ -89,6 +90,7 @@ func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Tim
 				groupFiles += len(unit.fileIDs)
 				continue
 			}
+			results[i].raw = raw
 		}
 		if sweep || claim.threshold || s.Config.Encrypted {
 			native[i], results[i].err = registry.hostedCompactionNeedsNative(ctx, claim.ProjectID, s.Config.Encrypted)
@@ -146,13 +148,22 @@ func scheduleHostedCompactionResult(ctx context.Context, now time.Time, claim ho
 		state, next = "failed", now.Add(hostedCompactionRetry)
 	case native || result.stats.More || result.stats.FilesProcessed > 0:
 		next = now
-	case !sweep.After(now):
-		sweep = nextHostedCompactionSweep(now, claim.ProjectID)
+	default:
+		if !sweep.After(now) {
+			sweep = nextHostedCompactionSweep(now, claim.ProjectID)
+		}
 		next = sweep
+		if !result.raw.pair.IsZero() && result.raw.pair.Before(next) {
+			next = result.raw.pair
+		}
+	}
+	var singleton int64
+	if !result.raw.singleton.IsZero() {
+		singleton = result.raw.singleton.UnixMilli()
 	}
 	return result, hostedCompactionScheduleResult{
 		Project: claim.ProjectID, State: state, Next: next.UnixMilli(),
-		Sweep: sweep.UnixMilli(), NativePending: native,
+		Sweep: sweep.UnixMilli(), RawSingleton: singleton, NativePending: native,
 	}
 }
 
@@ -195,7 +206,7 @@ WITH source AS MATERIALIZED (
 SELECT EXISTS(SELECT 1 FROM source),c.project_id,c.sweep_after,c.native_pending,c.threshold
 FROM (SELECT 1) v LEFT JOIN claimed c ON true ORDER BY c.last_attempt,c.project_id`,
 		r.source, r.fingerprint, at.UnixMilli(), id, at.Add(hostedCompactionClaimTTL).UnixMilli(), hostedCompactionGroupProjects,
-		hostedMergeUnitFiles, hostedCompactionGroupBytes)
+		hostedCompactionTierOneFiles, hostedCompactionGroupBytes)
 	if err != nil {
 		return "", nil, err
 	}
@@ -239,19 +250,25 @@ func (r *postgresNativeRegistry) finishHostedCompactionGroup(ctx context.Context
 	// transaction. Finish locks the same rows in project ID order.
 	_, err = r.db.ExecContext(ctx, `
 WITH results AS (
- SELECT * FROM jsonb_to_recordset($3::jsonb) AS f(project text,state text,next_attempt bigint,sweep_after bigint,native_pending boolean)
+ SELECT * FROM jsonb_to_recordset($3::jsonb) AS f(
+   project text,state text,next_attempt bigint,sweep_after bigint,raw_singleton_after bigint,native_pending boolean)
 ), locked AS MATERIALIZED (
  SELECT f.* FROM results f JOIN pc_native_compaction p ON p.project_id=f.project
  WHERE p.source_id=$1 AND p.attempt_id=$2 AND p.state='running'
  ORDER BY p.project_id COLLATE "C" FOR UPDATE OF p
 )
 UPDATE pc_native_compaction p SET state=f.state,sweep_after=f.sweep_after,native_pending=f.native_pending,
- next_attempt=CASE WHEN f.state='ok' AND (p.pending_files >= $5 OR p.pending_weight >= $6)
-   THEN least(f.next_attempt, $4::bigint + mod(abs(hashtext(p.project_id)::bigint),$7::bigint))
+ raw_singleton_after=f.raw_singleton_after,
+ next_attempt=CASE WHEN f.state='ok' AND p.pending_files>0
+   THEN least(f.next_attempt, CASE
+     WHEN p.pending_files >= $5 OR p.pending_weight >= $6 THEN
+       $4::bigint + mod(abs(hashtext(p.project_id)::bigint),$7::bigint)
+     WHEN f.raw_singleton_after>0 THEN greatest(f.raw_singleton_after,$4::bigint+$7::bigint)
+     ELSE $4::bigint+$8::bigint END)
    ELSE f.next_attempt END
 FROM locked f
 WHERE p.source_id=$1 AND p.attempt_id=$2 AND p.project_id=f.project AND p.state='running'`,
-		r.source, attempt, string(encoded), now.UnixMilli(), hostedMergeUnitFiles,
-		hostedCompactionGroupBytes, hostedCompactionDispatchSpread.Milliseconds())
+		r.source, attempt, string(encoded), now.UnixMilli(), hostedCompactionTierOneFiles,
+		hostedCompactionGroupBytes, hostedCompactionDispatchSpread.Milliseconds(), hostedCompactionTierOneAge.Milliseconds())
 	return err
 }

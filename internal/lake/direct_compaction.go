@@ -23,6 +23,7 @@ type HostedCompactionActivity func(context.Context, ProjectWriteKey) (finish fun
 
 type hostedCompactionOutcome struct {
 	stats DuckLakeMaintenanceStats
+	raw   hostedCompactionRawSchedule
 	err   error
 }
 

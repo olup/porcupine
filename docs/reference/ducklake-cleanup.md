@@ -23,7 +23,7 @@ Each cleanup cycle flushes inlined rows, asks DuckLake to rewrite at most one gr
 
 ## Hosted profile
 
-Hosted compaction groups up to eight projects, 256 files, and 64 MiB of input per pass. Go merges clean Parquet within a table and partition. Each merge can read up to 32 MiB, with limits of 100,000 event rows or 300,000 head rows. The first tier combines up to 32 flush files. The second tier combines up to 96 first-tier outputs. An idle sweep checks daily for residual files at least one hour old. Live and import commits signal compaction at the thresholds, with up to one minute of spread across projects.
+Hosted compaction groups up to eight projects, 256 files, and 64 MiB of input per pass. Go merges clean Parquet within a table and partition. Each merge can read up to 32 MiB, with limits of 100,000 event rows or 300,000 head rows. The first tier combines up to 16 flush files. It can merge as few as two when the oldest is at least 10 minutes old. The second tier combines up to seven first-tier outputs. A daily sweep also checks for residual first-tier outputs at least one hour old. Live and import commits signal compaction at the thresholds, with up to one minute of spread across projects.
 
 The worker downloads and encodes files before trying to acquire project write locks. It skips busy projects and gives the locked phase a four-second deadline. Uploads run in parallel and use the same PostgreSQL upload ledger as live writes. One catalog transaction installs the replacements, with a savepoint per project. The commit rechecks the input files, catalog layout, and project fence. Merged Parquet carries the original row IDs and snapshot IDs for time travel and change feeds.
 

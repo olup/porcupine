@@ -44,7 +44,8 @@ CREATE TABLE ` + schema + `.ducklake_delete_file(table_id bigint,data_file_id bi
 CREATE TABLE ` + schema + `.ducklake_metadata(key text,value text,scope text);
 INSERT INTO ` + schema + `.ducklake_table VALUES(1,'current_events',NULL),(2,'heads',NULL);
 INSERT INTO ` + schema + `.ducklake_partition_info VALUES(1,1,NULL);`)
-	exec(`INSERT INTO `+schema+`.ducklake_snapshot VALUES (1,$1),(2,$2)`, at.Add(-2*time.Hour), at)
+	exec(`INSERT INTO `+schema+`.ducklake_snapshot VALUES (1,$1),(2,$2),(3,$3)`,
+		at.Add(-2*time.Hour), at.Add(-hostedCompactionTierOneAge+time.Minute), at)
 	seed := func(start, count int, begin, rows, size int, month, suffix string) {
 		t.Helper()
 		exec(`INSERT INTO `+schema+`.ducklake_data_file
@@ -54,32 +55,38 @@ INSERT INTO ` + schema + `.ducklake_partition_info VALUES(1,1,NULL);`)
  SELECT 1,g,k,CASE WHEN k=0 THEN '2026' ELSE $3 END
  FROM generate_series($1::bigint,$2::bigint) g CROSS JOIN generate_series(0,1) k`, start, start+count-1, month)
 	}
-	plan := func(sweep bool, tier, firstID, count int) {
+	plan := func(sweep bool, tier, firstID, count int) hostedCompactionRawSchedule {
 		t.Helper()
-		unit, exists, err := registry.planHostedCompaction(ctx, key, at, sweep)
+		unit, raw, err := registry.planHostedCompaction(ctx, key, at, sweep)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if count == 0 {
-			if exists {
+			if len(unit.fileIDs) > 0 {
 				t.Fatalf("unexpected unit %#v", unit)
 			}
-			return
+			return raw
 		}
-		if !exists || unit.table != "current_events" || unit.tier != tier || len(unit.fileIDs) != count || unit.fileIDs[0] != int64(firstID) {
+		if unit.table != "current_events" || unit.tier != tier || len(unit.fileIDs) != count || unit.fileIDs[0] != int64(firstID) {
 			t.Fatalf("unit %#v, want tier %d with first ID %d and %d files", unit, tier, firstID, count)
 		}
+		return raw
 	}
 
-	seed(1, hostedMergeUnitFiles-1, 2, 60, 16_000, "1", "")
-	seed(65, 2, 1, 60, 16_000, "2", "")
-	seed(128, 1, 2, 60, 16_000, "3", "")
-	seed(256, hostedMergeUnitFiles+1, 1, 2000, 100_000, "4", "-compact-2")
-	plan(false, 0, 0, 0)
-	plan(true, 1, 65, 2)
+	seed(1, hostedCompactionTierOneFiles-1, 2, 60, 16_000, "1", "")
+	seed(65, 1, 1, 60, 16_000, "2", "")
+	seed(128, 1, 3, 60, 16_000, "3", "")
+	seed(256, hostedCompactionTierTwoFiles+1, 1, 2000, 100_000, "4", "-compact-2")
+	raw := plan(false, 0, 0, 0)
+	if !raw.pair.Equal(at.Add(time.Minute)) || !raw.singleton.Equal(at.Add(-2*time.Hour+hostedCompactionTierOneAge)) {
+		t.Fatal("wrong raw pair and singleton deadlines", raw)
+	}
+	seed(66, 1, 3, 60, 16_000, "2", "")
+	plan(false, 1, 65, 2)
+	exec(`UPDATE ` + schema + `.ducklake_data_file SET end_snapshot=3 WHERE data_file_id IN (65,66)`)
 
-	seed(hostedMergeUnitFiles, 1, 2, 60, 16_000, "1", "")
-	plan(false, 1, 1, hostedMergeUnitFiles)
+	seed(hostedCompactionTierOneFiles, 1, 2, 60, 16_000, "1", "")
+	plan(false, 1, 1, hostedCompactionTierOneFiles)
 	exec(`INSERT INTO ` + schema + `.ducklake_delete_file VALUES(1,1,1)`)
 	plan(false, 0, 0, 0)
 	if native, err := registry.hostedCompactionNeedsNative(ctx, key.ProjectID, false); err != nil || !native {
@@ -87,12 +94,19 @@ INSERT INTO ` + schema + `.ducklake_partition_info VALUES(1,1,NULL);`)
 	}
 
 	seed(511, 1, 1, 95_000, 1<<20, "5", "")
-	seed(512, 12, 2, 9000, 1<<20, "5", "")
+	seed(512, 12, 3, 9000, 1<<20, "5", "")
 	plan(false, 1, 512, 11)
 	seed(1024, hostedCompactionTierTwoFiles-1, 1, 500, 100_000, "6", "-compact-1")
 	plan(false, 1, 512, 11)
-	seed(1024+hostedCompactionTierTwoFiles-1, 1, 1, 500, 100_000, "6", "-compact-1")
+	plan(true, 2, 1024, hostedCompactionTierTwoFiles-1)
+	seed(1024+hostedCompactionTierTwoFiles-1, 1, 3, 500, 100_000, "6", "-compact-1")
+	seed(1024+hostedCompactionTierTwoFiles, 1, 3, 500, 100_000, "6", "-compact-1")
 	plan(false, 2, 1024, hostedCompactionTierTwoFiles)
+
+	// A byte-capped tier-2 unit can still rewrite before reaching the count.
+	exec(`UPDATE ` + schema + `.ducklake_data_file SET end_snapshot=3 WHERE data_file_id>=1024`)
+	seed(2048, 3, 1, 500, hostedCompactionInputBytes, "7", "-compact-1")
+	plan(false, 2, 2048, 2)
 }
 
 func TestSharedPostgresHostedCompactionThresholdWake(t *testing.T) {
@@ -137,7 +151,7 @@ func TestSharedPostgresHostedCompactionThresholdWake(t *testing.T) {
 		}
 		return attempts
 	}
-	hint(db.ExecContext, hostedMergeUnitFiles-1)
+	hint(db.ExecContext, hostedCompactionTierOneFiles-1)
 	due(at, 0)
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -158,38 +172,136 @@ func TestSharedPostgresHostedCompactionThresholdWake(t *testing.T) {
 
 	// A second batch arrives while planning. It cannot disturb the claim, and
 	// completing that claim preserves the wakeup for the new batch.
-	hint(db.ExecContext, hostedMergeUnitFiles)
+	hint(db.ExecContext, hostedCompactionTierOneFiles)
 	due(at, 0)
 	finish(attempts[0])
 	due(at.Add(hostedCompactionDispatchSpread), 1)
 }
 
-func TestSharedPostgresHostedCompactionScheduleUpgrade(t *testing.T) {
+func TestSharedPostgresHostedCompactionAgeWake(t *testing.T) {
 	t.Parallel()
 	db, _ := registryTestDB(t)
+	registry := compactionPlanTestRegistry(t, db)
 	ctx := t.Context()
-	const previousVersion = 9
-	for _, step := range nativeRegistrySteps[:previousVersion] {
-		if _, err := db.ExecContext(ctx, step); err != nil {
+	const project = "sparse"
+	if _, err := registry.ensure(ctx, project); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.markReady(ctx, project); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().Truncate(time.Millisecond)
+	sweep := at.Add(hostedCompactionSweep)
+	claim := func(at time.Time, want int) []hostedGroupedCompactionClaim {
+		t.Helper()
+		_, claims, err := registry.claimHostedCompactionGroup(ctx, at)
+		if err != nil || len(claims) != want {
+			t.Fatal(claims, err, "want", want)
+		}
+		return claims
+	}
+	finish := func(a hostedGroupedCompactionClaim, at time.Time, raw hostedCompactionRawSchedule) {
+		t.Helper()
+		a.sweep = sweep
+		_, result := scheduleHostedCompactionResult(ctx, at, a, hostedCompactionOutcome{raw: raw}, false)
+		if err := registry.finishHostedCompactionGroup(ctx, a.ID, at, []hostedCompactionScheduleResult{result}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO pc_native_registry_version VALUES(1,$1)`, previousVersion); err != nil {
-		t.Fatal(err)
+	hint := func() {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `SELECT pc_native_note_compaction($1,$2,60)`, registry.source, project); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err := db.ExecContext(ctx, `
+	next := func() time.Time {
+		t.Helper()
+		var ms int64
+		if err := db.QueryRowContext(ctx, `SELECT next_attempt FROM pc_native_compaction WHERE source_id=$1 AND project_id=$2`,
+			registry.source, project).Scan(&ms); err != nil {
+			t.Fatal(err)
+		}
+		return time.UnixMilli(ms)
+	}
+
+	finish(claim(at, 1)[0], at, hostedCompactionRawSchedule{})
+	before := time.Now().Truncate(time.Millisecond)
+	hint()
+	due := next()
+	if due.Before(before.Add(hostedCompactionTierOneAge)) || due.After(time.Now().Add(hostedCompactionTierOneAge)) {
+		t.Fatal("age wake was not scheduled", due)
+	}
+	claim(due.Add(-time.Millisecond), 0)
+	first := claim(due, 1)[0]
+	if first.threshold {
+		t.Fatal("a sparse write reached the count threshold")
+	}
+
+	// A new commit can race a planner that only saw the first flush.
+	hint()
+	claim(due, 0)
+	finish(first, due, hostedCompactionRawSchedule{singleton: due})
+	recheck := due.Add(hostedCompactionDispatchSpread)
+	if !next().Equal(recheck) {
+		t.Fatal("new activity on the aged singleton lost its wakeup", next())
+	}
+
+	// Without another commit, a singleton in a different partition can idle.
+	finish(claim(recheck, 1)[0], recheck, hostedCompactionRawSchedule{singleton: due})
+	if !next().Equal(sweep) {
+		t.Fatal("singleton was scheduled for repeated age checks", next())
+	}
+	hint()
+	recheck = recheck.Add(hostedCompactionDispatchSpread)
+	if !next().Equal(recheck) {
+		t.Fatal("new activity did not wake the aged singleton", next())
+	}
+
+	// A scan that sees a pair below the age cutoff schedules its exact due time.
+	pairDue := recheck.Add(3 * time.Minute)
+	finish(claim(recheck, 1)[0], recheck, hostedCompactionRawSchedule{pair: pairDue})
+	if !next().Equal(pairDue) {
+		t.Fatal("young pair lost its later wakeup", next())
+	}
+}
+
+func TestSharedPostgresHostedCompactionScheduleUpgrade(t *testing.T) {
+	t.Parallel()
+	for _, previousVersion := range []int{9, 10} {
+		t.Run(strconv.Itoa(previousVersion), func(t *testing.T) {
+			t.Parallel()
+			db, _ := registryTestDB(t)
+			ctx := t.Context()
+			for _, step := range nativeRegistrySteps[:previousVersion] {
+				if _, err := db.ExecContext(ctx, step); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO pc_native_registry_version VALUES(1,$1)`, previousVersion); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `
 INSERT INTO pc_native_sources(source_id,fingerprint) VALUES('upgraded','fixture');
 INSERT INTO pc_native_projects(source_id,project_id,catalog_id,ready,deleted)
 VALUES('upgraded','ready','catalog-ready',1,0),('upgraded','pending','catalog-pending',0,0),('upgraded','deleted','catalog-deleted',1,1);`); err != nil {
-		t.Fatal(err)
-	}
-	if err := migrateNativeRegistry(ctx, db); err != nil {
-		t.Fatal(err)
-	}
-	r := &postgresNativeRegistry{db: db, source: "upgraded", fingerprint: "fixture"}
-	_, attempts, err := r.claimHostedCompactionGroup(ctx, time.Now())
-	if err != nil || len(attempts) != 1 || attempts[0].ProjectID != "ready" {
-		t.Fatal(attempts, err)
+				t.Fatal(err)
+			}
+			if previousVersion == 10 {
+				if _, err := db.ExecContext(ctx, `
+INSERT INTO pc_native_compaction(source_id,project_id,attempt_id,next_attempt,last_attempt,state,sweep_after)
+SELECT source_id,project_id,'',$1,0,'ok',$1 FROM pc_native_projects`, time.Now().Add(time.Hour).UnixMilli()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := migrateNativeRegistry(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			r := &postgresNativeRegistry{db: db, source: "upgraded", fingerprint: "fixture"}
+			_, attempts, err := r.claimHostedCompactionGroup(ctx, time.Now().Add(hostedCompactionDispatchSpread))
+			if err != nil || len(attempts) != 1 || attempts[0].ProjectID != "ready" {
+				t.Fatal(attempts, err)
+			}
+		})
 	}
 }
 
