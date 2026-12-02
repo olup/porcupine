@@ -250,8 +250,12 @@ func TestDuckLakeS3SharedPostgresHostedCompactionYieldsToLiveWriter(t *testing.T
 	t.Parallel()
 	skipInShort(t)
 	ctx, a, b, scope, pause := hostedMaintenanceExperiment(t)
-	control, coordinator := nativeFenceControl(t)
-	live, err := NewPostgresProjectCoordinator(control, DefaultProjectCoordinatorConfig())
+	defer pause.release()
+	control, _ := nativeFenceControl(t)
+	config := DefaultProjectCoordinatorConfig()
+	config.MaxConcurrent = 8
+	control.SetMaxOpenConns(config.MaxConcurrent + 12)
+	coordinator, err := NewPostgresProjectCoordinator(control, config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,6 +288,11 @@ func TestDuckLakeS3SharedPostgresHostedCompactionYieldsToLiveWriter(t *testing.T
 	}
 
 	// Hold the first native Parquet PUT of the pass until a live writer waits.
+	// Unrelated project owners leave one slot for compaction and one for the
+	// waiter, which must reach PostgreSQL before the pass can see contention.
+	for i := range config.MaxConcurrent - 2 {
+		acquireFenceSession(t, coordinator, ProjectWriteKey{scope.Key.SourceID, "unrelated-" + strconv.Itoa(i)})
+	}
 	pause.armed.Store(true)
 	held, passed := make(chan *ProjectWriteSession, 1), make(chan error, 1)
 	var first DuckLakeMaintenanceStats
@@ -315,7 +324,7 @@ func TestDuckLakeS3SharedPostgresHostedCompactionYieldsToLiveWriter(t *testing.T
 	var writer *ProjectWriteSession
 	go func() {
 		var err error
-		writer, err = live.Acquire(ctx, scope.Key)
+		writer, err = coordinator.Acquire(ctx, scope.Key)
 		acquired <- err
 	}()
 	for {
@@ -334,6 +343,13 @@ func TestDuckLakeS3SharedPostgresHostedCompactionYieldsToLiveWriter(t *testing.T
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
+	if extra, err := coordinator.TryAcquire(ctx, ProjectWriteKey{scope.Key.SourceID, "extra"}); !errors.Is(err, ErrProjectWriteBusy) {
+		if extra != nil {
+			_ = extra.Release()
+		}
+		t.Fatal("an unrelated acquisition exceeded the coordinator limit", err)
+	}
+	previousFence := session.Fence(scope.StreamID)
 	pause.release()
 	select {
 	case err := <-acquired:
@@ -357,8 +373,14 @@ func TestDuckLakeS3SharedPostgresHostedCompactionYieldsToLiveWriter(t *testing.T
 		t.Fatal(err)
 	}
 	fence = writer.Fence(scope.StreamID)
+	if fence.Epoch <= previousFence.Epoch || fence.AcquisitionID == previousFence.AcquisitionID {
+		t.Fatal("live writer did not get a new fence after compaction", fence, previousFence)
+	}
 	if err := a.AdvanceWriteFence(ctx, fence); err != nil {
 		t.Fatal(err)
+	}
+	if err := a.AdvanceWriteFence(ctx, previousFence); !errors.Is(err, ErrProjectWriteFenceStale) {
+		t.Fatal("compaction fence survived its successor", err)
 	}
 	if err := fenceWitnessTx(ctx, p, fence, "live", nil, nil, nil); err != nil {
 		t.Fatal("live write after yield", err)

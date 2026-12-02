@@ -241,6 +241,13 @@ func (s settings) serviceConfig() (string, porcupine.Config, error) {
 			return "", porcupine.Config{}, errors.New("PORCUPINE_ACCEPTANCE_FLUSH_INTERVAL must be a positive duration")
 		}
 	}
+	var flushConcurrency int
+	if raw := s.get("PORCUPINE_HOSTED_FLUSH_CONCURRENCY"); raw != "" {
+		flushConcurrency, err = strconv.Atoi(raw)
+		if err != nil || flushConcurrency < 1 {
+			return "", porcupine.Config{}, errors.New("PORCUPINE_HOSTED_FLUSH_CONCURRENCY must be a positive integer")
+		}
+	}
 	var dedupWindow time.Duration
 	if raw := s.get("PORCUPINE_HOSTED_LIVE_DEDUP_WINDOW"); raw != "" {
 		dedupWindow, err = time.ParseDuration(raw)
@@ -249,32 +256,33 @@ func (s settings) serviceConfig() (string, porcupine.Config, error) {
 		}
 	}
 	return addr, porcupine.Config{
-		Profile:               porcupine.DeploymentProfile(s.get("PORCUPINE_PROFILE")),
-		AcceptanceMode:        porcupine.AcceptanceMode(s.get("PORCUPINE_ACCEPTANCE_MODE")),
-		HostedFlushInterval:   flushInterval,
-		HostedLiveWriter:      porcupine.HostedLiveWriter(s.get("PORCUPINE_HOSTED_LIVE_WRITER")),
-		HostedLiveDedupWindow: dedupWindow,
-		Usage:                 usageConfig,
-		ReceiptRetention:      retention,
-		DBPath:                s.get("PORCUPINE_DB"),
-		ControlDBPath:         s.get("PORCUPINE_CONTROL_DB"),
-		BootstrapToken:        s.get("PORCUPINE_BOOTSTRAP_TOKEN"),
-		QueueMaxEvents:        queueMax,
-		QueueMaxBytes:         queueMaxBytes,
-		QueueProjectMaxEvents: queueProjectMax,
-		QueueProjectMaxBytes:  queueProjectMaxBytes,
-		AllowedOrigins:        allowedOrigins,
-		TrustedProxies:        trustedProxies,
-		GeoIPDatabase:         s.get("PORCUPINE_GEOIP_DATABASE"),
-		DuckLake:              duckLake,
-		HostedRecoveryFloor:   recoveryFloor,
-		Exports:               exportConfig,
-		Pipelines:             pipelineConfig,
-		OAuth:                 oauthConfig,
-		Auth:                  authConfig,
-		NativeBackup:          backupConfig,
-		InteractiveQueries:    interactiveConfig,
-		Shared:                sharedConfig,
+		Profile:                porcupine.DeploymentProfile(s.get("PORCUPINE_PROFILE")),
+		AcceptanceMode:         porcupine.AcceptanceMode(s.get("PORCUPINE_ACCEPTANCE_MODE")),
+		HostedFlushInterval:    flushInterval,
+		HostedFlushConcurrency: flushConcurrency,
+		HostedLiveWriter:       porcupine.HostedLiveWriter(s.get("PORCUPINE_HOSTED_LIVE_WRITER")),
+		HostedLiveDedupWindow:  dedupWindow,
+		Usage:                  usageConfig,
+		ReceiptRetention:       retention,
+		DBPath:                 s.get("PORCUPINE_DB"),
+		ControlDBPath:          s.get("PORCUPINE_CONTROL_DB"),
+		BootstrapToken:         s.get("PORCUPINE_BOOTSTRAP_TOKEN"),
+		QueueMaxEvents:         queueMax,
+		QueueMaxBytes:          queueMaxBytes,
+		QueueProjectMaxEvents:  queueProjectMax,
+		QueueProjectMaxBytes:   queueProjectMaxBytes,
+		AllowedOrigins:         allowedOrigins,
+		TrustedProxies:         trustedProxies,
+		GeoIPDatabase:          s.get("PORCUPINE_GEOIP_DATABASE"),
+		DuckLake:               duckLake,
+		HostedRecoveryFloor:    recoveryFloor,
+		Exports:                exportConfig,
+		Pipelines:              pipelineConfig,
+		OAuth:                  oauthConfig,
+		Auth:                   authConfig,
+		NativeBackup:           backupConfig,
+		InteractiveQueries:     interactiveConfig,
+		Shared:                 sharedConfig,
 	}, nil
 }
 

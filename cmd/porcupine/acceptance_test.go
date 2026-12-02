@@ -82,6 +82,50 @@ func TestHostedFlushIntervalConfiguration(t *testing.T) {
 	}
 }
 
+func TestHostedFlushConcurrencyConfiguration(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		value string
+		want  int
+	}{
+		{"1", 1},
+		{"6", 6},
+		{"16", 16},
+		{"0", 0},
+		{"-1", 0},
+		{"17", 0},
+		{`"invalid"`, 0},
+	} {
+		t.Run(test.value, func(t *testing.T) {
+			t.Parallel()
+			raw := strings.Replace(hostedConfigurationJSON, `"mode":"buffered"`, `"mode":"buffered","flush_concurrency":`+test.value, 1)
+			s, err := readSettings(strings.NewReader(raw))
+			var config porcupine.Config
+			if err == nil {
+				_, config, err = s.serviceConfig()
+			}
+			if err == nil {
+				err = porcupine.ValidateConfig(config)
+			}
+			if test.want == 0 {
+				if err == nil || !strings.Contains(strings.ToLower(err.Error()), "flush_concurrency") {
+					t.Fatal("invalid flush concurrency was accepted or error lacked the setting name", err)
+				}
+				return
+			}
+			if err != nil || config.HostedFlushConcurrency != test.want {
+				t.Fatalf("flush concurrency = %d, want %d: %v", config.HostedFlushConcurrency, test.want, err)
+			}
+		})
+	}
+	for _, profile := range []porcupine.DeploymentProfile{"", porcupine.ProfileStandalone} {
+		config := porcupine.Config{Profile: profile, HostedFlushConcurrency: 6}
+		if err := porcupine.ValidateConfig(config); err == nil || !strings.Contains(err.Error(), "acceptance.flush_concurrency requires the hosted profile") {
+			t.Fatal("flush concurrency was accepted outside the hosted profile", profile, err)
+		}
+	}
+}
+
 func TestHostedConfigurationRefusesUnsafeInputs(t *testing.T) {
 	t.Parallel()
 	const candidate = hostedConfigurationJSON

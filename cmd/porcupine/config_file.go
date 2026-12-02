@@ -17,10 +17,11 @@ import (
 type FileConfig struct {
 	Profile    string `json:"profile,omitempty" env:"PORCUPINE_PROFILE"`
 	Acceptance struct {
-		Mode            string `json:"mode,omitempty" env:"PORCUPINE_ACCEPTANCE_MODE"`
-		FlushInterval   string `json:"flush_interval,omitempty" env:"PORCUPINE_ACCEPTANCE_FLUSH_INTERVAL"`
-		LiveWriter      string `json:"live_writer,omitempty" env:"PORCUPINE_HOSTED_LIVE_WRITER"`
-		LiveDedupWindow string `json:"live_dedup_window,omitempty" env:"PORCUPINE_HOSTED_LIVE_DEDUP_WINDOW"`
+		Mode             string `json:"mode,omitempty" env:"PORCUPINE_ACCEPTANCE_MODE"`
+		FlushInterval    string `json:"flush_interval,omitempty" env:"PORCUPINE_ACCEPTANCE_FLUSH_INTERVAL"`
+		FlushConcurrency *int   `json:"flush_concurrency,omitempty" env:"PORCUPINE_HOSTED_FLUSH_CONCURRENCY"`
+		LiveWriter       string `json:"live_writer,omitempty" env:"PORCUPINE_HOSTED_LIVE_WRITER"`
+		LiveDedupWindow  string `json:"live_dedup_window,omitempty" env:"PORCUPINE_HOSTED_LIVE_DEDUP_WINDOW"`
 	} `json:"acceptance"`
 	Metrics struct {
 		Enabled *bool  `json:"enabled,omitempty" env:"PORCUPINE_METRICS_ENABLED"`
