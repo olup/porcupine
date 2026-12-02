@@ -39,13 +39,14 @@ func TestConfigFileStrictDecoding(t *testing.T) {
 
 func TestConfigEnvironmentOverrideAndUnknownVariable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "porcupine.json")
-	if err := os.WriteFile(path, []byte(`{"listen":"127.0.0.1:7777","geoip_database":"/file-country.mmdb","query":{"max_rows":900},"ducklake":{"cleanup_enabled":false,"encrypted":true}}`), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"listen":"127.0.0.1:7777","acceptance":{"flush_concurrency":4},"geoip_database":"/file-country.mmdb","query":{"max_rows":900},"ducklake":{"cleanup_enabled":false,"encrypted":true}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PORCUPINE_ADDR", "127.0.0.1:8888")
 	t.Setenv("PORCUPINE_QUERY_MAX_ROWS", "800")
 	t.Setenv("PORCUPINE_GEOIP_DATABASE", "/env-country.mmdb")
 	t.Setenv("PORCUPINE_DUCKLAKE_ENCRYPTED", "false")
+	t.Setenv("PORCUPINE_HOSTED_FLUSH_CONCURRENCY", "8")
 	s, err := loadSettings(path, true)
 	if err != nil {
 		t.Fatal(err)
@@ -62,6 +63,9 @@ func TestConfigEnvironmentOverrideAndUnknownVariable(t *testing.T) {
 	}
 	if cfg.DuckLake.Encrypted {
 		t.Fatal("environment did not disable DuckLake encryption")
+	}
+	if cfg.HostedFlushConcurrency != 8 {
+		t.Fatalf("environment did not override the hosted flush concurrency: %d", cfg.HostedFlushConcurrency)
 	}
 	t.Setenv("PORCUPINE_DUCKLAKE_ENCRYPTED", "secret-value")
 	var output bytes.Buffer

@@ -50,6 +50,8 @@ func (c *sharedPostgresConn) CheckNamedValue(value *driver.NamedValue) error {
 	return c.Conn.CheckNamedValue(value)
 }
 
+const sharedControlMaxOpenConns = 16
+
 func openSharedControl(ctx context.Context, config SharedConfig) (*sql.DB, error) {
 	if strings.TrimSpace(config.DatabaseURL) == "" {
 		return nil, errors.New("shared PostgreSQL connection configuration is required")
@@ -59,7 +61,7 @@ func openSharedControl(ctx context.Context, config SharedConfig) (*sql.DB, error
 		return nil, errors.New("invalid shared PostgreSQL connection configuration")
 	}
 	db := sql.OpenDB(sharedPostgresConnector{Connector: stdlib.GetConnector(*connection)})
-	db.SetMaxOpenConns(16)
+	db.SetMaxOpenConns(sharedControlMaxOpenConns)
 	db.SetMaxIdleConns(4)
 	db.SetConnMaxIdleTime(5 * time.Minute)
 	if err := db.PingContext(ctx); err != nil {
