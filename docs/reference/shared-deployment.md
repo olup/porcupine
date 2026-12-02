@@ -77,7 +77,7 @@ Set `acceptance.flush_concurrency` or `PORCUPINE_HOSTED_FLUSH_CONCURRENCY` to an
 
 The eight slots let more projects make progress while other flushes wait for PostgreSQL and S3. In the OVH test, an average of 3.48 of the four coordinator slots were busy while the engine and PostgreSQL used about one CPU core combined. On a two-core worker, eight flushes can still saturate CPU if batches grow or provider latency drops. Measure CPU with production-sized batches, queries, and maintenance before raising the limit.
 
-At 128 MiB per engine, eight active flush engines have a combined 1 GiB DuckDB buffer-manager budget. Sixteen have 2 GiB before accounting for other work and allocations. Hosted analytical admission sets aside one of the two default query slots while live flushes are active. Queries already running can finish alongside flushes. Compaction can use a separate engine within the shared coordinator limit. Include queries, compaction, idle engines, native allocations, and the Go heap when sizing worker memory.
+At 256 MiB per engine, eight active flush engines have a combined 2 GiB DuckDB buffer-manager budget. Small flushes use much less than that. Sixteen have 4 GiB before accounting for other work and allocations. Hosted analytical admission sets aside one of the two default query slots while live flushes are active. Queries already running can finish alongside flushes. Compaction can use a separate engine within the shared coordinator limit. Include queries, compaction, idle engines, native allocations, and the Go heap when sizing worker memory.
 
 ## Resident project engines
 
@@ -87,15 +87,21 @@ Hosted workers default to these engine settings. Explicit values override them.
 
 | Setting | Hosted default |
 | --- | --- |
-| `ducklake.memory_mb` or `PORCUPINE_DUCKLAKE_MEMORY_MB` | 128 MiB per engine |
+| `ducklake.memory_mb` or `PORCUPINE_DUCKLAKE_MEMORY_MB` | 256 MiB per engine |
 | `ducklake.threads` or `PORCUPINE_DUCKLAKE_THREADS` | 1 per engine |
 | `ducklake.max_open_projects` or `PORCUPINE_DUCKLAKE_MAX_OPEN_PROJECTS` | 64 engines, the accepted maximum |
 
 In the same test, 52 active projects sent events with a 10-second timer: 2 at 300 events/s and 50 at 2 events/s. With 4 resident engines, 24% of events were acknowledged and each flush used 2.45 combined CPU-seconds. With all 52 engines resident at 64 MiB and one thread, 85% were acknowledged and each flush used 0.47 CPU-seconds. With 35 small projects, a second thread per engine raised CPU per 1,000 events by 79% and reduced acknowledgments.
 
-The memory setting caps each engine's DuckDB buffer manager. It does not reserve memory, so the product of resident engines and the setting overstates use. At the defaults that product is 8 GiB. In the test, each additional resident engine added about 7 MiB of RSS at 64 MiB. With 50 small and 2 large projects at 128 MiB and one thread, engine RSS peaked at 819 MiB. Measure RSS with your active projects and queries.
+The memory setting caps each engine's DuckDB buffer manager. It does not reserve memory, so the product of resident engines and the setting overstates use. At the defaults that product is 16 GiB. In the test, each additional resident engine added about 7 MiB of RSS at 64 MiB. With 50 small and 2 large projects at 128 MiB and one thread, engine RSS peaked at 819 MiB. Measure RSS with your active projects and queries.
 
-The 128 MiB setting also applies to interactive queries and exports on that engine. DuckDB can spill to the engine's temporary directory up to 256 MiB. Raise `memory_mb` or `threads`, or lower `max_open_projects`, on workers that run large queries.
+The 256 MiB default comes from a later OVH test on the same worker size. Three projects held 1.1 GB of aged history in 818 files, and readers replayed catalog, trend, funnel and retention requests for 10 minutes. At 128 MiB, 6% of requests finished within the 5-second deadline because each engine evicted Parquet blocks it was about to read again: the replay issued 8,419 S3 range requests. At 256 MiB, 86% succeeded with 1,051 range requests, and every failure fell in the first 2 minutes after the restart. Peak worker RSS rose from 457 to 567 MiB. 512 MiB and two threads reached 94% at 637 MiB.
+
+An idle engine keeps the remote Parquet blocks that it read in DuckDB's file cache until it closes. When more than four engines can stay resident, each engine reports its cache size when a lease ends. While the reported caches together exceed four times `memory_mb`, the worker closes the idle engine with the largest cache. At the defaults, the cached data stays within 1 GiB. Engines in use are never closed, and a closed engine reopens on its next request. The limit covers the cache only. Active queries, flushes and maintenance can still use up to `memory_mb` each.
+
+In a local Linux test with a 2 GiB container, 12 projects each read about 200 MB of Parquet from S3-compatible storage at 256 MiB and one thread. Each read left about 170 MiB of cache and added about 205 MiB of RSS. Without the cache limit, the process reached 1,951 MiB of RSS after 9 engines and the container killed it. With the limit, 6 engines stayed resident and RSS held near 1,330 MiB through two passes over all 12 projects. Writes also fill the cache: an engine that wrote 21,000 events held 10 MiB.
+
+The 256 MiB setting also applies to interactive queries and exports on that engine. DuckDB can spill to the engine's temporary directory up to 256 MiB. Raise `memory_mb` or `threads`, or lower `max_open_projects`, on workers that run large queries.
 
 Budget a PostgreSQL metadata connection for each resident engine and extra connections for transient engine work. Each coordinator session pins one connection from the control pool. That pool allows 16 connections plus one per configured flush slot above four, for 20 by default and 28 at 16 slots. The analytical registry pool has a separate ceiling of `max_open_projects` plus 16, or 80 by default. Multiply the per-worker budget by the number of workers and leave space for other PostgreSQL clients. Lower `max_open_projects` if resident engines exceed the database budget.
 

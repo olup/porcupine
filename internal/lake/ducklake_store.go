@@ -37,6 +37,9 @@ type DuckLakeStore struct {
 	checkpointActive int
 	backupPins       map[string]int
 	SharedCatalog    *sql.DB
+	// cacheBudget bounds the external file cache bytes that resident engines
+	// last reported together. Zero disables the check.
+	cacheBudget int64
 }
 
 type ProjectLake struct {
@@ -49,6 +52,7 @@ type ProjectLake struct {
 	catalogInfo        os.FileInfo
 	leases             map[*projectLease]struct{}
 	lastUsed           time.Time
+	cachedBytes        int64
 	shared             bool
 	sharedStore        *DuckLakeStore
 	projectID          string
@@ -101,6 +105,9 @@ func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
 		return nil, errors.New("DuckLake directory already has a writer")
 	}
 	s := &DuckLakeStore{Root: root, Config: config, owner: owner, Projects: make(map[string]*ProjectLake), opening: make(map[string]*projectOpening)}
+	if config.S3 != nil && config.MaxOpenProjects > DuckLakeCacheBudgetEngines {
+		s.cacheBudget = int64(DuckLakeCacheBudgetEngines*config.MemoryLimitMB) << 20
+	}
 	fail := func(err error) (*DuckLakeStore, error) {
 		if s.SharedCatalog != nil {
 			s.SharedCatalog.Close()
@@ -337,10 +344,55 @@ func (s *DuckLakeStore) addProjectLease(p *ProjectLake) func() {
 	lease := &projectLease{started: time.Now()}
 	p.leases[lease] = struct{}{}
 	return func() {
+		// Measure while the lease still keeps the engine open.
+		cached := int64(-1)
+		if s.cacheBudget > 0 {
+			cached = externalCacheBytes(p.DB)
+		}
 		_ = s.Mu.Lock(context.Background())
 		delete(p.leases, lease)
 		p.lastUsed = time.Now()
+		if cached >= 0 {
+			p.cachedBytes = cached
+			s.trimEngineCachesLocked()
+		}
 		s.Mu.Unlock()
+	}
+}
+
+// externalCacheBytes reports the engine's cached remote Parquet blocks, or -1.
+// The sealed configuration cannot shrink this cache, and DuckDB keeps it
+// until the engine's own memory limit forces eviction.
+func externalCacheBytes(db *sql.DB) int64 {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var cached int64
+	if db.QueryRowContext(ctx, "SELECT COALESCE(sum(memory_usage_bytes), 0)::BIGINT FROM duckdb_memory() WHERE tag='EXTERNAL_FILE_CACHE'").Scan(&cached) != nil {
+		return -1
+	}
+	return cached
+}
+
+// Caller holds s.Mu. While the reported caches exceed the budget, close the
+// idle engine with the largest cache. Its next lease reopens it.
+func (s *DuckLakeStore) trimEngineCachesLocked() {
+	var total int64
+	for _, p := range s.Projects {
+		total += p.cachedBytes
+	}
+	for total > s.cacheBudget {
+		largest := ""
+		for id, p := range s.Projects {
+			if len(p.leases) == 0 && p.cachedBytes > 0 && (largest == "" || p.cachedBytes > s.Projects[largest].cachedBytes) {
+				largest = id
+			}
+		}
+		if largest == "" {
+			return
+		}
+		total -= s.Projects[largest].cachedBytes
+		_ = s.Projects[largest].DB.Close()
+		delete(s.Projects, largest)
 	}
 }
 

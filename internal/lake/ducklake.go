@@ -15,15 +15,22 @@ const (
 
 // Hosted engine defaults keep many active projects resident on a small
 // worker. Reopening an engine costs more CPU than a small flush, and a second
-// thread raised the measured CPU per accepted event.
+// thread raised the measured CPU per accepted event. At 128 MiB, aged reads
+// evicted their own cached Parquet blocks and repeated remote range requests.
 const (
-	DefaultHostedDuckLakeMemoryMB        = 128
+	DefaultHostedDuckLakeMemoryMB        = 256
 	DefaultHostedDuckLakeThreads         = 1
 	DefaultHostedDuckLakeMaxOpenProjects = MaxDuckLakeOpenProjects
 )
 
 // MaxDuckLakeOpenProjects bounds resident engines per process.
 const MaxDuckLakeOpenProjects = 64
+
+// DuckLakeCacheBudgetEngines bounds the remote Parquet blocks that resident
+// engines cache together to this many engine memory limits. An idle engine
+// keeps its cache until it closes, so many resident engines could otherwise
+// hold several times the worker's memory.
+const DuckLakeCacheBudgetEngines = DefaultDuckLakeMaxOpenProjects
 
 // DuckLakeConfig selects native resource limits, a local working directory and
 // optional shared PostgreSQL metadata with S3 analytical data.

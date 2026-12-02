@@ -174,3 +174,54 @@ func TestDuckLakeS3CredentialChainUsesOnlyIsolatedEnvironment(t *testing.T) {
 		t.Fatal("Go SDK credential chain did not remove the target's objects")
 	}
 }
+
+func TestDuckLakeS3CacheBudgetClosesIdleCachedEngine(t *testing.T) {
+	t.Parallel()
+	fixture := nativeS3Fixture(t)
+	small, err := NewDuckLake(DuckLakeConfig{Directory: t.TempDir(), S3: &fixture.storage, MemoryLimitMB: 64, Threads: 1, MaxOpenProjects: DuckLakeCacheBudgetEngines})
+	s3FixtureError(t, fixture, "open store without a cache budget", err)
+	disabled := small.cacheBudget == 0
+	small.Close()
+	store, err := NewDuckLake(DuckLakeConfig{Directory: t.TempDir(), S3: &fixture.storage, MemoryLimitMB: 64, Threads: 1, MaxOpenProjects: 8})
+	s3FixtureError(t, fixture, "open cache budget store", err)
+	defer store.Close()
+	if !disabled || store.cacheBudget != int64(DuckLakeCacheBudgetEngines*64)<<20 {
+		t.Fatal("cache budget does not follow the resident engine limit and memory setting")
+	}
+	ctx := context.Background()
+	for index, id := range []string{"cached", "busy"} {
+		s3FixtureError(t, fixture, "seed cache budget fixture", store.Apply(ctx, []EventProjection{lakeStorageProjection(t, id, id, int64(index+1))}))
+		fixture.flush(t, store, id)
+	}
+	if err := store.Mu.Lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store.cacheBudget = 1
+	store.Mu.Unlock()
+	busy, releaseBusy, err := store.LeaseProject(ctx, "busy")
+	s3FixtureError(t, fixture, "lease busy project", err)
+	defer releaseBusy()
+	var count int
+	if err := busy.DB.QueryRowContext(ctx, "SELECT count(*) FROM events").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("busy project read %d events: %v", count, err)
+	}
+	cached, release, err := store.LeaseProject(ctx, "cached")
+	s3FixtureError(t, fixture, "lease cached project", err)
+	if err := cached.DB.QueryRowContext(ctx, "SELECT count(*) FROM events").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("cached project read %d events: %v", count, err)
+	}
+	release()
+	if err := store.Mu.Lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	measured, closed := cached.cachedBytes, store.Projects["cached"] == nil
+	_, busyOpen := store.Projects["busy"]
+	store.Mu.Unlock()
+	// The read cached remote Parquet blocks, which exceed the one-byte budget.
+	if measured <= 0 || !closed || !busyOpen {
+		t.Fatalf("cache %d bytes, idle engine closed %v, leased engine open %v", measured, closed, busyOpen)
+	}
+	if lakeStorageCount(t, store, "cached", "events") != 1 {
+		t.Fatal("closed project did not reopen with its events")
+	}
+}

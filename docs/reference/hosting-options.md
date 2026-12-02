@@ -50,13 +50,13 @@ The image runs as UID/GID 65532. Named volumes initialize from its writable `/da
 
 The default Compose server has a 2 GiB container memory limit. Two CPU cores and 2 GiB are the resource budget used for local architecture tests, not a hosted capacity guarantee. Leave additional memory for the operating system, Docker, and a proxy. A 4 GiB VM provides more headroom for a small deployment. Measure your event sizes, active projects, concurrent queries, and maintenance before choosing capacity.
 
-DuckDB's memory setting is per resident project engine and is shared by that engine's work. It does not cap total process RSS. The number of resident project engines, their memory settings, native allocations, SQLite, and the Go heap all contribute to container memory. A container limit can terminate the process under pressure; durable accepted work retries after restart.
+DuckDB's memory setting is per resident project engine and is shared by that engine's work. It does not cap total process RSS. The number of resident project engines, their memory settings, native allocations, SQLite, and the Go heap all contribute to container memory. With S3 storage, an engine keeps the Parquet blocks it read in DuckDB's file cache after the query, up to most of its memory setting. When more than four engines can stay resident, Porcupine closes the idle engine with the largest cache whenever the caches together exceed four times the memory setting. A container limit can terminate the process under pressure; durable accepted work retries after restart.
 
 Native resource settings are deployment controls. The configuration file uses `ducklake.memory_mb`, `ducklake.threads`, `ducklake.max_open_projects` and `ducklake.maintenance_interval`. An explicit value overrides the profile default.
 
 | Setting | Standalone default | Hosted default | Accepted range |
 | --- | --- | --- | --- |
-| `PORCUPINE_DUCKLAKE_MEMORY_MB` | 512 MiB | 128 MiB | 64 through 32,768 MiB per resident project engine |
+| `PORCUPINE_DUCKLAKE_MEMORY_MB` | 512 MiB | 256 MiB | 64 through 32,768 MiB per resident project engine |
 | `PORCUPINE_DUCKLAKE_THREADS` | 2 | 1 | 1 through 4 per engine |
 | `PORCUPINE_DUCKLAKE_MAX_OPEN_PROJECTS` | 4 | 64 | 1 through 64 resident engines |
 | `PORCUPINE_DUCKLAKE_MAINTENANCE_INTERVAL` | 2 seconds | [Hosted maintenance](ducklake-cleanup.md#hosted-profile) | 1 second through 24 hours |
