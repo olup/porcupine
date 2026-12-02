@@ -898,7 +898,13 @@ func (s *Service) captureNormalized(w http.ResponseWriter, r *http.Request, root
 		return
 	}
 	projectID := a.Projects[0]
-	if err := s.requireProjectActive(r.Context(), projectID); err != nil {
+	var tenantID, mode string
+	if s.hosted == nil {
+		err = s.requireProjectActive(r.Context(), projectID)
+	} else {
+		tenantID, mode, err = s.hostedCapturePolicy(r.Context(), projectID)
+	}
+	if err != nil {
 		writeManagementProblem(w, err)
 		return
 	}
@@ -914,9 +920,9 @@ func (s *Service) captureNormalized(w http.ResponseWriter, r *http.Request, root
 			writeManagementProblem(w, err)
 			return
 		}
+		mode, err = s.projectIngestionMode(ctx, projectID)
 	}
-	mode, policyErr := s.projectIngestionMode(r.Context(), projectID)
-	if policyErr != nil {
+	if err != nil || mode != ingestionMixed && mode != ingestionServerOnly {
 		problem(w, 503, "project ingestion policy unavailable")
 		return
 	}
@@ -958,13 +964,7 @@ func (s *Service) captureNormalized(w http.ResponseWriter, r *http.Request, root
 				return
 			}
 		}
-		tenant, err := s.projectTenant(ctx, projectID)
-		if err != nil {
-			s.observeAcceptance(ctx, nil, err)
-			writeManagementProblem(w, err)
-			return
-		}
-		if err := s.hosted.flusher.policy.admit(ctx, tenant.ID, exceptions); err != nil {
+		if err := s.hosted.flusher.policy.admit(ctx, tenantID, exceptions); err != nil {
 			s.observeAcceptance(ctx, nil, err)
 			if !writeTenantIngestionError(w, err, nativeResponse, mixed) {
 				w.Header().Set("Retry-After", "1")

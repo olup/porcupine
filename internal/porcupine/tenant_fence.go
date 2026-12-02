@@ -12,11 +12,13 @@ import (
 	"github.com/olup/porcupine/internal/auth"
 )
 
+const activeProjectByID = `FROM projects p JOIN tenants t ON t.id=p.tenant_id
+WHERE p.id=$1 AND NOT EXISTS(SELECT 1 FROM project_deletions d WHERE d.project_id=p.id)
+AND NOT EXISTS(SELECT 1 FROM tenant_deletions d WHERE d.tenant_id=t.id)`
+
 func (s *Service) requireProjectActive(ctx context.Context, project string) error {
 	var active bool
-	err := s.control.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM projects p JOIN tenants t ON t.id=p.tenant_id
-WHERE p.id=$1 AND NOT EXISTS(SELECT 1 FROM project_deletions d WHERE d.project_id=p.id)
-AND NOT EXISTS(SELECT 1 FROM tenant_deletions d WHERE d.tenant_id=t.id))`, project).Scan(&active)
+	err := s.control.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 `+activeProjectByID+`)`, project).Scan(&active)
 	if err != nil {
 		return apierr.New(503, "project authority unavailable")
 	}
