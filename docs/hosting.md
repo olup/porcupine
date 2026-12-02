@@ -1,6 +1,6 @@
 # Host Porcupine
 
-Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.27.1). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
+Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.28.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
 
 <a id="choose-a-storage-mode"></a>
 
@@ -63,6 +63,20 @@ Review [persistent storage and memory settings](reference/hosting-options.md#per
 ## Upgrade
 
 Follow the steps for your installed version.
+
+### Upgrade from v0.27.1
+
+Standalone v0.28.0 applies no migrations and keeps its defaults. Restart on the new image.
+
+Hosted startup advances the PostgreSQL DuckLake native registry to version 7. It adds the tables used by the opt-in direct live writer, whichever writer you select. The control schema and worker journals are unchanged. v0.27.1 refuses a version 7 registry.
+
+Hosted defaults change unless you set them explicitly:
+
+- Durable admission flushes every 30 seconds instead of 2. Buffered admission keeps 2 seconds. [Flush timer](reference/shared-deployment.md#tune-the-hosted-flush-timer)
+- Each worker runs up to 8 live flushes instead of 4, and its control pool grows to match. [Flush concurrency](reference/shared-deployment.md#size-hosted-flush-concurrency)
+- Engines use 256 MiB and one thread instead of 512 MiB and two, and up to 64 stay resident instead of 4. Budget a PostgreSQL connection for each resident engine. [Resident project engines](reference/shared-deployment.md#resident-project-engines)
+
+Pause producers and drain all hosted workers. Take a recovery point that covers PostgreSQL, analytical storage and persistent worker journals. Start v0.28.0, wait for readiness, and verify SQL visibility on a test event before resuming producers. To return to v0.27.1, restore the pre-upgrade recovery point and reconcile writes accepted since the upgrade. [Backup and recovery methods](backup-and-restore.md#choose-a-method)
 
 ### Upgrade from v0.27.0
 

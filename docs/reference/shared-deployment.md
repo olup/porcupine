@@ -59,7 +59,7 @@ In the hosted profile, set `acceptance.flush_interval` or `PORCUPINE_ACCEPTANCE_
 
 ### Choose the hosted live writer
 
-`acceptance.live_writer` selects `duckdb` (the default) or `direct`. Set `PORCUPINE_HOSTED_LIVE_WRITER` to override the file. The direct writer groups eligible projects at a worker-wide flush tick. The 5 MiB and event count triggers can still flush a project early. Each group admits up to 200 projects and 32 MiB of buffered work, with a 25-second deadline. Busy projects retry on a subsequent tick.
+`acceptance.live_writer` selects `duckdb` (the default) or `direct`. The direct writer is opt-in while its validation continues. Set `PORCUPINE_HOSTED_LIVE_WRITER` to override the file. The direct writer groups eligible projects at a worker-wide flush tick. The 5 MiB and event count triggers can still flush a project early. Each group admits up to 16 projects and 32 MiB of buffered work, with a 25-second deadline. Later groups take the remaining due projects. Busy projects retry on a subsequent tick.
 
 The direct writer supports the pinned unencrypted DuckLake 1.1 layout. Encrypted catalogs and incompatible formats or layouts use DuckDB. DuckDB also serves queries and runs imports, mutations, compaction, and history cleanup.
 
