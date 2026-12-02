@@ -693,6 +693,8 @@ type DuckLakeMaintenanceStats struct {
 	FilesProcessed int64   `json:"files_processed"`
 	FilesCreated   int64   `json:"files_created"`
 	Completed      bool    `json:"completed"`
+	// More reports that a hosted pass stopped early and work may remain.
+	More bool `json:"more,omitempty"`
 }
 
 func (s *DuckLakeStore) MaintainMeasured(ctx context.Context, maxCompactions int) ([]DuckLakeMaintenanceStats, error) {

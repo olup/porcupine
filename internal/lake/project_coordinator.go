@@ -216,6 +216,21 @@ const projectWriteOwnsLockSQL = `pg_backend_pid()=$1 AND EXISTS(
  AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
  AND classid::bigint=$2 AND objid::bigint=$3 AND objsubid=1)`
 
+// Contended reports whether another session waits for this project's lock.
+// Background work checks it between bounded units and releases the project to
+// the waiter. It reads pg_locks on a pooled connection, so cancelling the check
+// cannot discard the physical connection that holds the lock.
+func (s *ProjectWriteSession) Contended(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.owner.config.ProbeTimeout)
+	defer cancel()
+	high, low := s.lockParts()
+	var waiting bool
+	err := s.owner.control.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted
+ AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+ AND classid::bigint=$1 AND objid::bigint=$2 AND objsubid=1)`, high, low).Scan(&waiting)
+	return waiting, err
+}
+
 func (s *ProjectWriteSession) lockParts() (int64, int64) {
 	return int64(uint64(s.lock) >> 32), int64(uint64(s.lock) & 0xffffffff)
 }
