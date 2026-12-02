@@ -45,10 +45,11 @@ type directBenchmarkProject struct {
 }
 
 type directBenchmarkWork struct {
-	Mode       string
-	AdmittedAt time.Time
-	Events     int
-	Projects   []directBenchmarkProject
+	Mode         string
+	HostedLimits bool
+	AdmittedAt   time.Time
+	Events       int
+	Projects     []directBenchmarkProject
 }
 
 type directBenchmarkSlice struct {
@@ -64,16 +65,17 @@ type directBenchmarkReply struct {
 }
 
 type directBenchmarkSample struct {
-	Mode     string                 `json:"mode"`
-	Projects int                    `json:"projects"`
-	Events   int                    `json:"events_per_project"`
-	Delay    int                    `json:"s3_read_delay_ms"`
-	Repeat   int                    `json:"repeat"`
-	Slices   int                    `json:"slices"`
-	Load     float64                `json:"load_average_1m"`
-	Postgres directBenchmarkPGStats `json:"postgres"`
-	S3Puts   int64                  `json:"s3_puts"`
-	S3Reads  int64                  `json:"s3_reads"`
+	HostedLimits bool                   `json:"hosted_limits,omitempty"`
+	Mode         string                 `json:"mode"`
+	Projects     int                    `json:"projects"`
+	Events       int                    `json:"events_per_project"`
+	Delay        int                    `json:"s3_read_delay_ms"`
+	Repeat       int                    `json:"repeat"`
+	Slices       int                    `json:"slices"`
+	Load         float64                `json:"load_average_1m"`
+	Postgres     directBenchmarkPGStats `json:"postgres"`
+	S3Puts       int64                  `json:"s3_puts"`
+	S3Reads      int64                  `json:"s3_reads"`
 	directBenchmarkSlice
 }
 
@@ -217,6 +219,10 @@ func TestDuckLakeS3SharedPostgresDirectWriterBenchmark(t *testing.T) {
 		}
 		modes = []string{only}
 	}
+	hostedLimits := os.Getenv("PORCUPINE_DIRECT_WRITER_HOSTED_LIMITS") == "1"
+	if hostedLimits && (len(modes) != 1 || modes[0] != "direct") {
+		t.Fatal("hosted limits calibration requires direct-only mode")
+	}
 	delays := []int{0, 40}
 	if os.Getenv("PORCUPINE_DIRECT_WRITER_DELAY_MS") != "" {
 		delay := directBenchmarkIntEnv(t, "PORCUPINE_DIRECT_WRITER_DELAY_MS", 0)
@@ -294,7 +300,7 @@ func TestDuckLakeS3SharedPostgresDirectWriterBenchmark(t *testing.T) {
 				}
 				for idx := range modes {
 					mode := modes[(run+idx)%len(modes)]
-					work := directBenchmarkWork{Mode: mode, AdmittedAt: admitted, Events: events, Projects: active}
+					work := directBenchmarkWork{Mode: mode, HostedLimits: hostedLimits, AdmittedAt: admitted, Events: events, Projects: active}
 					sample := runDirectBenchmark(t, work, run, delay, pg, s3, fixture.storage)
 					for i := range active {
 						active[i].Checkpoint = sample.Checkpoints[i]
@@ -366,7 +372,7 @@ func runDirectBenchmark(t *testing.T, work directBenchmarkWork, run, delay int, 
 		log := strings.NewReplacer(password, "[redacted]", storage.AccessKeyID, "[redacted]", storage.SecretAccessKey, "[redacted]").Replace(line + string(rest) + stderr.String())
 		t.Fatalf("%s %d projects × %d events, repeat %d, %d ms delay: %v\n%s", work.Mode, len(work.Projects), work.Events, run, delay, err, log)
 	}
-	result := directBenchmarkSample{Mode: work.Mode, Events: work.Events, Projects: len(work.Projects), Delay: delay, Repeat: run, Load: directBenchmarkLoadAverage()}
+	result := directBenchmarkSample{Mode: work.Mode, HostedLimits: work.HostedLimits, Events: work.Events, Projects: len(work.Projects), Delay: delay, Repeat: run, Load: directBenchmarkLoadAverage()}
 	for group := range slices.Chunk(work.Projects, directBenchmarkSliceSize(work)) {
 		line, err := out.ReadString('\n')
 		if err != nil || line != "ready\n" {
@@ -436,6 +442,9 @@ func TestDirectWriterBenchmarkWorker(t *testing.T) {
 	}
 	dsn := os.Getenv("PORCUPINE_TEST_POSTGRES_DSN")
 	store := directBenchmarkStore(t, dsn, storage)
+	if work.HostedLimits {
+		store.SharedCatalog.SetMaxIdleConns(DirectLivePrepareWorkers)
+	}
 	_, coordinator := directBenchmarkControl(t, dsn)
 	for projects := range slices.Chunk(work.Projects, directBenchmarkSliceSize(work)) {
 		batches := make([]LiveCommitBatch, len(projects))
@@ -458,8 +467,8 @@ func TestDirectWriterBenchmarkWorker(t *testing.T) {
 		start := time.Now()
 		checkpoints := make([]NativeEffectCheckpoint, len(projects))
 		if work.Mode == "direct" {
-			if err := directBenchmarkGrouped(t.Context(), store, coordinator, batches, projects, checkpoints); err != nil {
-				t.Fatal(err)
+			if err := directBenchmarkGrouped(t.Context(), store, coordinator, batches, projects, checkpoints, work.HostedLimits); err != nil {
+				t.Fatalf("group after %s: %v", time.Since(start), err)
 			}
 			if len(store.Projects) != 0 {
 				t.Fatal("direct writer opened a project DuckDB engine")
