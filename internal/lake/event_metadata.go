@@ -3,6 +3,7 @@ package lake
 import (
 	"bytes"
 	"encoding/json"
+
 	"github.com/olup/porcupine/internal/event"
 )
 
@@ -31,56 +32,109 @@ func EventWithMetadata(event event.Event) event.Event {
 		event.MessageID = event.UUID
 	}
 	if event.EventType == "" {
-		switch event.Event {
-		case "$pageview":
-			event.EventType = "pageview"
-		case "$identify", "$set":
-			event.EventType = "identify"
-		default:
-			event.EventType = "track"
-		}
+		event.EventType = PostHogEventType(event.Event)
 	}
 	if len(event.Context) == 0 {
-		var properties map[string]json.RawMessage
-		_ = json.Unmarshal(event.Properties, &properties)
-		context := map[string]any{}
-		for group, fields := range postHogContextFields {
-			values := map[string]string{}
-			for _, field := range fields {
-				if value := postHogContextValue(properties, field); value != "" {
-					values[field.name] = value
-				}
-			}
-			if len(values) > 0 {
-				context[group] = values
-			}
-		}
-		for _, field := range postHogContextScalars {
-			if field.session && string(properties["cookieless"]) == "true" {
-				continue
-			}
-			if value := postHogContextValue(properties, field); value != "" {
-				context[field.name] = value
-			}
-		}
-		event.Context, _ = json.Marshal(context)
+		event.Context, _ = json.Marshal(PostHogContextFromJSON(event.Properties))
 	}
 	return event
 }
-func postHogContextValue(properties map[string]json.RawMessage, field contextField) string {
-	for _, key := range field.keys {
-		raw := properties[key]
-		var text string
-		if json.Unmarshal(raw, &text) == nil && text != "" {
-			return text
-		}
-		if field.number && len(raw) > 0 {
-			var number json.Number
-			decoder := json.NewDecoder(bytes.NewReader(raw))
-			decoder.UseNumber()
-			if decoder.Decode(&number) == nil && number != "" {
-				return string(number)
+
+func PostHogEventType(name string) string {
+	switch name {
+	case "$pageview":
+		return "pageview"
+	case "$identify", "$set":
+		return "identify"
+	default:
+		return "track"
+	}
+}
+
+// PostHogContext derives context from the decoded properties of a live event.
+func PostHogContext(properties map[string]any) map[string]any {
+	cookieless, _ := properties["cookieless"].(bool)
+	return postHogContext(properties, cookieless, postHogProperty)
+}
+
+func PostHogContextFromJSON(raw json.RawMessage) map[string]any {
+	var properties map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &properties)
+	return postHogContext(properties, string(properties["cookieless"]) == "true", postHogRawProperty)
+}
+
+func postHogContext[T any](properties map[string]T, cookieless bool, property func(T, bool) string) map[string]any {
+	context := map[string]any{}
+	for group, fields := range postHogContextFields {
+		var values map[string]string
+		for _, field := range fields {
+			if value := postHogContextValue(properties, field, property); value != "" {
+				if values == nil {
+					values = make(map[string]string, len(fields))
+				}
+				values[field.name] = value
 			}
+		}
+		if len(values) > 0 {
+			context[group] = values
+		}
+	}
+	for _, field := range postHogContextScalars {
+		if field.session && cookieless {
+			continue
+		}
+		if value := postHogContextValue(properties, field, property); value != "" {
+			context[field.name] = value
+		}
+	}
+	return context
+}
+
+func postHogContextValue[T any](properties map[string]T, field contextField, property func(T, bool) string) string {
+	for _, key := range field.keys {
+		if value := property(properties[key], field.number); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func postHogProperty(value any, numeric bool) string {
+	switch value := value.(type) {
+	case string:
+		return value
+	case json.Number:
+		if numeric {
+			if value == "" {
+				return "0"
+			}
+			return string(value)
+		}
+	case nil, bool, map[string]any, []any:
+	default:
+		// In-process callers can supply Go numeric types and JSON marshalers.
+		raw, err := json.Marshal(value)
+		if err == nil {
+			return postHogRawProperty(raw, numeric)
+		}
+	}
+	return ""
+}
+
+func postHogRawProperty(raw json.RawMessage, numeric bool) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil && text != "" {
+		return text
+	}
+	if numeric {
+		var number json.Number
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		if decoder.Decode(&number) == nil {
+			return string(number)
 		}
 	}
 	return ""
