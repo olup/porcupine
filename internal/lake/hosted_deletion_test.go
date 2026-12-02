@@ -77,11 +77,6 @@ func TestDuckLakeS3SharedPostgresHostedDeletionInventoryAndDrop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, uri := range []string{orphanURI, lateURI} {
-		if err := a.startDirectUpload(ctx, scope, fence, attempt, uri); err != nil {
-			t.Fatal(err)
-		}
-	}
 	orphan, err := a.directUploadKey(scope, orphanURI)
 	if err != nil {
 		t.Fatal(err)
@@ -95,7 +90,7 @@ func TestDuckLakeS3SharedPostgresHostedDeletionInventoryAndDrop(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.markDirectUploadComplete(ctx, scope, fence, attempt, orphanURI); err != nil {
+	if err := a.completeDirectUpload(ctx, scope, fence, attempt, orphanURI, lateURI); err != nil {
 		t.Fatal(err)
 	}
 	seal, err := a.SealHostedProject(ctx, fence)
@@ -186,7 +181,7 @@ func TestDuckLakeS3SharedPostgresHostedDeletionInventoryAndDrop(t *testing.T) {
 		t.Fatal("drop retry", err)
 	}
 	for _, uri := range []string{orphanURI, lateURI} {
-		if err := a.startDirectUpload(ctx, scope, fence, attempt, uri); !errors.Is(err, ErrProjectWriteFenceStale) {
+		if err := a.completeDirectUpload(ctx, scope, fence, attempt, uri, ""); !errors.Is(err, ErrProjectWriteFenceStale) {
 			t.Fatal("retired key was reusable after project drop", err)
 		}
 	}

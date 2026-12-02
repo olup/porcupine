@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -213,25 +214,31 @@ func (c *directCatalog) sql(query string) string {
 	return strings.ReplaceAll(query, "meta.", `"`+c.meta+`".`)
 }
 
+// Catalog SQL names a project schema. Use the unnamed extended query protocol
+// to avoid a separate prepare round trip for each project and connection.
+func directCatalogArgs(args []any) []any {
+	return append([]any{pgx.QueryExecModeExec}, args...)
+}
+
 func (c *directCatalog) queryRow(ctx context.Context, query string, args ...any) *sql.Row {
 	if c.stats != nil {
 		c.stats.AttemptedPGStatements++
 	}
-	return c.tx.QueryRowContext(ctx, query, args...)
+	return c.tx.QueryRowContext(ctx, query, directCatalogArgs(args)...)
 }
 
 func (c *directCatalog) query(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
 	if c.stats != nil {
 		c.stats.AttemptedPGStatements++
 	}
-	return c.tx.QueryContext(ctx, query, args...)
+	return c.tx.QueryContext(ctx, query, directCatalogArgs(args)...)
 }
 
 func (c *directCatalog) exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	if c.stats != nil {
 		c.stats.AttemptedPGStatements++
 	}
-	return c.tx.ExecContext(ctx, query, args...)
+	return c.tx.ExecContext(ctx, query, directCatalogArgs(args)...)
 }
 
 func (c *directCatalog) latest(ctx context.Context) (directSnapshot, error) {
@@ -396,30 +403,37 @@ func (c *directCatalog) commitSnapshot(ctx context.Context, files []directFile, 
 	if len(files)+len(deletes) == 0 {
 		return errors.New("direct live writer requires a nonempty snapshot")
 	}
-	latest, err := c.latest(ctx)
-	if err != nil {
-		return err
-	}
-	if latest.id != c.snapshot.id || latest.schemaVersion != c.snapshot.schemaVersion ||
-		latest.nextCatalogID != c.snapshot.nextCatalogID || latest.nextFileID != c.snapshot.nextFileID ||
-		!latest.time.Equal(c.snapshot.time) {
-		return errDirectSnapshotConflict
-	}
+	snapshot := c.snapshot
 	fileCount := int64(len(files))
-	for _, deletion := range deletes {
-		if !deletion.wholeFile {
+	inserted, removed := map[int64]bool{}, map[int64]bool{}
+	for _, f := range files {
+		inserted[f.table.id] = true
+	}
+	for _, d := range deletes {
+		removed[d.target.table.id] = true
+		if !d.wholeFile {
 			fileCount++
 		}
 	}
-	if latest.id == math.MaxInt64 || latest.nextFileID > math.MaxInt64-fileCount {
+	if snapshot.id == math.MaxInt64 || snapshot.nextFileID > math.MaxInt64-fileCount {
 		return errors.New("direct live writer exhausted DuckLake snapshot or file IDs")
 	}
-	id := latest.id + 1
-	// The native writer also claims the snapshot primary key. A concurrent
-	// native transaction or another Go writer must win the same insert.
-	_, err = c.exec(ctx, c.sql(`
-INSERT INTO meta.ducklake_snapshot(snapshot_id,snapshot_time,schema_version,next_catalog_id,next_file_id)
-VALUES($1,clock_timestamp(),$2,$3,$4)`), id, latest.schemaVersion, latest.nextCatalogID, latest.nextFileID+fileCount)
+	changes := append(directChanges("inserted_into_table:", inserted), directChanges("deleted_from_table:", removed)...)
+	// Claim the same snapshot primary key as DuckLake, conditional on the
+	// snapshot pinned during preparation.
+	result, err := c.exec(ctx, c.sql(`
+WITH latest AS (
+ SELECT snapshot_id,snapshot_time,schema_version,next_catalog_id,next_file_id
+ FROM meta.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1
+), claimed AS (
+ INSERT INTO meta.ducklake_snapshot(snapshot_id,snapshot_time,schema_version,next_catalog_id,next_file_id)
+ SELECT snapshot_id+1,clock_timestamp(),schema_version,next_catalog_id,$6 FROM latest
+ WHERE snapshot_id=$1 AND schema_version=$2 AND next_catalog_id=$3 AND next_file_id=$4 AND snapshot_time=$5
+ RETURNING snapshot_id
+)
+INSERT INTO meta.ducklake_snapshot_changes(snapshot_id,changes_made) SELECT snapshot_id,$7 FROM claimed`),
+		snapshot.id, snapshot.schemaVersion, snapshot.nextCatalogID, snapshot.nextFileID, snapshot.time,
+		snapshot.nextFileID+fileCount, strings.Join(changes, ","))
 	if err != nil {
 		var pg *pgconn.PgError
 		if errors.As(err, &pg) && (pg.Code == "40001" || (pg.Code == "23505" && pg.ConstraintName == "ducklake_snapshot_pkey")) {
@@ -427,33 +441,16 @@ VALUES($1,clock_timestamp(),$2,$3,$4)`), id, latest.schemaVersion, latest.nextCa
 		}
 		return err
 	}
+	if affected, err := result.RowsAffected(); err != nil || affected != 1 {
+		return errors.Join(errDirectSnapshotConflict, err)
+	}
 	if err := c.writeGlobalStats(ctx, files, deletes); err != nil {
 		return err
 	}
-	inserted, removed := map[int64]bool{}, map[int64]bool{}
-	fileID := latest.nextFileID
-	for _, f := range files {
-		if err := c.registerFile(ctx, id, fileID, f); err != nil {
-			return err
-		}
-		inserted[f.table.id] = true
-		fileID++
-	}
-	for _, d := range deletes {
-		if err := c.registerDelete(ctx, id, fileID, d); err != nil {
-			return err
-		}
-		removed[d.target.table.id] = true
-		if !d.wholeFile {
-			fileID++
-		}
-	}
-	changes := append(directChanges("inserted_into_table:", inserted), directChanges("deleted_from_table:", removed)...)
-	if _, err := c.exec(ctx, c.sql(`
-INSERT INTO meta.ducklake_snapshot_changes(snapshot_id,changes_made) VALUES($1,$2)`), id, strings.Join(changes, ",")); err != nil {
+	if err := c.registerFiles(ctx, snapshot.id+1, snapshot.nextFileID, files, deletes); err != nil {
 		return err
 	}
-	return nil
+	return c.registerDeletes(ctx, snapshot.id+1, snapshot.nextFileID+int64(len(files)), deletes)
 }
 
 func directChanges(prefix string, tables map[int64]bool) []string {
@@ -469,53 +466,110 @@ func directChanges(prefix string, tables map[int64]bool) []string {
 	return changes
 }
 
-func (c *directCatalog) registerFile(ctx context.Context, snapshot, id int64, f directFile) error {
-	var partitionID any
-	if len(f.partitions) > 0 {
-		partitionID = f.table.year.id
-	}
+func (c *directCatalog) registerFiles(ctx context.Context, snapshot, firstID int64, files []directFile, deletes []directDelete) error {
 	type columnStat struct {
-		ID     int32   `json:"id"`
-		Size   int64   `json:"size"`
+		ID     int32   `json:"column_id"`
+		Size   int64   `json:"column_size_bytes"`
 		Values int64   `json:"value_count"`
 		Nulls  int64   `json:"null_count"`
-		Min    *string `json:"min"`
-		Max    *string `json:"max"`
+		Min    *string `json:"min_value"`
+		Max    *string `json:"max_value"`
 	}
-	stats := make([]columnStat, 0, len(f.stats))
-	for i, stat := range f.stats {
-		stats = append(stats, columnStat{f.table.columns[i].id, stat.size, f.rows - stat.nulls, stat.nulls, stat.min, stat.max})
+	type fileMetadata struct {
+		ID         int64        `json:"data_file_id"`
+		TableID    int64        `json:"table_id"`
+		Path       string       `json:"path"`
+		Rows       int64        `json:"record_count"`
+		Size       int64        `json:"file_size_bytes"`
+		Footer     int64        `json:"footer_size"`
+		Groups     int          `json:"row_group_count"`
+		Partition  *int64       `json:"partition_id"`
+		Partitions []string     `json:"partitions"`
+		Stats      []columnStat `json:"column_stats"`
 	}
-	jsonStats, err := json.Marshal(stats)
+	type retiredFile struct {
+		TableID int64 `json:"table_id"`
+		Rows    int64 `json:"record_count"`
+		Size    int64 `json:"file_size_bytes"`
+	}
+	data := make([]fileMetadata, 0, len(files))
+	for i, f := range files {
+		meta := fileMetadata{
+			ID: firstID + int64(i), TableID: f.table.id, Path: f.path, Rows: f.rows, Size: f.size,
+			Footer: f.footer, Groups: f.groups, Partitions: f.partitions,
+			Stats: make([]columnStat, 0, len(f.stats)),
+		}
+		if len(f.partitions) > 0 {
+			meta.Partition = &f.table.year.id
+		}
+		for i, stat := range f.stats {
+			meta.Stats = append(meta.Stats, columnStat{f.table.columns[i].id, stat.size, f.rows - stat.nulls, stat.nulls, stat.min, stat.max})
+		}
+		data = append(data, meta)
+	}
+	retired := make([]retiredFile, 0, len(deletes))
+	for _, d := range deletes {
+		if d.wholeFile {
+			retired = append(retired, retiredFile{d.target.table.id, d.target.rows, d.target.size})
+		}
+	}
+	if len(data)+len(retired) == 0 {
+		return nil
+	}
+	encodedFiles, err := json.Marshal(data)
 	if err != nil {
 		return err
 	}
+	encodedRetired, err := json.Marshal(retired)
+	if err != nil {
+		return err
+	}
+	// Allocate each table's row IDs in the same order as the staged file IDs.
 	_, err = c.exec(ctx, c.sql(`
-WITH grown AS (
-  UPDATE meta.ducklake_table_stats SET record_count=record_count+$5, next_row_id=next_row_id+$5,
-        file_size_bytes=file_size_bytes+$6
-  WHERE table_id=$2 RETURNING next_row_id-$5 AS start_row
+WITH files AS (
+ SELECT * FROM jsonb_to_recordset($2::jsonb) AS f(data_file_id bigint,table_id bigint,path text,
+   record_count bigint,file_size_bytes bigint,footer_size bigint,row_group_count bigint,partition_id bigint,
+   partitions text[],column_stats jsonb)
+), deltas AS (
+ SELECT table_id,sum(added_rows)::bigint AS added_rows,sum(added_bytes)::bigint AS added_bytes,
+   sum(removed_rows)::bigint AS removed_rows,sum(removed_bytes)::bigint AS removed_bytes
+ FROM (
+   SELECT table_id,record_count AS added_rows,file_size_bytes AS added_bytes,0 AS removed_rows,0 AS removed_bytes FROM files
+   UNION ALL
+   SELECT table_id,0,0,record_count,file_size_bytes
+   FROM jsonb_to_recordset($3::jsonb) AS r(table_id bigint,record_count bigint,file_size_bytes bigint)
+ ) AS changes GROUP BY table_id
+), grown AS (
+ UPDATE meta.ducklake_table_stats t SET record_count=t.record_count+d.added_rows-d.removed_rows,
+   next_row_id=t.next_row_id+d.added_rows,file_size_bytes=t.file_size_bytes+d.added_bytes-d.removed_bytes
+ FROM deltas d WHERE t.table_id=d.table_id RETURNING t.table_id,t.next_row_id-d.added_rows AS start_row
 ), initialized AS (
-  INSERT INTO meta.ducklake_table_stats(table_id,record_count,next_row_id,file_size_bytes)
-  SELECT $2,$5,$5,$6 WHERE NOT EXISTS (SELECT 1 FROM grown)
-  RETURNING 0::bigint AS start_row
+ INSERT INTO meta.ducklake_table_stats(table_id,record_count,next_row_id,file_size_bytes)
+ SELECT table_id,added_rows,added_rows,added_bytes FROM deltas d
+ WHERE NOT EXISTS (SELECT 1 FROM grown WHERE table_id=d.table_id)
+ RETURNING table_id,0::bigint AS start_row
 ), registered AS (
-  INSERT INTO meta.ducklake_data_file(data_file_id,table_id,begin_snapshot,path,path_is_relative,file_format,
-    record_count,file_size_bytes,footer_size,row_id_start,partition_id,row_group_count)
-  SELECT $1,$2,$3,$4,true,'parquet',$5,$6,$7,start_row,$8,$9
-  FROM (SELECT * FROM grown UNION ALL SELECT * FROM initialized) AS row_range
-  RETURNING data_file_id,table_id
+ INSERT INTO meta.ducklake_data_file(data_file_id,table_id,begin_snapshot,path,path_is_relative,file_format,
+   record_count,file_size_bytes,footer_size,row_id_start,partition_id,row_group_count)
+ SELECT f.data_file_id,f.table_id,$1,f.path,true,'parquet',f.record_count,f.file_size_bytes,f.footer_size,
+   start_row+COALESCE(sum(f.record_count) OVER (PARTITION BY f.table_id ORDER BY f.data_file_id
+     ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0),f.partition_id,f.row_group_count
+ FROM files f JOIN (SELECT * FROM grown UNION ALL SELECT * FROM initialized) AS row_range USING(table_id)
+ RETURNING data_file_id,table_id
 ), partitioned AS (
-  INSERT INTO meta.ducklake_file_partition_value(data_file_id,table_id,partition_key_index,partition_value)
-  SELECT data_file_id,table_id,ordinality-1,partition.value
-  FROM registered CROSS JOIN unnest($10::text[]) WITH ORDINALITY AS partition(value,ordinality)
+ INSERT INTO meta.ducklake_file_partition_value(data_file_id,table_id,partition_key_index,partition_value)
+ SELECT r.data_file_id,r.table_id,ordinality-1,partition.value
+ FROM registered r JOIN files f USING(data_file_id,table_id)
+ CROSS JOIN unnest(f.partitions) WITH ORDINALITY AS partition(value,ordinality)
 )
 INSERT INTO meta.ducklake_file_column_stats(data_file_id,table_id,column_id,column_size_bytes,value_count,
      null_count,min_value,max_value,min_is_exact,max_is_exact)
-SELECT data_file_id,table_id,stat.id,stat.size,stat.value_count,stat.null_count,stat.min,stat.max,
-       CASE WHEN stat.min IS NOT NULL THEN true END, CASE WHEN stat.max IS NOT NULL THEN true END
-FROM registered CROSS JOIN jsonb_to_recordset($11::jsonb) AS stat(id bigint,size bigint,value_count bigint,null_count bigint,min text,max text)`),
-		id, f.table.id, snapshot, f.path, f.rows, f.size, f.footer, partitionID, f.groups, f.partitions, string(jsonStats))
+SELECT r.data_file_id,r.table_id,stat.column_id,stat.column_size_bytes,stat.value_count,stat.null_count,
+       stat.min_value,stat.max_value,CASE WHEN stat.min_value IS NOT NULL THEN true END,
+       CASE WHEN stat.max_value IS NOT NULL THEN true END
+FROM registered r JOIN files f USING(data_file_id,table_id)
+CROSS JOIN jsonb_to_recordset(f.column_stats) AS stat(column_id bigint,column_size_bytes bigint,
+  value_count bigint,null_count bigint,min_value text,max_value text)`), snapshot, string(encodedFiles), string(encodedRetired))
 	return err
 }
 
@@ -553,7 +607,7 @@ func (c *directCatalog) writeGlobalStats(ctx context.Context, files []directFile
 SELECT t.table_id,t.record_count,s.column_id,s.contains_null,s.min_value,s.max_value,s.min_is_exact,s.max_is_exact
 FROM meta.ducklake_table_stats t
 LEFT JOIN meta.ducklake_table_column_stats s USING(table_id)
-WHERE t.table_id=ANY($1)`), ids)
+WHERE t.table_id=ANY($1::bigint[])`), ids)
 	if err != nil {
 		return err
 	}
@@ -686,44 +740,85 @@ func directNumericBound(kind, value string) (uint64, bool) {
 	return 0, false
 }
 
-func (c *directCatalog) registerDelete(ctx context.Context, snapshot, id int64, d directDelete) error {
-	if d.wholeFile {
-		if _, err := c.exec(ctx, c.sql(`
-UPDATE meta.ducklake_data_file SET end_snapshot=$2 WHERE data_file_id=$1 AND end_snapshot IS NULL`), d.target.id, snapshot); err != nil {
-			return err
+func (c *directCatalog) registerDeletes(ctx context.Context, snapshot, firstID int64, deletes []directDelete) error {
+	if len(deletes) == 0 {
+		return nil
+	}
+	type deleteMetadata struct {
+		ID         int64  `json:"delete_file_id"`
+		TableID    int64  `json:"table_id"`
+		DataFileID int64  `json:"data_file_id"`
+		Begin      int64  `json:"begin_snapshot"`
+		Path       string `json:"path"`
+		Rows       int64  `json:"delete_count"`
+		Size       int64  `json:"file_size_bytes"`
+		Footer     int64  `json:"footer_size"`
+		Groups     int    `json:"row_group_count"`
+		PartialMax *int64 `json:"partial_max"`
+	}
+	type replacement struct {
+		ID         int64  `json:"delete_file_id"`
+		TableID    int64  `json:"table_id"`
+		DataFileID int64  `json:"data_file_id"`
+		URI        string `json:"uri"`
+	}
+	var whole []int64
+	positional := make([]deleteMetadata, 0, len(deletes))
+	replacements := make([]replacement, 0, len(deletes))
+	for _, d := range deletes {
+		if d.wholeFile {
+			whole = append(whole, d.target.id)
+			continue
 		}
-		if _, err := c.exec(ctx, c.sql(`
-UPDATE meta.ducklake_delete_file SET end_snapshot=$2 WHERE data_file_id=$1 AND end_snapshot IS NULL`), d.target.id, snapshot); err != nil {
-			return err
+		meta := deleteMetadata{
+			ID: firstID + int64(len(positional)), TableID: d.target.table.id, DataFileID: d.target.id,
+			Begin: d.file.begin, Path: d.file.path, Rows: d.file.rows, Size: d.file.size, Footer: d.file.footer, Groups: d.file.groups,
 		}
-		_, err := c.exec(ctx, c.sql(`
-UPDATE meta.ducklake_table_stats SET record_count=record_count-$2,file_size_bytes=file_size_bytes-$3 WHERE table_id=$1`),
-			d.target.table.id, d.target.rows, d.target.size)
+		if len(d.replaces) > 0 {
+			meta.PartialMax = &snapshot
+		}
+		for _, previous := range d.replaces {
+			replacements = append(replacements, replacement{previous.id, d.target.table.id, d.target.id, previous.uri})
+		}
+		positional = append(positional, meta)
+	}
+	encodedPositional, err := json.Marshal(positional)
+	if err != nil {
 		return err
 	}
-	var partialMax any
-	for _, previous := range d.replaces {
-		// The replacement contains the earlier positions and their original
-		// snapshots. Retire the object through DuckLake's own cleanup schedule.
-		result, err := c.exec(ctx, c.sql(`
-WITH retired AS (
- DELETE FROM meta.ducklake_delete_file WHERE delete_file_id=$1 AND table_id=$2 AND data_file_id=$3 AND end_snapshot IS NULL
- RETURNING delete_file_id
-)
-INSERT INTO meta.ducklake_files_scheduled_for_deletion(data_file_id,path,path_is_relative,schedule_start)
-SELECT delete_file_id,$4,false,clock_timestamp() FROM retired`), previous.id, d.target.table.id, d.target.id, previous.uri)
-		if err != nil {
-			return err
-		}
-		if affected, err := result.RowsAffected(); err != nil || affected != 1 {
-			return errors.Join(errDirectSnapshotConflict, err)
-		}
-		partialMax = snapshot
+	encodedReplacements, err := json.Marshal(replacements)
+	if err != nil {
+		return err
 	}
-	_, err := c.exec(ctx, c.sql(`
-INSERT INTO meta.ducklake_delete_file(delete_file_id,table_id,begin_snapshot,data_file_id,path,path_is_relative,
-  format,delete_count,file_size_bytes,footer_size,row_group_count,partial_max)
-VALUES($1,$2,$3,$4,$5,true,'parquet',$6,$7,$8,$9,$10)`),
-		id, d.target.table.id, d.file.begin, d.target.id, d.file.path, d.file.rows, d.file.size, d.file.footer, d.file.groups, partialMax)
+	// Each target is either ended or receives a positional file. Replacements
+	// retain their original deletion snapshots and use DuckLake's cleanup schedule.
+	var ended, scheduled int
+	err = c.queryRow(ctx, c.sql(`
+WITH ended_data AS (
+ UPDATE meta.ducklake_data_file SET end_snapshot=$1 WHERE data_file_id=ANY($2::bigint[]) AND end_snapshot IS NULL
+ RETURNING data_file_id
+), ended_deletes AS (
+ UPDATE meta.ducklake_delete_file SET end_snapshot=$1 WHERE data_file_id=ANY($2::bigint[]) AND end_snapshot IS NULL
+), retired AS (
+ DELETE FROM meta.ducklake_delete_file d
+ USING jsonb_to_recordset($3::jsonb) AS r(delete_file_id bigint,table_id bigint,data_file_id bigint,uri text)
+ WHERE d.delete_file_id=r.delete_file_id AND d.table_id=r.table_id AND d.data_file_id=r.data_file_id AND d.end_snapshot IS NULL
+ RETURNING d.delete_file_id,r.uri
+), scheduled AS (
+ INSERT INTO meta.ducklake_files_scheduled_for_deletion(data_file_id,path,path_is_relative,schedule_start)
+ SELECT delete_file_id,uri,false,clock_timestamp() FROM retired RETURNING data_file_id
+), registered AS (
+ INSERT INTO meta.ducklake_delete_file(delete_file_id,table_id,begin_snapshot,data_file_id,path,path_is_relative,
+   format,delete_count,file_size_bytes,footer_size,row_group_count,partial_max)
+ SELECT delete_file_id,table_id,begin_snapshot,data_file_id,path,true,'parquet',delete_count,file_size_bytes,
+   footer_size,row_group_count,partial_max
+ FROM jsonb_to_recordset($4::jsonb) AS d(delete_file_id bigint,table_id bigint,begin_snapshot bigint,data_file_id bigint,
+   path text,delete_count bigint,file_size_bytes bigint,footer_size bigint,row_group_count bigint,partial_max bigint)
+)
+SELECT (SELECT count(*) FROM ended_data),(SELECT count(*) FROM scheduled)`),
+		snapshot, whole, string(encodedReplacements), string(encodedPositional)).Scan(&ended, &scheduled)
+	if err == nil && (ended != len(whole) || scheduled != len(replacements)) {
+		return errDirectSnapshotConflict
+	}
 	return err
 }
