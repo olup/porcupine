@@ -1,6 +1,10 @@
 package lake
 
-import "testing"
+import (
+	"context"
+	"reflect"
+	"testing"
+)
 
 func TestDuckLakeHostedDeletionAtomicTargets(t *testing.T) {
 	t.Parallel()
@@ -51,5 +55,53 @@ func TestDuckLakeHostedDeletionAtomicTargets(t *testing.T) {
 		if err != nil || !got.IsDeleted || got.ID != want.ID || got.ReceivedAt != want.ReceivedAt || got.Revision != deletion.Revision {
 			t.Fatalf("wrong tombstone for %s: %+v, %v", want.UUID, got, err)
 		}
+	}
+}
+
+func TestDuckLakeS3SharedPostgresHostedMutationPersistsNoOp(t *testing.T) {
+	t.Parallel()
+	skipInShort(t)
+	ctx, writer, reader, config := sharedNativeStores(t)
+	_, coordinator := nativeFenceControl(t)
+	key := ProjectWriteKey{SourceID: config.SharedSourceID, ProjectID: "mutation-no-op"}
+	scope, err := writer.InitializeHostedProject(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := acquireFenceSession(t, coordinator, key)
+	fence := owner.Fence(scope.StreamID)
+	if err := writer.AdvanceWriteFence(ctx, fence); err != nil {
+		t.Fatal(err)
+	}
+	var outcomes []NativeCommitEvidence
+	for _, test := range []struct {
+		id      string
+		targets []HostedEventDeletionTarget
+		code    string
+	}{
+		{id: "no-targets"},
+		{id: "missing-target", targets: []HostedEventDeletionTarget{{UUID: "missing"}}, code: "head_conflict"},
+	} {
+		input := HostedMutationInput{Scope: scope, TenantID: "tenant-a", MutationID: test.id,
+			Deletion: &HostedEventDeletion{Revision: 1, Targets: test.targets}}
+		var proof NativeCommitEvidence
+		err := owner.RunNative(ctx, func(ctx context.Context) error {
+			var err error
+			proof, err = writer.CommitHostedMutation(ctx, fence, input)
+			return err
+		})
+		if err != nil || proof.Mutation == nil || proof.Mutation.ErrorCode != test.code ||
+			proof.Mutation.MatchedCount == nil || *proof.Mutation.MatchedCount != len(test.targets) {
+			t.Fatal("unexpected mutation outcome", proof, err)
+		}
+		replay, err := reader.CommitHostedMutation(ctx, fence, input)
+		if err != nil || !reflect.DeepEqual(replay, proof) {
+			t.Fatal("retry changed the original mutation outcome", replay, err)
+		}
+		outcomes = append(outcomes, proof)
+	}
+	page, err := reader.PendingNativeEffects(ctx, scope, 0, 10)
+	if err != nil || page.NativeHighWater != 2 || !reflect.DeepEqual(page.Evidence, outcomes) {
+		t.Fatal("no-op mutations did not persist their proofs", page, err)
 	}
 }

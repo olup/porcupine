@@ -1,7 +1,7 @@
 package lake
 
 import (
-	"encoding/csv"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,17 +9,17 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
-	"path/filepath"
-	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/olup/porcupine/internal/event"
 )
 
 // Run with the isolated shared PostgreSQL and Silo fixtures, on an otherwise
-// idle runner. The same harness can run against the parent implementation.
+// idle runner.
 func TestDuckLakeS3SharedPostgresNativeProofHistoryPerformance(t *testing.T) {
 	t.Parallel()
 	if os.Getenv("PORCUPINE_TEST_NATIVE_PROOF_BENCH") != "1" {
@@ -62,14 +62,13 @@ func TestDuckLakeS3SharedPostgresNativeProofHistoryPerformance(t *testing.T) {
 			}
 			defer release()
 
-			const perFile = 4096
 			const tenant = "benchmark-tenant"
 			at := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
 			store.liveClock = func() time.Time { return at }
-			seedNativeProofHistory(t, p, scope, fence, tenant, at, rows, perFile)
+			seedHostedProofHistory(t, store.SharedCatalog, scope, fence, tenant, at, rows, nil)
 			var files int
-			if err := p.DB.QueryRowContext(ctx, `SELECT count(*) FROM ducklake_list_files('lake','native_commit_proofs')`).Scan(&files); err != nil || int64(files) != rows/perFile {
-				t.Fatalf("expected %d history files, got %d: %v", rows/perFile, files, err)
+			if err := p.DB.QueryRowContext(ctx, `SELECT count(*) FROM ducklake_list_files('lake','native_commit_proofs')`).Scan(&files); err != nil || files != 0 {
+				t.Fatalf("expected no proof Parquet files, got %d: %v", files, err)
 			}
 			t.Logf("fixture proofs=%d parquet_files=%d", rows, files)
 
@@ -146,89 +145,73 @@ func countedNativeProofS3(t *testing.T) (duckLakeS3Fixture, *atomic.Int64, *atom
 	return fixture, &requests, &getBytes
 }
 
-func seedNativeProofHistory(t *testing.T, p *ProjectLake, scope HostedProjectScope, fence ProjectWriteFence, tenant string, at time.Time, count, perFile int64) {
+func seedHostedProofHistory(t *testing.T, db *sql.DB, scope HostedProjectScope, fence ProjectWriteFence, tenant string, at time.Time, count int64, operationID func(int64) string) {
 	t.Helper()
-	seedNativeProofHistoryWithIDs(t, p, scope, fence, tenant, at, count, perFile, func(sequence int64) string {
-		return fmt.Sprintf("retained-%08d", sequence)
-	})
-}
-
-func seedNativeProofHistoryWithIDs(t *testing.T, p *ProjectLake, scope HostedProjectScope, fence ProjectWriteFence, tenant string, at time.Time, count, perFile int64, operationID func(int64) string) {
-	t.Helper()
+	if operationID == nil {
+		operationID = func(sequence int64) string { return fmt.Sprintf("retained-%08d", sequence) }
+	}
 	ctx := t.Context()
 	day := at.UTC().Format("2006-01-02T00:00:00Z")
-	csvPath := filepath.Join(p.directory, "benchmark-proof-seed.csv")
-	defer os.Remove(csvPath)
-	for start := int64(1); start <= count; start += perFile {
-		file, err := os.Create(csvPath)
+	records := pgx.CopyFromSlice(int(count), func(i int) ([]any, error) {
+		sequence := int64(i) + 1
+		operation := operationID(sequence)
+		evidence := NativeCommitEvidence{
+			Kind: NativeCommitLive, Scope: scope, TenantID: tenant, Sequence: sequence, OperationID: operation,
+			InputFingerprint: nativeDigest([]byte(operation)), FenceEpoch: fence.Epoch,
+			AccountedAt: at, AcceptedLive: 1, Effects: StagedLiveEffects{PlanID: "benchmark-seed"},
+			Totals: []NativeSourceTotals{{Day: day, Revision: sequence, Live: sequence}},
+		}
+		fingerprint, err := nativeEvidenceFingerprint(evidence)
 		if err != nil {
-			t.Fatal(err)
+			return nil, err
 		}
-		writer := csv.NewWriter(file)
-		for sequence := start; sequence < start+perFile && sequence <= count; sequence++ {
-			operation := operationID(sequence)
-			evidence := NativeCommitEvidence{
-				Kind: NativeCommitLive, Scope: scope, TenantID: tenant, Sequence: sequence, OperationID: operation,
-				InputFingerprint: nativeDigest([]byte(operation)), FenceEpoch: fence.Epoch,
-				AccountedAt: at, AcceptedLive: 1, Effects: StagedLiveEffects{PlanID: "benchmark-seed"},
-				Totals: []NativeSourceTotals{{Day: day, Revision: sequence, Live: sequence}},
-			}
-			evidence.ProofFingerprint, err = nativeEvidenceFingerprint(evidence)
-			if err != nil {
-				t.Fatal(err)
-			}
-			raw, err := json.Marshal(evidence)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := writer.Write([]string{strconv.Itoa(nativeProofVersion), strconv.FormatInt(sequence, 10), operation,
-				evidence.InputFingerprint, evidence.ProofFingerprint, string(evidence.Kind), string(raw)}); err != nil {
-				t.Fatal(err)
-			}
+		evidence.ProofFingerprint = fingerprint
+		raw, err := json.Marshal(evidence)
+		if err != nil {
+			return nil, err
 		}
-		writer.Flush()
-		if err := writer.Error(); err != nil {
-			t.Fatal(err)
-		}
-		if err := file.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := p.DB.ExecContext(ctx, `INSERT INTO lake.native_commit_proofs (`+nativeProofColumns+`)
-SELECT * FROM read_csv(?,header=false,columns={'proof_version':'INTEGER','effect_seq':'BIGINT','operation_id':'VARCHAR','input_fingerprint':'VARCHAR','proof_fingerprint':'VARCHAR','kind':'VARCHAR','evidence_json':'VARCHAR'})`, csvPath); err != nil {
-			t.Fatal(err)
-		}
-	}
-	tx, err := p.DB.BeginTx(ctx, nil)
+		return []any{scope.Key.SourceID, scope.Key.ProjectID, scope.StreamID, nativeProofVersion, sequence, operation,
+			evidence.InputFingerprint, fingerprint, string(evidence.Kind), string(raw), day, sequence, int64(0)}, nil
+	})
+	conn, err := db.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `UPDATE lake.hosted_write_guard SET generation=generation+1,next_effect_seq=?,ack_effect_seq=?,tenant_id=? WHERE id=1`, count, count, tenant); err != nil {
+	defer conn.Close()
+	if err := conn.Raw(func(raw any) error {
+		tx, err := raw.(*stdlib.Conn).Conn().Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback(ctx)
+		n, err := tx.CopyFrom(ctx, pgx.Identifier{"pc_native_hosted_proofs"}, []string{
+			"source_id", "project_id", "stream_id", "proof_version", "effect_seq", "operation_id",
+			"input_fingerprint", "proof_fingerprint", "kind", "evidence_json", "day", "accepted_live", "accepted_import",
+		}, records)
+		if err != nil {
+			return err
+		}
+		if n != count {
+			return fmt.Errorf("seeded %d of %d proofs", n, count)
+		}
+		result, err := tx.Exec(ctx, `UPDATE pc_native_hosted_streams
+SET generation=generation+1,next_effect_seq=$4,ack_effect_seq=$4,tenant_id=$5
+WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 AND next_effect_seq=0`,
+			scope.Key.SourceID, scope.Key.ProjectID, scope.StreamID, count, tenant)
+		if err != nil {
+			return err
+		}
+		if result.RowsAffected() != 1 {
+			return fmt.Errorf("proof benchmark expected one empty stream, updated %d", result.RowsAffected())
+		}
+		return tx.Commit(ctx)
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO lake.native_usage_totals VALUES(?,?,?,0)`, day, count, count); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Verify retained rows decode and fingerprint across the fixture boundaries.
-	page, err := p.DB.QueryContext(ctx, "SELECT "+nativeProofColumns+" FROM lake.native_commit_proofs WHERE effect_seq IN (1,?) ORDER BY effect_seq", count)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer page.Close()
 	for _, expected := range []int64{1, count} {
-		if !page.Next() {
-			t.Fatal(page.Err())
-		}
-		proof, err := scanNativeCommitProof(page, scope)
+		proof, err := readHostedProofAt(ctx, conn, scope, expected)
 		if err != nil || proof.Sequence != expected {
 			t.Fatal(proof, err)
 		}
-	}
-	if page.Next() || page.Err() != nil {
-		t.Fatal("unexpected rows in seed validation", page.Err())
 	}
 }

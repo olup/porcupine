@@ -72,6 +72,17 @@ func TestDuckLakeS3SharedPostgresDirectLiveDeduplicationWindow(t *testing.T) {
 	if err != nil || !published {
 		t.Fatalf("split recovery did not recognize the original duplicate batch: %t, %v", published, err)
 	}
+	insideIDs := reserveDirectLiveTestIDs(t, session, inside)
+	result, err = commitNativeLiveTest(ctx, reader, session, inside, insideIDs, stager, checkpoint)
+	if _, ok := result.(DuplicateLiveBatch); err != nil || !ok || len(stager.selected) != 2 {
+		t.Fatalf("DuckDB did not recover the Direct receipt: %#v, %v", result, err)
+	}
+	reused := inside
+	reused.Inputs = append([]LiveCommitInput(nil), inside.Inputs...)
+	reused.Inputs[0].Event.UUID = "new-on-reuse"
+	if _, err := commitNativeLiveTest(ctx, reader, session, reused, insideIDs, stager, checkpoint); !errors.Is(err, errLiveBatchIdentityChanged) || len(stager.selected) != 2 {
+		t.Fatalf("DuckDB accepted a Direct batch ID with different input: %v", err)
+	}
 	result, err = commitDirectLiveTest(ctx, writer, group, first, reserveDirectLiveTestIDs(t, session, first), stager, checkpoint)
 	replay, ok := result.(CommittedLiveBatch)
 	if err != nil || !ok || replay.Fresh || !reflect.DeepEqual(replay.Evidence, original.Evidence) || len(stager.selected) != 2 {

@@ -37,37 +37,38 @@ func (s *DuckLakeStore) InventorySealedHostedProject(ctx context.Context, seal H
 	if err != nil {
 		return result, err
 	}
-	p, release, err := s.leaseHostedProjectExisting(ctx, scope.Key.ProjectID)
+	discovered, err := s.LookupHostedProjectExisting(ctx, scope.Key)
 	if err != nil {
 		return result, err
 	}
-	defer release()
-	tx, err := p.DB.BeginTx(ctx, nil)
+	if discovered != scope {
+		return result, ErrProjectWriteFenceStale
+	}
+	bounded, cancel := registry.metadataContext(ctx)
+	defer cancel()
+	tx, err := s.beginHostedBookkeepingRead(bounded)
 	if err != nil {
 		return result, err
 	}
 	defer tx.Rollback()
-	var final, high, ack int64
-	err = tx.QueryRowContext(ctx, `SELECT sealed_effect_seq,next_effect_seq,ack_effect_seq FROM lake.hosted_write_guard
-WHERE id=1 AND source_id=? AND project_id=? AND catalog_id=? AND stream_id=? AND state='sealed' AND identity_ready
-AND (SELECT count(*) FROM lake.hosted_write_guard)=1`,
-		scope.Key.SourceID, scope.Key.ProjectID, scope.CatalogID, scope.StreamID).Scan(&final, &high, &ack)
-	if errors.Is(err, sql.ErrNoRows) {
-		return result, ErrProjectWriteFenceStale
-	}
+	stream, err := readHostedStream(bounded, tx, scope.Key)
 	if err != nil {
 		return result, err
 	}
-	if final < 0 || final != seal.FinalSequence || high != final || ack != final {
+	if stream.Scope != scope || stream.State != "sealed" || !stream.IdentityReady {
+		return result, ErrProjectWriteFenceStale
+	}
+	if !stream.Sealed.Valid || stream.Sealed.Int64 < 0 || stream.Sealed.Int64 != seal.FinalSequence || stream.High != stream.Sealed.Int64 || stream.Ack != stream.Sealed.Int64 {
 		return result, ErrNativeEvidenceGap
 	}
-	if err := s.Remote.inventoryHostedDeletionProofs(ctx, tx, scope, final, &result); err != nil {
+	if err := s.Remote.inventoryHostedDeletionProofs(bounded, tx, scope, seal.FinalSequence, &result); err != nil {
 		return HostedProjectDeletionInventory{}, err
 	}
-	bounded, cancel := registry.metadataContext(ctx)
-	defer cancel()
-	keys, err := s.inventoryHostedDeletionFiles(bounded, scope)
+	keys, err := s.inventoryHostedDeletionFiles(bounded, tx, scope)
 	if err != nil {
+		return HostedProjectDeletionInventory{}, err
+	}
+	if err := tx.Commit(); err != nil {
 		return HostedProjectDeletionInventory{}, err
 	}
 	if err := registry.authorizeHostedDeletion(bounded, seal); err != nil {
@@ -94,11 +95,18 @@ func (r *postgresNativeRegistry) authorizeHostedDeletion(ctx context.Context, se
 		return err
 	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO pc_native_hosted_deletion (source_id,project_id,stream_id,final_sequence)
-SELECT source_id,project_id,$4,$5 FROM pc_native_projects WHERE source_id=$1 AND project_id=$2 AND catalog_id=$3 AND ready=1 AND deleted=0
+SELECT h.source_id,h.project_id,h.stream_id,h.sealed_effect_seq FROM pc_native_hosted_streams h
+WHERE `+readyHostedStream+` AND h.state='sealed' AND h.sealed_effect_seq=$5 AND h.next_effect_seq=$5 AND h.ack_effect_seq=$5
 ON CONFLICT(source_id,project_id) DO UPDATE SET stream_id=excluded.stream_id
 WHERE pc_native_hosted_deletion.stream_id=excluded.stream_id AND pc_native_hosted_deletion.final_sequence=excluded.final_sequence`,
 		scope.Key.SourceID, scope.Key.ProjectID, scope.CatalogID, scope.StreamID, seal.FinalSequence)
 	if err := directUploadRowCount(result, err, 1); err != nil {
+		return err
+	}
+	// Change the project row used to authorize uploads. PostgreSQL rechecks
+	// its seal against the latest row version when the authorization locks it.
+	if _, err := tx.ExecContext(ctx, `UPDATE pc_native_projects SET direct_uploads_sealed=true
+WHERE source_id=$1 AND project_id=$2 AND NOT direct_uploads_sealed`, scope.Key.SourceID, scope.Key.ProjectID); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE pc_native_direct_uploads SET retired=true WHERE source_id=$1 AND project_id=$2`,
@@ -113,7 +121,8 @@ func (s *DuckLakeObjectStore) inventoryHostedDeletionProofs(ctx context.Context,
 	if err != nil {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT "+nativeProofColumns+" FROM lake.native_commit_proofs ORDER BY effect_seq")
+	rows, err := tx.QueryContext(ctx, `SELECT `+nativeProofColumns+` FROM pc_native_hosted_proofs
+WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 ORDER BY effect_seq`, scope.Key.SourceID, scope.Key.ProjectID, scope.StreamID)
 	if err != nil {
 		return err
 	}
@@ -178,13 +187,13 @@ func validDeletionRef(ref ImmutableObjectRef, prefix string, maxBytes int64) boo
 		ref.Bytes > 0 && ref.Bytes <= maxBytes && len(ref.VersionID) <= 1024
 }
 
-func (s *DuckLakeStore) inventoryHostedDeletionFiles(ctx context.Context, scope HostedProjectScope) ([]string, error) {
+func (s *DuckLakeStore) inventoryHostedDeletionFiles(ctx context.Context, tx *sql.Tx, scope HostedProjectScope) ([]string, error) {
 	schema := SharedNativeSchema(scope.CatalogID)
 	root := s.Remote.projectPath(scope.Key.ProjectID)
 	// File paths descend from the schema and table visible at the start of the
 	// file's lifetime. Scheduled deletions already hold a catalog-relative or
 	// absolute path. Keep ended rows as long as the file is in metadata.
-	rows, err := s.SharedCatalog.QueryContext(ctx, strings.ReplaceAll(`
+	rows, err := tx.QueryContext(ctx, strings.ReplaceAll(`
 WITH files AS (
  SELECT table_id,begin_snapshot,path,path_is_relative FROM meta.ducklake_data_file
  UNION ALL SELECT table_id,begin_snapshot,path,path_is_relative FROM meta.ducklake_delete_file
@@ -338,7 +347,7 @@ func (s *DuckLakeStore) DeleteHostedProjectObject(ctx context.Context, scope Hos
 
 // DropSealedHostedProject removes native metadata after the caller's retention
 // floor and exact object GC have completed under the project session. The
-// authorization recorded during inventory survives removal of the guard files.
+// authorization recorded during inventory survives removal of the stream.
 func (s *DuckLakeStore) DropSealedHostedProject(ctx context.Context, seal HostedProjectSeal) error {
 	scope := seal.Scope
 	registry, err := s.hostedDeletionRegistry(scope)
@@ -366,11 +375,16 @@ func (s *DuckLakeStore) DropSealedHostedProject(ctx context.Context, seal Hosted
 		return err
 	}
 	defer tx.Rollback()
-	var deleted bool
-	err = tx.QueryRowContext(ctx, `SELECT p.deleted<>0 FROM pc_native_projects p
+	schema := SharedNativeSchema(scope.CatalogID)
+	var deleted, hasStream, hasTrigger bool
+	err = tx.QueryRowContext(ctx, `SELECT p.deleted<>0,
+EXISTS(SELECT 1 FROM pc_native_hosted_streams h WHERE h.source_id=p.source_id AND h.project_id=p.project_id),
+EXISTS(SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid=to_regclass($6) AND tgname='pc_native_hosted_commit')
+FROM pc_native_projects p
 JOIN pc_native_hosted_deletion d USING(source_id,project_id)
 WHERE p.source_id=$1 AND p.project_id=$2 AND p.catalog_id=$3 AND p.ready=1 AND d.stream_id=$4 AND d.final_sequence=$5
-FOR UPDATE OF p`, scope.Key.SourceID, project, scope.CatalogID, scope.StreamID, seal.FinalSequence).Scan(&deleted)
+FOR UPDATE OF p`, scope.Key.SourceID, project, scope.CatalogID, scope.StreamID, seal.FinalSequence,
+		schema+".ducklake_snapshot_changes").Scan(&deleted, &hasStream, &hasTrigger)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrProjectWriteFenceStale
 	}
@@ -383,19 +397,32 @@ FOR UPDATE OF p`, scope.Key.SourceID, project, scope.CatalogID, scope.StreamID, 
 			return err
 		}
 	}
-	schema := SharedNativeSchema(scope.CatalogID)
 	if deleted {
 		var exists bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname=$1)`, schema).Scan(&exists); err != nil {
 			return err
 		}
-		if exists {
-			return errors.New("hosted native tombstone still has a catalog schema")
+		if exists || hasStream {
+			return errors.New("hosted native tombstone still has catalog metadata")
 		}
 		return nil
 	}
 	if _, err := tx.ExecContext(ctx, "DROP SCHEMA "+schema+" CASCADE"); err != nil {
 		return err
+	}
+	// Inventory recorded before the bookkeeping migration already authorizes
+	// this drop. Its old proof files may have been deleted during object GC.
+	if hasTrigger || hasStream {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM pc_native_hosted_proofs WHERE source_id=$1 AND project_id=$2 AND stream_id=$3`,
+			scope.Key.SourceID, project, scope.StreamID); err != nil {
+			return err
+		}
+		removed, err := tx.ExecContext(ctx, `DELETE FROM pc_native_hosted_streams
+WHERE source_id=$1 AND project_id=$2 AND catalog_id=$3 AND stream_id=$4 AND state='sealed'
+AND next_effect_seq=$5 AND ack_effect_seq=$5 AND sealed_effect_seq=$5`, scope.Key.SourceID, project, scope.CatalogID, scope.StreamID, seal.FinalSequence)
+		if err := directUploadRowCount(removed, err, 1); err != nil {
+			return err
+		}
 	}
 	// A server might still be handling a disconnected PUT whose object was
 	// absent at inventory time. Leave its exact key attached to the tombstone.

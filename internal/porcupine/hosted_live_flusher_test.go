@@ -401,9 +401,9 @@ func runHostedFlusherFixture(t *testing.T, versioned bool) {
 		t.Fatal(er)
 	}
 	realNativeDB := nativeProject.DB
-	var loseNative, failACK, stageConflict atomic.Bool
+	var loseNative, stageConflict atomic.Bool
 	var getsBeforePublication int64
-	bridged, er := installHostedNativeBoundary(realNativeDB, &loseNative, &failACK, func() error {
+	bridged, er := installHostedNativeBoundary(realNativeDB, &loseNative, func() error {
 		if stageConflict.CompareAndSwap(true, false) {
 			return &duckdb.Error{Type: duckdb.ErrorTypeTransaction, Msg: "injected native conflict after effect staging"}
 		}
@@ -844,7 +844,7 @@ func runHostedFlusherFixture(t *testing.T, versioned bool) {
 		t.Fatal(er)
 	}
 	finalDB := finalProject.DB
-	finalBridge, er := installHostedNativeBoundary(finalDB, &loseNative, &failACK, nil)
+	finalBridge, er := installHostedNativeBoundary(finalDB, &loseNative, nil)
 	if er != nil {
 		finalRelease()
 		t.Fatal(er)
@@ -874,18 +874,18 @@ func runHostedFlusherFixture(t *testing.T, versioned bool) {
 		t.Fatal("native lost-response replay", err)
 	}
 	ackLost := batch("failed-native-ack")
-	failACK.Store(true)
-	if err = fa.FlushLive(t.Context(), ackLost); err != nil || !failACK.Load() {
+	ackFailed := installHostedACKFailure(t, sa.SharedCatalog, scope)
+	if err = fa.FlushLive(t.Context(), ackLost); err != nil || ackFailed() {
 		t.Fatalf("live flush attempted standalone native ACK: %v", err)
 	}
-	if err = fa.recoverProject(t.Context(), key); err != nil || !failACK.Load() {
+	if err = fa.recoverProject(t.Context(), key); err != nil || ackFailed() {
 		t.Fatalf("published live flush queued a standalone native ACK: %v", err)
 	}
 	// Independent work can still require a native ACK, even after live publication.
 	if _, err = a.service.control.Exec(`INSERT INTO hosted_recovery_pending(project_id) VALUES($1) `+hostedRecoveryConflict, project); err != nil {
 		t.Fatal(err)
 	}
-	if err = fa.recoverProject(t.Context(), key); !errors.Is(err, errHostedACKPending) || failACK.Load() {
+	if err = fa.recoverProject(t.Context(), key); !errors.Is(err, errHostedACKPending) || !ackFailed() {
 		t.Fatalf("recovery did not retain its pending ACK: %v", err)
 	}
 	expireHostedRecovery(t, a.service.control, project)

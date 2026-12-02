@@ -3,7 +3,6 @@ package lake
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -68,20 +67,6 @@ func validNativeHash(s string) bool {
 	decoded, err := hex.DecodeString(s)
 	return err == nil && len(decoded) == sha256.Size && s == hex.EncodeToString(decoded)
 }
-func insertNativeCommitProof(ctx context.Context, tx *sql.Tx, e NativeCommitEvidence) error {
-	if err := ValidateNativeCommitEvidence(e); err != nil {
-		return err
-	}
-	raw, err := json.Marshal(e)
-	if err != nil {
-		return err
-	}
-	if len(raw) > maxNativeProofBytes {
-		return errors.New("native proof exceeds bound")
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO lake.native_commit_proofs (`+nativeProofColumns+`) VALUES(?,?,?,?,?,?,?)`, nativeProofVersion, e.Sequence, e.OperationID, e.InputFingerprint, e.ProofFingerprint, string(e.Kind), string(raw))
-	return err
-}
 
 type nativeProofScanner interface{ Scan(...any) error }
 
@@ -92,6 +77,10 @@ func scanNativeCommitProof(row nativeProofScanner, scope HostedProjectScope) (Na
 	if err := row.Scan(&version, &sequence, &id, &input, &fingerprint, &kind, &raw); err != nil {
 		return NativeCommitEvidence{}, err
 	}
+	return decodeNativeCommitProof(version, sequence, id, input, fingerprint, kind, raw, scope)
+}
+
+func decodeNativeCommitProof(version int, sequence int64, id, input, fingerprint, kind, raw string, scope HostedProjectScope) (NativeCommitEvidence, error) {
 	if version != nativeProofVersion || len(raw) > maxNativeProofBytes {
 		return NativeCommitEvidence{}, errors.New("invalid or unsupported native commit proof")
 	}
@@ -103,27 +92,6 @@ func scanNativeCommitProof(row nativeProofScanner, scope HostedProjectScope) (Na
 		return NativeCommitEvidence{}, errors.New("native proof envelope mismatch")
 	}
 	return e, ValidateNativeCommitEvidence(e)
-}
-func readNativeCommitProof(ctx context.Context, tx *sql.Tx, scope HostedProjectScope, operationID string) (NativeCommitEvidence, bool, error) {
-	rows, err := tx.QueryContext(ctx, "SELECT "+nativeProofColumns+" FROM lake.native_commit_proofs WHERE operation_id=? LIMIT 2", operationID)
-	if err != nil {
-		return NativeCommitEvidence{}, false, err
-	}
-	defer rows.Close()
-	if !rows.Next() {
-		return NativeCommitEvidence{}, false, rows.Err()
-	}
-	e, err := scanNativeCommitProof(rows, scope)
-	if err != nil {
-		return NativeCommitEvidence{}, false, err
-	}
-	if rows.Next() {
-		return NativeCommitEvidence{}, false, errors.New("native operation proof is not unique")
-	}
-	if err := rows.Err(); err != nil {
-		return NativeCommitEvidence{}, false, err
-	}
-	return e, true, nil
 }
 
 type NativeEvidencePage struct {
@@ -140,30 +108,34 @@ func (s *DuckLakeStore) PendingNativeEffects(ctx context.Context, scope HostedPr
 	if scope.Key.SourceID != s.Config.SharedSourceID || scope.StreamID == "" || after < 0 || limit <= 0 || limit > 1000 {
 		return NativeEvidencePage{}, errors.New("invalid native effect recovery scope or page")
 	}
-	p, release, err := s.leaseHostedProjectExisting(ctx, scope.Key.ProjectID)
-	if err != nil {
+	if _, err := s.lookupHostedStream(ctx, scope.Key); err != nil {
 		return NativeEvidencePage{}, err
 	}
-	defer release()
-	tx, err := p.DB.BeginTx(ctx, nil)
+	tx, err := s.beginHostedBookkeepingRead(ctx)
 	if err != nil {
 		return NativeEvidencePage{}, err
 	}
 	defer tx.Rollback()
-	var page NativeEvidencePage
-	if err := tx.QueryRowContext(ctx, `SELECT CAST(next_effect_seq AS BIGINT),CAST(ack_effect_seq AS BIGINT) FROM lake.hosted_write_guard WHERE id=1 AND source_id=? AND project_id=? AND catalog_id=? AND stream_id=?`, scope.Key.SourceID, scope.Key.ProjectID, scope.CatalogID, scope.StreamID).Scan(&page.NativeHighWater, &page.AcknowledgedThrough); err != nil {
+	state, err := readHostedStream(ctx, tx, scope.Key)
+	if err != nil {
 		return NativeEvidencePage{}, err
 	}
-	if after > page.NativeHighWater || page.AcknowledgedThrough < 0 || page.AcknowledgedThrough > page.NativeHighWater {
+	if state.Scope != scope || !state.IdentityReady {
+		return NativeEvidencePage{}, ErrProjectWriteFenceStale
+	}
+	page := NativeEvidencePage{NativeHighWater: state.High, AcknowledgedThrough: state.Ack}
+	if after > page.NativeHighWater {
 		return NativeEvidencePage{}, ErrNativeEvidenceGap
 	}
-	if err := p.validateNativeEffectHistory(ctx, tx, page.NativeHighWater); err != nil {
+	if err := auditHostedProofs(ctx, tx, scope, page.NativeHighWater); err != nil {
 		return NativeEvidencePage{}, err
 	}
 	if after == page.NativeHighWater {
 		return page, nil
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT "+nativeProofColumns+" FROM lake.native_commit_proofs WHERE effect_seq>? ORDER BY effect_seq LIMIT ?", after, limit)
+	rows, err := tx.QueryContext(ctx, "SELECT "+nativeProofColumns+` FROM pc_native_hosted_proofs
+WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 AND effect_seq>$4 ORDER BY effect_seq LIMIT $5`,
+		scope.Key.SourceID, scope.Key.ProjectID, scope.StreamID, after, limit)
 	if err != nil {
 		return NativeEvidencePage{}, err
 	}

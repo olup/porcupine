@@ -43,7 +43,6 @@ type DuckLakeStore struct {
 }
 
 type ProjectLake struct {
-	nativeProofHistory atomic.Pointer[nativeProofHistoryMark]
 	maintenancePending atomic.Bool
 	DB                 *sql.DB
 	write              syncx.ContextMutex

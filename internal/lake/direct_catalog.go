@@ -63,14 +63,15 @@ type directSnapshot struct {
 }
 
 type directCatalog struct {
-	tx          *sql.Tx
-	stats       *DirectLiveCycleStats
-	remote      *DuckLakeObjectStore
-	meta        string
-	dataPath    string
-	snapshot    directSnapshot
-	tables      map[string]*directTable
-	stagedBytes int64
+	bookkeepingChange string
+	tx                *sql.Tx
+	stats             *DirectLiveCycleStats
+	remote            *DuckLakeObjectStore
+	meta              string
+	dataPath          string
+	snapshot          directSnapshot
+	tables            map[string]*directTable
+	stagedBytes       int64
 }
 
 type directTable struct {
@@ -194,19 +195,8 @@ SELECT EXISTS(SELECT 1 FROM meta.ducklake_inlined_data_tables)
 	if unsupported {
 		return nil, directUnsupported(directFallbackOptions, "requires a catalog without inlined data or deletes")
 	}
-	var matchingIdentity bool
-	if err := c.read(ctx, "catalog_identity", []string{"id"}, func(row directReadRow) error {
-		if matchingIdentity || row.Values[0] != scope.CatalogID {
-			return ErrProjectWriteFenceStale
-		}
-		matchingIdentity = true
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	if !matchingIdentity {
-		return nil, ErrProjectWriteFenceStale
-	}
+	// The hosted registry binds the catalog identity validated at cutover.
+	// PostgreSQL supplies all remaining layout checks for ordinary batches.
 	return c, nil
 }
 
@@ -262,7 +252,7 @@ JOIN meta.ducklake_schema s ON s.schema_id=t.schema_id AND s.begin_snapshot <= $
 JOIN meta.ducklake_column col ON col.table_id=t.table_id AND col.begin_snapshot <= $1 AND (col.end_snapshot IS NULL OR col.end_snapshot>$1)
 WHERE t.begin_snapshot <= $1 AND (t.end_snapshot IS NULL OR t.end_snapshot>$1) AND s.schema_name='main'
   AND t.table_name IN ('heads','current_events','project_write_guard','hosted_write_guard','native_usage_totals',
-                       'native_commit_proofs','schema_version','identity_links','identity_profiles','catalog_identity')
+                       'native_commit_proofs','schema_version','identity_links','identity_profiles','import_person_state','catalog_identity')
 ORDER BY t.table_id,col.column_order`), c.snapshot.id)
 	if err != nil {
 		return err
@@ -316,6 +306,7 @@ func (c *directCatalog) validateTables() error {
 		"catalog_identity":     "id:varchar",
 		"identity_links":       "anonymous_id:varchar identified_id:varchar version:uint64",
 		"identity_profiles":    "identified_id:varchar version:uint64 traits:varchar is_identified:boolean",
+		"import_person_state":  "distinct_id:varchar person_id:varchar person_version:uint64 mapping_version:uint64 profile_version:uint64 deleted:boolean source_id:varchar",
 	}
 	paths := make(map[string]bool, len(expected))
 	tableIDs := make(map[int64]bool, len(expected))
@@ -431,9 +422,10 @@ WITH latest AS (
  WHERE snapshot_id=$1 AND schema_version=$2 AND next_catalog_id=$3 AND next_file_id=$4 AND snapshot_time=$5
  RETURNING snapshot_id
 )
-INSERT INTO meta.ducklake_snapshot_changes(snapshot_id,changes_made) SELECT snapshot_id,$7 FROM claimed`),
+INSERT INTO meta.ducklake_snapshot_changes(snapshot_id,changes_made,author,commit_extra_info)
+SELECT snapshot_id,$7,CASE WHEN $8<>'' THEN 'porcupine-bookkeeping-v1' END,nullif($8,'') FROM claimed`),
 		snapshot.id, snapshot.schemaVersion, snapshot.nextCatalogID, snapshot.nextFileID, snapshot.time,
-		snapshot.nextFileID+fileCount, strings.Join(changes, ","))
+		snapshot.nextFileID+fileCount, strings.Join(changes, ","), c.bookkeepingChange)
 	if err != nil {
 		var pg *pgconn.PgError
 		if errors.As(err, &pg) && (pg.Code == "40001" || (pg.Code == "23505" && pg.ConstraintName == "ducklake_snapshot_pkey")) {

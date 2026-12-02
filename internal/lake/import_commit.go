@@ -166,27 +166,38 @@ func (s *DuckLakeStore) CommitImportChunk(ctx context.Context, fence ProjectWrit
 	defer p.write.Unlock()
 	var result NativeCommitEvidence
 	err = retryNativeTransaction(ctx, func() error {
-		tx, err := p.DB.BeginTx(ctx, nil)
+		bookkeeping, state, err := s.beginHostedCommitRead(ctx, input.Key.Scope)
 		if err != nil {
 			return err
 		}
-		defer tx.Rollback()
-		prior, found, err := readNativeCommitProof(ctx, tx, input.Key.Scope, input.Key.ID())
+		defer bookkeeping.Rollback()
+		prior, found, err := readHostedProof(ctx, bookkeeping, input.Key.Scope, input.Key.ID())
 		if err != nil {
 			return err
 		}
 		if found {
+			if prior.Sequence > state.High {
+				return ErrNativeEvidenceGap
+			}
 			if prior.Kind != NativeCommitImport || prior.InputFingerprint != fingerprint || prior.TenantID != input.TenantID {
 				return ErrImportChunkConflict
 			}
 			result = prior
 			return nil
 		}
-		sequence, err := p.beginHostedIngestionWrite(ctx, tx, fence, input.TenantID)
+		sequence, err := validateHostedIngestionWrite(ctx, bookkeeping, state, fence, input.TenantID, false)
 		if err != nil {
 			return err
 		}
-		if err = matchImportPredecessor(ctx, tx, input); err != nil {
+		tx, err := p.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := checkNativeProjectNotDeleted(ctx, tx); err != nil {
+			return err
+		}
+		if err = matchImportPredecessor(ctx, tx, bookkeeping, state.High, input); err != nil {
 			return err
 		}
 		// Validate exact immutable parser state, including optional physical pins,
@@ -297,16 +308,13 @@ func (s *DuckLakeStore) CommitImportChunk(ctx context.Context, fence ProjectWrit
 		outcome.Samples = outcome.Samples[:min(len(outcome.Samples), budget)]
 		sort.Slice(outcome.Samples, func(i, j int) bool { return outcome.Samples[i].RowNumber < outcome.Samples[j].RowNumber })
 		outcome.Next.Samples = append(outcome.Next.Samples, outcome.Samples...)
-		totals, err := updateNativeSourceTotals(ctx, tx, sequence, at, 0, outcome.Delta.Accepted)
+		totals, err := readHostedTotals(ctx, bookkeeping, input.Key.Scope, sequence, at, 0, outcome.Delta.Accepted)
 		if err != nil {
 			return err
 		}
 		result = NativeCommitEvidence{Kind: NativeCommitImport, Scope: input.Key.Scope, TenantID: input.TenantID, Sequence: sequence, OperationID: input.Key.ID(), InputFingerprint: fingerprint, FenceEpoch: fence.Epoch, AccountedAt: at, AcceptedImport: outcome.Delta.Accepted, AcceptedExceptions: exceptions, Import: &outcome, Totals: totals}
 		result.ProofFingerprint, err = nativeEvidenceFingerprint(result)
 		if err != nil {
-			return err
-		}
-		if err = insertNativeCommitProof(ctx, tx, result); err != nil {
 			return err
 		}
 		raw, err := json.Marshal(outcome.Next)
@@ -319,7 +327,10 @@ func (s *DuckLakeStore) CommitImportChunk(ctx context.Context, fence ProjectWrit
 		if _, err = tx.ExecContext(ctx, `INSERT INTO lake.import_file_heads VALUES(?,?,?,?,?,?,?)`, input.Key.JobID, input.Key.FileID, input.ManifestSHA256, input.SourceID, input.Format, sequence, string(raw)); err != nil {
 			return err
 		}
-		return tx.Commit()
+		if err = stageHostedDuckDBCommit(ctx, tx, fence, state, result, false); err != nil {
+			return err
+		}
+		return commitHostedDuckDB(tx)
 	})
 	if err != nil {
 		return NativeCommitEvidence{}, err
@@ -361,7 +372,7 @@ func importSampleBudget(ctx context.Context, tx *sql.Tx, job string) (int, error
 	}
 	return importer.MaxSamples - used, rows.Err()
 }
-func matchImportPredecessor(ctx context.Context, tx *sql.Tx, input ImportChunkInput) error {
+func matchImportPredecessor(ctx context.Context, tx, bookkeeping *sql.Tx, high int64, input ImportChunkInput) error {
 	var raw, manifest, source, format string
 	var sequence int64
 	err := tx.QueryRowContext(ctx, `SELECT manifest_sha256,source_id,format,effect_seq,checkpoint_json FROM lake.import_file_heads WHERE job_id=? AND file_id=?`, input.Key.JobID, input.Key.FileID).Scan(&manifest, &source, &format, &sequence, &raw)
@@ -374,6 +385,9 @@ func matchImportPredecessor(ctx context.Context, tx *sql.Tx, input ImportChunkIn
 	if err != nil {
 		return err
 	}
+	if sequence > high {
+		return errHostedReadViewChanged
+	}
 	var checkpoint ImportFileCheckpoint
 	if err = json.Unmarshal([]byte(raw), &checkpoint); err != nil {
 		return err
@@ -381,7 +395,7 @@ func matchImportPredecessor(ctx context.Context, tx *sql.Tx, input ImportChunkIn
 	if manifest != input.ManifestSHA256 || source != input.SourceID || format != input.Format || !reflect.DeepEqual(checkpoint, input.Previous) {
 		return ErrImportChunkConflict
 	}
-	proof, err := scanNativeCommitProof(tx.QueryRowContext(ctx, `SELECT `+nativeProofColumns+` FROM lake.native_commit_proofs WHERE effect_seq=?`, sequence), input.Key.Scope)
+	proof, err := readHostedProofAt(ctx, bookkeeping, input.Key.Scope, sequence)
 	if err != nil {
 		return err
 	}
@@ -468,31 +482,18 @@ func (s *DuckLakeStore) FindImportChunk(ctx context.Context, fence ProjectWriteF
 	if err != nil {
 		return NativeCommitEvidence{}, false, err
 	}
-	p, release, err := s.leaseHostedProjectExisting(ctx, input.Key.Scope.Key.ProjectID)
-	if err != nil {
-		return NativeCommitEvidence{}, false, err
-	}
-	defer release()
-	tx, err := p.DB.BeginTx(ctx, nil)
+	tx, state, err := s.beginHostedCommitRead(ctx, input.Key.Scope)
 	if err != nil {
 		return NativeCommitEvidence{}, false, err
 	}
 	defer tx.Rollback()
-	scope, err := readHostedProjectScopeState(ctx, tx, fence.Key, true)
-	if err != nil {
+	if _, err := state.openScope(true); err != nil {
 		return NativeCommitEvidence{}, false, err
 	}
-	if scope != input.Key.Scope {
-		return NativeCommitEvidence{}, false, ErrProjectWriteFenceStale
-	}
-	var high int64
-	if err = tx.QueryRowContext(ctx, `SELECT CAST(next_effect_seq AS BIGINT) FROM lake.hosted_write_guard WHERE id=1`).Scan(&high); err != nil {
+	if err = auditHostedProofs(ctx, tx, state.Scope, state.High); err != nil {
 		return NativeCommitEvidence{}, false, err
 	}
-	if err = p.validateNativeEffectHistory(ctx, tx, high); err != nil {
-		return NativeCommitEvidence{}, false, err
-	}
-	e, found, err := readNativeCommitProof(ctx, tx, scope, input.Key.ID())
+	e, found, err := readHostedProof(ctx, tx, state.Scope, input.Key.ID())
 	if err == nil && found && (e.Kind != NativeCommitImport || e.TenantID != input.TenantID || e.InputFingerprint != fingerprint) {
 		err = ErrImportChunkConflict
 	}

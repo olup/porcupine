@@ -123,15 +123,7 @@ func (c *directCatalog) stageParquet(ctx context.Context, table *directTable, co
 	return f, nil
 }
 
-func (c *directCatalog) upload(ctx context.Context, f directFile) error {
-	key, ok := strings.CutPrefix(f.uri, "s3://"+c.remote.Config.Bucket+"/")
-	if !ok || !strings.HasPrefix(f.uri, c.dataPath) || len(f.data) == 0 || f.size != int64(len(f.data)) {
-		return errors.New("invalid prepared direct writer object")
-	}
-	if c.stats != nil {
-		c.stats.AttemptedPUTs++
-		c.stats.CompressedBytes += f.size
-	}
+func (c *directCatalog) upload(ctx context.Context, f directFile, key string) error {
 	if _, err := c.remote.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: aws.String(c.remote.Config.Bucket), Key: aws.String(key), Body: bytes.NewReader(f.data),
 		ContentLength: aws.Int64(f.size), IfNoneMatch: aws.String("*"),

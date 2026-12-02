@@ -64,7 +64,7 @@ func fenceWitnessTx(ctx context.Context, p *ProjectLake, fence ProjectWriteFence
 		return err
 	}
 	defer tx.Rollback()
-	if err := p.acquireHostedNativeWrite(ctx, tx, fence); err != nil {
+	if err := stageFenceWitness(ctx, tx, p, fence); err != nil {
 		return err
 	}
 	// A tombstone is a real durable native row and needs no event payload. It is
@@ -76,8 +76,21 @@ func fenceWitnessTx(ctx context.Context, p *ProjectLake, fence ProjectWriteFence
 		entered <- struct{}{}
 		<-afterGuard
 	}
-	return tx.Commit()
+	return commitHostedDuckDB(tx)
 }
+
+func stageFenceWitness(ctx context.Context, tx *sql.Tx, p *ProjectLake, fence ProjectWriteFence) error {
+	var snapshot int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM ducklake_current_snapshot('lake')`).Scan(&snapshot); err != nil {
+		return err
+	}
+	state, err := readHostedStream(ctx, p.sharedStore.SharedCatalog, fence.Key)
+	if err != nil {
+		return err
+	}
+	return stageHostedDuckDBFence(ctx, tx, fence, state)
+}
+
 func fenceWitnessCount(t *testing.T, p *ProjectLake, marker string) int {
 	t.Helper()
 	var count int
@@ -143,6 +156,11 @@ func TestDuckLakeS3SharedPostgresEpochFence(t *testing.T) {
 			if newFence.Epoch <= oldFence.Epoch {
 				t.Fatal("successor epoch did not increase", oldFence.Epoch, newFence.Epoch)
 			}
+			var before, after int64
+			snapshotQuery := `SELECT max(snapshot_id) FROM ` + SharedNativeSchema(scope.CatalogID) + `.ducklake_snapshot`
+			if err := b.SharedCatalog.QueryRowContext(ctx, snapshotQuery).Scan(&before); err != nil {
+				t.Fatal(err)
+			}
 			if err := b.AdvanceWriteFence(ctx, newFence); err != nil {
 				t.Fatal("successor did not fence old writer", err)
 			}
@@ -152,6 +170,9 @@ func TestDuckLakeS3SharedPostgresEpochFence(t *testing.T) {
 				if err != nil || seal.Scope != scope {
 					t.Fatalf("successor could not seal with a native transaction stalled: %+v, %v", seal, err)
 				}
+			}
+			if err := b.SharedCatalog.QueryRowContext(ctx, snapshotQuery).Scan(&after); err != nil || after != before {
+				t.Fatal("fence or seal wrote a DuckLake snapshot", before, after, err)
 			}
 			if fenceWitnessCount(t, pb, "old") != 0 {
 				t.Fatal("uncommitted stale witness became visible")
@@ -302,7 +323,7 @@ func TestDuckLakeS3SharedPostgresHostedCutoverState(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	if _, err := p.DB.ExecContext(ctx, `UPDATE lake.hosted_write_guard SET identity_ready=false`); err != nil {
+	if _, err := a.SharedCatalog.ExecContext(ctx, `UPDATE pc_native_hosted_streams SET identity_ready=false WHERE source_id=$1 AND project_id=$2`, key.SourceID, key.ProjectID); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.AdvanceWriteFence(ctx, fence); !errors.Is(err, ErrProjectWriteFenceStale) {
@@ -311,13 +332,13 @@ func TestDuckLakeS3SharedPostgresHostedCutoverState(t *testing.T) {
 	if _, err := a.InitializeHostedProject(ctx, key); err == nil {
 		t.Fatal("bootstrap accepted missing identity authority")
 	}
-	if _, err := p.DB.ExecContext(ctx, `UPDATE lake.hosted_write_guard SET identity_ready=true`); err != nil {
+	if _, err := a.SharedCatalog.ExecContext(ctx, `UPDATE pc_native_hosted_streams SET identity_ready=true WHERE source_id=$1 AND project_id=$2`, key.SourceID, key.ProjectID); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.AdvanceWriteFence(ctx, fence); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.DB.ExecContext(ctx, `UPDATE lake.hosted_write_guard SET state='sealed',sealed_effect_seq=next_effect_seq`); err != nil {
+	if _, err := a.SealHostedProject(ctx, fence); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.InitializeHostedProject(ctx, key); !errors.Is(err, ErrProjectWriteSealed) {
@@ -328,7 +349,7 @@ func TestDuckLakeS3SharedPostgresHostedCutoverState(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if err := p.acquireHostedNativeWrite(ctx, tx, fence); !errors.Is(err, ErrProjectWriteFenceStale) {
+	if err := stageFenceWitness(ctx, tx, p, fence); !errors.Is(err, ErrProjectWriteFenceStale) {
 		t.Fatal("sealed stream accepted writer", err)
 	}
 }

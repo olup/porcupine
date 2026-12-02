@@ -18,7 +18,6 @@ const (
 	directLiveCommitTimeout = 5 * time.Second
 	directLivePhaseTimeout  = 4 * time.Second
 	directLiveStageWorkers  = 8
-	directLiveUploadWorkers = 8
 
 	// DirectLivePrepareWorkers bounds parallel catalog reads and Parquet encoding.
 	DirectLivePrepareWorkers = 8
@@ -61,6 +60,8 @@ type directPreparedLive struct {
 	member               DirectLiveMember
 	fence                ProjectWriteFence
 	catalog              *directCatalog
+	stream               hostedStreamState
+	bookkeepingChange    string
 	evidence             NativeCommitEvidence
 	eligible             []event.Event
 	effective            []LiveCommitInput
@@ -142,9 +143,7 @@ func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *Projec
 	stats.StageDuration = runDirectLivePhase(uploads, directLiveStageWorkers, workDeadline, "stage", func(ctx context.Context, p *directPreparedLive) {
 		p.outcome.Err = s.stageDirectLiveProof(ctx, p)
 	})
-	stats.UploadDuration = runDirectLivePhase(uploads, directLiveUploadWorkers, workDeadline, "upload", func(ctx context.Context, p *directPreparedLive) {
-		p.outcome.Err = s.uploadDirectLive(ctx, p)
-	})
+	stats.UploadDuration = s.uploadDirectLiveGroup(ctx, uploads, workDeadline, &stats)
 
 	started := time.Now()
 	s.commitPreparedDirectLive(ctx, group, prepared, &stats)
@@ -181,25 +180,13 @@ func runDirectLivePhase(prepared []*directPreparedLive, limit int, deadline time
 				if p.outcome.Err != nil || p.outcome.Result != nil {
 					continue
 				}
-				phaseDeadline := deadline
-				cause := context.DeadlineExceeded
-				if memberDeadline := time.Now().Add(directLivePhaseTimeout); memberDeadline.Before(deadline) {
-					phaseDeadline = memberDeadline
-					cause = errDirectLiveMemberTimeout
-				}
-				ctx, cancel := context.WithDeadlineCause(p.ctx, phaseDeadline, cause)
+				ctx, cancel := directLivePhaseContext(p.ctx, deadline)
 				if err := context.Cause(ctx); err != nil {
 					p.outcome.Err = err
 				} else {
 					work(ctx, p)
 				}
-				p.outcome.Err = directLivePhaseError(ctx, p.outcome.Err)
-				if errors.Is(p.outcome.Err, context.DeadlineExceeded) {
-					p.timeout = phase
-					p.outcome.MemberTimedOut = context.Cause(ctx) == errDirectLiveMemberTimeout &&
-						p.ctx.Err() == nil && p.member.Session.Context().Err() == nil &&
-						(p.member.Context == nil || p.member.Context.Err() == nil) && time.Now().Before(deadline)
-				}
+				p.recordPhaseError(ctx, p.outcome.Err, deadline, phase)
 				cancel()
 			}
 		})
@@ -210,6 +197,23 @@ func runDirectLivePhase(prepared []*directPreparedLive, limit int, deadline time
 	close(queue)
 	workers.Wait()
 	return time.Since(started)
+}
+
+func directLivePhaseContext(ctx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
+	if memberDeadline := time.Now().Add(directLivePhaseTimeout); memberDeadline.Before(deadline) {
+		return context.WithDeadlineCause(ctx, memberDeadline, errDirectLiveMemberTimeout)
+	}
+	return context.WithDeadline(ctx, deadline)
+}
+
+func (p *directPreparedLive) recordPhaseError(ctx context.Context, err error, deadline time.Time, phase string) {
+	p.outcome.Err = directLivePhaseError(ctx, err)
+	if errors.Is(p.outcome.Err, context.DeadlineExceeded) {
+		p.timeout = phase
+		p.outcome.MemberTimedOut = context.Cause(ctx) == errDirectLiveMemberTimeout &&
+			p.ctx.Err() == nil && p.member.Session.Context().Err() == nil &&
+			(p.member.Context == nil || p.member.Context.Err() == nil) && time.Now().Before(deadline)
+	}
 }
 
 func directLivePhaseError(ctx context.Context, err error) error {
@@ -240,30 +244,37 @@ func (s *DuckLakeStore) prepareDirectLive(ctx context.Context, p *directPrepared
 		return nil, err
 	}
 	defer tx.Rollback()
-	if err := checkDirectLiveRegistry(ctx, tx, batch.Scope, &p.stats); err != nil {
-		return nil, err
-	}
-
 	started := time.Now()
-	c, err := openDirectCatalog(ctx, s, batch.Scope, tx, &p.stats)
+	p.stats.AttemptedPGStatements++
+	stream, err := readHostedStream(ctx, tx, batch.Scope.Key)
 	if err != nil {
 		return nil, err
 	}
-	if err := c.requireHostedLiveSchema(ctx); err != nil {
-		return nil, err
+	if stream.Scope != batch.Scope {
+		return nil, ErrProjectWriteFenceStale
 	}
-	writeGuard, err := c.readDirectLiveGuard(ctx, batch.Scope, member.Checkpoint)
+	if member.Checkpoint.Sequence > 0 {
+		p.stats.AttemptedPGStatements++
+	}
+	err = verifyHostedPredecessor(ctx, tx, stream, member.Checkpoint)
 	member.Observe.since(LiveCommitPredecessor, started)
 	if err != nil {
 		return nil, err
 	}
 	started = time.Now()
-	prior, found, err := c.readDirectLiveProofs(ctx, batch, member.Checkpoint, fingerprint)
+	p.stats.AttemptedPGStatements++
+	prior, found, err := readHostedProof(ctx, tx, batch.Scope, batch.ID)
 	member.Observe.since(LiveCommitProofLookup, started)
 	if err != nil {
 		return nil, err
 	}
 	if found {
+		if prior.Kind != NativeCommitLive || prior.InputFingerprint != fingerprint || prior.TenantID != batch.TenantID {
+			return nil, errors.New("native batch identity was reused with different validated input")
+		}
+		if prior.Sequence > stream.High {
+			return nil, ErrNativeEvidenceGap
+		}
 		return CommittedLiveBatch{Evidence: prior}, nil
 	}
 	p.stats.AttemptedPGStatements++
@@ -278,12 +289,16 @@ func (s *DuckLakeStore) prepareDirectLive(ctx context.Context, p *directPrepared
 		return DuplicateLiveBatch{}, nil
 	}
 	started = time.Now()
-	err = c.prepareDirectLiveGuard(ctx, &writeGuard, fence, batch.TenantID, member.Checkpoint)
+	err = stream.authorize(fence, batch.TenantID, true)
 	member.Observe.since(LiveCommitFence, started)
 	if err != nil {
 		return nil, err
 	}
-
+	p.stream = stream
+	c, err := openDirectCatalog(ctx, s, batch.Scope, tx, &p.stats)
+	if err != nil {
+		return nil, err
+	}
 	p.now = s.liveCommitTime()
 	p.window = member.DedupWindow
 	if p.window == 0 {
@@ -338,7 +353,8 @@ func (s *DuckLakeStore) prepareDirectLive(ctx context.Context, p *directPrepared
 	sequence := member.Checkpoint.Sequence + 1
 	accountedAt := p.now
 	started = time.Now()
-	totals, previousTotal, err := c.readDirectLiveTotals(ctx, sequence, accountedAt, int64(len(selected)))
+	p.stats.AttemptedPGStatements++
+	totals, err := readHostedTotals(ctx, tx, batch.Scope, sequence, accountedAt, int64(len(selected)), 0)
 	member.Observe.since(LiveCommitTotals, started)
 	if err != nil {
 		return nil, err
@@ -350,23 +366,6 @@ func (s *DuckLakeStore) prepareDirectLive(ctx context.Context, p *directPrepared
 		return nil, err
 	}
 	deletions := make(directDeletions)
-	deletions.add(writeGuard)
-	if previousTotal != nil {
-		deletions.add(*previousTotal)
-	}
-	for _, change := range []struct {
-		table string
-		rows  [][]any
-	}{
-		{"hosted_write_guard", [][]any{writeGuard.Values}},
-		{"native_usage_totals", [][]any{{totals.Day, totals.Revision, totals.Live, totals.Import}}},
-	} {
-		file, err := c.stage(ctx, change.table, change.rows)
-		if err != nil {
-			return nil, err
-		}
-		files = append(files, file)
-	}
 	identityFiles, err := identities.stage(ctx, c, deletions)
 	if err != nil {
 		return nil, err
@@ -385,7 +384,7 @@ func (s *DuckLakeStore) prepareDirectLive(ctx context.Context, p *directPrepared
 		Sequence: sequence, OperationID: batch.ID, InputFingerprint: fingerprint,
 		FenceEpoch: fence.Epoch, AccountedAt: accountedAt,
 		AcceptedLive: int64(len(selected)), AcceptedExceptions: exceptions,
-		Totals: []NativeSourceTotals{totals},
+		Totals: totals,
 	}
 	return nil, nil
 }
@@ -403,49 +402,12 @@ func (s *DuckLakeStore) stageDirectLiveProof(ctx context.Context, p *directPrepa
 	}
 	e.Effects = effects
 	started := time.Now()
-	proof, err := stageDirectLiveProof(ctx, p.catalog, e)
+	e.ProofFingerprint, err = nativeEvidenceFingerprint(*e)
+	if err == nil {
+		p.bookkeepingChange, err = encodeHostedBookkeepingChange(p.fence, p.stream, e, true)
+	}
 	p.member.Observe.since(LiveCommitProofInsert, started)
-	if err != nil {
-		if errors.Is(err, ErrDirectLiveUnsupported) {
-			return fmt.Errorf("direct live proof could not be staged: %v", err)
-		}
-		return err
-	}
-	p.files = append(p.files, proof)
-	return nil
-}
-
-func (s *DuckLakeStore) uploadDirectLive(ctx context.Context, p *directPreparedLive) error {
-	scope := p.evidence.Scope
-	files := slices.Clone(p.files)
-	for _, d := range p.deletes {
-		if !d.wholeFile {
-			files = append(files, d.file)
-		}
-	}
-	uris := make([]string, len(files))
-	for i, file := range files {
-		uris[i] = file.uri
-	}
-	attemptID, err := s.registerDirectUploadIntent(ctx, scope, p.fence, uris, &p.stats)
-	if err != nil {
-		return err
-	}
-	p.attemptID = attemptID
-	for i, file := range files {
-		if err := p.catalog.upload(ctx, file); err != nil {
-			return err
-		}
-		var nextURI string
-		if i+1 < len(files) {
-			nextURI = files[i+1].uri
-		}
-		p.stats.AttemptedPGStatements++
-		if err := s.completeDirectUpload(ctx, scope, p.fence, attemptID, file.uri, nextURI); err != nil {
-			return err
-		}
-	}
-	return nil
+	return err
 }
 
 func (s *DuckLakeStore) commitPreparedDirectLive(ctx context.Context, group *ProjectWriteGroup, prepared []*directPreparedLive, stats *DirectLiveCycleStats) {
@@ -536,12 +498,17 @@ func (s *DuckLakeStore) writePreparedDirectLive(ctx context.Context, group *Proj
 			return errDirectSnapshotConflict
 		}
 		scope := p.member.Batch.Scope
+		p.stats.AttemptedPGStatements++
+		if err := lockHostedStreamGeneration(ctx, tx, p.stream); err != nil {
+			return err
+		}
 		if err := s.writeDirectLiveIndex(ctx, tx, p, p.catalog.snapshot.id); err != nil {
 			return err
 		}
 		p.stats.AttemptedPGStatements++
 		return writeDirectDuplicateReceipt(ctx, tx, scope, p.member.Batch.ID, p.duplicateFingerprint)
 	}
+	p.catalog.bookkeepingChange = p.bookkeepingChange
 	if err := p.catalog.commitSnapshot(ctx, p.files, p.deletes); err != nil {
 		// Once effects have been staged, a catalog error must be reconciled
 		// by replay. A DuckDB fallback is valid only during preparation.

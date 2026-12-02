@@ -3,6 +3,7 @@ package lake
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"reflect"
 	"strings"
@@ -62,14 +63,29 @@ func TestDuckLakeS3SharedPostgresDirectLiveSlowUpload(t *testing.T) {
 	before := directLiveTestParquetKeys(t, writer, keys[0].ProjectID)
 	prefix := "/" + writer.Remote.ProjectPrefix(keys[0].ProjectID)
 	var slowPUTs atomic.Int32
+	overlap := make(chan struct{})
 	paused := pauseCheckpointHTTP(writer, func(r *http.Request) bool {
-		return r.Method == http.MethodPut && strings.Contains(r.URL.Path, prefix) && strings.HasSuffix(r.URL.Path, ".parquet") && slowPUTs.Add(1) > 1
+		if r.Method != http.MethodPut || !strings.Contains(r.URL.Path, prefix) || !strings.HasSuffix(r.URL.Path, ".parquet") {
+			return false
+		}
+		switch slowPUTs.Add(1) {
+		case 1:
+			select {
+			case <-overlap:
+			case <-r.Context().Done():
+			}
+			return false
+		case 2:
+			close(overlap)
+		}
+		return true
 	})
 	cycleCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	outcomes, cycle := writer.CommitDirectLiveGroup(cycleCtx, group, members)
 	cancel()
-	if outcomes[0].Result != nil || !errors.Is(outcomes[0].Err, context.DeadlineExceeded) || !outcomes[0].MemberTimedOut || slowPUTs.Load() != 2 {
-		t.Fatalf("slow member = %+v after %d PUTs", outcomes[0], slowPUTs.Load())
+	attempted := slowPUTs.Load()
+	if outcomes[0].Result != nil || !errors.Is(outcomes[0].Err, context.DeadlineExceeded) || !outcomes[0].MemberTimedOut || attempted < 2 {
+		t.Fatalf("slow member = %+v after %d PUTs", outcomes[0], attempted)
 	}
 	healthy, ok := outcomes[1].Result.(CommittedLiveBatch)
 	if outcomes[1].Err != nil || outcomes[1].MemberTimedOut || !ok || !healthy.Fresh || healthy.Evidence.AcceptedLive != 1 {
@@ -85,7 +101,7 @@ func TestDuckLakeS3SharedPostgresDirectLiveSlowUpload(t *testing.T) {
 		t.Helper()
 		rows := directLiveTestRows(t, writer.SharedCatalog, `SELECT project_id || ':' || state || ':' || count(*)::text
 FROM pc_native_direct_uploads GROUP BY project_id,state ORDER BY project_id,state`)
-		want := []string{"a-slow:pending:3", "a-slow:started:1", "a-slow:uploaded:1"}
+		want := []string{fmt.Sprintf("a-slow:started:%d", attempted-1), "a-slow:uploaded:1"}
 		if !reflect.DeepEqual(rows, want) {
 			t.Fatalf("upload ledger = %v, want %v", rows, want)
 		}

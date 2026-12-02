@@ -1,6 +1,7 @@
 package lake
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"path"
@@ -29,7 +30,7 @@ func directUploadTestStore(t *testing.T) (*DuckLakeStore, *postgresNativeRegistr
 	return store, registry
 }
 
-func directUploadTestProject(t *testing.T, store *DuckLakeStore, registry *postgresNativeRegistry, project string) (HostedProjectScope, ProjectWriteFence, string) {
+func directUploadTestProject(t *testing.T, store *DuckLakeStore, registry *postgresNativeRegistry, project string) (HostedProjectScope, string) {
 	t.Helper()
 	ctx := t.Context()
 	p, err := registry.ensure(ctx, project)
@@ -41,8 +42,25 @@ func directUploadTestProject(t *testing.T, store *DuckLakeStore, registry *postg
 	}
 	key := ProjectWriteKey{SourceID: registry.source, ProjectID: project}
 	scope := HostedProjectScope{Key: key, CatalogID: p.CatalogID, StreamID: event.NewID()}
-	fence := ProjectWriteFence{Key: key, StreamID: scope.StreamID, Epoch: 1, AcquisitionID: event.NewID()}
-	return scope, fence, store.Remote.projectPath(project) + "main/heads/ducklake-0195e082-c000-7000-8000-000000000001.parquet"
+	return scope, store.Remote.projectPath(project) + "main/heads/ducklake-0195e082-c000-7000-8000-000000000001.parquet"
+}
+
+func directUploadTestIntent(t *testing.T, store *DuckLakeStore, scope HostedProjectScope, session *ProjectWriteSession, uris ...string) directUploadIntent {
+	t.Helper()
+	intent, err := store.directUploadIntent(scope, session.Fence(scope.StreamID), session, uris)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return intent
+}
+
+func writeDirectUploadTestGroup(t *testing.T, registry *postgresNativeRegistry, query string, intents ...directUploadIntent) map[string]int {
+	t.Helper()
+	counts, err := registry.writeDirectUploadGroup(t.Context(), query, intents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return counts
 }
 
 func TestSharedNativeDirectUploadIntents(t *testing.T) {
@@ -50,21 +68,22 @@ func TestSharedNativeDirectUploadIntents(t *testing.T) {
 	ctx := t.Context()
 	store, registry := directUploadTestStore(t)
 	db := registry.db
-	a, first, aURI := directUploadTestProject(t, store, registry, "a")
-	b, second, bURI := directUploadTestProject(t, store, registry, "neighbor")
-	if _, err := store.registerDirectUploadIntent(ctx, a, first, []string{bURI}, nil); err == nil {
+	a, aURI := directUploadTestProject(t, store, registry, "a")
+	b, bURI := directUploadTestProject(t, store, registry, "neighbor")
+	group := acquireDirectLiveTestGroup(t, directLiveTestCoordinator(t, db), a.Key, b.Key)
+	first, second := group.Session(a.Key), group.Session(b.Key)
+	fence := first.Fence(a.StreamID)
+	if _, err := store.directUploadIntent(a, fence, first, []string{bURI}); err == nil {
 		t.Fatal("neighbor key could be registered")
 	}
-	aAttempt, err := store.registerDirectUploadIntent(ctx, a, first, []string{aURI}, nil)
-	if err != nil {
-		t.Fatal(err)
+	aAttempt := directUploadTestIntent(t, store, a, first, aURI)
+	bAttempt := directUploadTestIntent(t, store, b, second, bURI)
+	if counts := writeDirectUploadTestGroup(t, registry, registerDirectUploadGroupSQL, bAttempt, aAttempt); counts[aAttempt.AttemptID] != 1 || counts[bAttempt.AttemptID] != 1 {
+		t.Fatalf("group registration = %v", counts)
 	}
-	bAttempt, err := store.registerDirectUploadIntent(ctx, b, second, []string{bURI}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.completeDirectUpload(ctx, a, first, aAttempt, aURI, ""); err != nil {
-		t.Fatal(err)
+	aAttempt.Uploaded = aAttempt.Keys
+	if counts := writeDirectUploadTestGroup(t, registry, settleDirectUploadGroupSQL, aAttempt); counts[aAttempt.AttemptID] != 1 {
+		t.Fatalf("group settlement = %v", counts)
 	}
 	finish := func(commit bool) {
 		tx, err := db.BeginTx(ctx, nil)
@@ -72,7 +91,7 @@ func TestSharedNativeDirectUploadIntents(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer tx.Rollback()
-		if err := store.finishDirectUploadIntent(ctx, tx, a, first, aAttempt, 1); err != nil {
+		if err := store.finishDirectUploadIntent(ctx, tx, a, fence, aAttempt.AttemptID, 1); err != nil {
 			t.Fatal("persisted upload no longer available to final transaction", err)
 		}
 		if commit {
@@ -100,11 +119,11 @@ INSERT INTO meta.ducklake_files_scheduled_for_deletion VALUES('s3://bucket/proje
 	if refs, err := registry.directUploadReferences(ctx, a, names); err != nil || len(refs) != 3 {
 		t.Fatal("reference check missed catalog file", refs, err)
 	}
-	aAttempt, err = store.registerDirectUploadIntent(ctx, a, first, []string{aURI}, nil)
-	if err != nil {
-		t.Fatal(err)
+	aAttempt = directUploadTestIntent(t, store, a, first, aURI)
+	if counts := writeDirectUploadTestGroup(t, registry, registerDirectUploadGroupSQL, aAttempt); counts[aAttempt.AttemptID] != 1 {
+		t.Fatalf("register orphan = %v", counts)
 	}
-	successor := first
+	successor := fence
 	successor.Epoch++
 	successor.AcquisitionID = event.NewID()
 	now := time.Now().UTC().Add(time.Hour)
@@ -112,23 +131,61 @@ INSERT INTO meta.ducklake_files_scheduled_for_deletion VALUES('s3://bucket/proje
 		t.Fatal("cleanup failed its retained-reference check", removed, more, err)
 	}
 	var witness sql.NullTime
-	if err := db.QueryRowContext(ctx, `SELECT witnessed_at FROM pc_native_direct_uploads WHERE attempt_id=$1`, aAttempt).Scan(&witness); err != nil || witness.Valid {
+	if err := db.QueryRowContext(ctx, `SELECT witnessed_at FROM pc_native_direct_uploads WHERE attempt_id=$1`, aAttempt.AttemptID).Scan(&witness); err != nil || witness.Valid {
 		t.Fatal("cleanup witnessed a referenced key as eligible for deletion", witness, err)
 	}
-	for _, function := range []func() error{
-		func() error { return store.completeDirectUpload(ctx, b, first, bAttempt, bURI, "") },
-		func() error { return store.completeDirectUpload(ctx, b, second, aAttempt, bURI, "") },
-	} {
-		if err := function(); !errors.Is(err, ErrProjectWriteFenceStale) {
-			t.Fatal("cross-project upload completion did not refuse", err)
-		}
+	if _, err := store.directUploadIntent(b, fence, first, []string{bURI}); !errors.Is(err, ErrProjectWriteFenceStale) {
+		t.Fatal("cross-project fence did not refuse", err)
+	}
+	wrong := bAttempt
+	wrong.AttemptID = aAttempt.AttemptID
+	wrong.Uploaded = bAttempt.Keys
+	if counts := writeDirectUploadTestGroup(t, registry, settleDirectUploadGroupSQL, wrong); len(counts) != 0 {
+		t.Fatalf("cross-project settlement = %v", counts)
+	}
+	fenceB := second.Fence(b.StreamID)
+	if _, err := db.ExecContext(ctx, `INSERT INTO pc_native_hosted_streams
+(source_id,project_id,catalog_id,stream_id,fence_epoch,fence_nonce,generation,state,next_effect_seq,ack_effect_seq,sealed_effect_seq,identity_ready)
+VALUES($1,$2,$3,$4,$5,$6,0,'sealed',0,0,0,true)`, b.Key.SourceID, b.Key.ProjectID, b.CatalogID, b.StreamID, fenceB.Epoch, fenceB.AcquisitionID); err != nil {
+		t.Fatal(err)
 	}
 	seal := HostedProjectSeal{Scope: b}
+	sealed := directUploadTestIntent(t, store, b, second, strings.Replace(bURI, "001.parquet", "002.parquet", 1))
+	// Pause registration after taking its statement snapshot and before it
+	// locks the project row. The seal must also exclude this older snapshot.
+	blocker, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Rollback()
+	var pid int
+	if err := blocker.QueryRowContext(ctx, `SELECT pg_backend_pid() FROM pg_advisory_xact_lock(17,17)`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	paused := strings.Replace(registerDirectUploadGroupSQL,
+		"FROM pc_native_projects p JOIN members m USING(project_id)",
+		"FROM pc_native_projects p JOIN members m USING(project_id) CROSS JOIN (SELECT pg_advisory_xact_lock(17,17)) gate", 1)
+	var raced map[string]int
+	done := make(chan error, 1)
+	go func() {
+		var err error
+		raced, err = registry.writeDirectUploadGroup(ctx, paused, []directUploadIntent{sealed})
+		done <- err
+	}()
+	bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	waitForRegistryLock(t, bounded, db, pid, done)
 	if err := registry.authorizeHostedDeletion(ctx, seal); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.registerDirectUploadIntent(ctx, b, second, []string{bURI}, nil); !errors.Is(err, ErrProjectWriteFenceStale) {
-		t.Fatal("sealed project could register an upload", err)
+	if err := blocker.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil || len(raced) != 0 {
+		t.Fatalf("registration using pre-seal snapshot = %v, %v", raced, err)
+	}
+	if counts := writeDirectUploadTestGroup(t, registry, registerDirectUploadGroupSQL, sealed); len(counts) != 0 {
+		t.Fatalf("sealed project registered an upload = %v", counts)
 	}
 	if _, err := db.ExecContext(ctx, `UPDATE pc_native_projects SET deleted=1 WHERE source_id=$1 AND project_id=$2`, registry.source, b.Key.ProjectID); err != nil {
 		t.Fatal(err)
@@ -140,62 +197,77 @@ INSERT INTO meta.ducklake_files_scheduled_for_deletion VALUES('s3://bucket/proje
 	}
 }
 
-func TestSharedNativeDirectUploadAdvance(t *testing.T) {
+func TestSharedNativeDirectUploadGroupIsolation(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	store, registry := directUploadTestStore(t)
-	scope, fence, second := directUploadTestProject(t, store, registry, "advance")
+	scope, second := directUploadTestProject(t, store, registry, "interrupted")
+	neighbor, other := directUploadTestProject(t, store, registry, "neighbor")
+	group := acquireDirectLiveTestGroup(t, directLiveTestCoordinator(t, registry.db), scope.Key, neighbor.Key)
+	session := group.Session(scope.Key)
 	first := strings.Replace(second, "000000000001.parquet", "000000000003.parquet", 1)
 	third := strings.Replace(second, "000000000001.parquet", "000000000002.parquet", 1)
-	attempt, err := store.registerDirectUploadIntent(ctx, scope, fence, []string{first, second, third}, nil)
+	fourth := strings.Replace(second, "000000000001.parquet", "000000000005.parquet", 1)
+	attempt := directUploadTestIntent(t, store, scope, session, first, second, third, fourth)
+	healthy := directUploadTestIntent(t, store, neighbor, group.Session(neighbor.Key), other)
+	// A lock on a project row must exclude only that project's inventory.
+	tx, err := registry.db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := func(uri string) string {
-		t.Helper()
-		key, err := store.directUploadKey(scope, uri)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return key
+	defer tx.Rollback()
+	if err := lockDirectUploadProject(ctx, tx, scope); err != nil {
+		t.Fatal(err)
 	}
-	assertState := func(uri, want string) {
+	if counts := writeDirectUploadTestGroup(t, registry, registerDirectUploadGroupSQL, attempt, healthy); len(counts) != 1 || counts[healthy.AttemptID] != 1 {
+		t.Fatalf("registration with one locked project = %v", counts)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if counts := writeDirectUploadTestGroup(t, registry, registerDirectUploadGroupSQL, attempt); counts[attempt.AttemptID] != len(attempt.Keys) {
+		t.Fatalf("registration for previously locked project = %v", counts)
+	}
+	assertState := func(i int, want string) {
 		t.Helper()
 		var got string
-		err := registry.db.QueryRowContext(ctx, `SELECT state FROM pc_native_direct_uploads WHERE attempt_id=$1 AND object_key=$2`, attempt, key(uri)).Scan(&got)
+		key := attempt.Keys[i]
+		err := registry.db.QueryRowContext(ctx, `SELECT state FROM pc_native_direct_uploads WHERE attempt_id=$1 AND object_key=$2`, attempt.AttemptID, key).Scan(&got)
 		if err != nil || got != want {
-			t.Fatalf("%s state = %q, want %q (error %v)", path.Base(uri), got, want, err)
+			t.Fatalf("%s state = %q, want %q (error %v)", path.Base(key), got, want, err)
 		}
 	}
-	assertState(first, "started")
-	assertState(second, "pending")
-	assertState(third, "pending")
-
-	stale := fence
-	stale.AcquisitionID = event.NewID()
-	if err := store.completeDirectUpload(ctx, scope, stale, attempt, first, second); !errors.Is(err, ErrProjectWriteFenceStale) {
-		t.Fatal("stale fence advanced upload", err)
+	for i := range attempt.Keys {
+		assertState(i, "started")
 	}
-	if err := store.completeDirectUpload(ctx, scope, fence, attempt, second, third); !errors.Is(err, ErrProjectWriteFenceStale) {
-		t.Fatal("pending upload authorized another PUT", err)
-	}
-	assertState(first, "started")
-	assertState(second, "pending")
-	assertState(third, "pending")
 
-	if err := store.completeDirectUpload(ctx, scope, fence, attempt, first, second); err != nil {
+	stale := attempt
+	stale.Nonce = event.NewID()
+	stale.Uploaded = attempt.Keys
+	if counts := writeDirectUploadTestGroup(t, registry, settleDirectUploadGroupSQL, stale); len(counts) != 0 {
+		t.Fatalf("mismatched fence settled uploads = %v", counts)
+	}
+	if _, err := registry.db.ExecContext(ctx, `UPDATE pc_native_direct_uploads SET retired=true WHERE attempt_id=$1 AND object_key=ANY($2)`, attempt.AttemptID, attempt.Keys[2:]); err != nil {
 		t.Fatal(err)
 	}
-	assertState(first, "uploaded")
-	assertState(second, "started")
-	assertState(third, "pending")
+	attempt.Uploaded = []string{attempt.Keys[0], attempt.Keys[2]}
+	attempt.Pending = []string{attempt.Keys[1], attempt.Keys[3]}
+	healthy.Uploaded = healthy.Keys
+	if counts := writeDirectUploadTestGroup(t, registry, settleDirectUploadGroupSQL, attempt, healthy); counts[attempt.AttemptID] != 1 || counts[healthy.AttemptID] != 1 {
+		t.Fatalf("partially retired attempt blocked neighbor = %v", counts)
+	}
+	assertState(0, "uploaded")
+	assertState(1, "pending")
+	assertState(2, "started")
+	assertState(3, "pending")
+	var retired bool
+	if err := registry.db.QueryRowContext(ctx, `SELECT retired FROM pc_native_direct_uploads WHERE attempt_id=$1 AND object_key=$2`, attempt.AttemptID, attempt.Keys[3]).Scan(&retired); err != nil || !retired {
+		t.Fatal("settlement reopened a retired key", err)
+	}
 
-	if _, err := registry.db.ExecContext(ctx, `UPDATE pc_native_direct_uploads SET retired=true WHERE attempt_id=$1 AND object_key=$2`, attempt, key(third)); err != nil {
-		t.Fatal(err)
+	lost := directUploadTestIntent(t, store, scope, session, strings.Replace(first, "003.parquet", "004.parquet", 1))
+	releaseDirectLiveTestGroup(t, group)
+	if counts := writeDirectUploadTestGroup(t, registry, registerDirectUploadGroupSQL, lost); len(counts) != 0 {
+		t.Fatalf("released session authorized uploads = %v", counts)
 	}
-	if err := store.completeDirectUpload(ctx, scope, fence, attempt, second, third); !errors.Is(err, ErrProjectWriteFenceStale) {
-		t.Fatal("retired upload was authorized", err)
-	}
-	assertState(second, "uploaded")
-	assertState(third, "pending")
 }

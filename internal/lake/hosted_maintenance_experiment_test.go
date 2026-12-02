@@ -62,13 +62,17 @@ func TestDuckLakeS3SharedPostgresHostedMaintenanceExperiment(t *testing.T) {
 			if err := b.AdvanceWriteFence(ctx, fence); err != nil {
 				t.Fatal(err)
 			}
-			pb := b.Projects[scope.Key.ProjectID]
+			pb, release, err := b.leaseHostedProjectExisting(ctx, scope.Key.ProjectID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
 			for batch := 0; batch < 4; batch++ {
 				tx, err := pb.DB.BeginTx(ctx, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := pb.acquireHostedNativeWrite(ctx, tx, fence); err != nil {
+				if err := stageFenceWitness(ctx, tx, pb, fence); err != nil {
 					tx.Rollback()
 					t.Fatal(err)
 				}
@@ -85,7 +89,7 @@ func TestDuckLakeS3SharedPostgresHostedMaintenanceExperiment(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := pb.acquireHostedNativeWrite(ctx, tx, fence); err != nil {
+				if err := stageFenceWitness(ctx, tx, pb, fence); err != nil {
 					tx.Rollback()
 					t.Fatal(err)
 				}
@@ -111,14 +115,16 @@ func TestDuckLakeS3SharedPostgresHostedMaintenanceExperiment(t *testing.T) {
 				t.Fatal("missing native file fixture", before)
 			}
 			var generation int64
-			if err := pa.DB.QueryRowContext(ctx, `SELECT generation FROM lake.hosted_write_guard`).Scan(&generation); err != nil {
+			if err := pa.DB.QueryRowContext(ctx, `SELECT generation FROM lake.project_write_guard`).Scan(&generation); err != nil {
 				t.Fatal(err)
 			}
 			tx, err := pa.DB.BeginTx(ctx, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := pa.acquireHostedNativeWrite(ctx, tx, fence); err != nil {
+			// Prove the engine still rejects an ordinary row change combined
+			// with compaction, even on a separate table.
+			if _, err := tx.ExecContext(ctx, `UPDATE lake.project_write_guard SET generation=generation+1 WHERE id=1`); err != nil {
 				tx.Rollback()
 				t.Fatal(err)
 			}
@@ -138,7 +144,7 @@ func TestDuckLakeS3SharedPostgresHostedMaintenanceExperiment(t *testing.T) {
 			}
 			t.Logf("guard+%s CALL processed=%d created=%d; COMMIT rejected: %v", kind, stats.FilesProcessed, stats.FilesCreated, commitErr)
 			var afterGeneration int64
-			if err := pa.DB.QueryRowContext(ctx, `SELECT generation FROM lake.hosted_write_guard`).Scan(&afterGeneration); err != nil || afterGeneration != generation {
+			if err := pa.DB.QueryRowContext(ctx, `SELECT generation FROM lake.project_write_guard`).Scan(&afterGeneration); err != nil || afterGeneration != generation {
 				t.Fatal("failed commit changed guard", generation, afterGeneration, err)
 			}
 			if after := maintenanceExperimentFiles(t, ctx, pa); after != before {
@@ -212,14 +218,15 @@ func TestDuckLakeS3SharedPostgresHostedMaintenanceExperiment(t *testing.T) {
 			}
 			atSeal := maintenanceExperimentFiles(t, ctx, pa)
 			filesAtSeal := maintenanceExperimentPaths(t, ctx, pa)
+			guarded := strings.HasPrefix(candidate.mode, "production-")
 			pause.release()
 			select {
 			case err := <-finished:
-				if strings.Contains(candidate.mode, "no-retry") {
-					if err == nil || !strings.Contains(err.Error(), "maximum retry count of 0") {
-						t.Fatal("old snapshot unexpectedly committed or returned another failure", err)
+				if guarded {
+					if !errors.Is(err, errHostedReadViewChanged) {
+						t.Fatal("old snapshot did not return a PostgreSQL guard conflict", err)
 					}
-					t.Logf("snapshot guard with retries0 rejected old native COMMIT: %v", err)
+					t.Logf("PostgreSQL guard rejected old native COMMIT: %v", err)
 				} else if err != nil {
 					t.Fatal("split-transaction candidate no longer reproduces stale compaction", err)
 				}
@@ -227,7 +234,7 @@ func TestDuckLakeS3SharedPostgresHostedMaintenanceExperiment(t *testing.T) {
 				t.Fatal("delayed CALL did not return", ctx.Err())
 			}
 			after := maintenanceExperimentFiles(t, ctx, pa)
-			if strings.Contains(candidate.mode, "no-retry") {
+			if guarded {
 				if maintenanceExperimentPaths(t, ctx, pa) != filesAtSeal {
 					t.Fatal("rejected old snapshot changed committed files")
 				}
@@ -253,10 +260,9 @@ func TestDuckLakeS3SharedPostgresHostedMaintenanceExperiment(t *testing.T) {
 			if kind == "merge" && after >= atSeal {
 				t.Fatal("delayed compaction did not replace file set after seal", atSeal, after)
 			}
-			var state string
-			var epoch int64
-			if err := pa.DB.QueryRowContext(ctx, `SELECT state,fence_epoch FROM lake.hosted_write_guard`).Scan(&state, &epoch); err != nil || state != "sealed" || epoch != next.Epoch {
-				t.Fatal("delayed compaction changed fence", state, epoch, err)
+			state, err := readHostedStream(ctx, a.SharedCatalog, scope.Key)
+			if err != nil || state.State != "sealed" || state.Epoch != next.Epoch {
+				t.Fatal("delayed compaction changed fence", state, err)
 			}
 			expected := 16
 			if kind == "rewrite" {
@@ -294,13 +300,12 @@ func maintenanceSnapshotExperiment(t *testing.T, ctx context.Context, p *Project
 		return err
 	}
 	defer tx.Rollback()
-	var owned bool
-	if err := tx.QueryRowContext(ctx, `SELECT count(*)=1 FROM lake.hosted_write_guard
- WHERE id=1 AND source_id=? AND project_id=? AND stream_id=? AND state='open' AND identity_ready AND fence_epoch=? AND fence_nonce=?`, fence.Key.SourceID, fence.Key.ProjectID, fence.StreamID, fence.Epoch, fence.AcquisitionID).Scan(&owned); err != nil {
+	state, err := readHostedStream(ctx, p.sharedStore.SharedCatalog, fence.Key)
+	if err != nil {
 		return err
 	}
-	if !owned {
-		return ErrProjectWriteFenceStale
+	if err := state.authorize(fence, "", false); err != nil {
+		return err
 	}
 	var before, after int64
 	if err := tx.QueryRowContext(ctx, `SELECT id FROM ducklake_current_snapshot('lake')`).Scan(&before); err != nil {
@@ -335,7 +340,7 @@ func reopenMaintenanceExperimentEngine(t *testing.T, ctx context.Context, p *Pro
 		t.Fatal(err)
 	}
 	p.DB = next.DB
-	if got, err := readHostedProjectScope(ctx, p.DB, scope.Key); err != nil || got != scope {
+	if got, err := p.sharedStore.lookupHostedProjectScope(ctx, scope.Key, false); err != nil || got != scope {
 		t.Fatal(got, err)
 	}
 }

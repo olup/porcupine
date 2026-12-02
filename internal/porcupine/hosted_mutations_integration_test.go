@@ -78,26 +78,16 @@ func TestDuckLakeS3SharedPostgresHostedMutationRecovery(t *testing.T) {
 	_, err = a.service.editEvent(actorContext, mutationEdit(other, uuid, "forbidden", "0"))
 	mutationErrorStatus(t, err, 403)
 	edit := mutationEdit(project, uuid, "first", "0")
-	// Schema 5 uses the same tables but cannot interpret mutation evidence.
-	// Upgrade a catalog with live proofs and retain its original stream.
-	// Settle the last published proof so the background recovery pass cannot
-	// move the native acknowledgment cursor during the migration comparison.
+	// Settle the last live proof before modeling a pre-cutover catalog. The
+	// upgrade must preserve its original stream, proofs, and acknowledgment.
 	if err := fa.RecoverProject(ctx, scope.Key); err != nil {
 		t.Fatal(err)
 	}
 	prior, err := fa.native.PendingNativeEffects(ctx, scope, 0, 10)
-	if err != nil || prior.NativeHighWater != 2 {
+	if err != nil || prior.NativeHighWater != 2 || prior.AcknowledgedThrough != 2 {
 		t.Fatal(prior, err)
 	}
-	nativeProject, release, err := fa.native.LeaseProject(ctx, project)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = nativeProject.DB.ExecContext(ctx, `UPDATE lake.schema_version SET version=5`)
-	release()
-	if err != nil {
-		t.Fatal(err)
-	}
+	seedLegacyHostedMutationCatalog(t, fa.native, scope, prior)
 	_, err = a.service.editEvent(actorContext, edit)
 	mutationErrorStatus(t, err, 503)
 	updatedScope, err := fa.native.InitializeHostedProject(ctx, scope.Key)
@@ -392,4 +382,73 @@ FROM hosted_mutation_intents WHERE project_id=$1 AND key_hash=$2 AND state='abor
 	}
 	_, err = b.service.editEvent(readyContext, edit)
 	mutationErrorStatus(t, err, 503)
+}
+
+func seedLegacyHostedMutationCatalog(t *testing.T, native *lakeapi.DuckLakeStore, scope lakeapi.HostedProjectScope, prior lakeapi.NativeEvidencePage) {
+	t.Helper()
+	ctx := t.Context()
+	project, release, err := native.LeaseProject(ctx, scope.Key.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	pg, err := native.SharedCatalog.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pg.Rollback()
+	legacy, err := project.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Rollback()
+
+	// Restore the guard and original proof rows as a schema-5 writer stored them.
+	var epoch, generation int64
+	var nonce, tenant string
+	if err := pg.QueryRowContext(ctx, `SELECT fence_epoch,fence_nonce,generation,tenant_id
+FROM pc_native_hosted_streams WHERE source_id=$1 AND project_id=$2 AND stream_id=$3`,
+		scope.Key.SourceID, scope.Key.ProjectID, scope.StreamID).Scan(&epoch, &nonce, &generation, &tenant); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.ExecContext(ctx, `UPDATE lake.hosted_write_guard SET fence_epoch=?,fence_nonce=?,generation=?,
+next_effect_seq=?,ack_effect_seq=?,tenant_id=? WHERE id=1`, epoch, nonce, generation, prior.NativeHighWater, prior.AcknowledgedThrough, tenant); err != nil {
+		t.Fatal(err)
+	}
+	totalsByDay := make(map[string]lakeapi.NativeSourceTotals)
+	for _, proof := range prior.Evidence {
+		raw, err := json.Marshal(proof)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := legacy.ExecContext(ctx, `INSERT INTO lake.native_commit_proofs
+(proof_version,effect_seq,operation_id,input_fingerprint,proof_fingerprint,kind,evidence_json) VALUES(1,?,?,?,?,?,?)`,
+			proof.Sequence, proof.OperationID, proof.InputFingerprint, proof.ProofFingerprint, string(proof.Kind), string(raw)); err != nil {
+			t.Fatal(err)
+		}
+		totalsByDay[proof.Totals[0].Day] = proof.Totals[0]
+	}
+	for _, totals := range totalsByDay {
+		if _, err := legacy.ExecContext(ctx, `INSERT INTO lake.native_usage_totals VALUES(?,?,?,?)`, totals.Day, totals.Revision, totals.Live, totals.Import); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := legacy.ExecContext(ctx, `UPDATE lake.schema_version SET version=5`); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"pc_native_hosted_proofs", "pc_native_hosted_streams"} {
+		if _, err := pg.ExecContext(ctx, `DELETE FROM `+table+` WHERE source_id=$1 AND project_id=$2 AND stream_id=$3`,
+			scope.Key.SourceID, scope.Key.ProjectID, scope.StreamID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := pg.ExecContext(ctx, `DROP TRIGGER pc_native_hosted_commit ON `+lakeapi.SharedNativeSchema(scope.CatalogID)+`.ducklake_snapshot_changes`); err != nil {
+		t.Fatal(err)
+	}
+	if err := pg.Commit(); err != nil {
+		t.Fatal(err)
+	}
 }

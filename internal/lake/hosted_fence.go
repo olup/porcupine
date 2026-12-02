@@ -1,10 +1,6 @@
 package lake
 
-import (
-	"context"
-	"database/sql"
-	"errors"
-)
+import "context"
 
 func validProjectWriteFence(fence ProjectWriteFence) bool {
 	return fence.Key.SourceID != "" && fence.Key.ProjectID != "" && fence.StreamID != "" && fence.Epoch > 0 && fence.AcquisitionID != ""
@@ -18,63 +14,34 @@ func (s *DuckLakeStore) AdvanceWriteFence(ctx context.Context, fence ProjectWrit
 }
 
 func (s *DuckLakeStore) advanceWriteFence(ctx context.Context, fence ProjectWriteFence, sealedAllowed bool) error {
-	if !validProjectWriteFence(fence) || s.SharedCatalog == nil || fence.Key.SourceID != s.Config.SharedSourceID {
+	r, ok := s.registry.(*postgresNativeRegistry)
+	if !ok || !validProjectWriteFence(fence) || fence.Key.SourceID != r.source {
 		return ErrProjectWriteFenceStale
 	}
-	p, release, err := s.leaseHostedProjectExisting(ctx, fence.Key.ProjectID)
-	if err != nil {
-		return err
-	}
-	defer release()
-	if err := p.write.Lock(ctx); err != nil {
-		return err
-	}
-	defer p.write.Unlock()
-	return retryNativeTransaction(ctx, func() error {
-		tx, err := p.DB.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		states := "state='open'"
-		if sealedAllowed {
-			states = "state IN ('open','sealed')"
-		}
-		if err := nativeUpdateExactlyOne(ctx, tx, `UPDATE lake.hosted_write_guard SET fence_epoch=?,fence_nonce=?,generation=generation+1
- WHERE id=1 AND source_id=? AND project_id=? AND stream_id=? AND `+states+` AND identity_ready
- AND (fence_epoch<? OR (fence_epoch=? AND fence_nonce=?))`, fence.Epoch, fence.AcquisitionID, fence.Key.SourceID, fence.Key.ProjectID, fence.StreamID, fence.Epoch, fence.Epoch, fence.AcquisitionID); err != nil {
-			return err
-		}
-		if err := checkNativeProjectNotDeleted(ctx, tx); err != nil {
-			return err
-		}
-		return tx.Commit()
-	})
-}
-
-// acquireHostedNativeWrite is called in the SAME transaction as event/proof
-// changes. A retry keeps this token; it never refreshes an expired owner's epoch.
-func (p *ProjectLake) acquireHostedNativeWrite(ctx context.Context, tx *sql.Tx, fence ProjectWriteFence) error {
-	if !validProjectWriteFence(fence) || !p.shared || fence.Key.SourceID != p.sharedStore.Config.SharedSourceID || fence.Key.ProjectID != p.projectID {
-		return ErrProjectWriteFenceStale
-	}
-	if err := nativeUpdateExactlyOne(ctx, tx, `UPDATE lake.hosted_write_guard SET generation=generation+1
- WHERE id=1 AND source_id=? AND project_id=? AND stream_id=? AND state='open' AND identity_ready AND fence_epoch=? AND fence_nonce=?`, fence.Key.SourceID, fence.Key.ProjectID, fence.StreamID, fence.Epoch, fence.AcquisitionID); err != nil {
-		return err
-	}
-	return checkNativeProjectNotDeleted(ctx, tx)
-}
-func nativeUpdateExactlyOne(ctx context.Context, tx *sql.Tx, statement string, args ...any) error {
-	result, err := tx.ExecContext(ctx, statement, args...)
+	ctx, cancel := r.metadataContext(ctx)
+	defer cancel()
+	result, err := r.db.ExecContext(ctx, `UPDATE pc_native_hosted_streams h
+SET fence_epoch=$5,fence_nonce=$6,generation=h.generation+1
+WHERE `+readyHostedStream+`
+AND `+nativeHostedCatalogPresent+`
+AND (h.state='open' OR ($7 AND h.state='sealed'))
+AND (h.fence_epoch<$5 OR (h.fence_epoch=$5 AND h.fence_nonce=$6))`,
+		fence.Key.SourceID, fence.Key.ProjectID, SharedNativeCatalogID(fence.Key.SourceID, fence.Key.ProjectID),
+		fence.StreamID, fence.Epoch, fence.AcquisitionID, sealedAllowed)
 	if err != nil {
 		return err
 	}
 	count, err := result.RowsAffected()
-	if err != nil {
-		return errors.New("native write guard did not report affected rows")
-	}
-	if count != 1 {
+	if err == nil && count != 1 {
 		return ErrProjectWriteFenceStale
 	}
-	return nil
+	return err
 }
+
+const readyHostedStream = `h.source_id=$1 AND h.project_id=$2 AND h.catalog_id=$3 AND h.stream_id=$4 AND h.identity_ready
+AND EXISTS (SELECT 1 FROM pc_native_projects p WHERE p.source_id=h.source_id AND p.project_id=h.project_id
+ AND p.catalog_id=h.catalog_id AND p.ready=1 AND p.deleted=0)`
+
+const nativeHostedCatalogPresent = `to_regclass('pc_lake_' || replace(h.catalog_id,'-','') || '.ducklake_snapshot') IS NOT NULL`
+
+const ownedHostedStream = readyHostedStream + ` AND ` + nativeHostedCatalogPresent + ` AND h.fence_epoch=$5 AND h.fence_nonce=$6 AND h.state IN ('open','sealed')`

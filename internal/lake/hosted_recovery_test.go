@@ -61,8 +61,11 @@ func TestDuckLakeS3SharedPostgresRecoveryExistingOnly(t *testing.T) {
 		t.Fatal(got, err)
 	}
 	var after int64
-	if err := b.Projects[key.ProjectID].DB.QueryRowContext(ctx, `SELECT max(snapshot_id) FROM ducklake_snapshots('lake')`).Scan(&after); err != nil || after != before {
+	if err := b.SharedCatalog.QueryRowContext(ctx, `SELECT max(snapshot_id) FROM `+SharedNativeSchema(scope.CatalogID)+`.ducklake_snapshot`).Scan(&after); err != nil || after != before {
 		t.Fatal("cold recovery wrote native metadata", before, after, err)
+	}
+	if len(b.Projects) != 0 {
+		t.Fatal("cold discovery opened a DuckDB engine")
 	}
 	if _, err := os.Stat(filepath.Join(b.Root, "registry.sqlite")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("recovery created local authority", err)
@@ -112,6 +115,11 @@ func TestDuckLakeS3SharedPostgresRecoverySealAndACK(t *testing.T) {
 	for i := 1; i <= 2; i++ {
 		batch := LiveCommitBatch{ID: fmt.Sprintf("batch-%d", i), TenantID: "tenant-a", Scope: scope, Inputs: []LiveCommitInput{newLiveInput(t, key.ProjectID, "viewed", event.NewID(), "person", `{}`)}}
 		commitLiveFixture(t, a, owner, batch, &liveProofStager{objects: a.Remote, attempt: fence.AcquisitionID})
+	}
+	var committedSnapshot int64
+	snapshotQuery := `SELECT max(snapshot_id) FROM ` + SharedNativeSchema(scope.CatalogID) + `.ducklake_snapshot`
+	if err := a.SharedCatalog.QueryRowContext(ctx, snapshotQuery).Scan(&committedSnapshot); err != nil {
+		t.Fatal(err)
 	}
 	if err := a.AcknowledgeNativeEffects(ctx, fence, scope, 3); !errors.Is(err, ErrNativeEvidenceGap) {
 		t.Fatal("future ACK accepted", err)
@@ -168,7 +176,14 @@ func TestDuckLakeS3SharedPostgresRecoverySealAndACK(t *testing.T) {
 	if err != nil || page.AcknowledgedThrough != 2 {
 		t.Fatal(page, err)
 	}
-	p := b.Projects[key.ProjectID]
+	if len(b.Projects) != 0 {
+		t.Fatal("cold native recovery opened a DuckDB engine")
+	}
+	var recoveredSnapshot int64
+	if err := b.SharedCatalog.QueryRowContext(ctx, snapshotQuery).Scan(&recoveredSnapshot); err != nil || recoveredSnapshot != committedSnapshot {
+		t.Fatal("seal, ACK, or takeover wrote a DuckLake snapshot", committedSnapshot, recoveredSnapshot, err)
+	}
+	p := a.Projects[key.ProjectID]
 	var currentLegacyGeneration uint64
 	if err := p.DB.QueryRowContext(ctx, "SELECT generation FROM lake.project_write_guard WHERE id=1").Scan(&currentLegacyGeneration); err != nil {
 		t.Fatal(err)
@@ -177,10 +192,10 @@ func TestDuckLakeS3SharedPostgresRecoverySealAndACK(t *testing.T) {
 		t.Fatalf("a hosted write rewrote the legacy guard: generation %d to %d", legacyGeneration, currentLegacyGeneration)
 	}
 	var proofs int
-	if err := p.DB.QueryRowContext(ctx, `SELECT count(*) FROM lake.native_commit_proofs`).Scan(&proofs); err != nil || proofs != 2 {
+	if err := b.SharedCatalog.QueryRowContext(ctx, `SELECT count(*) FROM pc_native_hosted_proofs WHERE source_id=$1 AND project_id=$2 AND stream_id=$3`, key.SourceID, key.ProjectID, scope.StreamID).Scan(&proofs); err != nil || proofs != 2 {
 		t.Fatal("ACK pruned proof", proofs, err)
 	}
-	if _, err := p.DB.ExecContext(ctx, `DELETE FROM lake.native_commit_proofs WHERE effect_seq=1`); err != nil {
+	if _, err := b.SharedCatalog.ExecContext(ctx, `DELETE FROM pc_native_hosted_proofs WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 AND effect_seq=1`, key.SourceID, key.ProjectID, scope.StreamID); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.AcknowledgeNativeEffects(ctx, nextFence, scope, 2); !errors.Is(err, ErrNativeEvidenceGap) {
@@ -456,6 +471,9 @@ func TestDuckLakeS3SharedPostgresRecoveryTwoColdWorkers(t *testing.T) {
 		})
 		if err != nil {
 			t.Fatal(err)
+		}
+		if len(worker.Projects) != 0 {
+			t.Fatal("recovery opened a DuckDB engine")
 		}
 		if err := session.Release(); err != nil {
 			t.Fatal(err)
