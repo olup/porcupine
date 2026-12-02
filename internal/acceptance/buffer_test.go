@@ -264,6 +264,14 @@ func TestBufferedAcceptanceFailureBackpressureAndStableRetry(t *testing.T) {
 	if retry.ID != first.ID || !reflect.DeepEqual(retry, first) {
 		t.Fatal("retry changed batch identity or contents")
 	}
+	results <- ErrFlushDeferred
+	waitBuffer(t, b, func(s BufferSnapshot) bool { return s.Inflight == 0 })
+	if _, err := b.Accept(t.Context(), testBufferBatch("p", 1), Peer{}, false); !errors.As(err, &failure) || !failure.Retry {
+		t.Fatal("deferral lifted backpressure after a failed write", err)
+	}
+	if retry := nextFlush(t, calls); retry.ID != first.ID {
+		t.Fatal("deferral changed batch identity")
+	}
 	results <- nil
 	waitBuffer(t, b, func(s BufferSnapshot) bool { return !s.failed && s.Events == 0 })
 	if err := b.Drain(t.Context()); err != nil {

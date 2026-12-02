@@ -113,7 +113,7 @@ func (f *hostedLiveFlusher) flushDirectLive(ctx context.Context, batches []accep
 		index := indices[i]
 		session := group.Session(key)
 		if session == nil {
-			results[index] = lakeapi.ErrProjectWriteBusy
+			results[index] = errors.Join(acceptance.ErrFlushDeferred, lakeapi.ErrProjectWriteBusy)
 			continue
 		}
 		if ctx.Err() != nil {

@@ -243,6 +243,84 @@ func TestGroupedFlushJournalRestoresFailedMember(t *testing.T) {
 	}
 }
 
+func TestGroupedFlushDeferredMemberKeepsJournalAdmission(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "worker.sqlite")
+	open := func() *sql.DB {
+		t.Helper()
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	db := open()
+	if _, err := db.ExecContext(t.Context(), `CREATE TABLE requests (
+		seq INTEGER PRIMARY KEY, project_id TEXT NOT NULL, batch_id TEXT,
+		admitted_at INTEGER NOT NULL, payload BLOB NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	c := testBufferConfig()
+	c.ProjectMaxEvents = 2
+	c.RetryMin, c.RetryMax = time.Hour, time.Hour
+	attempted := make(chan FlushBatch, 1)
+	c.FlushGroup = &FlushGroupConfig{
+		MaxProjects: 4, MaxBytes: c.MaxBytes, MaxDuration: time.Second,
+		Writer: func(_ context.Context, batches []FlushBatch) []error {
+			attempted <- batches[0]
+			return []error{ErrFlushDeferred}
+		},
+	}
+	start := func(ctx context.Context, db *sql.DB) *Buffer {
+		t.Helper()
+		b, err := NewJournalBuffer(t.Context(), ctx, c, unexpectedSingleFlush(t), nil, nil, db, func() {})
+		if err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		return b
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	b := start(ctx, db)
+	acceptGroupedTestBatch(t, b, "busy", 1)
+	waitBuffer(t, b, func(s BufferSnapshot) bool { return s.failed && s.Inflight == 0 })
+	original := nextFlush(t, attempted)
+
+	followup := testBufferBatch("busy", 1)
+	followup.Events[0].Event.MessageID = "after-deferral"
+	result, err := b.Accept(t.Context(), followup, Peer{}, true)
+	ack, ok := result.(BufferedResult)
+	if err != nil || !ok || !ack.Journaled || len(ack.Receipts) != 1 || ack.Receipts[0].MessageID != "after-deferral" {
+		t.Fatalf("admission during deferral: result=%+v err=%v", result, err)
+	}
+	if _, err := b.Accept(t.Context(), followup, Peer{}, false); err == nil || err.Error() != "buffer is full" {
+		t.Fatalf("admission exceeded the project limit: %v", err)
+	}
+	stop()
+	drain, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := b.Drain(drain); err == nil || drain.Err() != nil {
+		t.Fatalf("expected a stopped worker with journaled requests, got %v", err)
+	}
+
+	replayed := make(chan FlushBatch, 2)
+	c.FlushGroup.Writer = func(_ context.Context, batches []FlushBatch) []error {
+		for _, batch := range batches {
+			replayed <- batch
+		}
+		return make([]error, len(batches))
+	}
+	if err := start(drain, open()).Drain(drain); err != nil {
+		t.Fatal(err)
+	}
+	first, second := nextFlush(t, replayed), nextFlush(t, replayed)
+	if first.ID != original.ID || len(first.Events) != 1 || first.Events[0].Input.Event.MessageID != "stable-message" ||
+		len(second.Events) != 1 || second.Events[0].Input.Event.MessageID != "after-deferral" {
+		t.Fatalf("journal replay changed batch identity or admission order: %v, %v", first, second)
+	}
+}
+
 func unexpectedSingleFlush(t *testing.T) FlushFunc {
 	t.Helper()
 	return func(_ context.Context, batch FlushBatch) error {

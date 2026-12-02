@@ -72,6 +72,7 @@ CREATE TABLE pc_native_direct_live_duplicates (
 	hostedBookkeepingRegistryStep,
 	hostedCompactionRegistryStep,
 	hostedCompactionAgeRegistryStep,
+	nativeRegistryDirectLiveUUIDScope,
 }
 
 const hostedCompactionAgeRegistryStep = `ALTER TABLE pc_native_compaction
@@ -143,6 +144,21 @@ $$;`
 const nativeRegistryDirectUploadSeal = `ALTER TABLE pc_native_projects ADD COLUMN direct_uploads_sealed boolean NOT NULL DEFAULT false;
 UPDATE pc_native_projects p SET direct_uploads_sealed=true FROM pc_native_hosted_deletion d
 WHERE p.source_id=d.source_id AND p.project_id=d.project_id;`
+
+// The fenced writer updates positions and UUIDs in the same transaction. The
+// project deletion path removes both together, so UUID inserts need no FK
+// check for every event. The migration fails if a row has no matching position.
+const nativeRegistryDirectLiveUUIDScope = `
+ALTER TABLE pc_native_direct_live_positions ADD COLUMN scope_id bigint GENERATED ALWAYS AS IDENTITY UNIQUE;
+ALTER TABLE pc_native_direct_live_uuids RENAME TO pc_native_direct_live_uuids_old;
+CREATE TABLE pc_native_direct_live_uuids (
+ scope_id bigint NOT NULL, uuid bytea NOT NULL, admitted_at timestamptz NOT NULL);
+INSERT INTO pc_native_direct_live_uuids(scope_id,uuid,admitted_at)
+SELECT p.scope_id,u.uuid,u.admitted_at FROM pc_native_direct_live_uuids_old u
+LEFT JOIN pc_native_direct_live_positions p USING(source_id,project_id,stream_id);
+DROP TABLE pc_native_direct_live_uuids_old;
+ALTER TABLE pc_native_direct_live_uuids ADD PRIMARY KEY(scope_id,uuid);
+CREATE INDEX pc_native_direct_live_uuids_age ON pc_native_direct_live_uuids(scope_id,admitted_at);`
 
 // Caller holds the domain initialization advisory lock. Catalog metadata can
 // use a different database from application control, so lake owns this runner.

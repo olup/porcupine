@@ -185,8 +185,21 @@ func TestDuckLakeS3SharedPostgresDirectLiveGroup(t *testing.T) {
 	}
 	releaseDirectLiveTestGroup(t, retry)
 
+	var deletedUUIDScope int64
+	if err := reader.SharedCatalog.QueryRowContext(ctx, `SELECT scope_id FROM pc_native_direct_live_positions
+WHERE source_id=$1 AND project_id=$2 AND stream_id=$3`, scopes[0].Key.SourceID, scopes[0].Key.ProjectID, scopes[0].StreamID).Scan(&deletedUUIDScope); err != nil {
+		t.Fatal(err)
+	}
 	files := directLiveTestParquetKeys(t, writer, keys[0].ProjectID)
 	deleteDirectLiveTestProject(t, reader, peer, scopes[0], files)
+	var deletedRows, peerRows int64
+	if err := reader.SharedCatalog.QueryRowContext(ctx, `SELECT
+ (SELECT count(*) FROM pc_native_direct_live_uuids WHERE scope_id=$1),
+ (SELECT count(*) FROM pc_native_direct_live_uuids u JOIN pc_native_direct_live_positions p USING(scope_id)
+  WHERE p.source_id=$2 AND p.project_id=$3 AND p.stream_id=$4)`, deletedUUIDScope,
+		scopes[1].Key.SourceID, scopes[1].Key.ProjectID, scopes[1].StreamID).Scan(&deletedRows, &peerRows); err != nil || deletedRows != 0 || peerRows != 2 {
+		t.Fatalf("dedup index rows after deletion: deleted project=%d, peer=%d, err=%v", deletedRows, peerRows, err)
+	}
 	if remaining := directLiveTestParquetKeys(t, reader, keys[0].ProjectID); len(remaining) != 0 {
 		t.Fatalf("project deletion left direct files: %v", remaining)
 	}

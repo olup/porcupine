@@ -25,6 +25,11 @@ import (
 // pending input for that project. The writer must not retain or mutate the batch.
 type FlushFunc func(context.Context, FlushBatch) error
 
+// ErrFlushDeferred means the writer could not acquire this project's write
+// lock and did not attempt the batch. The project can still admit requests
+// within its buffer and journal limits.
+var ErrFlushDeferred = errors.New("hosted live flush deferred for an occupied project")
+
 // ErrBatchTooLarge requests a split and proves the batch never reached native commit.
 var ErrBatchTooLarge = errors.New("hosted live batch exceeds output limits")
 
@@ -114,15 +119,16 @@ func (c BufferConfig) validate() error {
 }
 
 type bufferedProject struct {
-	pending         []BufferedEvent
-	pendingBytes    int64
-	pendingCommands int
-	oldest          time.Time
-	ready           []*FlushBatch
-	running         bool
-	retryDelay      time.Duration
-	retryAt         time.Time
-	quarantine      string
+	pending          []BufferedEvent
+	pendingBytes     int64
+	pendingCommands  int
+	oldest           time.Time
+	ready            []*FlushBatch
+	running          bool
+	retryDelay       time.Duration
+	retryAt          time.Time
+	admissionBlocked bool
+	quarantine       string
 }
 type BufferSnapshot struct {
 	Bytes                          int64
@@ -678,6 +684,9 @@ func (b *Buffer) complete(result flushCompletion) {
 		p.quarantine = ""
 		observe("ok")
 	default:
+		if !errors.Is(result.err, ErrFlushDeferred) {
+			p.admissionBlocked = true
+		}
 		if errors.Is(result.err, ErrNativeFlushTimeout) && p.ready[0].CanSplit() {
 			p.ready[0].recoverFirst = true
 		}
@@ -705,6 +714,7 @@ func (b *Buffer) complete(result flushCompletion) {
 	p.ready[0] = nil
 	p.ready = p.ready[1:]
 	p.retryAt, p.retryDelay = time.Time{}, 0
+	p.admissionBlocked = false
 	if len(p.pending) == 0 && len(p.ready) == 0 {
 		delete(b.projects, result.project)
 		b.bytes -= bufferedProjectOverhead + int64(len(result.project))
@@ -712,9 +722,10 @@ func (b *Buffer) complete(result flushCompletion) {
 }
 
 func (b *Buffer) retryJournal(p *bufferedProject, operation string) {
-	if p.retryDelay == 0 {
+	if !p.admissionBlocked {
 		slog.Error("worker ingestion journal unavailable", "operation", operation)
 	}
+	p.admissionBlocked = true
 	b.retry(p)
 }
 
@@ -771,7 +782,7 @@ func (b *Buffer) projectForAdmissionLocked(projectID string) (*bufferedProject, 
 		return nil, &Failure{Message: "buffer is unavailable or draining", Retry: true, Pressure: true}
 	case p != nil && p.quarantine != "":
 		return nil, ErrProjectQuarantined
-	case p != nil && p.retryDelay > 0:
+	case p != nil && p.admissionBlocked:
 		return nil, &Failure{Message: "project buffer is retrying a flush", Retry: true, Pressure: true}
 	}
 	return p, nil
