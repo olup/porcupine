@@ -27,6 +27,7 @@ func checkDirectFlusherGroup(t *testing.T, encrypted bool) {
 	config := hostedJourneyConfig(t, sharedPostgresDSN(t), nativeS3Fixture(t))
 	config.HostedLiveWriter = HostedLiveWriterDirect
 	config.DuckLake.Encrypted = encrypted
+	config.MetricsEnabled = true
 	service, host, _ := hostedCleanupWorker(t, config)
 	flusher := service.hosted.flusher
 	ctx := t.Context()

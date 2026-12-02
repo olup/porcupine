@@ -441,7 +441,8 @@ func (c *directCatalog) scanParquet(ctx context.Context, f directFile, fields []
 		if index, found := byFieldID[field.id]; found {
 			indices = append(indices, index)
 		} else if !f.allowsMissingColumn(field) {
-			return directUnsupported(directFallbackParquet, fmt.Sprintf("Parquet column %s is missing", field.name))
+			return directUnsupported(directFallbackParquet, fmt.Sprintf("Parquet column %s is missing (file snapshot %d, column begin %d, nullable %t, NULL initial default %t)",
+				field.name, f.schemaSnapshot, field.begin, field.nullable, field.initialDefaultNull))
 		}
 	}
 	if len(indices) == 0 {
@@ -517,8 +518,8 @@ func (f directFile) allowsMissingColumn(column directColumn) bool {
 	if column.id == directDeleteSnapshotColumn.id {
 		return true
 	}
-	// Hosted schema 4 added tenant_id with a NULL default. A file whose
-	// newest row predates that column represents the tenant as SQL NULL.
+	// Hosted schema 4 added tenant_id with a NULL default. Initialization
+	// writes the original guard and adds the column in one transaction.
 	return f.table != nil && f.table.name == "hosted_write_guard" && column.name == "tenant_id" &&
-		column.nullable && column.initialDefaultNull && f.schemaSnapshot < column.begin
+		column.nullable && column.initialDefaultNull && f.schemaSnapshot <= column.begin
 }

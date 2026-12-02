@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/olup/porcupine/internal/event"
@@ -15,7 +16,10 @@ import (
 const (
 	directLiveCycleTimeout  = 25 * time.Second
 	directLiveCommitTimeout = 5 * time.Second
-	directLiveWorkers       = 4
+	directLiveUploadWorkers = 4
+
+	// DirectLivePrepareWorkers bounds parallel catalog reads and Parquet encoding.
+	DirectLivePrepareWorkers = 8
 )
 
 // DirectLiveMember binds one staged batch to a member of its write group.
@@ -109,8 +113,14 @@ func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *Projec
 	})
 
 	started := time.Now()
-	runDirectLiveWorkers(prepared, func(p *directPreparedLive) {
-		p.outcome.Result, p.outcome.Err = s.prepareDirectLive(p)
+	var catchupBytes atomic.Int64
+	runDirectLiveWorkers(prepared, DirectLivePrepareWorkers, func(p *directPreparedLive) {
+		catchup := directLiveCatchupReservation{total: &catchupBytes}
+		p.outcome.Result, p.outcome.Err = s.prepareDirectLive(p, &catchup)
+		if p.outcome.Err != nil {
+			p.effective = nil
+			catchup.release()
+		}
 	})
 	// StageLiveEffects can open a control transaction on the shared session.
 	for _, p := range prepared {
@@ -121,7 +131,7 @@ func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *Projec
 	stats.PrepareDuration = time.Since(started)
 
 	started = time.Now()
-	runDirectLiveWorkers(prepared, func(p *directPreparedLive) {
+	runDirectLiveWorkers(prepared, directLiveUploadWorkers, func(p *directPreparedLive) {
 		if p.outcome.Result == nil && p.duplicateFingerprint == "" {
 			p.outcome.Err = s.uploadDirectLive(p)
 		}
@@ -144,10 +154,10 @@ func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *Projec
 	return outcomes, stats
 }
 
-func runDirectLiveWorkers(prepared []*directPreparedLive, work func(*directPreparedLive)) {
+func runDirectLiveWorkers(prepared []*directPreparedLive, limit int, work func(*directPreparedLive)) {
 	var workers sync.WaitGroup
 	queue := make(chan *directPreparedLive)
-	for range min(directLiveWorkers, len(prepared)) {
+	for range min(limit, len(prepared)) {
 		workers.Go(func() {
 			for p := range queue {
 				if p.outcome.Err == nil {
@@ -163,7 +173,7 @@ func runDirectLiveWorkers(prepared []*directPreparedLive, work func(*directPrepa
 	workers.Wait()
 }
 
-func (s *DuckLakeStore) prepareDirectLive(p *directPreparedLive) (LiveCommitResult, error) {
+func (s *DuckLakeStore) prepareDirectLive(p *directPreparedLive, catchup *directLiveCatchupReservation) (LiveCommitResult, error) {
 	ctx := p.ctx
 	member, fence := p.member, p.fence
 	batch := member.Batch
@@ -241,7 +251,7 @@ func (s *DuckLakeStore) prepareDirectLive(p *directPreparedLive) (LiveCommitResu
 		return nil, errors.New("direct live deduplication window must be positive")
 	}
 	started = time.Now()
-	positions, seed, err := c.directLiveSelections(ctx, batch, p.now, p.window)
+	positions, seed, err := c.directLiveSelections(ctx, batch, p.now, p.window, catchup)
 	member.Observe.since(LiveCommitHeads, started)
 	if err != nil {
 		return nil, err

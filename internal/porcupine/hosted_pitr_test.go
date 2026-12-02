@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -149,7 +150,8 @@ WHERE project_id IN ($1,$2,$3,$4)`, projectA, projectB, projectC, hostedProject)
 		t.Fatalf("hosted cleanup crossed the current restore target: %v", err)
 	}
 	closeHosted()
-	beforeRestore := fixture.keys(t, fixture.storage.Prefix)
+	prefix := strings.TrimSuffix(fixture.storage.Prefix, "/") + "/"
+	beforeRestore := fixture.keys(t, prefix)
 	for _, key := range hostedKeys {
 		if !slices.Contains(beforeRestore, key) {
 			t.Fatalf("hosted cleanup dropped retained object %s", key)
@@ -179,7 +181,7 @@ WHERE project_id IN ($1,$2,$3,$4)`, projectA, projectB, projectC, hostedProject)
 	if id := pitrReadHostedOutput(t, restored, scope); id != deliveryID {
 		t.Fatalf("restored output changed delivery identity: %s != %s", id, deliveryID)
 	}
-	if afterRestore := fixture.keys(t, fixture.storage.Prefix); !slices.Equal(beforeRestore, afterRestore) {
+	if afterRestore := fixture.keys(t, prefix); !slices.Equal(beforeRestore, afterRestore) {
 		t.Fatalf("recovery changed S3 objects: before=%v after=%v", beforeRestore, afterRestore)
 	}
 	native := restoredHosted.hosted.native

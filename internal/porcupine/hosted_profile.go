@@ -129,6 +129,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	h.flusher.beginLiveFlush = s.queries.BeginLiveFlush
 	flushLive := h.flusher.FlushLive
 	if c.HostedLiveWriter == HostedLiveWriterDirect {
+		h.native.SharedCatalog.SetMaxIdleConns(lakeapi.DirectLivePrepareWorkers)
 		flushLive = h.flusher.FlushLiveGroupFallback
 		h.flusher.directDedupWindow = c.HostedLiveDedupWindow
 		if h.flusher.directDedupWindow == 0 {

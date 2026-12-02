@@ -80,10 +80,10 @@ func TestSharedNativeDirectUploadIntents(t *testing.T) {
 	// data file, positional delete, or file already queued for native cleanup.
 	schema := SharedNativeSchema(a.CatalogID)
 	ddl := strings.ReplaceAll(`CREATE SCHEMA meta;
-CREATE TABLE meta.ducklake_data_file(path text);
+CREATE TABLE meta.ducklake_data_file(path text,end_snapshot bigint);
 CREATE TABLE meta.ducklake_delete_file(path text);
 CREATE TABLE meta.ducklake_files_scheduled_for_deletion(path text);
-INSERT INTO meta.ducklake_data_file VALUES('year=2026/month=9/ducklake-0195e082-c000-7000-8000-000000000001.parquet');
+INSERT INTO meta.ducklake_data_file VALUES('year=2026/month=9/ducklake-0195e082-c000-7000-8000-000000000001.parquet',17);
 INSERT INTO meta.ducklake_delete_file VALUES('ducklake-0195e082-c000-7000-8000-000000000002-delete.parquet');
 INSERT INTO meta.ducklake_files_scheduled_for_deletion VALUES('s3://bucket/project/ducklake-0195e082-c000-7000-8000-000000000003.parquet');`, "meta", schema)
 	if _, err := db.ExecContext(ctx, ddl); err != nil {

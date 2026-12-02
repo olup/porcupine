@@ -101,6 +101,9 @@ func TestDuckLakeS3SharedPostgresDirectLiveDeduplicationWindow(t *testing.T) {
 	if rows.Next() || rows.Err() != nil {
 		t.Fatalf("unexpected result after both arrivals: %v", rows.Err())
 	}
+	if _, err := reader.LoadEventProjections(ctx, key.ProjectID, []string{input.Event.UUID}); !errors.Is(err, ErrEventHeadAmbiguous) {
+		t.Fatalf("UUID-only mutation lookup did not report ambiguous retained arrivals: %v", err)
+	}
 }
 
 type directLiveTestStagerFunc func(context.Context, SelectedLiveEffects) (StagedLiveEffects, error)

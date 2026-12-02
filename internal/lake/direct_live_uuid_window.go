@@ -9,14 +9,14 @@ import (
 
 const directLiveUUIDPruneLimit = 1024
 
-func loadDirectLiveUUIDs(ctx context.Context, tx *sql.Tx, scope HostedProjectScope, inputs []LiveCommitInput, now time.Time, window time.Duration) (map[string]time.Time, error) {
+func loadDirectLiveUUIDs(ctx context.Context, tx *sql.Tx, scope HostedProjectScope, inputs []LiveCommitInput, earliest time.Time, window time.Duration) (map[string]time.Time, error) {
 	uuids := make([][]byte, len(inputs))
 	for i, input := range inputs {
 		uuids[i] = []byte(input.Event.UUID)
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT uuid,admitted_at FROM pc_native_direct_live_uuids
 WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 AND uuid=ANY($4::bytea[]) AND admitted_at >= $5`,
-		scope.Key.SourceID, scope.Key.ProjectID, scope.StreamID, uuids, now.Add(-window))
+		scope.Key.SourceID, scope.Key.ProjectID, scope.StreamID, uuids, earliest.Add(-window))
 	if err != nil {
 		return nil, err
 	}
