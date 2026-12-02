@@ -131,6 +131,7 @@ func TestDuckLakeS3SharedPostgresHostedCleanupBatches(t *testing.T) {
 	started := time.Now()
 	now := started.Add(time.Hour)
 	prepareDirectLiveTestCleanup(t, store, key)
+	store.Config.SnapshotRetention = 2 * time.Hour
 	err = store.runHostedMaintenance(ctx, session, func(ctx context.Context, p *ProjectLake, fence ProjectWriteFence, _ HostedProjectScope) error {
 		var stats DuckLakeMaintenanceStats
 		if err := p.hostedMaintenanceStatement(ctx, session, fence, "CALL ducklake_merge_adjacent_files('lake',max_compacted_files=>1)", false, &stats); err != nil {
@@ -149,8 +150,10 @@ func TestDuckLakeS3SharedPostgresHostedCleanupBatches(t *testing.T) {
 	if len(inputs) < 2 || old < len(inputs) {
 		t.Fatalf("expected compaction inputs on the deletion schedule, got %d from %v", old, inputs)
 	}
-	// Extend the real compaction's schedule group with already-absent keys.
-	// One group exercises S3's limit without a thousand fixture PUTs.
+	// Merge and expiry can schedule files in separate transactions. Put them
+	// in one group, then add absent keys to exercise the S3 request limit.
+	_, err = store.SharedCatalog.ExecContext(ctx, `UPDATE `+schedule+` SET schedule_start=(SELECT max(schedule_start) FROM `+schedule+`)`)
+	s3FixtureError(t, fixture, "combine fixture schedule groups", err)
 	const total = 1001
 	_, err = store.SharedCatalog.ExecContext(ctx, `WITH batch AS (SELECT max(data_file_id) AS last_id, min(schedule_start) AS started FROM `+schedule+`)
 INSERT INTO `+schedule+` (data_file_id,path,path_is_relative,schedule_start)
