@@ -41,6 +41,12 @@ func sharedNativeStores(t *testing.T) (context.Context, *DuckLakeStore, *DuckLak
 	fixture := nativeS3Fixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	t.Cleanup(cancel)
+	a, b, config := openSharedNativeStores(t, dsn, fixture)
+	return ctx, a, b, config
+}
+
+func openSharedNativeStores(t *testing.T, dsn string, fixture duckLakeS3Fixture) (*DuckLakeStore, *DuckLakeStore, DuckLakeConfig) {
+	t.Helper()
 	config := DuckLakeConfig{Directory: filepath.Join(t.TempDir(), "first"), PostgresURL: dsn, SharedSourceID: event.NewID(), S3: &fixture.storage, MemoryLimitMB: 128, Threads: 1, MaxOpenProjects: 2, DisableCleanup: true}
 	a, err := NewDuckLake(config)
 	if err != nil {
@@ -61,7 +67,7 @@ func sharedNativeStores(t *testing.T) (context.Context, *DuckLakeStore, *DuckLak
 			t.Error(err)
 		}
 	})
-	return ctx, a, b, config
+	return a, b, config
 }
 
 func TestDuckLakeS3SharedPostgresRegistryColdDiscovery(t *testing.T) {

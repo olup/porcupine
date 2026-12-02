@@ -44,12 +44,24 @@ func (m *operationalMetrics) observeDirectLiveCycle(batches []acceptance.FlushBa
 		took time.Duration
 	}{
 		{"prepare", stats.PrepareDuration},
+		{"stage", stats.StageDuration},
 		{"upload", stats.UploadDuration},
 		{"commit", stats.CommitDuration},
 	} {
-		if phase.took > 0 {
-			m.ObserveDuration("porcupine_direct_live_phase_duration_seconds", phase.took, observability.Label{Name: "phase", Value: phase.name})
-		}
+		m.observeDirectLivePhase(phase.name, phase.took, stats.Timeouts[phase.name])
+	}
+}
+
+func (m *operationalMetrics) observeDirectLivePhase(phase string, elapsed time.Duration, timeouts int) {
+	if m == nil {
+		return
+	}
+	label := observability.Label{Name: "phase", Value: phase}
+	if elapsed > 0 {
+		m.ObserveDuration("porcupine_direct_live_phase_duration_seconds", elapsed, label)
+	}
+	if timeouts > 0 {
+		m.Add("porcupine_direct_live_phase_timeouts_total", uint64(timeouts), label)
 	}
 }
 

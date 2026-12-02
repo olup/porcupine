@@ -179,9 +179,20 @@ writer's attempted object uploads and instrumented catalog statements.
 `porcupine_direct_live_cycle_duration_seconds` measures wall time through
 completion of the direct path. `porcupine_direct_live_cycle_cpu_seconds`
 measures process CPU sampled over the same interval. Concurrent worker work
-can contribute to that sample. `porcupine_direct_live_phase_duration_seconds{phase}`
-measures preparation, uploading, and commit. `porcupine_direct_live_fallbacks_total{reason}`
-counts project batches handed to the DuckDB writer.
+can contribute to that sample.
+
+`porcupine_direct_live_phase_duration_seconds{phase}` measures group wall time
+for each phase. `preflight` covers coordinator acquisition, project and batch
+lookup, and event ID reservation. `prepare` covers catalog reads and Parquet
+encoding. `stage` covers effect reservation, effect object uploads, and commit
+proof staging. `upload` covers Parquet uploads and their upload intent records.
+`commit` covers the catalog transaction. `publish` covers effect publication.
+`cleanup` covers activity ticket settlement and coordinator release.
+
+`porcupine_direct_live_phase_timeouts_total{phase}` counts project batches
+affected by a deadline in a direct writer phase. A shared deadline can affect
+more than one batch. `porcupine_direct_live_fallbacks_total{reason}` counts
+project batches handed to the DuckDB writer.
 
 `porcupine_ingestion_admission_guard_duration_seconds{outcome}` measures
 the hosted PostgreSQL guard before the live request enters the memory buffer.

@@ -18,7 +18,9 @@ import (
 func TestDuckLakeS3SharedPostgresDirectLiveGroup(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)
-	ctx, writer, reader, config := sharedNativeStores(t)
+	writer, reader, config := openSharedNativeStores(t, sharedPostgresDSN(t), nativeS3Fixture(t))
+	// The suite timeout bounds fixture setup and the journey independently of the direct cycle's deadline.
+	ctx := t.Context()
 	control := writer.SharedCatalog
 	coordinator := directLiveTestCoordinator(t, control)
 	scopes := make([]HostedProjectScope, 2)
@@ -28,7 +30,7 @@ func TestDuckLakeS3SharedPostgresDirectLiveGroup(t *testing.T) {
 		var err error
 		scopes[i], err = reader.InitializeHostedProject(ctx, keys[i])
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("initialize hosted project %q: %v", project, err)
 		}
 	}
 	peer, err := NewPostgresProjectCoordinator(reader.SharedCatalog, DefaultProjectCoordinatorConfig())

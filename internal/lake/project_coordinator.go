@@ -201,6 +201,10 @@ func (s *ProjectWriteSession) RunNative(ctx context.Context, call func(context.C
 	stop := context.AfterFunc(s.ctx, func() { cancel(ErrProjectWriteSessionLost) })
 	defer func() { stop(); cancel(context.Canceled) }()
 	s.operations.Lock()
+	if err := nativeCtx.Err(); err != nil {
+		s.operations.Unlock()
+		return err
+	}
 	bounded, finish := context.WithTimeout(nativeCtx, s.owner.config.ProbeTimeout)
 	err := s.checkPhysicalSession(bounded)
 	finish()
