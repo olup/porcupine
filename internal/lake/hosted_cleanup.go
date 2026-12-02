@@ -58,6 +58,15 @@ func (s *DuckLakeStore) CleanupHostedProject(ctx context.Context, session *Proje
 		return stats, ErrHostedProjectNotReady
 	}
 	err = s.runHostedMaintenance(ctx, session, func(ctx context.Context, p *ProjectLake, fence ProjectWriteFence, scope HostedProjectScope) error {
+		orphanFiles, moreUploads, err := s.reconcileDirectUploads(ctx, scope, fence, now, fileBefore)
+		if err != nil {
+			return err
+		}
+		stats.FilesDeleted = orphanFiles
+		moreUUIDs, err := registry.pruneHostedDirectLiveUUIDs(ctx, scope, now)
+		if err != nil {
+			return err
+		}
 		var native DuckLakeMaintenanceStats
 		if err := p.hostedMaintenanceStatement(ctx, session, fence, "CALL ducklake_rewrite_data_files('lake',delete_threshold=>0,max_compacted_files=>1)", false, &native); err != nil {
 			return err
@@ -77,7 +86,7 @@ func (s *DuckLakeStore) CleanupHostedProject(ctx context.Context, session *Proje
 			}
 			stats.SnapshotsExpired = int64(len(versions))
 		}
-		stats.More = more
+		stats.More = more || moreUploads || moreUUIDs
 		witness, err := registry.hostedFileWitness(ctx, scope.Key.ProjectID)
 		if err != nil {
 			return err
@@ -98,7 +107,7 @@ func (s *DuckLakeStore) CleanupHostedProject(ctx context.Context, session *Proje
 				if err := p.hostedMaintenanceStatement(ctx, session, fence, statement, true, &native); err != nil {
 					return err
 				}
-				stats.FilesDeleted = files
+				stats.FilesDeleted += files
 			}
 			if err := registry.saveHostedFileWitness(ctx, scope.Key.ProjectID, hostedFileWitness{}); err != nil {
 				return err

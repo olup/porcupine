@@ -86,6 +86,8 @@ type BufferConfig struct {
 	FlushInterval, RetryMin, RetryMax                    time.Duration
 	Clock                                                func() time.Time
 	Metrics                                              *observability.Registry
+	// FlushGroup enables worker-wide age ticks and dispatches each group on one flush slot.
+	FlushGroup *FlushGroupConfig
 	// ClassifyFlushError returns a quarantine code or a code for a request rejected before commit.
 	ClassifyFlushError func(error) (projectCode, requestCode string)
 	// FlushRetryReason returns a fixed metric label for an error the buffer will retry.
@@ -104,6 +106,9 @@ func (c BufferConfig) validate() error {
 	}
 	if c.ProjectMaxBytes > c.MaxBytes || c.ProjectMaxEvents > c.MaxEvents || c.FlushBytes > c.ProjectMaxBytes {
 		return errors.New("project buffer limits and flush threshold exceed their enclosing capacity")
+	}
+	if g := c.FlushGroup; g != nil && (g.Writer == nil || g.MaxProjects <= 0 || g.MaxBytes <= 0 || g.MaxDuration <= 0) {
+		return errors.New("grouped flush writer, project limit, byte limit and duration must be configured")
 	}
 	return nil
 }
@@ -140,6 +145,7 @@ type Buffer struct {
 	projects                       map[string]*bufferedProject
 	bytes                          int64
 	events, running                int
+	groupRunning                   int
 	droppedRequests, droppedEvents uint64
 	draining                       bool
 	stopped                        bool
@@ -153,6 +159,7 @@ type flushCompletion struct {
 	id      string
 	err     error
 	elapsed time.Duration
+	grouped bool
 }
 
 // The byte budget charges owned payloads plus conservative allowances for structs,
@@ -179,6 +186,10 @@ func newBuffer(ctx context.Context, c BufferConfig, writer FlushFunc, lockAdmiss
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if c.FlushGroup != nil {
+		group := *c.FlushGroup
+		c.FlushGroup = &group
 	}
 	b := &Buffer{
 		config: c, writer: writer, journal: journal, lockAdmission: lockAdmission, keys: keys, ctx: ctx,
@@ -480,6 +491,10 @@ func (b *Buffer) run() {
 	}()
 	// Leave room for new requests while a batch commits, including when a request crosses the trigger.
 	flushEvents := min(b.config.FlushEvents, max(1, b.config.ProjectMaxEvents/3))
+	var groupCutoff, nextGroupTick time.Time
+	if b.config.FlushGroup != nil {
+		nextGroupTick = b.config.Clock().Add(b.config.FlushInterval)
+	}
 	for {
 		b.mu.Lock()
 		stopping := b.ctx.Err() != nil
@@ -488,46 +503,19 @@ func (b *Buffer) run() {
 		}
 		now := b.config.Clock()
 		wait := b.config.FlushInterval
-		for project, p := range b.projects {
-			if stopping || b.ctx.Err() != nil {
-				stopping = true
-				b.draining = true
-				break
-			}
-			if p.running {
-				continue
-			}
-			if now.Before(p.retryAt) {
-				wait = min(wait, p.retryAt.Sub(now))
-				continue
-			}
-			if len(p.ready) == 0 && len(p.pending) > 0 {
-				due := p.oldest.Add(b.config.FlushInterval)
-				if b.draining || p.pendingBytes >= b.config.FlushBytes || len(p.pending) >= flushEvents || p.pendingCommands >= b.config.FlushIdentityCommands || !now.Before(due) {
-					if err := b.sealPending(project, p); err != nil {
-						b.retryJournal(p, "seal")
-						wait = min(wait, p.retryDelay)
-						continue
-					}
-				} else {
-					wait = min(wait, due.Sub(now))
-					continue
+		if !stopping {
+			if b.config.FlushGroup == nil {
+				b.scheduleSingles(now, flushEvents, &wait)
+			} else {
+				if !now.Before(nextGroupTick) {
+					groupCutoff = now
+					nextGroupTick = now.Add(b.config.FlushInterval)
 				}
+				wait = min(wait, nextGroupTick.Sub(now))
+				b.scheduleGrouped(now, groupCutoff, flushEvents, &wait)
 			}
-			if len(p.ready) == 0 {
-				continue
-			}
-			if b.running >= b.config.MaxFlushes {
-				continue
-			}
-			batch := *p.ready[0]
-			p.running = true
-			b.running++
-			go func() {
-				started := time.Now()
-				err := b.writer(b.ctx, batch)
-				b.completed <- flushCompletion{project: batch.ProjectID, id: batch.ID, err: err, elapsed: time.Since(started)}
-			}()
+			stopping = b.ctx.Err() != nil
+			b.draining = b.draining || stopping
 		}
 		drained := b.draining && b.events == 0 || stopping && b.running == 0
 		b.mu.Unlock()
@@ -551,6 +539,66 @@ func (b *Buffer) run() {
 		}
 	}
 }
+
+func (b *Buffer) thresholdReached(p *bufferedProject, flushEvents int) bool {
+	return p.pendingBytes >= b.config.FlushBytes || len(p.pending) >= flushEvents || p.pendingCommands >= b.config.FlushIdentityCommands
+}
+
+func (b *Buffer) due(p *bufferedProject, now time.Time, flushEvents int, wait *time.Duration) bool {
+	if p.running {
+		return false
+	}
+	if now.Before(p.retryAt) {
+		*wait = min(*wait, p.retryAt.Sub(now))
+		return false
+	}
+	if len(p.ready) > 0 || b.thresholdReached(p, flushEvents) {
+		return true
+	}
+	if len(p.pending) == 0 {
+		return false
+	}
+	at := p.oldest.Add(b.config.FlushInterval)
+	if b.draining || !now.Before(at) {
+		return true
+	}
+	*wait = min(*wait, at.Sub(now))
+	return false
+}
+
+func (b *Buffer) makeReady(project string, p *bufferedProject, wait *time.Duration) bool {
+	if len(p.ready) == 0 {
+		if err := b.sealPending(project, p); err != nil {
+			b.retryJournal(p, "seal")
+			*wait = min(*wait, p.retryDelay)
+			return false
+		}
+	}
+	return true
+}
+
+func (b *Buffer) scheduleSingles(now time.Time, flushEvents int, wait *time.Duration) {
+	for project, p := range b.projects {
+		if b.ctx.Err() != nil {
+			return
+		}
+		if b.due(p, now, flushEvents, wait) && b.makeReady(project, p, wait) && b.running < b.config.MaxFlushes {
+			b.startSingle(p)
+		}
+	}
+}
+
+func (b *Buffer) startSingle(p *bufferedProject) {
+	batch := *p.ready[0]
+	p.running = true
+	b.running++
+	go func() {
+		started := time.Now()
+		err := b.writer(b.ctx, batch)
+		b.completed <- flushCompletion{project: batch.ProjectID, id: batch.ID, err: err, elapsed: time.Since(started)}
+	}()
+}
+
 func (b *Buffer) complete(result flushCompletion) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -560,6 +608,9 @@ func (b *Buffer) complete(result flushCompletion) {
 	}
 	p.running = false
 	b.running--
+	if result.grouped {
+		b.groupRunning--
+	}
 	observe := func(outcome string) {
 		if m := b.config.Metrics; m != nil {
 			m.ObserveFlush(outcome, result.elapsed)

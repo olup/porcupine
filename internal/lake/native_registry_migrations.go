@@ -41,6 +41,33 @@ ADD COLUMN file_cutoff timestamptz, ADD COLUMN files_observed_at timestamptz,
 ADD COLUMN file_set text,
 ADD CHECK((file_cutoff IS NULL) = (files_observed_at IS NULL) AND (file_cutoff IS NULL) = (file_set IS NULL));`,
 	`ALTER TABLE pc_native_sources ADD COLUMN encrypted boolean NOT NULL DEFAULT false;`,
+	`CREATE TABLE pc_native_direct_uploads (
+ source_id text NOT NULL, project_id text NOT NULL, catalog_id text NOT NULL, stream_id text NOT NULL,
+ fence_epoch bigint NOT NULL CHECK(fence_epoch>0), fence_nonce text NOT NULL, attempt_id text NOT NULL,
+ object_key text NOT NULL, state text NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','started','uploaded')),
+ retired boolean NOT NULL DEFAULT false, witnessed_at timestamptz, next_check_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY(source_id,project_id,object_key),
+ FOREIGN KEY(source_id,project_id) REFERENCES pc_native_projects(source_id,project_id),
+ CHECK(witnessed_at IS NULL OR retired));
+CREATE INDEX pc_native_direct_uploads_attempt ON pc_native_direct_uploads(source_id,project_id,attempt_id);
+CREATE INDEX pc_native_direct_uploads_cleanup ON pc_native_direct_uploads(source_id,project_id,next_check_at,object_key);
+CREATE INDEX pc_native_direct_uploads_retired ON pc_native_direct_uploads(source_id,next_check_at,project_id,object_key)
+ WHERE retired AND state='started';
+CREATE TABLE pc_native_direct_live_uuids (
+ source_id text NOT NULL, project_id text NOT NULL, stream_id text NOT NULL, uuid bytea NOT NULL, admitted_at timestamptz NOT NULL,
+ PRIMARY KEY(source_id,project_id,stream_id,uuid),
+ FOREIGN KEY(source_id,project_id) REFERENCES pc_native_projects(source_id,project_id));
+CREATE INDEX pc_native_direct_live_uuids_age ON pc_native_direct_live_uuids(source_id,project_id,stream_id,admitted_at,uuid);
+CREATE TABLE pc_native_direct_live_positions (
+ source_id text NOT NULL, project_id text NOT NULL, stream_id text NOT NULL,
+ snapshot_id bigint NOT NULL CHECK(snapshot_id>=0), retention_ns bigint NOT NULL CHECK(retention_ns>0),
+ PRIMARY KEY(source_id,project_id,stream_id),
+ FOREIGN KEY(source_id,project_id) REFERENCES pc_native_projects(source_id,project_id));
+CREATE TABLE pc_native_direct_live_duplicates (
+ source_id text NOT NULL, project_id text NOT NULL, stream_id text NOT NULL,
+ batch_id text NOT NULL, fingerprint text NOT NULL,
+ PRIMARY KEY(source_id,project_id,stream_id,batch_id),
+ FOREIGN KEY(source_id,project_id) REFERENCES pc_native_projects(source_id,project_id));`,
 }
 
 // Caller holds the domain initialization advisory lock. Catalog metadata can

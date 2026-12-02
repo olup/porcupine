@@ -127,6 +127,18 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	h.flusher.incarnation = inc
 	h.flusher.metrics = s.metrics
 	h.flusher.beginLiveFlush = s.queries.BeginLiveFlush
+	flushLive := h.flusher.FlushLive
+	if c.HostedLiveWriter == HostedLiveWriterDirect {
+		flushLive = h.flusher.FlushLiveGroupFallback
+		h.flusher.directDedupWindow = c.HostedLiveDedupWindow
+		if h.flusher.directDedupWindow == 0 {
+			h.flusher.directDedupWindow = 48 * time.Hour
+		}
+		buffer.FlushGroup = &acceptance.FlushGroupConfig{
+			Writer: h.flusher.FlushLiveGroup, MaxProjects: lakeapi.MaxProjectWriteGroup,
+			MaxBytes: 32 << 20, MaxDuration: 25 * time.Second,
+		}
+	}
 	s.imports = newHostedImportManager(s.eventRules, h.flusher)
 	s.hostedMutations = h.flusher
 	s.sealHostedProject = h.flusher.sealProject
@@ -163,13 +175,13 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 			return nil, openErr
 		}
 		h.flusher.liveDurability = acceptance.Durable
-		h.buffer, err = acceptance.NewJournalBuffer(ctx, lifetime, buffer, h.flusher.FlushLive, h.flusher.lockLiveAdmission, keys, db, unlock)
+		h.buffer, err = acceptance.NewJournalBuffer(ctx, lifetime, buffer, flushLive, h.flusher.lockLiveAdmission, keys, db, unlock)
 		if err != nil {
 			_ = db.Close()
 			unlock()
 		}
 	} else {
-		h.buffer, err = acceptance.NewBuffer(lifetime, buffer, h.flusher.FlushLive, h.flusher.lockLiveAdmission, keys)
+		h.buffer, err = acceptance.NewBuffer(lifetime, buffer, flushLive, h.flusher.lockLiveAdmission, keys)
 	}
 	if err != nil {
 		return nil, err

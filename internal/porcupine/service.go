@@ -71,6 +71,9 @@ type Config struct {
 	HostedRecoveryFloor HostedRecoveryFloor
 	HostedFlushInterval time.Duration // Zero leaves the hosted batch timer at its default.
 	MetricsEnabled      bool
+
+	HostedLiveWriter      HostedLiveWriter
+	HostedLiveDedupWindow time.Duration
 }
 
 type Service struct {

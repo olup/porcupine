@@ -29,11 +29,21 @@ func (s *Service) startHostedMaintenance(interval time.Duration) *hostedMaintena
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := h.native.CompactHostedDue(ctx, s.clock(), h.flusher.coordinator, s.compactHostedProject); err != nil && ctx.Err() == nil {
+				now := s.clock()
+				if err := h.native.CompactHostedDue(ctx, now, h.flusher.coordinator, s.compactHostedProject); err != nil && ctx.Err() == nil {
 					slog.Warn("hosted project compaction deferred")
 				}
-				if err := h.native.CleanupHostedDue(ctx, s.clock(), h.flusher.coordinator, s.cleanupHostedHistory); err != nil && ctx.Err() == nil {
+				if err := h.native.CleanupHostedDue(ctx, now, h.flusher.coordinator, s.cleanupHostedHistory); err != nil && ctx.Err() == nil {
 					slog.Warn("hosted history cleanup deferred")
+				}
+				if h.recoveryFloor != nil && !h.native.Config.DisableCleanup {
+					floor, err := h.recoveryFloor(ctx)
+					if err == nil {
+						err = h.native.CleanupHostedRetiredDirectUploads(ctx, now, floor)
+					}
+					if err != nil && !errors.Is(err, lakeapi.ErrHostedCleanupGuard) && ctx.Err() == nil {
+						slog.Warn("hosted direct upload cleanup deferred")
+					}
 				}
 			}
 		}

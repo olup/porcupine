@@ -26,6 +26,7 @@ type hostedLiveFlusher struct {
 	incarnation        *hostedIncarnation
 	metrics            *operationalMetrics
 	beginLiveFlush     func() func()
+	directDedupWindow  time.Duration
 	returnedActivities sync.Map
 }
 
@@ -120,16 +121,13 @@ func (f *hostedLiveFlusher) FlushLive(ctx context.Context, b acceptance.FlushBat
 		if e != nil {
 			return e
 		}
-		fence := session.Fence(scope.StreamID)
-		var tenant string
-		if e = f.publisher.control.QueryRowContext(ctx, `SELECT p.tenant_id,r.quarantine_code IS NOT NULL
-FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p.id=$1`, b.ProjectID).Scan(&tenant, &quarantined); e != nil {
+		batch, wasQuarantined, e := f.loadLiveBatch(ctx, scope, b)
+		if e != nil {
 			return e
 		}
-		batch := lakeapi.LiveCommitBatch{ID: b.ID, TenantID: tenant, Scope: scope}
-		for _, input := range b.Events {
-			batch.Inputs = append(batch.Inputs, lakeapi.LiveCommitInput{Event: input.Input.Event, Identity: input.Input.Identity, AdmittedAt: input.AdmittedAt})
-		}
+		quarantined = wasQuarantined
+		tenant := batch.TenantID
+		fence := session.Fence(scope.StreamID)
 		recoverBeforeSplit := b.RecoverBeforeSplit()
 		recovery := recoverBeforeSplit
 		if !recovery {
@@ -172,11 +170,29 @@ FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p
 		}
 		return f.commitLiveBatch(ctx, session, fence, batch, b.CanSplit())
 	})
+	return f.finishLiveFlush(ctx, session, b.ProjectID, quarantined, err)
+}
+
+func (f *hostedLiveFlusher) loadLiveBatch(ctx context.Context, scope lakeapi.HostedProjectScope, b acceptance.FlushBatch) (lakeapi.LiveCommitBatch, bool, error) {
+	batch := lakeapi.LiveCommitBatch{ID: b.ID, Scope: scope}
+	var quarantined bool
+	if err := f.publisher.control.QueryRowContext(ctx, `SELECT p.tenant_id,r.quarantine_code IS NOT NULL
+FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p.id=$1`, b.ProjectID).Scan(&batch.TenantID, &quarantined); err != nil {
+		return lakeapi.LiveCommitBatch{}, false, err
+	}
+	batch.Inputs = make([]lakeapi.LiveCommitInput, 0, len(b.Events))
+	for _, input := range b.Events {
+		batch.Inputs = append(batch.Inputs, lakeapi.LiveCommitInput{Event: input.Input.Event, Identity: input.Input.Identity, AdmittedAt: input.AdmittedAt})
+	}
+	return batch, quarantined, nil
+}
+
+func (f *hostedLiveFlusher) finishLiveFlush(ctx context.Context, session *lakeapi.ProjectWriteSession, project string, quarantined bool, err error) error {
 	if code, _ := hostedFlushError(err); code != "" || err == nil && quarantined {
 		err = errors.Join(err, session.RunControlTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 			_, e := tx.ExecContext(ctx, `INSERT INTO hosted_recovery_pending(project_id,quarantine_code) VALUES($1,NULLIF($2,''))
 ON CONFLICT(project_id) DO UPDATE SET quarantine_code=excluded.quarantine_code,generation=hosted_recovery_pending.generation+1
-WHERE hosted_recovery_pending.quarantine_code IS DISTINCT FROM excluded.quarantine_code`, b.ProjectID, code)
+WHERE hosted_recovery_pending.quarantine_code IS DISTINCT FROM excluded.quarantine_code`, project, code)
 			return e
 		}))
 	}
@@ -210,42 +226,59 @@ func (f *hostedLiveFlusher) needsLiveRecovery(ctx context.Context, scope lakeapi
 	return err == nil, err
 }
 
-func (f *hostedLiveFlusher) commitLiveBatch(ctx context.Context, session *lakeapi.ProjectWriteSession, fence lakeapi.ProjectWriteFence, batch lakeapi.LiveCommitBatch, canSplit bool) error {
+type preparedHostedLiveCommit struct {
+	flusher       *hostedLiveFlusher
+	session       *lakeapi.ProjectWriteSession
+	fence         lakeapi.ProjectWriteFence
+	batch         lakeapi.LiveCommitBatch
+	canSplit      bool
+	checkpoint    lakeapi.NativeEffectCheckpoint
+	reservation   lakeapi.EventIDReservation
+	stager        *reservingHostedStager
+	outsideNative time.Duration
+}
+
+func (f *hostedLiveFlusher) prepareLiveCommit(ctx context.Context, session *lakeapi.ProjectWriteSession, fence lakeapi.ProjectWriteFence, batch lakeapi.LiveCommitBatch, canSplit bool) (*preparedHostedLiveCommit, error) {
 	seq, hash, err := f.publisher.checkpoint(ctx, batch.Scope, batch.TenantID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	ids, err := session.ReserveEventIDs(ctx, batch.Scope.StreamID, batch.ID, len(batch.Inputs))
 	if err != nil {
+		return nil, err
+	}
+	return &preparedHostedLiveCommit{
+		flusher: f, session: session, fence: fence, batch: batch, canSplit: canSplit,
+		checkpoint: lakeapi.NativeEffectCheckpoint{Sequence: seq, Fingerprint: hash}, reservation: ids,
+	}, nil
+}
+
+func (p *preparedHostedLiveCommit) observeOutsideNative(phase string, elapsed time.Duration) {
+	p.outsideNative += elapsed
+	p.flusher.metrics.observeHostedFlushPhase(phase, elapsed)
+}
+
+func (p *preparedHostedLiveCommit) StageLiveEffects(ctx context.Context, selected lakeapi.SelectedLiveEffects) (lakeapi.StagedLiveEffects, error) {
+	started := time.Now()
+	defer func() { p.observeOutsideNative("effects_stage", time.Since(started)) }()
+	if p.stager == nil {
+		publisher := p.flusher.publisher
+		plan, routing, err := publisher.plan(ctx, p.batch.TenantID, p.batch.Scope)
+		if err != nil {
+			return lakeapi.StagedLiveEffects{}, err
+		}
+		p.stager = &reservingHostedStager{publisher: publisher, session: p.session, fence: p.fence, plan: plan, routing: routing, canSplit: p.canSplit}
+	}
+	return p.stager.StageLiveEffects(ctx, selected)
+}
+
+func (f *hostedLiveFlusher) commitLiveBatch(ctx context.Context, session *lakeapi.ProjectWriteSession, fence lakeapi.ProjectWriteFence, batch lakeapi.LiveCommitBatch, canSplit bool) error {
+	prepared, err := f.prepareLiveCommit(ctx, session, fence, batch, canSplit)
+	if err != nil {
 		return err
 	}
-	var stager *reservingHostedStager
-	// DuckDB calls these control and output steps synchronously while the
-	// transaction is open. Track their time separately across native retries.
-	var outsideNative time.Duration
-	observeOutsideNative := func(phase string, elapsed time.Duration) {
-		outsideNative += elapsed
-		f.metrics.observeHostedFlushPhase(phase, elapsed)
-	}
-	stage := liveEffectStageFunc(func(ctx context.Context, selected lakeapi.SelectedLiveEffects) (lakeapi.StagedLiveEffects, error) {
-		started := time.Now()
-		defer func() { observeOutsideNative("effects_stage", time.Since(started)) }()
-		if stager == nil {
-			plan, routing, err := f.publisher.plan(ctx, batch.TenantID, batch.Scope)
-			if err != nil {
-				return lakeapi.StagedLiveEffects{}, err
-			}
-			stager = &reservingHostedStager{publisher: f.publisher, session: session, fence: fence, plan: plan, routing: routing, canSplit: canSplit}
-		}
-		return stager.StageLiveEffects(ctx, selected)
-	})
-	checkpoint := lakeapi.NativeEffectCheckpoint{Sequence: seq, Fingerprint: hash}
-	var observe lakeapi.LiveCommitObserver
-	if f.metrics != nil {
-		observe = f.metrics.observeHostedNativeCommitPhase
-	}
 	started := time.Now()
-	result, err := f.native.CommitLiveFromCheckpoint(ctx, fence, batch, ids, stage, checkpoint, func(ctx context.Context, commit func() error) error {
+	result, err := f.native.CommitLiveFromCheckpoint(ctx, fence, batch, prepared.reservation, prepared, prepared.checkpoint, func(ctx context.Context, commit func() error) error {
 		guardStarted := time.Now()
 		var commitElapsed time.Duration
 		err := f.commitLiveIfActive(ctx, batch.Scope.Key.ProjectID, batch.TenantID, func() error {
@@ -254,12 +287,18 @@ func (f *hostedLiveFlusher) commitLiveBatch(ctx context.Context, session *lakeap
 			commitElapsed = time.Since(commitStarted)
 			return err
 		})
-		observeOutsideNative("commit_guard", time.Since(guardStarted)-commitElapsed)
+		prepared.observeOutsideNative("commit_guard", time.Since(guardStarted)-commitElapsed)
 		return err
-	}, observe)
-	f.metrics.observeHostedFlushPhase("native_write", time.Since(started)-outsideNative)
+	}, f.metrics.observeHostedNativeCommitPhase)
+	// DuckDB calls the control and output steps synchronously while the
+	// transaction is open. Their time is tracked separately.
+	f.metrics.observeHostedFlushPhase("native_write", time.Since(started)-prepared.outsideNative)
+	return prepared.finish(ctx, result, err)
+}
+
+func (p *preparedHostedLiveCommit) finish(ctx context.Context, result lakeapi.LiveCommitResult, err error) error {
 	if err != nil {
-		if canSplit && (errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+		if p.canSplit && (errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)) {
 			return errors.Join(acceptance.ErrNativeFlushTimeout, err, ctx.Err())
 		}
 		return err
@@ -268,7 +307,11 @@ func (f *hostedLiveFlusher) commitLiveBatch(ctx context.Context, session *lakeap
 	case lakeapi.DuplicateLiveBatch:
 		return nil
 	case lakeapi.CommittedLiveBatch:
+		f, batch, stager := p.flusher, p.batch, p.stager
 		if v.Fresh {
+			if stager == nil {
+				return output.ErrPipelineConflict
+			}
 			var refused uint64
 			for pipeline, count := range stager.refused {
 				slog.WarnContext(ctx, "hosted webhook output refused", "project_id", batch.Scope.Key.ProjectID, "batch_id", batch.ID, "pipeline_id", pipeline, "reason", stager.refusedReason, "references", count)
@@ -285,7 +328,7 @@ func (f *hostedLiveFlusher) commitLiveBatch(ctx context.Context, session *lakeap
 				}
 			}
 		}
-		if v.Evidence.Sequence <= seq {
+		if v.Evidence.Sequence <= p.checkpoint.Sequence {
 			return nil
 		}
 		if stager == nil || stager.binding == (output.PipelineBinding{}) {
@@ -305,18 +348,22 @@ func (f *hostedLiveFlusher) commitLiveBatch(ctx context.Context, session *lakeap
 // drain this ticket and acquire the project session before moving the native fence.
 func (f *hostedLiveFlusher) commitLiveIfActive(ctx context.Context, project, tenant string, commit func() error) error {
 	if err := f.publisher.transaction(ctx, func(tx *sql.Tx) error {
-		currentTenant, err := lockActiveHostedProject(ctx, tx, project)
-		if err != nil {
-			return err
-		}
-		if currentTenant != tenant {
-			return errHostedProjectFenced
-		}
-		return nil
+		return authorizeHostedLiveCommit(ctx, tx, project, tenant)
 	}); err != nil {
 		return err
 	}
 	return commit()
+}
+
+func authorizeHostedLiveCommit(ctx context.Context, tx *sql.Tx, project, tenant string) error {
+	currentTenant, err := lockActiveHostedProject(ctx, tx, project)
+	if err != nil {
+		return err
+	}
+	if currentTenant != tenant {
+		return errHostedProjectFenced
+	}
+	return nil
 }
 
 func (f *hostedLiveFlusher) commitImportHeld(ctx context.Context, session *lakeapi.ProjectWriteSession, fence lakeapi.ProjectWriteFence, input lakeapi.ImportChunkInput, authorize func(context.Context) error) (lakeapi.NativeCommitEvidence, error) {

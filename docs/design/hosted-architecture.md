@@ -50,6 +50,14 @@ With verified DuckLake versions, a worker caches the last snapshot whose proof s
 
 Delivery and assembly verify the stored bodies they consume. Delivery retries can reach a receiver more than once. Use the stable delivery ID to deduplicate a request whose response was lost. The scheduled body's contents remain fixed after later edits or deletes.
 
+### Grouped direct writes
+
+The opt-in direct writer uses PostgreSQL and S3 for live appends to supported catalogs. It acquires available project advisory locks in project order on one PostgreSQL connection. A group can skip a busy project and continue. The worker keeps each member's activity ticket through the catalog commit and publication.
+
+The worker prepares Parquet and persists an upload intent before each object can be written. After uploading, it commits the prepared catalogs on the connection holding the locks. A savepoint lets it exclude a member whose fence is stale. Each successful member advances its own DuckLake snapshot and registers its data, usage, identity changes, and proof. Either PostgreSQL commits all successful members together or it rolls them all back. Publication and durable journal release still use each project's committed outcome.
+
+The direct writer uses an arrival-time UUID index for live deduplication. Stable batch replay checks durable evidence independently of that window. Cleanup uses the upload inventory and verified recovery floor to reclaim abandoned files. DuckDB opens the same catalogs for reads and maintenance. [Hosted writer settings](../reference/shared-deployment.md#choose-the-hosted-live-writer)
+
 ## Imports and mutations
 
 Historical upload requests authorize against the shared project and job state. S3 holds originals, parser state, and serialized rolling-hash state. PostgreSQL stores digests, offsets, and references. Serialized SHA-256 state can contain raw input, so treat it as payload. Commit each import chunk's stable ID and original outcome beside its native changes before advancing its PostgreSQL checkpoint. A retry returns the original outcome rather than reclassifying its committed rows as duplicates. Historical imports skip live webhooks and scheduled receipt-window deliveries.

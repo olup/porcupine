@@ -14,17 +14,35 @@ const (
 	ProfileHosted     DeploymentProfile = "hosted"
 )
 
+type HostedLiveWriter string
+
+const (
+	HostedLiveWriterDuckDB HostedLiveWriter = "duckdb"
+	HostedLiveWriterDirect HostedLiveWriter = "direct"
+)
+
 func validateDeploymentProfile(c Config) error {
 	switch c.Profile {
 	case "", ProfileStandalone:
 		if c.HostedFlushInterval != 0 {
 			return errors.New("acceptance.flush_interval requires the hosted profile")
 		}
+		if c.HostedLiveWriter != "" || c.HostedLiveDedupWindow != 0 {
+			return errors.New("acceptance.live_writer and acceptance.live_dedup_window require the hosted profile")
+		}
 		if c.Shared != nil || c.DuckLake != nil && c.DuckLake.PostgresURL != "" {
 			return errors.New("PostgreSQL control and DuckLake metadata require the hosted profile")
 		}
 		return validateAcceptanceMode(c.AcceptanceMode)
 	case ProfileHosted:
+		switch c.HostedLiveWriter {
+		case "", HostedLiveWriterDuckDB, HostedLiveWriterDirect:
+		default:
+			return errors.New("acceptance.live_writer must be duckdb or direct")
+		}
+		if c.HostedLiveDedupWindow < 0 {
+			return errors.New("acceptance.live_dedup_window must be a positive duration")
+		}
 		switch c.AcceptanceMode {
 		case AcceptanceModeBuffered:
 			if c.DBPath != "" {

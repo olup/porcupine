@@ -20,6 +20,17 @@ const pitrRestorePoint = "before_event_mutations"
 func TestSharedHostedPostgresPITR(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)
+	runSharedHostedPostgresPITR(t, HostedLiveWriterDuckDB)
+}
+
+func TestSharedHostedPostgresPITRDirect(t *testing.T) {
+	t.Parallel()
+	skipInShort(t)
+	runSharedHostedPostgresPITR(t, HostedLiveWriterDirect)
+}
+
+func runSharedHostedPostgresPITR(t *testing.T, writer HostedLiveWriter) {
+	t.Helper()
 	bin := os.Getenv("PORCUPINE_TEST_PITR_POSTGRES_BIN")
 	if bin == "" {
 		t.Skip("run make hosted-restore-drill with PORCUPINE_TEST_PITR_POSTGRES_BIN set")
@@ -36,6 +47,7 @@ func TestSharedHostedPostgresPITR(t *testing.T) {
 	// The base backup predates all service records and migrations.
 	pg.backup()
 	hostedConfig := hostedJourneyConfig(t, pg.dsn("hosted"), fixture)
+	hostedConfig.HostedLiveWriter = writer
 	hostedConfig.OAuth = &OAuthConfig{Issuer: "https://porcupine-pitr-hosted.invalid"}
 	hostedConfig.DuckLake.MaintenanceInterval = time.Hour
 	hostedConfig.DuckLake.CleanupGrace = 72 * time.Hour
@@ -75,6 +87,14 @@ func TestSharedHostedPostgresPITR(t *testing.T) {
 	referencedKeys := fixture.keys(t, fixture.projectPrefix(t, hosted.hosted.native, projectA))
 	if len(referencedKeys) == 0 {
 		t.Fatal("the recovery target must reference S3 Parquet")
+	}
+	if writer == HostedLiveWriterDirect {
+		var directProjects int
+		err := hosted.control.QueryRowContext(t.Context(), `SELECT count(*) FROM pc_native_direct_live_positions
+WHERE project_id IN ($1,$2,$3,$4)`, projectA, projectB, projectC, hostedProject).Scan(&directProjects)
+		if err != nil || directProjects != 4 {
+			t.Fatalf("restore target has %d direct-written projects, want 4: %v", directProjects, err)
+		}
 	}
 	restoreAt := time.Now()
 	restoreFloor.Store(&restoreAt)

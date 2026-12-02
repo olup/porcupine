@@ -9,6 +9,7 @@ import (
 )
 
 var ErrEventNotFound = errors.New("event not found")
+var ErrEventHeadAmbiguous = errors.New("event UUID matches multiple stored events")
 
 type EventProjection struct {
 	event.Event

@@ -242,10 +242,14 @@ func applyHostedMutation(ctx context.Context, tx *sql.Tx, input HostedMutationIn
 	}
 	outcome := HostedMutationOutcome{Revision: projection.Revision, Deleted: projection.IsDeleted}
 	old, err := loadEventProjection(ctx, tx, project, projection.UUID)
-	if err != nil && !errors.Is(err, ErrEventNotFound) {
+	if errors.Is(err, ErrEventNotFound) || errors.Is(err, ErrEventHeadAmbiguous) {
+		outcome.ErrorCode = "head_conflict"
+		return outcome, nil
+	}
+	if err != nil {
 		return outcome, err
 	}
-	if errors.Is(err, ErrEventNotFound) || !hostedMutationHeadMatches(old, prepared, input.ExpectedRevision) {
+	if !hostedMutationHeadMatches(old, prepared, input.ExpectedRevision) {
 		outcome.ErrorCode = "head_conflict"
 		return outcome, nil
 	}
@@ -268,6 +272,9 @@ func applyHostedEventCorrection(ctx context.Context, tx *sql.Tx, project string,
 	revisions := make([]uint64, len(correction.Targets))
 	for i, target := range correction.Targets {
 		uuids[i], revisions[i] = target.Projection.UUID, target.ExpectedRevision
+	}
+	if ambiguous, err := hasAmbiguousEventHeads(ctx, tx, uuids); err != nil || ambiguous {
+		return false, err
 	}
 	heads, err := loadEventProjections(ctx, tx, project, uuids, revisions)
 	if err != nil || len(heads) != len(uuids) {
@@ -304,6 +311,9 @@ func applyHostedEventDeletion(ctx context.Context, tx *sql.Tx, project string, d
 	for i, target := range deletion.Targets {
 		uuids[i], revisions[i] = target.UUID, target.ExpectedRevision
 	}
+	if ambiguous, err := hasAmbiguousEventHeads(ctx, tx, uuids); err != nil || ambiguous {
+		return false, err
+	}
 	var matched, distinct int
 	err := tx.QueryRowContext(ctx, `WITH targets AS (
  SELECT unnest(CAST(? AS VARCHAR[])) AS uuid, unnest(CAST(? AS UBIGINT[])) AS revision
@@ -320,6 +330,16 @@ WHERE e.project_id=? AND e.identity_snapshot=''`, uuids, revisions, project).Sca
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE lake.heads SET revision=?,is_deleted=true WHERE uuid IN (SELECT unnest(CAST(? AS VARCHAR[])))`, int64(deletion.Revision), uuids)
 	return err == nil, err
+}
+
+func hasAmbiguousEventHeads(ctx context.Context, tx *sql.Tx, uuids []string) (bool, error) {
+	var ambiguous bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+ SELECT h.uuid FROM lake.heads h
+ SEMI JOIN UNNEST(CAST(? AS VARCHAR[])) AS targets(uuid) ON h.uuid=targets.uuid
+ GROUP BY h.uuid HAVING count(*)>1
+)`, uuids).Scan(&ambiguous)
+	return ambiguous, err
 }
 
 func requireHostedMutationCatalog(ctx context.Context, tx *sql.Tx) error {

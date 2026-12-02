@@ -170,6 +170,19 @@ known causes such as `coordinator_busy`, `write_session_lost`, `native_conflict`
 `object_storage`, `postgres_error`, and `timeout`. Unclassified errors use
 `other`.
 
+The direct writer exposes cycle counters with the `porcupine_direct_live_`
+prefix. `cycles_total`, `projects_total`, and `events_total` count attempted
+groups and their input. `parquet_bytes_total` counts compressed bytes in
+attempted uploads. `puts_total` and `catalog_statements_total` count the
+writer's attempted object uploads and instrumented catalog statements.
+
+`porcupine_direct_live_cycle_duration_seconds` measures wall time through
+completion of the direct path. `porcupine_direct_live_cycle_cpu_seconds`
+measures process CPU sampled over the same interval. Concurrent worker work
+can contribute to that sample. `porcupine_direct_live_phase_duration_seconds{phase}`
+measures preparation, uploading, and commit. `porcupine_direct_live_fallbacks_total{reason}`
+counts project batches handed to the DuckDB writer.
+
 `porcupine_ingestion_admission_guard_duration_seconds{outcome}` measures
 the hosted PostgreSQL guard before the live request enters the memory buffer.
 It covers connection checkout, the shared tenant and project lock reads,
