@@ -35,8 +35,8 @@ WHERE source_id=$1 AND project_id=$2 AND catalog_id=$3 AND stream_id=$4 AND reti
 			if err != nil {
 				return nil, err
 			}
-			// Sealing has fenced out new PUTs. Keep an unresolved key in the
-			// tombstone ledger even if it first appears after this inventory.
+			// Sealing prevents new authorizations. Keep an unresolved key in
+			// the tombstone ledger even if it appears after this inventory.
 			if settled {
 				if _, err := r.db.ExecContext(ctx, `UPDATE pc_native_direct_uploads SET state='uploaded'
 WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 AND object_key=$4 AND retired AND state='started'`,

@@ -27,7 +27,6 @@ func TestDuckLakeS3SharedPostgresLiveProofLookupPerformance(t *testing.T) {
 	at := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
 	config := DuckLakeConfig{PostgresURL: dsn, SharedSourceID: event.NewID(), S3: &fixture.storage, MemoryLimitMB: 128, Threads: 1, MaxOpenProjects: 1, DisableCleanup: true}
 	for _, count := range []int64{4096, 65536, 262144} {
-		perFile := min(int64(4096), count/4)
 		for _, layout := range []struct {
 			name   string
 			v4Rows int64
@@ -35,8 +34,8 @@ func TestDuckLakeS3SharedPostgresLiveProofLookupPerformance(t *testing.T) {
 		}{
 			{name: "v4", v4Rows: count},
 			{name: "v7"},
-			{name: "mixed_v7", v4Rows: count*3/4 - perFile/2},
-			{name: "mixed_prefixed_v7", v4Rows: count*3/4 - perFile/2, prefix: "live-"},
+			{name: "mixed_v7", v4Rows: count * 3 / 4},
+			{name: "mixed_prefixed_v7", v4Rows: count * 3 / 4, prefix: "live-"},
 		} {
 			t.Run(fmt.Sprintf("proofs_%d/%s", count, layout.name), func(t *testing.T) {
 				ctx := t.Context()
@@ -56,15 +55,6 @@ func TestDuckLakeS3SharedPostgresLiveProofLookupPerformance(t *testing.T) {
 					})
 					return store
 				}
-				lease := func(store *DuckLakeStore, key ProjectWriteKey) *ProjectLake {
-					t.Helper()
-					p, release, err := store.LeaseProject(ctx, key.ProjectID)
-					if err != nil {
-						t.Fatal(err)
-					}
-					t.Cleanup(release)
-					return p
-				}
 				store := open()
 				key := ProjectWriteKey{config.SharedSourceID, fmt.Sprintf("proof-lookup-%d-%s", count, layout.name)}
 				scope, err := store.InitializeHostedProject(ctx, key)
@@ -76,19 +66,14 @@ func TestDuckLakeS3SharedPostgresLiveProofLookupPerformance(t *testing.T) {
 				if err := store.AdvanceWriteFence(ctx, fence); err != nil {
 					t.Fatal(err)
 				}
-				p := lease(store, key)
 				operationID := func(sequence int64) string {
 					if layout.name == "v4" || sequence <= layout.v4Rows {
 						return event.NewID()
 					}
 					return layout.prefix + proofBenchmarkV7(at.Add(time.Duration(sequence)*2*time.Second))
 				}
-				seedNativeProofHistoryWithIDs(t, p, scope, fence, tenant, at, count, perFile, operationID)
-				var files int64
-				if err := p.DB.QueryRowContext(ctx, `SELECT count(*) FROM ducklake_list_files('lake','native_commit_proofs')`).Scan(&files); err != nil || files != count/perFile {
-					t.Fatalf("expected %d history files, got %d: %v", count/perFile, files, err)
-				}
-				last, err := scanNativeCommitProof(p.DB.QueryRowContext(ctx, "SELECT "+nativeProofColumns+" FROM lake.native_commit_proofs WHERE effect_seq=?", count), scope)
+				seedHostedProofHistory(t, store.SharedCatalog, scope, fence, tenant, at, count, operationID)
+				last, err := readHostedProofAt(ctx, store.SharedCatalog, scope, count)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -98,21 +83,20 @@ func TestDuckLakeS3SharedPostgresLiveProofLookupPerformance(t *testing.T) {
 					beforeRequests, beforeBytes := requests.Load(), getBytes.Load()
 					start := time.Now()
 					run()
-					t.Logf("live_proof_bench history=%s proofs=%d v4_rows=%d parquet_files=%d op=%s sample=%d elapsed_us=%d s3_requests=%d s3_get_response_bytes=%d",
-						layout.name, count, layout.v4Rows, files, operation, sample, time.Since(start).Microseconds(), requests.Load()-beforeRequests, getBytes.Load()-beforeBytes)
+					t.Logf("live_proof_bench history=%s proofs=%d v4_rows=%d proof_storage=postgres op=%s sample=%d elapsed_us=%d s3_requests=%d s3_get_response_bytes=%d",
+						layout.name, count, layout.v4Rows, operation, sample, time.Since(start).Microseconds(), requests.Load()-beforeRequests, getBytes.Load()-beforeBytes)
 				}
 
-				// The independent reader starts with no cached Parquet pages.
-				reader := lease(open(), key)
+				reader := open()
 				for sample := 1; sample <= 8; sample++ {
 					id := operationID(count + int64(sample))
 					measure("miss", sample, func() {
-						tx, err := reader.DB.BeginTx(ctx, nil)
+						tx, err := reader.beginHostedBookkeepingRead(ctx)
 						if err != nil {
 							t.Fatal(err)
 						}
 						defer tx.Rollback()
-						if _, found, err := readNativeCommitProof(ctx, tx, scope, id); found || err != nil {
+						if _, found, err := readHostedProof(ctx, tx, scope, id); found || err != nil {
 							t.Fatal(found, err)
 						}
 					})

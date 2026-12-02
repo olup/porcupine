@@ -30,6 +30,16 @@ func TestDuckLakeS3SharedPostgresHostedDeletionInventoryAndDrop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	neighborOwner := acquireFenceSession(t, coordinator, other.Key)
+	neighborFence := neighborOwner.Fence(other.StreamID)
+	if err := b.AdvanceWriteFence(ctx, neighborFence); err != nil {
+		t.Fatal(err)
+	}
+	neighborBatch := LiveCommitBatch{ID: "inventory-live", TenantID: "tenant-a", Scope: other, Inputs: []LiveCommitInput{newLiveInput(t, other.Key.ProjectID, "viewed", event.NewID(), "neighbor", `{}`)}}
+	commitLiveFixture(t, b, neighborOwner, neighborBatch, &liveProofStager{objects: b.Remote, attempt: neighborFence.AcquisitionID})
+	if err := neighborOwner.Release(); err != nil {
+		t.Fatal(err)
+	}
 	owner := acquireFenceSession(t, coordinator, key)
 	fence := owner.Fence(scope.StreamID)
 	if err := a.AdvanceWriteFence(ctx, fence); err != nil {
@@ -73,25 +83,21 @@ func TestDuckLakeS3SharedPostgresHostedDeletionInventoryAndDrop(t *testing.T) {
 	}
 	directRoot := a.Remote.projectPath(scope.Key.ProjectID) + "main/heads/ducklake-"
 	orphanURI, lateURI := directRoot+"0195e082-c000-7000-8000-000000000001.parquet", directRoot+"0195e082-c000-7000-8000-000000000002.parquet"
-	attempt, err := a.registerDirectUploadIntent(ctx, scope, fence, []string{orphanURI, lateURI}, nil)
-	if err != nil {
-		t.Fatal(err)
+	uploads := acquireDirectLiveTestGroup(t, directLiveTestCoordinator(t, a.SharedCatalog), key)
+	attempt := directUploadTestIntent(t, a, scope, uploads.Session(key), orphanURI, lateURI)
+	registry := a.registry.(*postgresNativeRegistry)
+	if counts := writeDirectUploadTestGroup(t, registry, registerDirectUploadGroupSQL, attempt); counts[attempt.AttemptID] != 2 {
+		t.Fatalf("register orphaned uploads = %v", counts)
 	}
-	orphan, err := a.directUploadKey(scope, orphanURI)
-	if err != nil {
-		t.Fatal(err)
-	}
-	late, err := a.directUploadKey(scope, lateURI)
-	if err != nil {
-		t.Fatal(err)
-	}
+	orphan, late := attempt.Keys[0], attempt.Keys[1]
 	if _, err := a.Remote.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: aws.String(config.S3.Bucket), Key: aws.String(orphan), Body: strings.NewReader("direct writer orphan"),
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.completeDirectUpload(ctx, scope, fence, attempt, orphanURI, lateURI); err != nil {
-		t.Fatal(err)
+	attempt.Uploaded = []string{orphan}
+	if counts := writeDirectUploadTestGroup(t, registry, settleDirectUploadGroupSQL, attempt); counts[attempt.AttemptID] != 1 {
+		t.Fatalf("settle known successful upload = %v", counts)
 	}
 	seal, err := a.SealHostedProject(ctx, fence)
 	if err != nil {
@@ -180,10 +186,18 @@ func TestDuckLakeS3SharedPostgresHostedDeletionInventoryAndDrop(t *testing.T) {
 	if err := a.DropSealedHostedProject(ctx, seal); err != nil {
 		t.Fatal("drop retry", err)
 	}
-	for _, uri := range []string{orphanURI, lateURI} {
-		if err := a.completeDirectUpload(ctx, scope, fence, attempt, uri, ""); !errors.Is(err, ErrProjectWriteFenceStale) {
-			t.Fatal("retired key was reusable after project drop", err)
-		}
+	var streams, proofs int
+	if err := a.SharedCatalog.QueryRowContext(ctx, `SELECT
+(SELECT count(*) FROM pc_native_hosted_streams WHERE source_id=$1 AND project_id=$2),
+(SELECT count(*) FROM pc_native_hosted_proofs WHERE source_id=$1 AND project_id=$2)`, key.SourceID, key.ProjectID).Scan(&streams, &proofs); err != nil || streams != 0 || proofs != 0 {
+		t.Fatal("drop retained selected PostgreSQL bookkeeping", streams, proofs, err)
+	}
+	if pending, err := b.PendingNativeEffects(ctx, other, 0, 1); err != nil || pending.NativeHighWater != 1 || len(pending.Evidence) != 1 {
+		t.Fatal("drop damaged neighbor's PostgreSQL bookkeeping", pending, err)
+	}
+	attempt.Uploaded = attempt.Keys
+	if counts := writeDirectUploadTestGroup(t, registry, settleDirectUploadGroupSQL, attempt); len(counts) != 0 {
+		t.Fatalf("retired keys were reusable after project drop = %v", counts)
 	}
 	b.Config.Hosted, b.Config.DisableCleanup = true, false
 	b.Config.RestoreWindow, b.Config.RestoreMaxReaderTime, b.Config.RestoreSafetyMargin = time.Second, time.Second, time.Second

@@ -38,16 +38,11 @@ func (r *HostedReader) Profile(ctx context.Context, project string, options Even
 }
 
 func (r *HostedReader) lease(ctx context.Context, project string) (*ProjectLake, func(), error) {
-	p, release, err := r.store.leaseHostedProjectExisting(ctx, project)
-	if err != nil {
-		return nil, nil, err
-	}
 	key := ProjectWriteKey{SourceID: r.store.Config.SharedSourceID, ProjectID: project}
-	if _, err := readHostedProjectScope(ctx, p.DB, key); err != nil {
-		release()
+	if _, err := r.store.lookupHostedProjectScope(ctx, key, false); err != nil {
 		return nil, nil, err
 	}
-	return p, release, nil
+	return r.store.leaseHostedProjectExisting(ctx, project)
 }
 
 const duckLakeListEventBoundsSQL = `SELECT coalesce(min(id),0),coalesce(max(id),0) FROM (

@@ -68,7 +68,13 @@ CREATE TABLE pc_native_direct_live_duplicates (
  batch_id text NOT NULL, fingerprint text NOT NULL,
  PRIMARY KEY(source_id,project_id,stream_id,batch_id),
  FOREIGN KEY(source_id,project_id) REFERENCES pc_native_projects(source_id,project_id));`,
+	nativeRegistryDirectUploadSeal,
+	hostedBookkeepingRegistryStep,
 }
+
+const nativeRegistryDirectUploadSeal = `ALTER TABLE pc_native_projects ADD COLUMN direct_uploads_sealed boolean NOT NULL DEFAULT false;
+UPDATE pc_native_projects p SET direct_uploads_sealed=true FROM pc_native_hosted_deletion d
+WHERE p.source_id=d.source_id AND p.project_id=d.project_id;`
 
 // Caller holds the domain initialization advisory lock. Catalog metadata can
 // use a different database from application control, so lake owns this runner.

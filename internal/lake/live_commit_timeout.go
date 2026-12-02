@@ -6,12 +6,22 @@ import (
 	"errors"
 )
 
+var errLiveBatchIdentityChanged = errors.New("native batch identity was reused with different validated input")
+
 func readLiveBatchProof(ctx context.Context, tx *sql.Tx, batch LiveCommitBatch, fingerprint string) (NativeCommitEvidence, bool, error) {
-	proof, found, err := readNativeCommitProof(ctx, tx, batch.Scope, batch.ID)
+	proof, found, err := readHostedProof(ctx, tx, batch.Scope, batch.ID)
 	if found && (proof.Kind != NativeCommitLive || proof.InputFingerprint != fingerprint || proof.TenantID != batch.TenantID) {
-		return NativeCommitEvidence{}, false, errors.New("native batch identity was reused with different validated input")
+		return NativeCommitEvidence{}, false, errLiveBatchIdentityChanged
 	}
 	return proof, found, err
+}
+
+func readLiveDuplicateReceipt(ctx context.Context, tx *sql.Tx, batch LiveCommitBatch, fingerprint string) (bool, error) {
+	duplicate, found, err := readDirectDuplicateReceipt(ctx, tx, batch.Scope, batch.ID)
+	if found && duplicate != fingerprint {
+		return false, errLiveBatchIdentityChanged
+	}
+	return found, err
 }
 
 // PublishedLiveBatch resolves the original batch without retrying its writes.
@@ -22,20 +32,12 @@ func (s *DuckLakeStore) PublishedLiveBatch(ctx context.Context, fence ProjectWri
 	if err != nil {
 		return false, err
 	}
-	if s.SharedCatalog == nil || fence.Key.SourceID != s.Config.SharedSourceID {
-		return false, ErrProjectWriteFenceStale
-	}
-	p, release, err := s.leaseHostedProjectExisting(ctx, fence.Key.ProjectID)
-	if err != nil {
-		return false, err
-	}
-	defer release()
-	tx, err := p.DB.BeginTx(ctx, nil)
+	tx, state, err := s.beginHostedCommitRead(ctx, batch.Scope)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
-	if err := verifyLivePredecessor(ctx, tx, batch.Scope, checkpoint); err != nil {
+	if err := verifyHostedPredecessor(ctx, tx, state, checkpoint); err != nil {
 		return false, err
 	}
 	proof, found, err := readLiveBatchProof(ctx, tx, batch, fingerprint)
@@ -50,9 +52,5 @@ func (s *DuckLakeStore) PublishedLiveBatch(ctx context.Context, fence ProjectWri
 	}
 	// A direct duplicate-only batch has no native effect sequence. Its durable
 	// receipt still prevents replacing the original after a lost commit reply.
-	duplicate, found, err := readDirectDuplicateReceipt(ctx, s.SharedCatalog, batch.Scope, batch.ID)
-	if found && duplicate != fingerprint {
-		return false, errors.New("native batch identity was reused with different validated input")
-	}
-	return found, err
+	return readLiveDuplicateReceipt(ctx, tx, batch, fingerprint)
 }

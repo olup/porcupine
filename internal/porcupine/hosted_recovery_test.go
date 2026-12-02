@@ -165,6 +165,29 @@ FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p
 	return ignoreHostedACKPending(f.recoverProjectHeld(ctx, session, key, tenant, generation))
 }
 
+type hostedRecoveryFenceState struct {
+	generation, epoch int64
+	nonce             string
+}
+
+func readHostedRecoveryFence(t *testing.T, native *lakeapi.DuckLakeStore, project string) hostedRecoveryFenceState {
+	t.Helper()
+	var state hostedRecoveryFenceState
+	if err := native.SharedCatalog.QueryRowContext(t.Context(), `SELECT generation,fence_epoch,fence_nonce
+FROM pc_native_hosted_streams WHERE source_id=$1 AND project_id=$2`, native.Config.SharedSourceID, project).
+		Scan(&state.generation, &state.epoch, &state.nonce); err != nil {
+		t.Fatal("read native fence", project, err)
+	}
+	return state
+}
+
+func (before hostedRecoveryFenceState) assertAdvance(t *testing.T, after hostedRecoveryFenceState, generations int64) {
+	t.Helper()
+	if after.generation != before.generation+generations || after.epoch <= before.epoch || after.nonce == "" || after.nonce == before.nonce {
+		t.Fatalf("native fence moved from %+v to %+v, want %d more generations and a new owner", before, after, generations)
+	}
+}
+
 func TestDuckLakeS3SharedPostgresHostedRecoveryBackoff(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)
@@ -206,6 +229,12 @@ FOR EACH ROW EXECUTE FUNCTION test_block_effect_publication();`); err != nil {
 		}
 		return count
 	}
+	assertNoWrites := func(action string, start int64, startPuts int) {
+		t.Helper()
+		if writes, puts := snapshots(project)-start, traffic.puts()-startPuts; writes != 0 || puts != 0 {
+			t.Fatalf("%s wrote %d DuckLake snapshots and issued %d S3 PUTs, want zero each", action, writes, puts)
+		}
+	}
 	blocked := func(err error) {
 		t.Helper()
 		if err == nil || !strings.Contains(err.Error(), "fixture blocked publication") {
@@ -233,6 +262,7 @@ FOR EACH ROW EXECUTE FUNCTION test_block_effect_publication();`); err != nil {
 	batch := stageUnpublished(first, project)
 	stageUnpublished(second, healthy)
 	exec(`DELETE FROM test_blocked_publications WHERE project_id=$1`, healthy)
+	before := readHostedRecoveryFence(t, first.native, project)
 	func() {
 		session, err := first.coordinator.Acquire(ctx, key)
 		if err != nil {
@@ -243,6 +273,9 @@ FOR EACH ROW EXECUTE FUNCTION test_block_effect_publication();`); err != nil {
 			t.Fatalf("expected contention to yield, got %v", err)
 		}
 	}()
+	if after := readHostedRecoveryFence(t, first.native, project); after != before {
+		t.Fatalf("contended recovery changed the native fence from %+v to %+v", before, after)
+	}
 	var pending bool
 	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM hosted_recovery_pending WHERE project_id=$1)`, project).Scan(&pending); err != nil || pending {
 		t.Fatalf("expected reservation-only recovery, pending row=%t, error=%v", pending, err)
@@ -252,6 +285,8 @@ FOR EACH ROW EXECUTE FUNCTION test_block_effect_publication();`); err != nil {
 	}
 	start, startPuts := snapshots(project), traffic.puts()
 	blocked(first.recoverProject(ctx, key))
+	deferredFence := readHostedRecoveryFence(t, first.native, project)
+	before.assertAdvance(t, deferredFence, 1)
 	var deferred bool
 	if err := db.QueryRowContext(ctx, `SELECT retry_at>clock_timestamp() FROM hosted_recovery_pending WHERE project_id=$1`, project).Scan(&deferred); err != nil || !deferred {
 		t.Fatalf("reservation-only failure did not create a shared retry deadline: %t, %v", deferred, err)
@@ -267,10 +302,10 @@ FOR EACH ROW EXECUTE FUNCTION test_block_effect_publication();`); err != nil {
 			t.Fatalf("expected only the healthy candidate, got %v, error %v", projects, err)
 		}
 	}
-	if writes, puts := snapshots(project)-start, traffic.puts()-startPuts; writes != 1 || puts != 1 {
-		t.Fatalf("six scheduled replays wrote %d DuckLake snapshots and issued %d S3 PUTs, want one each", writes, puts)
+	if after := readHostedRecoveryFence(t, second.native, project); after != deferredFence {
+		t.Fatalf("deferred recovery changed the native fence from %+v to %+v", deferredFence, after)
 	}
-	t.Log("six scheduled replays: 1 DuckLake snapshot, 1 S3 PUT")
+	assertNoWrites("blocked and deferred recovery", start, startPuts)
 	if err := second.recoverProject(ctx, healthyKey); err != nil {
 		t.Fatal("healthy sibling could not reconcile", err)
 	}
@@ -284,7 +319,9 @@ FOR EACH ROW EXECUTE FUNCTION test_block_effect_publication();`); err != nil {
 	}
 	start, startPuts = snapshots(project), traffic.puts()
 	blocked(first.FlushLive(ctx, batch))
-	t.Logf("one explicit buffered-flush retry: %d DuckLake snapshots, %d S3 PUTs", snapshots(project)-start, traffic.puts()-startPuts)
+	retryFence := readHostedRecoveryFence(t, first.native, project)
+	deferredFence.assertAdvance(t, retryFence, 1)
+	assertNoWrites("explicit buffered-flush retry", start, startPuts)
 
 	// A quarantine signal is a new generation and makes the project eligible now.
 	exec(`UPDATE hosted_recovery_pending SET quarantine_code='native_evidence_gap',generation=generation+1 WHERE project_id=$1`, project)
@@ -292,6 +329,8 @@ FOR EACH ROW EXECUTE FUNCTION test_block_effect_publication();`); err != nil {
 		t.Fatal("new quarantine generation did not wake recovery")
 	}
 	blocked(second.recoverProject(ctx, key))
+	quarantineFence := readHostedRecoveryFence(t, second.native, project)
+	retryFence.assertAdvance(t, quarantineFence, 1)
 	var quarantine string
 	if err := db.QueryRowContext(ctx, `SELECT retry_at>clock_timestamp(),quarantine_code FROM hosted_recovery_pending WHERE project_id=$1`, project).Scan(&deferred, &quarantine); err != nil || !deferred || quarantine != "native_evidence_gap" {
 		t.Fatalf("quarantined generation did not retain its reason and defer: %t, %q, %v", deferred, quarantine, err)
@@ -300,13 +339,13 @@ FOR EACH ROW EXECUTE FUNCTION test_block_effect_publication();`); err != nil {
 		t.Fatal("quarantined generation bypassed the retry deadline")
 	}
 	exec(`DELETE FROM test_blocked_publications WHERE project_id=$1`, project)
-	start, startPuts = snapshots(project), traffic.puts()
 	if err := first.recoverProject(ctx, key); err != nil {
 		t.Fatal(err)
 	}
-	if snapshots(project) != start || traffic.puts() != startPuts {
-		t.Fatal("scheduled recovery wrote before the retry deadline")
+	if after := readHostedRecoveryFence(t, first.native, project); after != quarantineFence {
+		t.Fatalf("quarantined recovery changed the native fence before its deadline, from %+v to %+v", quarantineFence, after)
 	}
+	assertNoWrites("quarantined recovery before its deadline", start, startPuts)
 	expireHostedRecovery(t, db, project)
 	if !slices.Contains(candidates(), project) {
 		t.Fatal("retry deadline passed without making the project eligible")
@@ -314,6 +353,9 @@ FOR EACH ROW EXECUTE FUNCTION test_block_effect_publication();`); err != nil {
 	if err := second.recoverProject(ctx, key); err != nil {
 		t.Fatal("repaired project could not reconcile", err)
 	}
+	// A successful replay advances the fence and acknowledges the published proof.
+	quarantineFence.assertAdvance(t, readHostedRecoveryFence(t, second.native, project), 2)
+	assertNoWrites("repaired recovery", start, startPuts)
 	if slices.Contains(candidates(), project) {
 		t.Fatal("repaired recovery stayed queued")
 	}
@@ -338,13 +380,18 @@ func TestDuckLakeS3SharedPostgresHostedRecoveryAfterWriterKill(t *testing.T) {
 	forward := httputil.NewSingleHostReverseProxy(target)
 	forward.Transport = fixture.client.Options().HTTPClient.(*http.Client).Transport
 	var block atomic.Bool
+	var puts atomic.Int64
 	var hasReservation func(context.Context) (bool, error)
 	firstPUT := make(chan error, 1)
 	releasePUT := make(chan struct{})
 	unblock := sync.OnceFunc(func() { block.Store(false); close(releasePUT) })
 	defer unblock()
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if block.Load() && r.Method == http.MethodPut {
+		isPut := r.Method == http.MethodPut
+		if isPut {
+			puts.Add(1)
+		}
+		if isPut && block.Load() {
 			reserved, err := hasReservation(r.Context())
 			if reserved || err != nil {
 				select {
@@ -369,17 +416,21 @@ func TestDuckLakeS3SharedPostgresHostedRecoveryAfterWriterKill(t *testing.T) {
 	project, ingest := sharedJourneyProject(t, host.URL, defaultTenantID, "orphaned reservation")
 	idle, _ := sharedJourneyProject(t, host.URL, defaultTenantID, "idle")
 	deadTicketOnly, _ := sharedJourneyProject(t, host.URL, defaultTenantID, "dead ticket without reservation")
-	source := survivor.hosted.native.Config.SharedSourceID
+	native := survivor.hosted.native
+	source := native.Config.SharedSourceID
 	snapshot := func(project string) int64 {
 		t.Helper()
 		schema := lakeapi.SharedNativeSchema(lakeapi.SharedNativeCatalogID(source, project))
 		var id int64
-		if err := survivor.hosted.native.SharedCatalog.QueryRowContext(t.Context(), "SELECT max(snapshot_id) FROM "+schema+".ducklake_snapshot").Scan(&id); err != nil {
+		if err := native.SharedCatalog.QueryRowContext(t.Context(), "SELECT max(snapshot_id) FROM "+schema+".ducklake_snapshot").Scan(&id); err != nil {
 			t.Fatal(err)
 		}
 		return id
 	}
 	idleBefore, deadTicketBefore := snapshot(idle), snapshot(deadTicketOnly)
+	orphanBefore := snapshot(project)
+	idleFence := readHostedRecoveryFence(t, native, idle)
+	ticketFence := readHostedRecoveryFence(t, native, deadTicketOnly)
 	writerLake := *config.DuckLake
 	writerLake.Directory = t.TempDir()
 	writer := startSharedJourneyProcess(t, sharedJourneyProcessConfig{DatabaseURL: dsn, HostedLake: &writerLake, HostedFlushInterval: 250 * time.Millisecond})
@@ -404,8 +455,9 @@ func TestDuckLakeS3SharedPostgresHostedRecoveryAfterWriterKill(t *testing.T) {
 		t.Fatal("writer did not reach the first PUT")
 	}
 	var incarnation string
-	err = db.QueryRowContext(ctx, `SELECT a.incarnation_id
-FROM pipeline_effect_reservations r JOIN hosted_project_activity a USING(project_id) WHERE r.project_id=$1`, project).Scan(&incarnation)
+	var writerEpoch int64
+	err = db.QueryRowContext(ctx, `SELECT a.incarnation_id,r.epoch
+FROM pipeline_effect_reservations r JOIN hosted_project_activity a USING(project_id) WHERE r.project_id=$1`, project).Scan(&incarnation, &writerEpoch)
 	if err != nil {
 		t.Fatal("first PUT did not follow a committed reservation and ticket", err)
 	}
@@ -418,6 +470,8 @@ FROM pipeline_effect_reservations r JOIN hosted_project_activity a USING(project
 		t.Fatalf("writer did not die by signal: %v", writer.err)
 	}
 	unblock()
+	orphanFence := readHostedRecoveryFence(t, native, project)
+	beforeRecoveryPuts := puts.Load()
 	survivor.startHostedRecovery(100 * time.Millisecond)
 	waitFor := func(query, value string) {
 		t.Helper()
@@ -438,6 +492,21 @@ FROM pipeline_effect_reservations r JOIN hosted_project_activity a USING(project
 	}
 	waitFor(`SELECT NOT EXISTS(SELECT 1 FROM hosted_recovery_pending WHERE project_id=$1)
 AND NOT EXISTS(SELECT 1 FROM pipeline_effect_reservations WHERE project_id=$1)`, project)
+	recoveredFence := readHostedRecoveryFence(t, native, project)
+	orphanFence.assertAdvance(t, recoveredFence, 1)
+	if recoveredFence.epoch <= writerEpoch {
+		t.Fatalf("recovery epoch %d did not fence the killed writer's epoch %d", recoveredFence.epoch, writerEpoch)
+	}
+	if got := snapshot(project); got != orphanBefore {
+		t.Fatalf("orphaned reservation recovery changed the snapshot from %d to %d", orphanBefore, got)
+	}
+	var ticketPresent bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM hosted_project_activity WHERE activity_id='ticket-only' AND project_id=$1)`, deadTicketOnly).Scan(&ticketPresent); err != nil || !ticketPresent {
+		t.Fatalf("expected the ticket to remain during reclaim grace, present=%t, error=%v", ticketPresent, err)
+	}
+	if after := readHostedRecoveryFence(t, native, deadTicketOnly); after != ticketFence {
+		t.Fatalf("live-grace ticket changed the native fence from %+v to %+v", ticketFence, after)
+	}
 	if got := snapshot(deadTicketOnly); got != deadTicketBefore {
 		t.Fatalf("live-grace ticket wrote a snapshot: %d → %d", deadTicketBefore, got)
 	}
@@ -447,10 +516,17 @@ SET expires_at=clock_timestamp()-interval '2 seconds',reclaim_after=clock_timest
 	}
 	waitFor(`SELECT NOT EXISTS(SELECT 1 FROM hosted_project_activity WHERE activity_id='ticket-only' AND project_id=$1)
 AND NOT EXISTS(SELECT 1 FROM hosted_recovery_pending WHERE project_id=$1)`, deadTicketOnly)
-	if got := snapshot(deadTicketOnly); got != deadTicketBefore+1 {
-		t.Fatalf("reclaimed ticket did not cause one recovery fence: %d → %d", deadTicketBefore, got)
+	ticketFence.assertAdvance(t, readHostedRecoveryFence(t, native, deadTicketOnly), 1)
+	if got := snapshot(deadTicketOnly); got != deadTicketBefore {
+		t.Fatalf("reclaimed ticket changed the snapshot from %d to %d", deadTicketBefore, got)
+	}
+	if after := readHostedRecoveryFence(t, native, idle); after != idleFence {
+		t.Fatalf("recovery changed the idle project's native fence from %+v to %+v", idleFence, after)
 	}
 	if after := snapshot(idle); after != idleBefore {
 		t.Fatalf("unrelated idle project wrote a snapshot: %d → %d", idleBefore, after)
+	}
+	if written := puts.Load() - beforeRecoveryPuts; written != 0 {
+		t.Fatalf("surviving worker recovery issued %d S3 PUTs, want zero", written)
 	}
 }

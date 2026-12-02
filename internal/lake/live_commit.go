@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 	"time"
 
@@ -101,6 +100,46 @@ func (s *DuckLakeStore) commitLive(ctx context.Context, fence ProjectWriteFence,
 	defer p.write.Unlock()
 	var result LiveCommitResult
 	err = retryNativeTransaction(ctx, func() error {
+		bookkeeping, state, err := s.beginHostedCommitRead(ctx, batch.Scope)
+		if err != nil {
+			return err
+		}
+		defer bookkeeping.Rollback()
+		if checkpoint != nil {
+			started := time.Now()
+			err := verifyHostedPredecessor(ctx, bookkeeping, state, *checkpoint)
+			observe.since(LiveCommitPredecessor, started)
+			if err != nil {
+				return err
+			}
+		}
+		started := time.Now()
+		prior, found, err := readLiveBatchProof(ctx, bookkeeping, batch, fingerprint)
+		var duplicate bool
+		if err == nil && !found {
+			duplicate, err = readLiveDuplicateReceipt(ctx, bookkeeping, batch, fingerprint)
+		}
+		observe.since(LiveCommitProofLookup, started)
+		if err != nil {
+			return err
+		}
+		if found {
+			if prior.Sequence > state.High {
+				return ErrNativeEvidenceGap
+			}
+			result = CommittedLiveBatch{Evidence: prior}
+			return nil
+		}
+		if duplicate {
+			result = DuplicateLiveBatch{}
+			return nil
+		}
+		started = time.Now()
+		sequence, err := validateHostedIngestionWrite(ctx, bookkeeping, state, fence, batch.TenantID, checkpoint != nil)
+		observe.since(LiveCommitFence, started)
+		if err != nil {
+			return err
+		}
 		conn, err := p.DB.Conn(ctx)
 		if err != nil {
 			return err
@@ -111,33 +150,7 @@ func (s *DuckLakeStore) commitLive(ctx context.Context, fence ProjectWriteFence,
 			return err
 		}
 		defer tx.Rollback()
-		if checkpoint != nil {
-			started := time.Now()
-			err := verifyLivePredecessor(ctx, tx, batch.Scope, *checkpoint)
-			observe.since(LiveCommitPredecessor, started)
-			if err != nil {
-				return err
-			}
-		}
-		started := time.Now()
-		prior, found, err := readLiveBatchProof(ctx, tx, batch, fingerprint)
-		observe.since(LiveCommitProofLookup, started)
-		if err != nil {
-			return err
-		}
-		if found {
-			result = CommittedLiveBatch{Evidence: prior}
-			return nil
-		}
-		var sequence int64
-		started = time.Now()
-		if checkpoint != nil {
-			sequence, err = beginCheckpointedLiveWrite(ctx, tx, fence, batch, *checkpoint)
-		} else {
-			sequence, err = p.beginHostedIngestionWrite(ctx, tx, fence, batch.TenantID)
-		}
-		observe.since(LiveCommitFence, started)
-		if err != nil {
+		if err := checkNativeProjectNotDeleted(ctx, tx); err != nil {
 			return err
 		}
 		started = time.Now()
@@ -154,6 +167,19 @@ func (s *DuckLakeStore) commitLive(ctx context.Context, fence ProjectWriteFence,
 			}
 		}
 		if len(positions) == 0 {
+			// There is no snapshot commit to check the generation on this path.
+			// A newer DuckLake snapshot may have added these heads after our
+			// PostgreSQL read, so confirm the fence and predecessor are current.
+			if err := bookkeeping.Rollback(); err != nil {
+				return err
+			}
+			current, err := readHostedStream(ctx, s.SharedCatalog, state.Scope.Key)
+			if err != nil {
+				return err
+			}
+			if current.Scope != state.Scope || current.Generation != state.Generation {
+				return errHostedReadViewChanged
+			}
 			result = DuplicateLiveBatch{}
 			return nil
 		}
@@ -198,7 +224,7 @@ func (s *DuckLakeStore) commitLive(ctx context.Context, fence ProjectWriteFence,
 		}
 		accountedAt := s.liveCommitTime()
 		started = time.Now()
-		totals, err := updateNativeSourceTotals(ctx, tx, sequence, accountedAt, int64(len(selected)), 0)
+		totals, err := readHostedTotals(ctx, bookkeeping, batch.Scope, sequence, accountedAt, int64(len(selected)), 0)
 		observe.since(LiveCommitTotals, started)
 		if err != nil {
 			return err
@@ -213,7 +239,7 @@ func (s *DuckLakeStore) commitLive(ctx context.Context, fence ProjectWriteFence,
 		evidence := NativeCommitEvidence{Kind: NativeCommitLive, Scope: batch.Scope, TenantID: batch.TenantID, Sequence: sequence, OperationID: batch.ID, InputFingerprint: fingerprint, FenceEpoch: fence.Epoch, AccountedAt: accountedAt, AcceptedLive: int64(len(selected)), AcceptedExceptions: exceptions, Effects: effects, Totals: totals}
 		evidence.ProofFingerprint, err = nativeEvidenceFingerprint(evidence)
 		if err == nil {
-			err = insertNativeCommitProof(ctx, tx, evidence)
+			err = stageHostedDuckDBCommit(ctx, tx, fence, state, evidence, checkpoint != nil)
 		}
 		observe.since(LiveCommitProofInsert, started)
 		if err != nil {
@@ -221,7 +247,7 @@ func (s *DuckLakeStore) commitLive(ctx context.Context, fence ProjectWriteFence,
 		}
 		if err := guard(ctx, func() error {
 			started := time.Now()
-			err := tx.Commit()
+			err := commitHostedDuckDB(tx)
 			observe.since(LiveCommitTransaction, started)
 			return err
 		}); err != nil {
@@ -268,28 +294,6 @@ func validateLiveCommitBatch(fence ProjectWriteFence, batch LiveCommitBatch) (st
 	}
 	digest := sha256.Sum256(raw)
 	return hex.EncodeToString(digest[:]), nil
-}
-func (p *ProjectLake) beginHostedIngestionWrite(ctx context.Context, tx *sql.Tx, fence ProjectWriteFence, tenant string) (int64, error) {
-	var previous int64
-	if err := tx.QueryRowContext(ctx, `SELECT CAST(next_effect_seq AS BIGINT) FROM lake.hosted_write_guard WHERE id=1 AND source_id=? AND project_id=? AND stream_id=? AND identity_ready AND state='open' AND fence_epoch=? AND fence_nonce=? AND (tenant_id IS NULL OR tenant_id=?)`, fence.Key.SourceID, fence.Key.ProjectID, fence.StreamID, fence.Epoch, fence.AcquisitionID, tenant).Scan(&previous); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return 0, ErrProjectWriteFenceStale
-		}
-		return 0, err
-	}
-	if err := p.validateNativeEffectHistory(ctx, tx, previous); err != nil {
-		return 0, err
-	}
-	if previous == math.MaxInt64 {
-		return 0, errors.New("native effect sequence exhausted")
-	}
-	if err := nativeUpdateExactlyOne(ctx, tx, `UPDATE lake.hosted_write_guard SET generation=generation+1,next_effect_seq=next_effect_seq+1,tenant_id=coalesce(tenant_id,?) WHERE id=1 AND source_id=? AND project_id=? AND stream_id=? AND identity_ready AND state='open' AND fence_epoch=? AND fence_nonce=? AND next_effect_seq=? AND (tenant_id IS NULL OR tenant_id=?)`, tenant, fence.Key.SourceID, fence.Key.ProjectID, fence.StreamID, fence.Epoch, fence.AcquisitionID, previous, tenant); err != nil {
-		return 0, err
-	}
-	if err := checkNativeProjectNotDeleted(ctx, tx); err != nil {
-		return 0, err
-	}
-	return previous + 1, nil
 }
 func liveHeads(ctx context.Context, tx *sql.Tx, inputs []LiveCommitInput) (map[string]bool, error) {
 	known := make(map[string]bool, len(inputs))
@@ -354,26 +358,6 @@ INSERT INTO lake.current_events (id,project_id,uuid,event,distinct_id,properties
  SELECT id,project_id,uuid,event,distinct_id,properties,timestamp,timestamp_ms,event_time,received_at,received_at_ms,0,source_id,message_id,event_type,context,is_imported,identity_snapshot,'' FROM _pc_incoming;
 DROP TABLE _pc_incoming`
 
-func updateNativeSourceTotals(ctx context.Context, tx *sql.Tx, sequence int64, at time.Time, live, imported int64) ([]NativeSourceTotals, error) {
-	day := at.UTC().Format("2006-01-02T00:00:00Z")
-	total := NativeSourceTotals{Day: day, Revision: sequence}
-	err := tx.QueryRowContext(ctx, "SELECT accepted_live,accepted_import FROM lake.native_usage_totals WHERE day=?", day).Scan(&total.Live, &total.Import)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
-	}
-	if live < 0 || imported < 0 || total.Live > math.MaxInt64-live || total.Import > math.MaxInt64-imported {
-		return nil, errors.New("native usage counter exhausted")
-	}
-	total.Live += live
-	total.Import += imported
-	if _, err := tx.ExecContext(ctx, `DELETE FROM lake.native_usage_totals WHERE day=?`, day); err != nil {
-		return nil, err
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO lake.native_usage_totals (day,revision,accepted_live,accepted_import) VALUES(?,?,?,?)`, day, sequence, total.Live, total.Import); err != nil {
-		return nil, err
-	}
-	return []NativeSourceTotals{total}, nil
-}
 func (s *DuckLakeStore) validateStagedEffects(scope HostedProjectScope, effects StagedLiveEffects) error {
 	if effects.PlanID == "" || effects.OutputCount < 0 {
 		return errors.New("immutable effect plan is unavailable")

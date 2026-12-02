@@ -47,13 +47,17 @@ type HostedProjectScope struct {
 	CatalogID, StreamID string
 }
 
-// InitializeHostedProject prepares an empty shared catalog for fenced writers.
-// All legacy binaries, journal/import writers and already-open legacy handles
-// must be drained before this explicit cutover. No production mode calls it yet.
-// Populated legacy catalogs require a verified rebuild from their real authority.
+// InitializeHostedProject prepares a shared catalog for fenced writers and
+// copies legacy hosted bookkeeping once. Drain previous binaries and writers
+// before upgrading a catalog with the old Parquet bookkeeping.
 func (s *DuckLakeStore) InitializeHostedProject(ctx context.Context, key ProjectWriteKey) (HostedProjectScope, error) {
 	if s.SharedCatalog == nil || key.SourceID != s.Config.SharedSourceID || key.ProjectID == "" {
 		return HostedProjectScope{}, ErrProjectWriteFenceStale
+	}
+	if state, err := readHostedStream(ctx, s.SharedCatalog, key); err == nil {
+		return state.openScope(false)
+	} else if !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, ErrHostedProjectNotReady) {
+		return HostedProjectScope{}, err
 	}
 	p, release, err := s.LeaseProject(ctx, key.ProjectID)
 	if err != nil {
@@ -64,12 +68,22 @@ func (s *DuckLakeStore) InitializeHostedProject(ctx context.Context, key Project
 		return HostedProjectScope{}, err
 	}
 	defer p.write.Unlock()
+	finish, err := s.sharedNativeInitialization(ctx, key.ProjectID)
+	if err != nil {
+		return HostedProjectScope{}, err
+	}
+	defer finish()
+	if state, err := readHostedStream(ctx, s.SharedCatalog, key); err == nil {
+		return state.openScope(false)
+	} else if !errors.Is(err, ErrHostedProjectNotReady) {
+		return HostedProjectScope{}, err
+	}
 	version, err := lakeCatalogVersion(ctx, p.DB, false)
 	if err != nil {
 		return HostedProjectScope{}, err
 	}
 	if version == hostedLakeSchemaVersion {
-		return readHostedProjectScope(ctx, p.DB, key)
+		return s.migrateHostedBookkeeping(ctx, p, key)
 	}
 	if version != lakeSchemaVersion && version != hostedFenceSchemaVersion && version != 4 && version != 5 {
 		return HostedProjectScope{}, errors.New("hosted cutover requires a supported empty native catalog")
@@ -126,7 +140,7 @@ func (s *DuckLakeStore) InitializeHostedProject(ctx context.Context, key Project
 	if err := tx.Commit(); err != nil {
 		return HostedProjectScope{}, err
 	}
-	return scope, nil
+	return s.migrateHostedBookkeeping(ctx, p, key)
 }
 func readHostedProjectScope(ctx context.Context, query interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row

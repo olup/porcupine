@@ -63,7 +63,14 @@ func (s *DuckLakeStore) CatalogSnapshotValid(ctx context.Context, project string
 
 func (s *DuckLakeStore) withCatalogSnapshot(ctx context.Context, project string, read func(*ProjectLake, *sql.Tx, ExportSnapshot) error) error {
 	lease := s.LeaseProject
+	var snapshot ExportSnapshot
 	if s.SharedCatalog != nil {
+		key := ProjectWriteKey{SourceID: s.Config.SharedSourceID, ProjectID: project}
+		scope, err := s.lookupHostedProjectScope(ctx, key, false)
+		if err != nil {
+			return err
+		}
+		snapshot.CatalogID = scope.CatalogID
 		lease = s.leaseHostedProjectExisting
 	}
 	p, release, err := lease(ctx, project)
@@ -76,20 +83,14 @@ func (s *DuckLakeStore) withCatalogSnapshot(ctx context.Context, project string,
 		return err
 	}
 	defer tx.Rollback()
-	var snapshot ExportSnapshot
 	// DuckLake acquires its analytical snapshot lazily on first use.
 	if err := tx.QueryRowContext(ctx, "SELECT id FROM ducklake_current_snapshot('lake')").Scan(&snapshot.Version); err != nil {
 		return err
 	}
-	if p.shared {
-		key := ProjectWriteKey{SourceID: s.Config.SharedSourceID, ProjectID: project}
-		scope, err := readHostedProjectScope(ctx, tx, key)
-		if err != nil {
+	if !p.shared {
+		if err := tx.QueryRowContext(ctx, "SELECT (SELECT id FROM lake.catalog_identity)").Scan(&snapshot.CatalogID); err != nil {
 			return err
 		}
-		snapshot.CatalogID = scope.CatalogID
-	} else if err := tx.QueryRowContext(ctx, "SELECT (SELECT id FROM lake.catalog_identity)").Scan(&snapshot.CatalogID); err != nil {
-		return err
 	}
 	return read(p, tx, snapshot)
 }

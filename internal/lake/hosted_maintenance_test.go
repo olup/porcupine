@@ -1,6 +1,7 @@
 package lake
 
 import (
+	"context"
 	"errors"
 	"testing"
 )
@@ -113,6 +114,70 @@ func TestDuckLakeS3SharedPostgresHostedMaintenanceRetriesFreshGuard(t *testing.T
 	}
 }
 
+func TestDuckLakeS3SharedPostgresHostedMaintenanceFencesStaleCommit(t *testing.T) {
+	t.Parallel()
+	skipInShort(t)
+	ctx, a, b, scope, pause := hostedMaintenanceExperiment(t)
+	control, coordinator := nativeFenceControl(t)
+	owner := acquireFenceSession(t, coordinator, scope.Key)
+	fence := owner.Fence(scope.StreamID)
+	if err := a.AdvanceWriteFence(ctx, fence); err != nil {
+		t.Fatal(err)
+	}
+	p := a.Projects[scope.Key.ProjectID]
+	for _, marker := range []string{"one", "two"} {
+		if err := fenceWitnessTx(ctx, p, fence, marker, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	worker, err := b.openProjectEngine(ctx, scope.Key.ProjectID, nil, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.DB.Close()
+	pause.armed.Store(true)
+	returned := make(chan error, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// Keep the native CALL alive after physical coordinator loss so the
+		// stale commit reaches the PostgreSQL fence.
+		var stats DuckLakeMaintenanceStats
+		returned <- worker.hostedMaintenanceAttempt(ctx, fence,
+			"CALL ducklake_merge_adjacent_files('lake','heads',max_compacted_files=>1)", false, &stats)
+	}()
+	defer func() { pause.release(); <-done }()
+	select {
+	case <-pause.entered:
+	case err := <-returned:
+		t.Fatal("compaction never reached the paused output PUT", err)
+	case <-ctx.Done():
+		t.Fatal(context.Cause(ctx))
+	}
+	paths := maintenanceExperimentPaths(t, ctx, p)
+	terminateFenceSession(t, control, owner)
+	successor := acquireFenceSession(t, coordinator, scope.Key)
+	next := successor.Fence(scope.StreamID)
+	if err := a.AdvanceWriteFence(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.SealHostedProject(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	pause.release()
+	select {
+	case err := <-returned:
+		if !errors.Is(err, errHostedReadViewChanged) {
+			t.Fatal("stale compaction did not return a PostgreSQL guard conflict", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(context.Cause(ctx))
+	}
+	if maintenanceExperimentPaths(t, ctx, p) != paths {
+		t.Fatal("stale compaction changed committed files")
+	}
+}
+
 // A live flush of a busy project writes one event file of 1-2 MB per table.
 // Those files must stay eligible, or every flush adds a permanent file.
 func TestDuckLakeS3SharedPostgresHostedMaintenanceMergesFlushSizedFiles(t *testing.T) {
@@ -132,7 +197,7 @@ func TestDuckLakeS3SharedPostgresHostedMaintenanceMergesFlushSizedFiles(t *testi
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := p.acquireHostedNativeWrite(ctx, tx, fence); err != nil {
+		if err := stageFenceWitness(ctx, tx, p, fence); err != nil {
 			t.Fatal(err)
 		}
 		// Hashes do not compress, so each file lands between 1 MiB and the filter.

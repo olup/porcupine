@@ -132,10 +132,10 @@ func checkHostedTimeoutRecovery(t *testing.T, s *Service, project string, commit
 	}
 	defer release()
 	realDB := native.DB
-	var abort, lose, failACK atomic.Bool
+	var abort, lose atomic.Bool
 	abort.Store(!committed)
 	lose.Store(committed)
-	bridge, err := installHostedNativeBoundary(realDB, &lose, &failACK, func() error {
+	bridge, err := installHostedNativeBoundary(realDB, &lose, func() error {
 		if abort.CompareAndSwap(true, false) {
 			return context.DeadlineExceeded
 		}

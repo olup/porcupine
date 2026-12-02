@@ -101,7 +101,7 @@ func TestDuckLakeS3SharedPostgresDirectLiveEquivalence(t *testing.T) {
 			checkpoint = NativeEffectCheckpoint{Sequence: commit.Evidence.Sequence, Fingerprint: commit.Evidence.ProofFingerprint}
 			published, err := readerStore.PublishedLiveBatch(ctx, fence, batch, checkpoint)
 			if err != nil || !published {
-				t.Fatalf("%s proof not readable by DuckDB: %v", project, err)
+				t.Fatalf("%s published proof unavailable: %v", project, err)
 			}
 		}
 		return scope
@@ -123,14 +123,33 @@ func TestDuckLakeS3SharedPostgresDirectLiveEquivalence(t *testing.T) {
 		`SELECT to_json(e)::VARCHAR FROM (SELECT * EXCLUDE (project_id) FROM lake.current_events) e ORDER BY id`,
 		`SELECT to_json(l)::VARCHAR FROM lake.identity_links l ORDER BY anonymous_id`,
 		`SELECT to_json(p)::VARCHAR FROM lake.identity_profiles p ORDER BY identified_id`,
-		`SELECT to_json(u)::VARCHAR FROM lake.native_usage_totals u ORDER BY day`,
-		`SELECT to_json(g)::VARCHAR FROM (SELECT generation,state,next_effect_seq,ack_effect_seq,identity_ready,tenant_id FROM lake.hosted_write_guard) g`,
 	} {
 		want, got := read(native.Key.ProjectID, query), read(direct.Key.ProjectID, query)
 		if len(want) == 0 || !reflect.DeepEqual(got, want) {
 			t.Fatalf("native table differs for %s: got %v, want %v", query, got, want)
 		}
 		t.Logf("matched %d rows for %s", len(got), query)
+	}
+	for _, probe := range []struct {
+		query string
+		rows  int
+	}{
+		{`SELECT row_to_json(h)::text FROM (
+SELECT generation,state,next_effect_seq,ack_effect_seq,identity_ready,tenant_id
+FROM pc_native_hosted_streams WHERE source_id=$1 AND project_id=$2 AND stream_id=$3) h`, 1},
+		{`SELECT row_to_json(p)::text FROM (
+SELECT proof_version,effect_seq,operation_id,kind,day,accepted_live,accepted_import,
+       evidence_json::jsonb->'AcceptedLive' AS live_delta,
+       evidence_json::jsonb->'AcceptedExceptions' AS exception_delta
+FROM pc_native_hosted_proofs WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 ORDER BY effect_seq) p`, 2},
+	} {
+		readBookkeeping := func(scope HostedProjectScope) []string {
+			return directLiveTestRows(t, readerStore.SharedCatalog, probe.query, scope.Key.SourceID, scope.Key.ProjectID, scope.StreamID)
+		}
+		want, got := readBookkeeping(native), readBookkeeping(direct)
+		if len(want) != probe.rows || !reflect.DeepEqual(got, want) {
+			t.Fatalf("PostgreSQL bookkeeping differs for %s: got %v, want %v", probe.query, got, want)
+		}
 	}
 	reader, err := NewHostedReader(readerStore)
 	if err != nil {

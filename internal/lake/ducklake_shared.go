@@ -175,7 +175,7 @@ func (p *ProjectLake) acquireNativeProjectGuard(ctx context.Context, tx *sql.Tx)
 }
 
 // After the drained hosted cutover, legacy writers and deletion are rejected.
-// Hosted writes conflict on hosted_write_guard and only read the legacy guard.
+// Hosted snapshot commits check the PostgreSQL stream guard and only read this row.
 func checkNativeProjectNotDeleted(ctx context.Context, tx *sql.Tx) error {
 	var deleted bool
 	if err := tx.QueryRowContext(ctx, "SELECT deleted FROM lake.project_write_guard WHERE id=1").Scan(&deleted); err != nil {

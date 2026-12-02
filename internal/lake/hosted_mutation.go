@@ -75,6 +75,14 @@ func (s *DuckLakeStore) LoadHostedEvent(ctx context.Context, scope HostedProject
 		return EventProjection{}, err
 	}
 	defer release()
+	bookkeeping, state, err := s.beginHostedCommitRead(ctx, scope)
+	if err != nil {
+		return EventProjection{}, err
+	}
+	defer bookkeeping.Rollback()
+	if _, err := state.openScope(false); err != nil {
+		return EventProjection{}, err
+	}
 	tx, err := p.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return EventProjection{}, err
@@ -82,13 +90,6 @@ func (s *DuckLakeStore) LoadHostedEvent(ctx context.Context, scope HostedProject
 	defer tx.Rollback()
 	if err := requireHostedMutationCatalog(ctx, tx); err != nil {
 		return EventProjection{}, err
-	}
-	actual, err := readHostedProjectScope(ctx, tx, scope.Key)
-	if err != nil {
-		return EventProjection{}, err
-	}
-	if actual != scope {
-		return EventProjection{}, ErrProjectWriteFenceStale
 	}
 	return loadEventProjection(ctx, tx, scope.Key.ProjectID, uuid)
 }
@@ -139,6 +140,29 @@ func (s *DuckLakeStore) CommitHostedMutation(ctx context.Context, fence ProjectW
 
 	var result NativeCommitEvidence
 	err = retryNativeTransaction(ctx, func() error {
+		bookkeeping, state, err := s.beginHostedCommitRead(ctx, scope)
+		if err != nil {
+			return err
+		}
+		defer bookkeeping.Rollback()
+		prior, found, err := readHostedProof(ctx, bookkeeping, scope, input.MutationID)
+		if err != nil {
+			return err
+		}
+		if found {
+			if prior.Sequence > state.High {
+				return ErrNativeEvidenceGap
+			}
+			if prior.Kind != NativeCommitMutation || prior.InputFingerprint != fingerprint || prior.TenantID != input.TenantID {
+				return ErrHostedMutationConflict
+			}
+			result = prior
+			return nil
+		}
+		sequence, err := validateHostedIngestionWrite(ctx, bookkeeping, state, fence, input.TenantID, false)
+		if err != nil {
+			return err
+		}
 		tx, err := p.DB.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -147,19 +171,7 @@ func (s *DuckLakeStore) CommitHostedMutation(ctx context.Context, fence ProjectW
 		if err := requireHostedMutationCatalog(ctx, tx); err != nil {
 			return err
 		}
-		prior, found, err := readNativeCommitProof(ctx, tx, scope, input.MutationID)
-		if err != nil {
-			return err
-		}
-		if found {
-			if prior.Kind != NativeCommitMutation || prior.InputFingerprint != fingerprint || prior.TenantID != input.TenantID {
-				return ErrHostedMutationConflict
-			}
-			result = prior
-			return nil
-		}
-		sequence, err := p.beginHostedIngestionWrite(ctx, tx, fence, input.TenantID)
-		if err != nil {
+		if err := checkNativeProjectNotDeleted(ctx, tx); err != nil {
 			return err
 		}
 		outcome, err := applyHostedMutation(ctx, tx, input, prepared)
@@ -167,7 +179,7 @@ func (s *DuckLakeStore) CommitHostedMutation(ctx context.Context, fence ProjectW
 			return err
 		}
 		at := s.liveCommitTime()
-		totals, err := updateNativeSourceTotals(ctx, tx, sequence, at, 0, 0)
+		totals, err := readHostedTotals(ctx, bookkeeping, scope, sequence, at, 0, 0)
 		if err != nil {
 			return err
 		}
@@ -176,10 +188,16 @@ func (s *DuckLakeStore) CommitHostedMutation(ctx context.Context, fence ProjectW
 		if err != nil {
 			return err
 		}
-		if err := insertNativeCommitProof(ctx, tx, result); err != nil {
+		if outcome.ErrorCode != "" || outcome.MatchedCount != nil && *outcome.MatchedCount == 0 {
+			// A persisted conflict or empty mutation has no analytical rows.
+			if err := forceHostedDuckDBSnapshot(ctx, tx, result.ProofFingerprint); err != nil {
+				return err
+			}
+		}
+		if err := stageHostedDuckDBCommit(ctx, tx, fence, state, result, false); err != nil {
 			return err
 		}
-		return tx.Commit()
+		return commitHostedDuckDB(tx)
 	})
 	if err != nil {
 		return NativeCommitEvidence{}, err

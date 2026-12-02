@@ -50,6 +50,7 @@ func TestDuckLakeLiveIdentityBatchParquet(t *testing.T) {
 		{"$identify", "browser", `{"$anon_distinct_id":"unlinked"}`, "", `{}`, false, nil},
 		{"$identify", "collision", `{"$anon_distinct_id":"person"}`, "", `{}`, false, nil},
 		{"$identify", "extra-person", `{"$anon_distinct_id":"extra-anon"}`, "extra-person", `{}`, true, []IdentityLinkSnapshot{extraLink}},
+		{"$identify", "person", `{"$anon_distinct_id":"browser","$set":{"plan":"latest"}}`, "person", `{"final":true,"merged":"source","once":1,"plan":"latest"}`, true, []IdentityLinkSnapshot{link}},
 	}
 	inputs := make([]LiveCommitInput, 0, len(steps))
 	positions := make([]int, 0, len(steps))

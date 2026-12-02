@@ -198,8 +198,8 @@ func runNativeImportPublication(t *testing.T, versioned bool) {
 		t.Fatal(err)
 	}
 	realDB := p.DB
-	var loseNative, failACK atomic.Bool
-	bridge, err := installHostedNativeBoundary(realDB, &loseNative, &failACK, nil)
+	var loseNative atomic.Bool
+	bridge, err := installHostedNativeBoundary(realDB, &loseNative, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,8 +300,8 @@ func runNativeImportPublication(t *testing.T, versioned bool) {
 	}
 	defer lostDB.Close()
 	losePG.Store(true)
-	failACK.Store(true)
-	if err = fa.RecoverProject(t.Context(), key); err != nil || losePG.Load() || failACK.Load() {
+	ackFailed := installHostedACKFailure(t, sa.SharedCatalog, scope)
+	if err = fa.RecoverProject(t.Context(), key); err != nil || losePG.Load() || !ackFailed() {
 		t.Fatal("import PG/ACK response boundary", err)
 	}
 	if err = fb.RecoverProject(t.Context(), key); err != nil {

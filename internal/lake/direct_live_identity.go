@@ -57,17 +57,18 @@ func (c *directCatalog) loadDirectLiveIdentities(ctx context.Context, inputs []L
 	}
 	state.profiles = make(map[string]liveIdentityProfile)
 	state.storedProfiles = make(map[string]directReadRow)
-	err = c.readRows(ctx, "identity_profiles", []string{"identified_id", "traits", "is_identified"}, slices.Sorted(maps.Keys(ids)), func(row directReadRow) error {
+	err = c.readRows(ctx, "identity_profiles", []string{"identified_id", "traits", "is_identified", "version"}, slices.Sorted(maps.Keys(ids)), func(row directReadRow) error {
 		id, _ := row.Values[0].(string)
 		if _, present := ids[id]; !present {
 			return nil
 		}
 		traits, traitsOK := row.Values[1].(string)
 		identified, identifiedOK := row.Values[2].(bool)
-		if _, duplicate := state.profiles[id]; duplicate || !traitsOK || !identifiedOK {
+		version, versionOK := row.Values[3].(uint64)
+		if _, duplicate := state.profiles[id]; duplicate || !traitsOK || !identifiedOK || !versionOK {
 			return errors.New("invalid hosted identity profile")
 		}
-		state.profiles[id] = liveIdentityProfile{Profile: identityapi.Profile{Traits: []byte(traits), Identified: identified}, stored: true}
+		state.profiles[id] = liveIdentityProfile{Profile: identityapi.Profile{Traits: []byte(traits), Identified: identified}, storedVersion: version, stored: true}
 		state.storedProfiles[id] = row
 		return nil
 	})
@@ -77,7 +78,30 @@ func (c *directCatalog) loadDirectLiveIdentities(ctx context.Context, inputs []L
 	return state, nil
 }
 
+func (c *directCatalog) readDirectImportVersions(ctx context.Context, ids []string) (map[string]uint64, error) {
+	slices.Sort(ids)
+	versions := make(map[string]uint64)
+	err := c.readRows(ctx, "import_person_state", []string{"distinct_id", "profile_version"}, ids, func(row directReadRow) error {
+		id, _ := row.Values[0].(string)
+		if _, found := slices.BinarySearch(ids, id); !found {
+			return nil
+		}
+		version, ok := row.Values[1].(uint64)
+		if _, duplicate := versions[id]; duplicate || !ok {
+			return errors.New("invalid hosted import profile version")
+		}
+		versions[id] = version
+		return nil
+	})
+	return versions, err
+}
+
 func (s directIdentities) stage(ctx context.Context, catalog *directCatalog, deletions directDeletions) ([]directFile, error) {
+	if err := s.resolveImportOwnership(func(ids []string) (map[string]uint64, error) {
+		return catalog.readDirectImportVersions(ctx, ids)
+	}); err != nil {
+		return nil, err
+	}
 	var profiles, links [][]any
 	for _, id := range slices.Sorted(maps.Keys(s.profiles)) {
 		profile := s.profiles[id]

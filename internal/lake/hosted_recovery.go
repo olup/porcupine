@@ -39,15 +39,35 @@ func (s *DuckLakeStore) leaseHostedProjectExisting(ctx context.Context, project 
 // LookupHostedProjectExisting never bootstraps a registry record, schema, or
 // stream. Sealed streams remain discoverable until their catalog is removed.
 func (s *DuckLakeStore) LookupHostedProjectExisting(ctx context.Context, key ProjectWriteKey) (HostedProjectScope, error) {
-	if key.SourceID != s.Config.SharedSourceID || s.SharedCatalog == nil {
+	return s.lookupHostedProjectScope(ctx, key, true)
+}
+
+func (s *DuckLakeStore) lookupHostedProjectScope(ctx context.Context, key ProjectWriteKey, sealedAllowed bool) (HostedProjectScope, error) {
+	r, ok := s.registry.(*postgresNativeRegistry)
+	if !ok || key.SourceID != r.source {
 		return HostedProjectScope{}, ErrProjectWriteFenceStale
 	}
-	p, release, err := s.leaseHostedProjectExisting(ctx, key.ProjectID)
+	if key.ProjectID == "" || len(key.ProjectID) > 1000 {
+		return HostedProjectScope{}, ErrHostedProjectNotReady
+	}
+	stream, err := s.lookupHostedStream(ctx, key)
 	if err != nil {
 		return HostedProjectScope{}, err
 	}
-	defer release()
-	return readHostedProjectScopeState(ctx, p.DB, key, true)
+	ctx, cancel := r.metadataContext(ctx)
+	defer cancel()
+	scope, err := stream.openScope(sealedAllowed)
+	if err != nil {
+		return HostedProjectScope{}, err
+	}
+	var exists bool
+	if err := r.db.QueryRowContext(ctx, `SELECT to_regclass($1) IS NOT NULL`, SharedNativeSchema(scope.CatalogID)+".ducklake_snapshot").Scan(&exists); err != nil {
+		return HostedProjectScope{}, err
+	}
+	if !exists {
+		return HostedProjectScope{}, ErrHostedProjectNotReady
+	}
+	return scope, nil
 }
 
 // HostedProjectCatalogAbsent verifies that neither a registry row nor the
@@ -79,102 +99,113 @@ type HostedProjectSeal struct {
 	FinalSequence, AcknowledgedThrough int64
 }
 
-// SealHostedProject serializes with same-engine writers and commits against the
-// same native guard as other engines. Its cut is immutable across retries. This
-// proves a native write cut, not that another worker's blocked call has returned.
+// SealHostedProject waits for writers on the resident engine and cuts the
+// stream under the same PostgreSQL row lock as native commits. A retry retains
+// the same cut even when a previous owner still has native work in flight.
 func (s *DuckLakeStore) SealHostedProject(ctx context.Context, fence ProjectWriteFence) (HostedProjectSeal, error) {
-	var result HostedProjectSeal
-	if !validProjectWriteFence(fence) || fence.Key.SourceID != s.Config.SharedSourceID {
-		return result, ErrProjectWriteFenceStale
+	r, ok := s.registry.(*postgresNativeRegistry)
+	if !ok || !validProjectWriteFence(fence) || fence.Key.SourceID != r.source {
+		return HostedProjectSeal{}, ErrProjectWriteFenceStale
 	}
-	p, release, err := s.leaseHostedProjectExisting(ctx, fence.Key.ProjectID)
-	if err != nil {
-		return result, err
-	}
-	defer release()
-	if err := p.write.Lock(ctx); err != nil {
-		return result, err
-	}
-	defer p.write.Unlock()
-	err = retryNativeTransaction(ctx, func() error {
-		tx, err := p.DB.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		if err := nativeUpdateExactlyOne(ctx, tx, `UPDATE lake.hosted_write_guard SET generation=generation+1,state='sealed',sealed_effect_seq=coalesce(sealed_effect_seq,next_effect_seq)
-WHERE id=1 AND source_id=? AND project_id=? AND stream_id=? AND state IN ('open','sealed') AND identity_ready AND fence_epoch=? AND fence_nonce=?`, fence.Key.SourceID, fence.Key.ProjectID, fence.StreamID, fence.Epoch, fence.AcquisitionID); err != nil {
-			return err
-		}
-		scope, err := readHostedProjectScopeState(ctx, tx, fence.Key, true)
-		if err != nil {
-			return err
-		}
-		result.Scope = scope
-		var high int64
-		if err := tx.QueryRowContext(ctx, `SELECT CAST(sealed_effect_seq AS BIGINT),CAST(next_effect_seq AS BIGINT),CAST(ack_effect_seq AS BIGINT) FROM lake.hosted_write_guard WHERE id=1`).Scan(&result.FinalSequence, &high, &result.AcknowledgedThrough); err != nil {
-			return err
-		}
-		if result.FinalSequence != high || result.AcknowledgedThrough < 0 || result.AcknowledgedThrough > high {
-			return ErrNativeEvidenceGap
-		}
-		if err := auditNativeEffectHistory(ctx, tx, high); err != nil {
-			return err
-		}
-		if err := checkNativeProjectNotDeleted(ctx, tx); err != nil {
-			return err
-		}
-		return tx.Commit()
-	})
+	release, err := s.lockResidentHostedWriter(ctx, fence.Key.ProjectID)
 	if err != nil {
 		return HostedProjectSeal{}, err
 	}
+	defer release()
+	ctx, cancel := r.metadataContext(ctx)
+	defer cancel()
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return HostedProjectSeal{}, err
+	}
+	defer tx.Rollback()
+	scope := HostedProjectScope{Key: fence.Key, CatalogID: SharedNativeCatalogID(fence.Key.SourceID, fence.Key.ProjectID), StreamID: fence.StreamID}
+	result := HostedProjectSeal{Scope: scope}
+	var high int64
+	err = tx.QueryRowContext(ctx, `UPDATE pc_native_hosted_streams h
+SET generation=h.generation+1,state='sealed',sealed_effect_seq=coalesce(h.sealed_effect_seq,h.next_effect_seq)
+WHERE `+ownedHostedStream+`
+RETURNING h.sealed_effect_seq,h.next_effect_seq,h.ack_effect_seq`, scope.Key.SourceID, scope.Key.ProjectID,
+		scope.CatalogID, scope.StreamID, fence.Epoch, fence.AcquisitionID).Scan(&result.FinalSequence, &high, &result.AcknowledgedThrough)
+	if errors.Is(err, sql.ErrNoRows) {
+		return HostedProjectSeal{}, ErrProjectWriteFenceStale
+	}
+	if err != nil {
+		return HostedProjectSeal{}, err
+	}
+	if result.FinalSequence != high || result.AcknowledgedThrough < 0 || result.AcknowledgedThrough > high {
+		return HostedProjectSeal{}, ErrNativeEvidenceGap
+	}
+	if err := auditHostedProofs(ctx, tx, scope, high); err != nil {
+		return HostedProjectSeal{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return HostedProjectSeal{}, err
+	}
 	return result, nil
+}
+
+func (s *DuckLakeStore) lockResidentHostedWriter(ctx context.Context, project string) (func(), error) {
+	if err := s.Mu.Lock(ctx); err != nil {
+		return nil, err
+	}
+	if s.closed {
+		s.Mu.Unlock()
+		return nil, errors.New("DuckLake is closed")
+	}
+	p := s.Projects[project]
+	if p == nil {
+		s.Mu.Unlock()
+		return func() {}, nil
+	}
+	release := s.addProjectLease(p)
+	s.Mu.Unlock()
+	if err := p.write.Lock(ctx); err != nil {
+		release()
+		return nil, err
+	}
+	return func() {
+		p.write.Unlock()
+		release()
+	}, nil
 }
 
 // AcknowledgeNativeEffects records confirmed external publication coverage only.
 // It retains all proofs and tombstones. The caller must first commit its output,
 // usage and checkpoint transaction; ACK is not permission to prune or drop.
 func (s *DuckLakeStore) AcknowledgeNativeEffects(ctx context.Context, fence ProjectWriteFence, scope HostedProjectScope, through int64) error {
-	if !validProjectWriteFence(fence) || scope.Key != fence.Key || scope.StreamID != fence.StreamID || scope.Key.SourceID != s.Config.SharedSourceID || through < 0 {
+	r, ok := s.registry.(*postgresNativeRegistry)
+	if !ok || !validProjectWriteFence(fence) || scope.Key != fence.Key || scope.StreamID != fence.StreamID || scope.Key.SourceID != r.source || through < 0 {
 		return ErrProjectWriteFenceStale
 	}
-	p, release, err := s.leaseHostedProjectExisting(ctx, scope.Key.ProjectID)
+	ctx, cancel := r.metadataContext(ctx)
+	defer cancel()
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer release()
-	if err := p.write.Lock(ctx); err != nil {
+	defer tx.Rollback()
+	var high, ack int64
+	// Clamp the provisional update to the stream bounds. The row stays locked
+	// through the history audit, and a future acknowledgement rolls it back.
+	err = tx.QueryRowContext(ctx, `UPDATE pc_native_hosted_streams h
+SET generation=h.generation+1,ack_effect_seq=greatest(h.ack_effect_seq,least($7,h.next_effect_seq))
+WHERE `+ownedHostedStream+`
+RETURNING h.next_effect_seq,h.ack_effect_seq`, scope.Key.SourceID, scope.Key.ProjectID, scope.CatalogID, scope.StreamID,
+		fence.Epoch, fence.AcquisitionID, through).Scan(&high, &ack)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrProjectWriteFenceStale
+	}
+	if err != nil {
 		return err
 	}
-	defer p.write.Unlock()
-	return retryNativeTransaction(ctx, func() error {
-		tx, err := p.DB.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		var high, ack int64
-		if err := tx.QueryRowContext(ctx, `SELECT CAST(next_effect_seq AS BIGINT),CAST(ack_effect_seq AS BIGINT) FROM lake.hosted_write_guard WHERE id=1 AND source_id=? AND project_id=? AND catalog_id=? AND stream_id=? AND state IN ('open','sealed') AND identity_ready AND fence_epoch=? AND fence_nonce=?`, scope.Key.SourceID, scope.Key.ProjectID, scope.CatalogID, scope.StreamID, fence.Epoch, fence.AcquisitionID).Scan(&high, &ack); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrProjectWriteFenceStale
-			}
-			return err
-		}
-		if through > high || ack < 0 || ack > high {
-			return ErrNativeEvidenceGap
-		}
-		if err := p.validateNativeEffectHistory(ctx, tx, high); err != nil {
-			return err
-		}
-		if err := nativeUpdateExactlyOne(ctx, tx, `UPDATE lake.hosted_write_guard SET generation=generation+1,ack_effect_seq=greatest(ack_effect_seq,?) WHERE id=1 AND fence_epoch=? AND fence_nonce=?`, through, fence.Epoch, fence.AcquisitionID); err != nil {
-			return err
-		}
-		if err := checkNativeProjectNotDeleted(ctx, tx); err != nil {
-			return err
-		}
-		return tx.Commit()
-	})
+	if through > high || ack < 0 || ack > high {
+		return ErrNativeEvidenceGap
+	}
+	if err := auditHostedProofs(ctx, tx, scope, high); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 var ErrHostedNativeGuardRequired = errors.New("hosted native operation requires the common fenced lifecycle and durable outcome protocol")

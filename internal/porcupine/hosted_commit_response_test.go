@@ -5,12 +5,15 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync/atomic"
+	"testing"
 
 	"github.com/jackc/pgx/v5/stdlib"
 	eventapi "github.com/olup/porcupine/internal/event"
+	lakeapi "github.com/olup/porcupine/internal/lake"
 )
 
 // The real PG transaction commits; only its response is lost to the publisher.
@@ -93,12 +96,12 @@ func installLostHostedCommit(dbURL string, p *hostedEffectPublisher, lose *atomi
 	return db, nil
 }
 
-// This bridge delegates every native statement to the already-open real engine.
-// It injects failures only at the returned native commit/ACK boundary.
+// This bridge delegates every native statement to the already-open DuckDB
+// engine and injects failures around the real proof-bearing commit.
 type hostedNativeBoundaryDriver struct {
-	db                  *sql.DB
-	loseCommit, failACK *atomic.Bool
-	beforeProofCommit   func() error
+	db                *sql.DB
+	loseCommit        *atomic.Bool
+	beforeProofCommit func() error
 }
 
 func (d hostedNativeBoundaryDriver) Open(string) (driver.Conn, error) {
@@ -106,15 +109,15 @@ func (d hostedNativeBoundaryDriver) Open(string) (driver.Conn, error) {
 	if e != nil {
 		return nil, e
 	}
-	return &hostedNativeBoundaryConn{conn: c, loseCommit: d.loseCommit, failACK: d.failACK, beforeProofCommit: d.beforeProofCommit}, nil
+	return &hostedNativeBoundaryConn{conn: c, loseCommit: d.loseCommit, beforeProofCommit: d.beforeProofCommit}, nil
 }
 
 type hostedNativeBoundaryConn struct {
-	conn                *sql.Conn
-	tx                  *sql.Tx
-	loseCommit, failACK *atomic.Bool
-	beforeProofCommit   func() error
-	proof               bool
+	conn              *sql.Conn
+	tx                *sql.Tx
+	loseCommit        *atomic.Bool
+	beforeProofCommit func() error
+	proof             bool
 }
 
 func (c *hostedNativeBoundaryConn) Prepare(string) (driver.Stmt, error) {
@@ -147,11 +150,9 @@ func nativeBoundaryArgs(a []driver.NamedValue) []any {
 	return v
 }
 func (c *hostedNativeBoundaryConn) ExecContext(ctx context.Context, q string, a []driver.NamedValue) (driver.Result, error) {
-	if strings.HasPrefix(q, "UPDATE lake.hosted_write_guard SET generation=generation+1,ack_effect_seq") && c.failACK.CompareAndSwap(true, false) {
-		return nil, errors.New("injected real native ACK failure")
-	}
-	if strings.HasPrefix(q, "INSERT INTO lake.native_commit_proofs (") {
-		c.proof = true
+	if q == `CALL ducklake_set_commit_message('lake','porcupine-bookkeeping-v1','',extra_info => ?)` && len(a) == 1 {
+		change, ok := a[0].Value.(string)
+		c.proof = c.proof || ok && strings.Contains(change, `,"proof":{`)
 	}
 	if c.tx != nil {
 		return c.tx.ExecContext(ctx, q, nativeBoundaryArgs(a)...)
@@ -220,8 +221,39 @@ func (t hostedNativeBoundaryTx) Commit() error {
 	return nil
 }
 func (t hostedNativeBoundaryTx) Rollback() error { e := t.Tx.Rollback(); t.c.tx = nil; return e }
-func installHostedNativeBoundary(db *sql.DB, lose, ack *atomic.Bool, beforeProofCommit func() error) (*sql.DB, error) {
+func installHostedNativeBoundary(db *sql.DB, lose *atomic.Bool, beforeProofCommit func() error) (*sql.DB, error) {
 	name := "hosted_native_boundary_" + eventapi.NewID()
-	sql.Register(name, hostedNativeBoundaryDriver{db: db, loseCommit: lose, failACK: ack, beforeProofCommit: beforeProofCommit})
+	sql.Register(name, hostedNativeBoundaryDriver{db: db, loseCommit: lose, beforeProofCommit: beforeProofCommit})
 	return sql.Open(name, "")
+}
+
+func installHostedACKFailure(t *testing.T, db *sql.DB, scope lakeapi.HostedProjectScope) func() bool {
+	t.Helper()
+	// Only the project's standalone ACK runs at trigger depth zero. The sequence
+	// records the attempt even when PostgreSQL rolls back the injected failure.
+	query := fmt.Sprintf(`
+CREATE SEQUENCE hosted_test_ack_attempt;
+CREATE FUNCTION hosted_test_fail_ack() RETURNS trigger LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+BEGIN
+ IF nextval('hosted_test_ack_attempt')=1 THEN
+   RAISE EXCEPTION 'injected real native ACK failure';
+ END IF;
+ RETURN NEW;
+END
+$$;
+CREATE TRIGGER hosted_test_ack_failure BEFORE UPDATE OF ack_effect_seq ON pc_native_hosted_streams
+FOR EACH ROW WHEN (pg_trigger_depth()=0 AND NEW.source_id=%s AND NEW.project_id=%s AND NEW.stream_id=%s)
+EXECUTE FUNCTION hosted_test_fail_ack();`, lakeapi.LakeLiteral(scope.Key.SourceID), lakeapi.LakeLiteral(scope.Key.ProjectID),
+		lakeapi.LakeLiteral(scope.StreamID))
+	if _, err := db.ExecContext(t.Context(), query); err != nil {
+		t.Fatal(err)
+	}
+	return func() bool {
+		t.Helper()
+		var failed bool
+		if err := db.QueryRowContext(t.Context(), `SELECT is_called FROM hosted_test_ack_attempt`).Scan(&failed); err != nil {
+			t.Fatal(err)
+		}
+		return failed
+	}
 }

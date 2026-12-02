@@ -2,7 +2,6 @@ package lake
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"time"
@@ -80,8 +79,7 @@ func (s *DuckLakeStore) MaintainHostedProject(ctx context.Context, session *Proj
 }
 
 // runHostedMaintenance advances the session's fence and opens a private engine.
-// Each native statement still runs through hostedMaintenanceStatement, which
-// rereads the fence inside its own transaction.
+// Every native transaction rereads the PostgreSQL fence and checks it at commit.
 func (s *DuckLakeStore) runHostedMaintenance(ctx context.Context, session *ProjectWriteSession, work func(context.Context, *ProjectLake, ProjectWriteFence, HostedProjectScope) error) error {
 	if session == nil || s.SharedCatalog == nil || session.key.SourceID != s.Config.SharedSourceID {
 		return ErrProjectWriteFenceStale
@@ -115,11 +113,11 @@ func (s *DuckLakeStore) runHostedMaintenance(ctx context.Context, session *Proje
 	})
 }
 
-func (p *ProjectLake) hostedMaintenanceStatement(ctx context.Context, session *ProjectWriteSession, fence ProjectWriteFence, statement string, writeGuard bool, stats *DuckLakeMaintenanceStats) error {
+func (p *ProjectLake) hostedMaintenanceStatement(ctx context.Context, session *ProjectWriteSession, fence ProjectWriteFence, statement string, forceSnapshot bool, stats *DuckLakeMaintenanceStats) error {
 	return retryNativeTransaction(ctx, func() error {
 		return session.RunNative(ctx, func(attemptCtx context.Context) error {
 			next := *stats
-			if err := p.hostedMaintenanceAttempt(attemptCtx, fence, statement, writeGuard, &next); err != nil {
+			if err := p.hostedMaintenanceAttempt(attemptCtx, fence, statement, forceSnapshot, &next); err != nil {
 				return err
 			}
 			*stats = next
@@ -128,10 +126,10 @@ func (p *ProjectLake) hostedMaintenanceStatement(ctx context.Context, session *P
 	})
 }
 
-// No native retry may refresh the snapshot after this guard read. The first
-// commit attempts snapshot+1; a successor fence occupies that ID. External retry
-// must revalidate the held physical session and reread the fence in a new tx.
-func (p *ProjectLake) hostedMaintenanceAttempt(ctx context.Context, fence ProjectWriteFence, statement string, writeGuard bool, stats *DuckLakeMaintenanceStats) error {
+// Every changed catalog snapshot checks its PostgreSQL guard at commit. A
+// native retry could refresh the analytical snapshot without rereading the
+// guard. External retry revalidates the session and opens both reads again.
+func (p *ProjectLake) hostedMaintenanceAttempt(ctx context.Context, fence ProjectWriteFence, statement string, forceSnapshot bool, stats *DuckLakeMaintenanceStats) error {
 	if !validProjectWriteFence(fence) || !p.shared || p.projectID != fence.Key.ProjectID || p.sharedStore.Config.SharedSourceID != fence.Key.SourceID {
 		return ErrProjectWriteFenceStale
 	}
@@ -159,18 +157,23 @@ func (p *ProjectLake) hostedMaintenanceAttempt(ctx context.Context, fence Projec
 		return err
 	}
 	defer tx.Rollback()
-	// Snapshot expiry and old-file cleanup mutate catalog metadata without
-	// allocating a snapshot on their own. Join those commits to the write fence.
-	if writeGuard {
-		if err := p.acquireHostedNativeWrite(ctx, tx, fence); err != nil {
-			return err
-		}
-	} else if err := readHostedMaintenanceFence(ctx, tx, fence); err != nil {
-		return err
-	}
 	var guardedSnapshot, afterSnapshot int64
 	if err := tx.QueryRowContext(ctx, `SELECT id FROM ducklake_current_snapshot('lake')`).Scan(&guardedSnapshot); err != nil {
 		return err
+	}
+	state, err := readHostedStream(ctx, p.sharedStore.SharedCatalog, fence.Key)
+	if err != nil {
+		return err
+	}
+	if err := stageHostedDuckDBFence(ctx, tx, fence, state); err != nil {
+		return err
+	}
+	// Expiry and old-file cleanup write metadata without a new snapshot.
+	// Their commit must also run the snapshot's PostgreSQL fence check.
+	if forceSnapshot {
+		if err := forceHostedDuckDBSnapshot(ctx, tx, fmt.Sprintf("maintenance:%d", state.Generation)); err != nil {
+			return err
+		}
 	}
 	next := *stats
 	if err := runLakeMaintenanceCommand(ctx, tx, statement, &next); err != nil {
@@ -182,28 +185,9 @@ func (p *ProjectLake) hostedMaintenanceAttempt(ctx context.Context, fence Projec
 	if guardedSnapshot != afterSnapshot {
 		return errors.New("native maintenance changed its guarded snapshot")
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitHostedDuckDB(tx); err != nil {
 		return err
 	}
 	*stats = next
-	return nil
-}
-
-func readHostedMaintenanceFence(ctx context.Context, tx *sql.Tx, fence ProjectWriteFence) error {
-	var owned bool
-	if err := tx.QueryRowContext(ctx, `SELECT count(*)=1 FROM lake.hosted_write_guard
- WHERE id=1 AND source_id=? AND project_id=? AND stream_id=? AND state='open' AND identity_ready AND fence_epoch=? AND fence_nonce=?`, fence.Key.SourceID, fence.Key.ProjectID, fence.StreamID, fence.Epoch, fence.AcquisitionID).Scan(&owned); err != nil {
-		return err
-	}
-	if !owned {
-		return ErrProjectWriteFenceStale
-	}
-	var deleted bool
-	if err := tx.QueryRowContext(ctx, `SELECT deleted FROM lake.project_write_guard WHERE id=1`).Scan(&deleted); err != nil {
-		return err
-	}
-	if deleted {
-		return errSharedNativeDeleted
-	}
 	return nil
 }

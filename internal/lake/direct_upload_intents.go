@@ -3,6 +3,7 @@ package lake
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"path"
 	"regexp"
@@ -49,50 +50,122 @@ func (s *DuckLakeStore) validateDirectUploadCleanupKey(scope HostedProjectScope,
 	return nil
 }
 
-// Register the complete inventory and authorize the first PUT. This transaction
-// lives in the same PostgreSQL database as the catalog commit and its PITR.
-func (s *DuckLakeStore) registerDirectUploadIntent(ctx context.Context, scope HostedProjectScope, fence ProjectWriteFence, uris []string, stats *DirectLiveCycleStats) (string, error) {
-	r, err := s.directUploadRegistry(scope, fence)
-	if err != nil || len(uris) == 0 {
-		return "", err
+type directUploadIntent struct {
+	ProjectID string   `json:"project_id"`
+	CatalogID string   `json:"catalog_id"`
+	StreamID  string   `json:"stream_id"`
+	Epoch     int64    `json:"fence_epoch"`
+	Nonce     string   `json:"fence_nonce"`
+	AttemptID string   `json:"attempt_id"`
+	PID       int      `json:"pid"`
+	LockHigh  int64    `json:"lock_high"`
+	LockLow   int64    `json:"lock_low"`
+	Keys      []string `json:"keys,omitempty"`
+	Uploaded  []string `json:"uploaded,omitempty"`
+	Pending   []string `json:"pending,omitempty"`
+}
+
+func (s *DuckLakeStore) directUploadIntent(scope HostedProjectScope, fence ProjectWriteFence, session *ProjectWriteSession, uris []string) (directUploadIntent, error) {
+	if _, err := s.directUploadRegistry(scope, fence); err != nil {
+		return directUploadIntent{}, err
 	}
-	keys := make([]string, len(uris))
-	for i, uri := range uris {
-		keys[i], err = s.directUploadKey(scope, uri)
+	if session == nil || session.Fence(scope.StreamID) != fence {
+		return directUploadIntent{}, ErrProjectWriteFenceStale
+	}
+	keys := make([]string, 0, len(uris))
+	seen := make(map[string]bool, len(uris))
+	for _, uri := range uris {
+		key, err := s.directUploadKey(scope, uri)
 		if err != nil {
-			return "", err
+			return directUploadIntent{}, err
 		}
+		if seen[key] {
+			return directUploadIntent{}, errors.New("duplicate direct writer object path")
+		}
+		seen[key] = true
+		keys = append(keys, key)
+	}
+	high, low := session.lockParts()
+	return directUploadIntent{
+		ProjectID: scope.Key.ProjectID, CatalogID: scope.CatalogID, StreamID: scope.StreamID,
+		Epoch: fence.Epoch, Nonce: fence.AcquisitionID, AttemptID: event.NewID(),
+		PID: session.pid, LockHigh: high, LockLow: low, Keys: keys,
+	}, nil
+}
+
+// Persist authorization for the entire inventory before issuing any PUT.
+// The project lock serializes registration with deletion authorization. The
+// seal lives on that row so PostgreSQL can recheck it after a concurrent update.
+const registerDirectUploadGroupSQL = `WITH members AS MATERIALIZED (
+ SELECT i.* FROM json_to_recordset($2::json) AS i(project_id text, catalog_id text, stream_id text,
+  fence_epoch bigint, fence_nonce text, attempt_id text, pid int, lock_high bigint, lock_low bigint, keys text[])
+ JOIN pg_locks l ON l.pid=i.pid AND l.classid::bigint=i.lock_high AND l.objid::bigint=i.lock_low
+ WHERE l.locktype='advisory' AND l.mode='ExclusiveLock' AND l.granted AND l.objsubid=1
+ AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
+), projects AS MATERIALIZED (
+ SELECT p.project_id FROM pc_native_projects p JOIN members m USING(project_id)
+ WHERE p.source_id=$1 AND p.catalog_id=m.catalog_id AND p.ready=1 AND p.deleted=0 AND NOT p.direct_uploads_sealed
+ AND NOT EXISTS (SELECT 1 FROM pc_native_hosted_deletion d WHERE d.source_id=$1 AND d.project_id=p.project_id)
+ ORDER BY p.project_id FOR UPDATE OF p SKIP LOCKED
+), registered AS (
+ INSERT INTO pc_native_direct_uploads (source_id,project_id,catalog_id,stream_id,fence_epoch,fence_nonce,attempt_id,object_key,state)
+ SELECT $1,m.project_id,m.catalog_id,m.stream_id,m.fence_epoch,m.fence_nonce,m.attempt_id,keys.object_key,'started'
+ FROM projects p JOIN members m USING(project_id)
+ CROSS JOIN LATERAL unnest(m.keys) AS keys(object_key)
+ WHERE NOT EXISTS (SELECT 1 FROM pc_native_direct_uploads u
+  WHERE u.source_id=$1 AND u.project_id=m.project_id AND u.object_key=ANY(m.keys))
+ ON CONFLICT DO NOTHING
+ RETURNING attempt_id
+)
+SELECT attempt_id,count(*) FROM registered GROUP BY attempt_id`
+
+// A canceled or failed request may still reach storage. Only requests known
+// to have succeeded or never started can leave the started state.
+const settleDirectUploadGroupSQL = `WITH members AS (
+ SELECT * FROM json_to_recordset($2::json) AS i(project_id text, catalog_id text, stream_id text,
+  fence_epoch bigint, fence_nonce text, attempt_id text, uploaded text[], pending text[])
+), eligible AS MATERIALIZED (
+ SELECT u.project_id,u.object_key,files.state
+ FROM members m
+ CROSS JOIN LATERAL (
+  SELECT object_key,'uploaded' AS state FROM unnest(m.uploaded) AS keys(object_key)
+  UNION ALL SELECT object_key,'pending' FROM unnest(m.pending) AS keys(object_key)
+ ) files
+ JOIN pc_native_direct_uploads u ON u.source_id=$1 AND u.project_id=m.project_id
+  AND u.catalog_id=m.catalog_id AND u.stream_id=m.stream_id
+  AND u.fence_epoch=m.fence_epoch AND u.fence_nonce=m.fence_nonce
+  AND u.attempt_id=m.attempt_id AND u.object_key=files.object_key
+ WHERE u.state='started' AND (NOT u.retired OR (files.state='pending' AND u.witnessed_at IS NULL))
+ FOR UPDATE OF u SKIP LOCKED
+), settled AS (
+ UPDATE pc_native_direct_uploads u SET state=e.state FROM eligible e
+ WHERE u.source_id=$1 AND u.project_id=e.project_id AND u.object_key=e.object_key
+ RETURNING u.attempt_id,u.state
+)
+SELECT attempt_id,count(*) FILTER (WHERE state='uploaded') FROM settled GROUP BY attempt_id`
+
+func (r *postgresNativeRegistry) writeDirectUploadGroup(ctx context.Context, query string, intents []directUploadIntent) (map[string]int, error) {
+	input, err := json.Marshal(intents)
+	if err != nil {
+		return nil, err
 	}
 	ctx, cancel := r.metadataContext(ctx)
 	defer cancel()
-	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	rows, err := r.db.QueryContext(ctx, query, r.source, string(input))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	defer tx.Rollback()
-	if stats != nil {
-		stats.AttemptedPGStatements++
+	defer rows.Close()
+	counts := make(map[string]int, len(intents))
+	for rows.Next() {
+		var attempt string
+		var count int
+		if err := rows.Scan(&attempt, &count); err != nil {
+			return nil, err
+		}
+		counts[attempt] = count
 	}
-	if err := lockDirectUploadProject(ctx, tx, scope); err != nil {
-		return "", err
-	}
-	attempt := event.NewID()
-	if stats != nil {
-		stats.AttemptedPGStatements++
-	}
-	result, err := tx.ExecContext(ctx, `INSERT INTO pc_native_direct_uploads
-(source_id,project_id,catalog_id,stream_id,fence_epoch,fence_nonce,attempt_id,object_key,state)
-SELECT $1,$2,$3,$4,$5,$6,$7,upload_key,CASE WHEN upload_order=1 THEN 'started' ELSE 'pending' END
-FROM unnest($8::text[]) WITH ORDINALITY AS uploads(upload_key,upload_order)
-WHERE NOT EXISTS (SELECT 1 FROM pc_native_hosted_deletion WHERE source_id=$1 AND project_id=$2)`,
-		scope.Key.SourceID, scope.Key.ProjectID, scope.CatalogID, scope.StreamID, fence.Epoch, fence.AcquisitionID, attempt, keys)
-	if err := directUploadRowCount(result, err, len(keys)); err != nil {
-		return "", err
-	}
-	if err := tx.Commit(); err != nil {
-		return "", err
-	}
-	return attempt, nil
+	return counts, rows.Err()
 }
 
 func lockDirectUploadProject(ctx context.Context, tx *sql.Tx, scope HostedProjectScope) error {
@@ -106,38 +179,6 @@ func lockDirectUploadProject(ctx context.Context, tx *sql.Tx, scope HostedProjec
 
 const directUploadAttemptFilter = `source_id=$1 AND project_id=$2 AND catalog_id=$3 AND stream_id=$4 AND fence_epoch=$5 AND fence_nonce=$6
 AND attempt_id=$7 AND NOT retired`
-
-const completeDirectUploadSQL = `UPDATE pc_native_direct_uploads SET state='uploaded'
-WHERE ` + directUploadAttemptFilter + ` AND object_key=$8 AND state='started'`
-
-func (s *DuckLakeStore) completeDirectUpload(ctx context.Context, scope HostedProjectScope, fence ProjectWriteFence, attempt, uri, nextURI string) error {
-	r, err := s.directUploadRegistry(scope, fence)
-	if err != nil {
-		return err
-	}
-	key, err := s.directUploadKey(scope, uri)
-	if err != nil {
-		return err
-	}
-	query := completeDirectUploadSQL
-	args := []any{scope.Key.SourceID, scope.Key.ProjectID, scope.CatalogID, scope.StreamID, fence.Epoch, fence.AcquisitionID, attempt, key}
-	if nextURI != "" {
-		nextKey, err := s.directUploadKey(scope, nextURI)
-		if err != nil {
-			return err
-		}
-		// A failed completion must leave the next row pending. If the next row
-		// has already retired, the completed PUT can still be recorded.
-		query = `WITH completed AS (` + completeDirectUploadSQL + ` RETURNING 1)
-UPDATE pc_native_direct_uploads SET state='started'
-WHERE ` + directUploadAttemptFilter + ` AND object_key=$9 AND state='pending' AND EXISTS (SELECT 1 FROM completed)`
-		args = append(args, nextKey)
-	}
-	ctx, cancel := r.metadataContext(ctx)
-	defer cancel()
-	result, err := r.db.ExecContext(ctx, query, args...)
-	return directUploadRowCount(result, err, 1)
-}
 
 func (s *DuckLakeStore) finishDirectUploadIntent(ctx context.Context, tx *sql.Tx, scope HostedProjectScope, fence ProjectWriteFence, attempt string, count int) error {
 	if _, err := s.directUploadRegistry(scope, fence); err != nil {
@@ -170,10 +211,9 @@ type directUploadCandidate struct {
 	witness    sql.NullTime
 }
 
-// Reconciliation runs under the successor project session. Retiring a row
-// stops the prior owner from starting its PUT or committing a reference. A
-// started PUT is a single request. A visible object proves it has materialized;
-// absence cannot prove that a disconnected storage server finished handling it.
+// Reconciliation runs under the successor project session. Retirement fences
+// successful settlement and snapshot commits. A started PUT may still reach storage.
+// A visible object proves it materialized. Absence leaves it unresolved.
 func (s *DuckLakeStore) reconcileDirectUploads(ctx context.Context, scope HostedProjectScope, fence ProjectWriteFence, now, fileBefore time.Time) (int64, bool, error) {
 	r, err := s.directUploadRegistry(scope, fence)
 	if err != nil {

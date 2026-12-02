@@ -294,8 +294,7 @@ func TestDuckLakeS3SharedPostgresLiveCommitProof(t *testing.T) {
 		t.Fatal(secondResult)
 	}
 	assertIdentity(`{"plan":"new"}`)
-	// The engine without the new batch in its write cache must recover the
-	// original prefixed proof even with a legacy proof in the same table.
+	// A second engine recovers the original proof without staging effects again.
 	otherReader := &liveProofStager{objects: a.Remote, attempt: next.AcquisitionID}
 	if got, ok := commitLiveFixture(t, a, successor, second, otherReader).(CommittedLiveBatch); !ok || got.Fresh || !reflect.DeepEqual(got.Evidence, secondProof.Evidence) || len(otherReader.selected) != 0 {
 		t.Fatal("replay changed the prefixed proof", got, secondProof)
@@ -319,16 +318,85 @@ func TestDuckLakeS3SharedPostgresLiveCommitProof(t *testing.T) {
 	if one, err := b.PendingNativeEffects(ctx, scope, 0, 1); err != nil || len(one.Evidence) != 1 || one.Evidence[0].Sequence != 1 {
 		t.Fatal("complete bounded page was rejected", one, err)
 	}
-	if _, err := pa.DB.ExecContext(ctx, `DELETE FROM lake.native_commit_proofs WHERE effect_seq=2`); err != nil {
+	if _, err := a.SharedCatalog.ExecContext(ctx, `DELETE FROM pc_native_hosted_proofs WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 AND effect_seq=2`, key.SourceID, key.ProjectID, scope.StreamID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.PendingNativeEffects(ctx, scope, 0, 10); !errors.Is(err, ErrNativeEvidenceGap) {
 		t.Fatal("short page masked missing final proof", err)
 	}
-	if _, err := pa.DB.ExecContext(ctx, `DELETE FROM lake.native_commit_proofs WHERE effect_seq=1`); err != nil {
+	if _, err := a.SharedCatalog.ExecContext(ctx, `DELETE FROM pc_native_hosted_proofs WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 AND effect_seq=1`, key.SourceID, key.ProjectID, scope.StreamID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.PendingNativeEffects(ctx, scope, 0, 10); !errors.Is(err, ErrNativeEvidenceGap) {
 		t.Fatal("missing proof history was skipped", err)
+	}
+}
+
+func TestDuckLakeS3SharedPostgresLiveBookkeepingConflict(t *testing.T) {
+	t.Parallel()
+	skipInShort(t)
+	ctx, writer, other, config := sharedNativeStores(t)
+	control, coordinator := nativeFenceControl(t)
+	if _, err := control.ExecContext(ctx, `CREATE SEQUENCE shared_event_id_sequence AS BIGINT INCREMENT BY 1024 MINVALUE 1 CACHE 1 NO CYCLE`); err != nil {
+		t.Fatal(err)
+	}
+	key := ProjectWriteKey{SourceID: config.SharedSourceID, ProjectID: "live-generation-race"}
+	scope, err := writer.InitializeHostedProject(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := acquireFenceSession(t, coordinator, key)
+	fence := owner.Fence(scope.StreamID)
+	batch := LiveCommitBatch{ID: "racing-write", TenantID: "tenant-a", Scope: scope,
+		Inputs: []LiveCommitInput{newLiveInput(t, key.ProjectID, "viewed", event.NewID(), "person", `{}`)}}
+	ids, err := owner.ReserveEventIDs(ctx, scope.StreamID, batch.ID, len(batch.Inputs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, release, err := other.LeaseProject(ctx, key.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	stager := &liveProofStager{objects: writer.Remote, attempt: fence.AcquisitionID}
+	attempts := 0
+	var result LiveCommitResult
+	err = owner.RunNative(ctx, func(ctx context.Context) error {
+		var err error
+		result, err = writer.CommitLiveFromCheckpoint(ctx, fence, batch, ids, stager, NativeEffectCheckpoint{}, func(ctx context.Context, commit func() error) error {
+			attempts++
+			if attempts != 1 {
+				return commit()
+			}
+			// Change the PostgreSQL generation after DuckDB stages its rows
+			// and proof. This same fence is still valid for the retry.
+			if err := other.AdvanceWriteFence(ctx, fence); err != nil {
+				return err
+			}
+			err := commit()
+			if err == nil {
+				return errors.New("stale generation committed")
+			}
+			if count := fenceWitnessCount(t, reader, batch.Inputs[0].Event.UUID); count != 0 {
+				t.Errorf("rejected commit retained %d heads", count)
+			}
+			page, inspectErr := other.PendingNativeEffects(ctx, scope, 0, 10)
+			if inspectErr != nil || page.NativeHighWater != 0 || len(page.Evidence) != 0 {
+				t.Errorf("rejected commit changed proof history: %+v, %v", page, inspectErr)
+			}
+			return err
+		}, nil)
+		return err
+	})
+	commit, ok := result.(CommittedLiveBatch)
+	if err != nil || !ok || !commit.Fresh || commit.Evidence.Sequence != 1 || attempts != 2 || len(stager.selected) != 2 {
+		t.Fatal("live commit did not retry with the next generation", attempts, result, err)
+	}
+	if count := fenceWitnessCount(t, reader, batch.Inputs[0].Event.UUID); count != 1 {
+		t.Fatal("winning commit did not write exactly one head", count)
+	}
+	page, err := other.PendingNativeEffects(ctx, scope, 0, 10)
+	if err != nil || len(page.Evidence) != 1 || !reflect.DeepEqual(page.Evidence[0], commit.Evidence) || page.Evidence[0].Totals[0].Live != 1 {
+		t.Fatal("winning commit did not record exactly one proof and usage increment", page, err)
 	}
 }
