@@ -396,16 +396,16 @@ func (s *DuckLakeStore) uploadDirectLive(p *directPreparedLive) error {
 		return err
 	}
 	p.attemptID = attemptID
-	for _, file := range files {
-		p.stats.AttemptedPGStatements++
-		if err := s.startDirectUpload(ctx, scope, p.fence, attemptID, file.uri); err != nil {
-			return err
-		}
+	for i, file := range files {
 		if err := p.catalog.upload(ctx, file); err != nil {
 			return err
 		}
+		var nextURI string
+		if i+1 < len(files) {
+			nextURI = files[i+1].uri
+		}
 		p.stats.AttemptedPGStatements++
-		if err := s.markDirectUploadComplete(ctx, scope, p.fence, attemptID, file.uri); err != nil {
+		if err := s.completeDirectUpload(ctx, scope, p.fence, attemptID, file.uri, nextURI); err != nil {
 			return err
 		}
 	}

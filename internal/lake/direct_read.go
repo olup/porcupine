@@ -98,7 +98,7 @@ SELECT d.data_file_id,d.path,d.path_is_relative,d.record_count,d.file_size_bytes
        coalesce(s.min_is_exact,false),coalesce(s.max_is_exact,false),
        df.delete_file_id,df.path,df.path_is_relative,df.delete_count,df.file_size_bytes,df.format,df.encryption_key,df.begin_snapshot
 FROM meta.ducklake_data_file d
-LEFT JOIN meta.ducklake_file_column_stats s ON s.data_file_id=d.data_file_id AND s.table_id=d.table_id AND s.column_id=$3
+LEFT JOIN meta.ducklake_file_column_stats s ON s.data_file_id=d.data_file_id AND s.table_id=d.table_id AND s.column_id=$3::bigint
 LEFT JOIN meta.ducklake_delete_file df ON df.table_id=d.table_id AND df.data_file_id=d.data_file_id
   AND df.begin_snapshot<=$2 AND (df.end_snapshot IS NULL OR df.end_snapshot>$2)
 WHERE d.table_id=$1 AND d.begin_snapshot<=$2 AND (d.end_snapshot IS NULL OR d.end_snapshot>$2)

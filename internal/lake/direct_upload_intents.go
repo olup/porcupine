@@ -49,7 +49,7 @@ func (s *DuckLakeStore) validateDirectUploadCleanupKey(scope HostedProjectScope,
 	return nil
 }
 
-// Register the complete inventory before any PUT is issued. This transaction
+// Register the complete inventory and authorize the first PUT. This transaction
 // lives in the same PostgreSQL database as the catalog commit and its PITR.
 func (s *DuckLakeStore) registerDirectUploadIntent(ctx context.Context, scope HostedProjectScope, fence ProjectWriteFence, uris []string, stats *DirectLiveCycleStats) (string, error) {
 	r, err := s.directUploadRegistry(scope, fence)
@@ -81,8 +81,9 @@ func (s *DuckLakeStore) registerDirectUploadIntent(ctx context.Context, scope Ho
 		stats.AttemptedPGStatements++
 	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO pc_native_direct_uploads
-(source_id,project_id,catalog_id,stream_id,fence_epoch,fence_nonce,attempt_id,object_key)
-SELECT $1,$2,$3,$4,$5,$6,$7,upload_key FROM unnest($8::text[]) AS upload_key
+(source_id,project_id,catalog_id,stream_id,fence_epoch,fence_nonce,attempt_id,object_key,state)
+SELECT $1,$2,$3,$4,$5,$6,$7,upload_key,CASE WHEN upload_order=1 THEN 'started' ELSE 'pending' END
+FROM unnest($8::text[]) WITH ORDINALITY AS uploads(upload_key,upload_order)
 WHERE NOT EXISTS (SELECT 1 FROM pc_native_hosted_deletion WHERE source_id=$1 AND project_id=$2)`,
 		scope.Key.SourceID, scope.Key.ProjectID, scope.CatalogID, scope.StreamID, fence.Epoch, fence.AcquisitionID, attempt, keys)
 	if err := directUploadRowCount(result, err, len(keys)); err != nil {
@@ -103,15 +104,13 @@ func lockDirectUploadProject(ctx context.Context, tx *sql.Tx, scope HostedProjec
 	return err
 }
 
-func (s *DuckLakeStore) startDirectUpload(ctx context.Context, scope HostedProjectScope, fence ProjectWriteFence, attempt, uri string) error {
-	return s.transitionDirectUpload(ctx, scope, fence, attempt, uri, "pending", "started")
-}
+const directUploadAttemptFilter = `source_id=$1 AND project_id=$2 AND catalog_id=$3 AND stream_id=$4 AND fence_epoch=$5 AND fence_nonce=$6
+AND attempt_id=$7 AND NOT retired`
 
-func (s *DuckLakeStore) markDirectUploadComplete(ctx context.Context, scope HostedProjectScope, fence ProjectWriteFence, attempt, uri string) error {
-	return s.transitionDirectUpload(ctx, scope, fence, attempt, uri, "started", "uploaded")
-}
+const completeDirectUploadSQL = `UPDATE pc_native_direct_uploads SET state='uploaded'
+WHERE ` + directUploadAttemptFilter + ` AND object_key=$8 AND state='started'`
 
-func (s *DuckLakeStore) transitionDirectUpload(ctx context.Context, scope HostedProjectScope, fence ProjectWriteFence, attempt, uri, from, to string) error {
+func (s *DuckLakeStore) completeDirectUpload(ctx context.Context, scope HostedProjectScope, fence ProjectWriteFence, attempt, uri, nextURI string) error {
 	r, err := s.directUploadRegistry(scope, fence)
 	if err != nil {
 		return err
@@ -120,12 +119,23 @@ func (s *DuckLakeStore) transitionDirectUpload(ctx context.Context, scope Hosted
 	if err != nil {
 		return err
 	}
+	query := completeDirectUploadSQL
+	args := []any{scope.Key.SourceID, scope.Key.ProjectID, scope.CatalogID, scope.StreamID, fence.Epoch, fence.AcquisitionID, attempt, key}
+	if nextURI != "" {
+		nextKey, err := s.directUploadKey(scope, nextURI)
+		if err != nil {
+			return err
+		}
+		// A failed completion must leave the next row pending. If the next row
+		// has already retired, the completed PUT can still be recorded.
+		query = `WITH completed AS (` + completeDirectUploadSQL + ` RETURNING 1)
+UPDATE pc_native_direct_uploads SET state='started'
+WHERE ` + directUploadAttemptFilter + ` AND object_key=$9 AND state='pending' AND EXISTS (SELECT 1 FROM completed)`
+		args = append(args, nextKey)
+	}
 	ctx, cancel := r.metadataContext(ctx)
 	defer cancel()
-	result, err := r.db.ExecContext(ctx, `UPDATE pc_native_direct_uploads SET state=$9
-WHERE source_id=$1 AND project_id=$2 AND catalog_id=$3 AND stream_id=$4 AND fence_epoch=$5 AND fence_nonce=$6
-AND attempt_id=$7 AND object_key=$8 AND NOT retired AND state=$10`, scope.Key.SourceID, scope.Key.ProjectID,
-		scope.CatalogID, scope.StreamID, fence.Epoch, fence.AcquisitionID, attempt, key, to, from)
+	result, err := r.db.ExecContext(ctx, query, args...)
 	return directUploadRowCount(result, err, 1)
 }
 
@@ -137,8 +147,7 @@ func (s *DuckLakeStore) finishDirectUploadIntent(ctx context.Context, tx *sql.Tx
 		return nil
 	}
 	result, err := tx.ExecContext(ctx, `DELETE FROM pc_native_direct_uploads
-WHERE source_id=$1 AND project_id=$2 AND catalog_id=$3 AND stream_id=$4 AND fence_epoch=$5 AND fence_nonce=$6
-AND attempt_id=$7 AND NOT retired AND state='uploaded'`, scope.Key.SourceID, scope.Key.ProjectID,
+WHERE `+directUploadAttemptFilter+` AND state='uploaded'`, scope.Key.SourceID, scope.Key.ProjectID,
 		scope.CatalogID, scope.StreamID, fence.Epoch, fence.AcquisitionID, attempt)
 	return directUploadRowCount(result, err, count)
 }
