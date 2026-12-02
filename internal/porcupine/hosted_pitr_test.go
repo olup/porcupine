@@ -30,6 +30,111 @@ func TestSharedHostedPostgresPITRDirect(t *testing.T) {
 	runSharedHostedPostgresPITR(t, HostedLiveWriterDirect)
 }
 
+func TestSharedHostedPostgresPITRDirectCompaction(t *testing.T) {
+	t.Parallel()
+	skipInShort(t)
+	bin := os.Getenv("PORCUPINE_TEST_PITR_POSTGRES_BIN")
+	if bin == "" {
+		t.Skip("run make hosted-restore-drill with PORCUPINE_TEST_PITR_POSTGRES_BIN set")
+	}
+	if os.Getenv("PORCUPINE_TEST_DUCKLAKE_S3_ENDPOINT") == "" {
+		t.Fatal("the PITR drill requires the isolated S3 fixture")
+	}
+	for _, before := range []bool{true, false} {
+		name := "after_compaction"
+		if before {
+			name = "before_compaction"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			runDirectCompactionPITR(t, bin, name, before)
+		})
+	}
+}
+
+func runDirectCompactionPITR(t *testing.T, bin, restorePoint string, before bool) {
+	t.Helper()
+	ctx := t.Context()
+	fixture := nativeS3Fixture(t)
+	pg := newPITRPostgres(t, bin)
+	admin := pg.admin()
+	if _, err := admin.ExecContext(ctx, "CREATE DATABASE hosted"); err != nil {
+		t.Fatal(err)
+	}
+	pg.backup()
+	config := hostedJourneyConfig(t, pg.dsn("hosted"), fixture)
+	config.HostedLiveWriter = HostedLiveWriterDirect
+	config.OAuth = &OAuthConfig{Issuer: "https://porcupine-pitr-hosted.invalid"}
+	s, host, closePrimary := hostedCleanupWorker(t, config)
+	token := accountTestToken(t, s)
+	project, _ := sharedJourneyProjectAs(t, host.URL, token, defaultTenantID, "compaction target")
+	_, key := sharedJourneyServiceKey(t, host.URL, token, defaultTenantID, "reader", project, []string{"events:read"})
+	for _, name := range []string{"before-first", "before-second", "before-third"} {
+		hostedCleanupWrite(t, s, project, name)
+	}
+	projectKey := lakeapi.ProjectWriteKey{SourceID: s.hosted.native.Config.SharedSourceID, ProjectID: project}
+	scope, err := s.hosted.native.LookupHostedProjectExisting(ctx, projectKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := lakeapi.SharedNativeSchema(scope.CatalogID)
+	layout := func(s *Service) (int, int) {
+		t.Helper()
+		var files, merged int
+		err := s.control.QueryRowContext(ctx, `
+SELECT count(*), count(*) FILTER(WHERE d.path LIKE '%-compact-1.parquet')
+FROM `+schema+`.ducklake_data_file d
+JOIN `+schema+`.ducklake_table t USING(table_id)
+WHERE t.table_name='current_events' AND t.end_snapshot IS NULL AND d.end_snapshot IS NULL`).Scan(&files, &merged)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return files, merged
+	}
+	recordRestorePoint := func() {
+		t.Helper()
+		if _, err := admin.ExecContext(ctx, "SELECT pg_create_restore_point($1)", restorePoint); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if files, merged := layout(s); files != 3 || merged != 0 {
+		t.Fatalf("pre-compaction layout has %d files and %d direct outputs", files, merged)
+	}
+	if before {
+		recordRestorePoint()
+	}
+	// Advance the scheduler past the daily sweep so three old files suffice.
+	if err := s.hosted.native.CompactHostedGroupsDue(ctx, time.Now().Add(25*time.Hour), s.hosted.flusher.coordinator, s.beginHostedCompactionActivity, s.compactHostedProject); err != nil {
+		t.Fatal(err)
+	}
+	if files, merged := layout(s); files != 1 || merged != 1 {
+		t.Fatalf("post-compaction layout has %d files and %d direct outputs", files, merged)
+	}
+	if !before {
+		recordRestorePoint()
+	}
+	hostedCleanupWrite(t, s, project, "after-restore-point")
+	closePrimary()
+	pg.recover(restorePoint)
+	config.DuckLake.Directory = t.TempDir()
+	restored, restoredHost, _ := hostedCleanupWorker(t, config)
+	wantFiles, wantMerged := 1, 1
+	if before {
+		wantFiles, wantMerged = 3, 0
+	}
+	if files, merged := layout(restored); files != wantFiles || merged != wantMerged {
+		t.Fatalf("restored layout has %d files and %d direct outputs, want %d and %d", files, merged, wantFiles, wantMerged)
+	}
+	rows := sharedJourneyQuery(t, restoredHost.URL, project, key, "SELECT event FROM events ORDER BY event", 200)["result"].(map[string]any)["data"].([]any)
+	var names []string
+	for _, row := range rows {
+		names = append(names, row.(map[string]any)["event"].(string))
+	}
+	if !slices.Equal(names, []string{"before-first", "before-second", "before-third"}) {
+		t.Fatalf("restore at %s returned %v", restorePoint, names)
+	}
+}
+
 func runSharedHostedPostgresPITR(t *testing.T, writer HostedLiveWriter) {
 	t.Helper()
 	bin := os.Getenv("PORCUPINE_TEST_PITR_POSTGRES_BIN")

@@ -150,15 +150,19 @@ func (r *postgresNativeRegistry) markReady(ctx context.Context, project string) 
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `UPDATE pc_native_projects SET ready=1 WHERE source_id=$1 AND project_id=$2 AND deleted=0`, r.source, project)
-	if err != nil {
+	var ready bool
+	if err := tx.QueryRowContext(ctx, `
+WITH ready AS (
+ UPDATE pc_native_projects SET ready=1
+ WHERE source_id=$1 AND project_id=$2 AND deleted=0 RETURNING source_id,project_id
+), scheduled AS (
+ INSERT INTO pc_native_compaction(source_id,project_id,attempt_id,next_attempt,last_attempt,state)
+ SELECT source_id,project_id,'',0,0,'ok' FROM ready ON CONFLICT DO NOTHING
+)
+SELECT EXISTS(SELECT 1 FROM ready)`, r.source, project).Scan(&ready); err != nil {
 		return err
 	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if count != 1 {
+	if !ready {
 		return errSharedNativeDeleted
 	}
 	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {

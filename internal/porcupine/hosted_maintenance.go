@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"time"
 
+	eventapi "github.com/olup/porcupine/internal/event"
 	lakeapi "github.com/olup/porcupine/internal/lake"
 )
 
@@ -14,8 +15,7 @@ type hostedMaintenance struct {
 	done chan struct{}
 }
 
-// Each tick runs at most one compaction and one bounded history cleanup pass,
-// each for one claimed project under the coordinator session and write fence.
+// Each tick runs one bounded compaction group and one history cleanup pass.
 func (s *Service) startHostedMaintenance(interval time.Duration) *hostedMaintenance {
 	h := s.hosted
 	ctx, stop := context.WithCancel(context.Background())
@@ -30,7 +30,10 @@ func (s *Service) startHostedMaintenance(interval time.Duration) *hostedMaintena
 				return
 			case <-ticker.C:
 				now := s.clock()
-				if err := h.native.CompactHostedDue(ctx, now, h.flusher.coordinator, s.compactHostedProject); err != nil && ctx.Err() == nil {
+				write, cancel := h.flusher.incarnation.writeContext(ctx)
+				err := h.native.CompactHostedGroupsDue(write, now, h.flusher.coordinator, s.beginHostedCompactionActivity, s.compactHostedProject)
+				cancel()
+				if err != nil && ctx.Err() == nil {
 					slog.Warn("hosted project compaction deferred")
 				}
 				if err := h.native.CleanupHostedDue(ctx, now, h.flusher.coordinator, s.cleanupHostedHistory); err != nil && ctx.Err() == nil {
@@ -49,6 +52,15 @@ func (s *Service) startHostedMaintenance(interval time.Duration) *hostedMaintena
 		}
 	}()
 	return worker
+}
+
+func (s *Service) beginHostedCompactionActivity(ctx context.Context, key lakeapi.ProjectWriteKey) (func() error, error) {
+	f := s.hosted.flusher
+	ticket := eventapi.NewID()
+	finish := func() error { return f.finishProjectActivity(ctx, key.ProjectID, ticket) }
+	// Return the acknowledgement even on a failed begin. PostgreSQL may have
+	// committed the ticket before the connection lost the reply.
+	return finish, f.incarnation.beginActivity(ctx, f.publisher.control, key.ProjectID, ticket)
 }
 
 func (s *Service) compactHostedProject(ctx context.Context, session *lakeapi.ProjectWriteSession) (stats lakeapi.DuckLakeMaintenanceStats, err error) {

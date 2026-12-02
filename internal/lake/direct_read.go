@@ -84,7 +84,22 @@ func (c *directCatalog) readFilteredRows(ctx context.Context, name string, selec
 		if err != nil {
 			return err
 		}
-		if err := c.scanParquet(ctx, f, cols, deleted, visit); err != nil {
+		fields, visitRow := cols, visit
+		if f.partialMax.Valid && f.begin <= filter.after {
+			fields = append(slices.Clone(cols), directDeleteSnapshotColumn)
+			visitRow = func(row directReadRow) error {
+				snapshot, ok := row.Values[len(cols)].(int64)
+				if !ok || snapshot < f.begin || snapshot > f.partialMax.Int64 {
+					return directUnsupported(directFallbackParquet, "partial data file contains an invalid row snapshot")
+				}
+				if snapshot <= filter.after {
+					return nil
+				}
+				row.Values = row.Values[:len(cols)]
+				return visit(row)
+			}
+		}
+		if err := c.scanParquet(ctx, f, fields, deleted, visitRow); err != nil {
 			return fmt.Errorf("scan DuckLake %s file %d: %w", table.name, f.id, err)
 		}
 	}
@@ -132,6 +147,7 @@ ORDER BY d.data_file_id,df.delete_file_id`), table.id, c.snapshot.id, statCol, f
 			return nil, directUnsupported(directFallbackParquet, fmt.Sprintf("%s data file %d contains rows beyond the pinned snapshot", table.name, f.id))
 		}
 		f.schemaSnapshot = f.begin
+		f.partialMax = partial
 		if partial.Valid {
 			f.schemaSnapshot = max(f.begin, partial.Int64)
 		}

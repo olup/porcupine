@@ -61,7 +61,7 @@ In the hosted profile, set `acceptance.flush_interval` or `PORCUPINE_ACCEPTANCE_
 
 `acceptance.live_writer` selects `duckdb` (the default) or `direct`. The direct writer is opt-in while its validation continues. Set `PORCUPINE_HOSTED_LIVE_WRITER` to override the file. The direct writer groups eligible projects at a worker-wide flush tick. The 5 MiB and event count triggers can still flush a project early. Each group admits up to 16 projects and 32 MiB of buffered work, with a 25-second deadline. Later groups take the remaining due projects. Busy projects retry on a subsequent tick.
 
-The direct writer supports the pinned unencrypted DuckLake 1.1 layout. Encrypted catalogs and incompatible formats or layouts use DuckDB. DuckDB also serves queries and runs imports, mutations, compaction, and history cleanup.
+The direct writer supports the pinned unencrypted DuckLake 1.1 layout. Encrypted catalogs and incompatible formats or layouts use DuckDB. DuckDB serves queries and runs imports, mutations, and history cleanup. Hosted compaction uses Go for compatible Parquet and DuckDB for exceptional files. [Hosted maintenance](ducklake-cleanup.md#hosted-profile)
 
 With the direct writer, `acceptance.live_dedup_window` sets the UUID deduplication window on arrival time. It defaults to `48h`. Use `PORCUPINE_HOSTED_LIVE_DEDUP_WINDOW` to override the file. An event with the same UUID arriving outside the window can be accepted again. A replay of the same sealed journal batch still uses its original committed outcome. If two retained events share a UUID, a correction by UUID can be ambiguous. Use the same writer and window on every hosted worker.
 
@@ -73,15 +73,15 @@ In one hosted test, each case sent 24 HTTP events to one project at one event pe
 
 ### Size hosted flush concurrency
 
-Set `acceptance.flush_concurrency` or `PORCUPINE_HOSTED_FLUSH_CONCURRENCY` to an integer from 1 through 16. The default is 8 per worker in both hosted modes. The limit applies to live flush dispatch and to the coordinator sessions shared by live flushes and other project writes. A project can hold only one write session across workers. Compaction tries to acquire a free session and yields between units of work when PostgreSQL reports a waiting writer on the same project.
+Set `acceptance.flush_concurrency` or `PORCUPINE_HOSTED_FLUSH_CONCURRENCY` to an integer from 1 through 16. The default is 8 per worker in both hosted modes. The limit applies to live flush dispatch and to the coordinator sessions shared by live flushes and other project writes. A project can hold only one write session across workers. Go compaction reads and encodes files before attempting the write lock. It skips busy projects and holds one coordinator slot during its bounded batch of uploads and catalog commits. DuckDB maintenance yields between units when a writer is waiting on the same project.
 
 The eight slots let more projects make progress while other flushes wait for PostgreSQL and S3. In the OVH test, an average of 3.48 of the four coordinator slots were busy while the engine and PostgreSQL used about one CPU core combined. On a two-core worker, eight flushes can still saturate CPU if batches grow or provider latency drops. Measure CPU with production-sized batches, queries, and maintenance before raising the limit.
 
-At 256 MiB per engine, eight active flush engines have a combined 2 GiB DuckDB buffer-manager budget. Small flushes use much less than that. Sixteen have 4 GiB before accounting for other work and allocations. Hosted analytical admission sets aside one of the two default query slots while live flushes are active. Queries already running can finish alongside flushes. Compaction can use a separate engine within the shared coordinator limit. Include queries, compaction, idle engines, native allocations, and the Go heap when sizing worker memory.
+At 256 MiB per engine, eight active flush engines have a combined 2 GiB DuckDB buffer-manager budget. Small flushes use much less than that. Sixteen have 4 GiB before accounting for other work and allocations. Hosted analytical admission sets aside one of the two default query slots while live flushes are active. Queries already running can finish alongside flushes. Fallback compaction and history cleanup can use a separate engine within the shared coordinator limit. Include queries, compaction, idle engines, native allocations, and the Go heap when sizing worker memory.
 
 ## Resident project engines
 
-Each live flush writes through the project's DuckDB engine. A hosted worker keeps up to `ducklake.max_open_projects` engines open and closes the least recently used idle engine when it needs another. Reopening an engine is expensive. In the OVH test above, an isolated 25-event flush used 0.52 CPU-seconds with a resident engine and 1.94 CPU-seconds when the engine had to reopen.
+Live flushes that fall back to DuckDB use the project's engine. A hosted worker keeps up to `ducklake.max_open_projects` engines open and closes the least recently used idle engine when it needs another. Reopening an engine is expensive. In the OVH test above, an isolated 25-event flush used 0.52 CPU-seconds with a resident engine and 1.94 CPU-seconds when the engine had to reopen.
 
 Hosted workers default to these engine settings. Explicit values override them.
 

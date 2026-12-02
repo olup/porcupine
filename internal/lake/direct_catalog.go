@@ -20,7 +20,7 @@ import (
 )
 
 var (
-	errDirectSnapshotConflict = errors.New("direct live writer snapshot changed")
+	errDirectSnapshotConflict = errors.New("direct writer snapshot changed")
 	// ErrDirectLiveUnsupported identifies a catalog outside the direct writer contract.
 	ErrDirectLiveUnsupported = errors.New("unsupported direct writer catalog")
 )
@@ -113,6 +113,8 @@ type directFile struct {
 	partitions     []string
 	stats          []directColumnStats
 	data           []byte
+	rowIDStart     sql.NullInt64
+	partialMax     sql.NullInt64
 }
 
 type directColumnStats struct {
@@ -406,26 +408,43 @@ func (c *directCatalog) commitSnapshot(ctx context.Context, files []directFile, 
 			fileCount++
 		}
 	}
-	if snapshot.id == math.MaxInt64 || snapshot.nextFileID > math.MaxInt64-fileCount {
-		return errors.New("direct live writer exhausted DuckLake snapshot or file IDs")
-	}
 	changes := append(directChanges("inserted_into_table:", inserted), directChanges("deleted_from_table:", removed)...)
-	// Claim the same snapshot primary key as DuckLake, conditional on the
-	// snapshot pinned during preparation.
-	result, err := c.exec(ctx, c.sql(`
-WITH latest AS (
+	if err := c.claimSnapshot(ctx, fileCount, `, claimed AS (`+directSnapshotInsertSQL+`
+)
+INSERT INTO meta.ducklake_snapshot_changes(snapshot_id,changes_made,author,commit_extra_info)
+SELECT snapshot_id,$7,CASE WHEN $8<>'' THEN 'porcupine-bookkeeping-v1' END,nullif($8,'') FROM claimed`,
+		strings.Join(changes, ","), c.bookkeepingChange); err != nil {
+		return err
+	}
+	if err := c.writeGlobalStats(ctx, files, deletes); err != nil {
+		return err
+	}
+	if err := c.registerFiles(ctx, snapshot.id+1, snapshot.nextFileID, files, deletes); err != nil {
+		return err
+	}
+	return c.registerDeletes(ctx, snapshot.id+1, snapshot.nextFileID+int64(len(files)), deletes)
+}
+
+const directSnapshotHeadSQL = `WITH latest AS (
  SELECT snapshot_id,snapshot_time,schema_version,next_catalog_id,next_file_id
  FROM meta.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1
-), claimed AS (
+)`
+
+const directSnapshotInsertSQL = `
  INSERT INTO meta.ducklake_snapshot(snapshot_id,snapshot_time,schema_version,next_catalog_id,next_file_id)
  SELECT snapshot_id+1,clock_timestamp(),schema_version,next_catalog_id,$6 FROM latest
  WHERE snapshot_id=$1 AND schema_version=$2 AND next_catalog_id=$3 AND next_file_id=$4 AND snapshot_time=$5
- RETURNING snapshot_id
-)
-INSERT INTO meta.ducklake_snapshot_changes(snapshot_id,changes_made,author,commit_extra_info)
-SELECT snapshot_id,$7,CASE WHEN $8<>'' THEN 'porcupine-bookkeeping-v1' END,nullif($8,'') FROM claimed`),
-		snapshot.id, snapshot.schemaVersion, snapshot.nextCatalogID, snapshot.nextFileID, snapshot.time,
-		snapshot.nextFileID+fileCount, strings.Join(changes, ","), c.bookkeepingChange)
+ RETURNING snapshot_id`
+
+func (c *directCatalog) claimSnapshot(ctx context.Context, fileCount int64, insert string, extra ...any) error {
+	snapshot := c.snapshot
+	if snapshot.id == math.MaxInt64 || snapshot.nextFileID > math.MaxInt64-fileCount {
+		return errors.New("direct writer exhausted DuckLake snapshot or file IDs")
+	}
+	// DuckLake claims the same primary key. This also serializes writers that
+	// prepared against the same snapshot on a different backend.
+	args := []any{snapshot.id, snapshot.schemaVersion, snapshot.nextCatalogID, snapshot.nextFileID, snapshot.time, snapshot.nextFileID + fileCount}
+	result, err := c.exec(ctx, c.sql(directSnapshotHeadSQL+insert), append(args, extra...)...)
 	if err != nil {
 		var pg *pgconn.PgError
 		if errors.As(err, &pg) && (pg.Code == "40001" || (pg.Code == "23505" && pg.ConstraintName == "ducklake_snapshot_pkey")) {
@@ -436,13 +455,7 @@ SELECT snapshot_id,$7,CASE WHEN $8<>'' THEN 'porcupine-bookkeeping-v1' END,nulli
 	if affected, err := result.RowsAffected(); err != nil || affected != 1 {
 		return errors.Join(errDirectSnapshotConflict, err)
 	}
-	if err := c.writeGlobalStats(ctx, files, deletes); err != nil {
-		return err
-	}
-	if err := c.registerFiles(ctx, snapshot.id+1, snapshot.nextFileID, files, deletes); err != nil {
-		return err
-	}
-	return c.registerDeletes(ctx, snapshot.id+1, snapshot.nextFileID+int64(len(files)), deletes)
+	return nil
 }
 
 func directChanges(prefix string, tables map[int64]bool) []string {
@@ -458,46 +471,81 @@ func directChanges(prefix string, tables map[int64]bool) []string {
 	return changes
 }
 
-func (c *directCatalog) registerFiles(ctx context.Context, snapshot, firstID int64, files []directFile, deletes []directDelete) error {
-	type columnStat struct {
-		ID     int32   `json:"column_id"`
-		Size   int64   `json:"column_size_bytes"`
-		Values int64   `json:"value_count"`
-		Nulls  int64   `json:"null_count"`
-		Min    *string `json:"min_value"`
-		Max    *string `json:"max_value"`
-	}
-	type fileMetadata struct {
-		ID         int64        `json:"data_file_id"`
-		TableID    int64        `json:"table_id"`
-		Path       string       `json:"path"`
-		Rows       int64        `json:"record_count"`
-		Size       int64        `json:"file_size_bytes"`
-		Footer     int64        `json:"footer_size"`
-		Groups     int          `json:"row_group_count"`
-		Partition  *int64       `json:"partition_id"`
-		Partitions []string     `json:"partitions"`
-		Stats      []columnStat `json:"column_stats"`
-	}
-	type retiredFile struct {
-		TableID int64 `json:"table_id"`
-		Rows    int64 `json:"record_count"`
-		Size    int64 `json:"file_size_bytes"`
-	}
-	data := make([]fileMetadata, 0, len(files))
+type directFileColumnMetadata struct {
+	ID     int32   `json:"column_id"`
+	Size   int64   `json:"column_size_bytes"`
+	Values int64   `json:"value_count"`
+	Nulls  int64   `json:"null_count"`
+	Min    *string `json:"min_value"`
+	Max    *string `json:"max_value"`
+}
+
+type directFileMetadata struct {
+	ID         int64                      `json:"data_file_id"`
+	TableID    int64                      `json:"table_id"`
+	Path       string                     `json:"path"`
+	Rows       int64                      `json:"record_count"`
+	Size       int64                      `json:"file_size_bytes"`
+	Footer     int64                      `json:"footer_size"`
+	Groups     int                        `json:"row_group_count"`
+	Partition  *int64                     `json:"partition_id"`
+	Partitions []string                   `json:"partitions"`
+	Stats      []directFileColumnMetadata `json:"column_stats"`
+	Begin      *int64                     `json:"begin_snapshot,omitempty"`
+	RowIDStart *int64                     `json:"row_id_start,omitempty"`
+	PartialMax *int64                     `json:"partial_max,omitempty"`
+}
+
+func encodeDirectFiles(firstID int64, files []directFile) ([]byte, error) {
+	data := make([]directFileMetadata, 0, len(files))
 	for i, f := range files {
-		meta := fileMetadata{
+		meta := directFileMetadata{
 			ID: firstID + int64(i), TableID: f.table.id, Path: f.path, Rows: f.rows, Size: f.size,
 			Footer: f.footer, Groups: f.groups, Partitions: f.partitions,
-			Stats: make([]columnStat, 0, len(f.stats)),
+			Stats: make([]directFileColumnMetadata, 0, len(f.stats)),
 		}
 		if len(f.partitions) > 0 {
 			meta.Partition = &f.table.year.id
 		}
+		if f.rowIDStart.Valid {
+			meta.RowIDStart = &f.rowIDStart.Int64
+		}
+		if f.partialMax.Valid {
+			meta.Begin = &f.begin
+			meta.PartialMax = &f.partialMax.Int64
+		}
 		for i, stat := range f.stats {
-			meta.Stats = append(meta.Stats, columnStat{f.table.columns[i].id, stat.size, f.rows - stat.nulls, stat.nulls, stat.min, stat.max})
+			meta.Stats = append(meta.Stats, directFileColumnMetadata{f.table.columns[i].id, stat.size, f.rows - stat.nulls, stat.nulls, stat.min, stat.max})
 		}
 		data = append(data, meta)
+	}
+	return json.Marshal(data)
+}
+
+const directFileMetadataColumns = `data_file_id bigint,table_id bigint,path text,
+   record_count bigint,file_size_bytes bigint,footer_size bigint,row_group_count bigint,partition_id bigint,
+   partitions text[],column_stats jsonb`
+
+const directWriteFileStatsSQL = `, partitioned AS (
+ INSERT INTO meta.ducklake_file_partition_value(data_file_id,table_id,partition_key_index,partition_value)
+ SELECT r.data_file_id,r.table_id,ordinality-1,partition.value
+ FROM registered r JOIN files f USING(data_file_id,table_id)
+ CROSS JOIN unnest(f.partitions) WITH ORDINALITY AS partition(value,ordinality)
+)
+INSERT INTO meta.ducklake_file_column_stats(data_file_id,table_id,column_id,column_size_bytes,value_count,
+     null_count,min_value,max_value,min_is_exact,max_is_exact)
+SELECT r.data_file_id,r.table_id,stat.column_id,stat.column_size_bytes,stat.value_count,stat.null_count,
+       stat.min_value,stat.max_value,CASE WHEN stat.min_value IS NOT NULL THEN true END,
+       CASE WHEN stat.max_value IS NOT NULL THEN true END
+FROM registered r JOIN files f USING(data_file_id,table_id)
+CROSS JOIN jsonb_to_recordset(f.column_stats) AS stat(column_id bigint,column_size_bytes bigint,
+  value_count bigint,null_count bigint,min_value text,max_value text)`
+
+func (c *directCatalog) registerFiles(ctx context.Context, snapshot, firstID int64, files []directFile, deletes []directDelete) error {
+	type retiredFile struct {
+		TableID int64 `json:"table_id"`
+		Rows    int64 `json:"record_count"`
+		Size    int64 `json:"file_size_bytes"`
 	}
 	retired := make([]retiredFile, 0, len(deletes))
 	for _, d := range deletes {
@@ -505,10 +553,10 @@ func (c *directCatalog) registerFiles(ctx context.Context, snapshot, firstID int
 			retired = append(retired, retiredFile{d.target.table.id, d.target.rows, d.target.size})
 		}
 	}
-	if len(data)+len(retired) == 0 {
+	if len(files)+len(retired) == 0 {
 		return nil
 	}
-	encodedFiles, err := json.Marshal(data)
+	encodedFiles, err := encodeDirectFiles(firstID, files)
 	if err != nil {
 		return err
 	}
@@ -519,9 +567,7 @@ func (c *directCatalog) registerFiles(ctx context.Context, snapshot, firstID int
 	// Allocate each table's row IDs in the same order as the staged file IDs.
 	_, err = c.exec(ctx, c.sql(`
 WITH files AS (
- SELECT * FROM jsonb_to_recordset($2::jsonb) AS f(data_file_id bigint,table_id bigint,path text,
-   record_count bigint,file_size_bytes bigint,footer_size bigint,row_group_count bigint,partition_id bigint,
-   partitions text[],column_stats jsonb)
+ SELECT * FROM jsonb_to_recordset($2::jsonb) AS f(`+directFileMetadataColumns+`)
 ), deltas AS (
  SELECT table_id,sum(added_rows)::bigint AS added_rows,sum(added_bytes)::bigint AS added_bytes,
    sum(removed_rows)::bigint AS removed_rows,sum(removed_bytes)::bigint AS removed_bytes
@@ -548,20 +594,7 @@ WITH files AS (
      ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0),f.partition_id,f.row_group_count
  FROM files f JOIN (SELECT * FROM grown UNION ALL SELECT * FROM initialized) AS row_range USING(table_id)
  RETURNING data_file_id,table_id
-), partitioned AS (
- INSERT INTO meta.ducklake_file_partition_value(data_file_id,table_id,partition_key_index,partition_value)
- SELECT r.data_file_id,r.table_id,ordinality-1,partition.value
- FROM registered r JOIN files f USING(data_file_id,table_id)
- CROSS JOIN unnest(f.partitions) WITH ORDINALITY AS partition(value,ordinality)
-)
-INSERT INTO meta.ducklake_file_column_stats(data_file_id,table_id,column_id,column_size_bytes,value_count,
-     null_count,min_value,max_value,min_is_exact,max_is_exact)
-SELECT r.data_file_id,r.table_id,stat.column_id,stat.column_size_bytes,stat.value_count,stat.null_count,
-       stat.min_value,stat.max_value,CASE WHEN stat.min_value IS NOT NULL THEN true END,
-       CASE WHEN stat.max_value IS NOT NULL THEN true END
-FROM registered r JOIN files f USING(data_file_id,table_id)
-CROSS JOIN jsonb_to_recordset(f.column_stats) AS stat(column_id bigint,column_size_bytes bigint,
-  value_count bigint,null_count bigint,min_value text,max_value text)`), snapshot, string(encodedFiles), string(encodedRetired))
+)`+directWriteFileStatsSQL), snapshot, string(encodedFiles), string(encodedRetired))
 	return err
 }
 

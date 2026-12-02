@@ -104,6 +104,15 @@ func TestDuckLakeS3SharedPostgresDirectLiveEquivalence(t *testing.T) {
 				t.Fatalf("%s published proof unavailable: %v", project, err)
 			}
 		}
+		var pending int
+		var weight int64
+		err = store.SharedCatalog.QueryRowContext(ctx, `
+SELECT pending_files,pending_weight FROM pc_native_compaction WHERE source_id=$1 AND project_id=$2`,
+			key.SourceID, key.ProjectID).Scan(&pending, &weight)
+		wantWeight := int64(6 * ((hostedCompactionGroupBytes + hostedCompactionEventsRows - 1) / hostedCompactionEventsRows))
+		if err != nil || pending != len(batches) || weight != wantWeight {
+			t.Fatalf("%s compaction wakeup has %d commits and weight %d: %v", project, pending, weight, err)
+		}
 		return scope
 	}
 	native, direct := run("native", false), run("direct", true)

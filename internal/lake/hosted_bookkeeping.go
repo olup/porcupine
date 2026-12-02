@@ -109,16 +109,17 @@ WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 AND day=$4 AND effect_seq<
 }
 
 type hostedBookkeepingChange struct {
-	Source       string                  `json:"source"`
-	Project      string                  `json:"project"`
-	Catalog      string                  `json:"catalog"`
-	Stream       string                  `json:"stream"`
-	Epoch        int64                   `json:"epoch"`
-	Nonce        string                  `json:"nonce"`
-	Generation   int64                   `json:"generation"`
-	High         int64                   `json:"high"`
-	Checkpointed bool                    `json:"checkpointed"`
-	Proof        *hostedBookkeepingProof `json:"proof,omitempty"`
+	Source         string                  `json:"source"`
+	Project        string                  `json:"project"`
+	Catalog        string                  `json:"catalog"`
+	Stream         string                  `json:"stream"`
+	Epoch          int64                   `json:"epoch"`
+	Nonce          string                  `json:"nonce"`
+	Generation     int64                   `json:"generation"`
+	High           int64                   `json:"high"`
+	Checkpointed   bool                    `json:"checkpointed"`
+	Proof          *hostedBookkeepingProof `json:"proof,omitempty"`
+	CompactionRows int64                   `json:"compaction_rows,omitempty"`
 }
 
 type hostedBookkeepingProof struct {
@@ -160,6 +161,9 @@ func encodeHostedBookkeepingChange(fence ProjectWriteFence, state hostedStreamSt
 			return "", errors.New("native proof exceeds bound")
 		}
 		total := proof.Totals[0]
+		// The guarded snapshot trigger reads the operation delta without
+		// decoding the retained proof body or touching cumulative usage.
+		change.CompactionRows = max(proof.AcceptedLive, proof.AcceptedImport)
 		change.Proof = &hostedBookkeepingProof{
 			Version: nativeProofVersion, Operation: proof.OperationID, InputFingerprint: proof.InputFingerprint,
 			ProofFingerprint: proof.ProofFingerprint, Kind: proof.Kind, Evidence: string(raw), Tenant: proof.TenantID,
