@@ -49,6 +49,11 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	if err != nil {
 		return nil, err
 	}
+	coordinatorConfig := lakeapi.DefaultProjectCoordinatorConfig()
+	// Each coordinator session pins a control connection. Keep the existing
+	// headroom for admission, leases, and publication at full concurrency.
+	control.SetMaxOpenConns(sharedControlMaxOpenConns + max(0, buffer.MaxFlushes-coordinatorConfig.MaxConcurrent))
+	coordinatorConfig.MaxConcurrent = buffer.MaxFlushes
 	s.control = control
 	defer func() {
 		if err != nil {
@@ -92,7 +97,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	if err := s.initializeHostedQueries(h.native, inc.registerTx, finishHostedProjectActivity); err != nil {
 		return nil, err
 	}
-	coordinator, err := lakeapi.NewPostgresProjectCoordinator(control, lakeapi.DefaultProjectCoordinatorConfig())
+	coordinator, err := lakeapi.NewPostgresProjectCoordinator(control, coordinatorConfig)
 	if err != nil {
 		return nil, err
 	}

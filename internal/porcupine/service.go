@@ -2,6 +2,7 @@ package porcupine
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -69,8 +70,11 @@ type Config struct {
 	Shared              *SharedConfig
 	Usage               *usage.Config
 	HostedRecoveryFloor HostedRecoveryFloor
-	HostedFlushInterval time.Duration // Zero leaves the hosted batch timer at its default.
 	MetricsEnabled      bool
+
+	// Zero values select the hosted defaults.
+	HostedFlushInterval    time.Duration
+	HostedFlushConcurrency int
 }
 
 type Service struct {
@@ -222,19 +226,20 @@ func (s *Service) initializeDuckLake(config lakeapi.DuckLakeConfig) error {
 // journal after a process crash, so the longer wait mainly delays visibility.
 // Hosted buffered mode keeps the acceptance buffer default because a process
 // crash loses its pending events.
-const DefaultHostedDurableFlushInterval = 15 * time.Second
+const DefaultHostedDurableFlushInterval = 30 * time.Second
+
+const defaultHostedFlushConcurrency = 8
 
 func Open(c Config) (*Service, error) {
 	return open(c, defaultBufferConfig(c))
 }
 
-// defaultBufferConfig returns the acceptance buffer Open uses, including an
-// explicit hosted timer.
 func defaultBufferConfig(c Config) acceptance.BufferConfig {
 	buffer := acceptance.DefaultBufferConfig()
 	if c.Profile != ProfileHosted {
 		return buffer
 	}
+	buffer.MaxFlushes = cmp.Or(c.HostedFlushConcurrency, defaultHostedFlushConcurrency)
 	if c.HostedFlushInterval != 0 {
 		buffer.FlushInterval = c.HostedFlushInterval
 	} else if c.AcceptanceMode == AcceptanceModeDurable {

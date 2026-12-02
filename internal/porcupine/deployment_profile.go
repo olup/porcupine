@@ -20,6 +20,9 @@ func validateDeploymentProfile(c Config) error {
 		if c.HostedFlushInterval != 0 {
 			return errors.New("acceptance.flush_interval requires the hosted profile")
 		}
+		if c.HostedFlushConcurrency != 0 {
+			return errors.New("acceptance.flush_concurrency requires the hosted profile")
+		}
 		if c.Shared != nil || c.DuckLake != nil && c.DuckLake.PostgresURL != "" {
 			return errors.New("PostgreSQL control and DuckLake metadata require the hosted profile")
 		}
@@ -39,6 +42,9 @@ func validateDeploymentProfile(c Config) error {
 		}
 		if c.HostedFlushInterval != 0 && (c.HostedFlushInterval < time.Second || c.HostedFlushInterval > 30*time.Second) {
 			return errors.New("acceptance.flush_interval must be between 1s and 30s")
+		}
+		if c.HostedFlushConcurrency < 0 || c.HostedFlushConcurrency > 16 {
+			return errors.New("acceptance.flush_concurrency must be an integer between 1 and 16")
 		}
 		if c.ControlDBPath != "" || c.NativeBackup != nil || c.ReceiptRetention != 0 {
 			return errors.New("hosted profile cannot use local control, native backups or receipt retention")

@@ -29,7 +29,28 @@ func TestOpenBufferFlushIntervalByProfile(t *testing.T) {
 			}
 		})
 	}
-	if base != 2*time.Second || DefaultHostedDurableFlushInterval != 15*time.Second {
+	if base != 2*time.Second || DefaultHostedDurableFlushInterval != 30*time.Second {
 		t.Fatal("documented flush timer defaults changed", base, DefaultHostedDurableFlushInterval)
+	}
+}
+
+func TestOpenBufferFlushConcurrencyByProfile(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name   string
+		config Config
+		want   int
+	}{
+		{"standalone", Config{}, 4},
+		{"hosted buffered", Config{Profile: ProfileHosted, AcceptanceMode: AcceptanceModeBuffered}, 8},
+		{"hosted durable", Config{Profile: ProfileHosted, AcceptanceMode: AcceptanceModeDurable}, 8},
+		{"hosted override", Config{Profile: ProfileHosted, HostedFlushConcurrency: 6}, 6},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			if got := defaultBufferConfig(test.config).MaxFlushes; got != test.want {
+				t.Fatalf("flush concurrency = %d, want %d", got, test.want)
+			}
+		})
 	}
 }
