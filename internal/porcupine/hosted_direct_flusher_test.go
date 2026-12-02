@@ -1,6 +1,7 @@
 package porcupine
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -10,6 +11,36 @@ import (
 	eventapi "github.com/olup/porcupine/internal/event"
 	lakeapi "github.com/olup/porcupine/internal/lake"
 )
+
+func TestHostedDirectFlushMemberRetriesTimeout(t *testing.T) {
+	t.Parallel()
+	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	prepared := &preparedHostedLiveCommit{canSplit: true}
+	member := hostedDirectFlushMember{prepared: prepared}
+	for _, tt := range []struct {
+		ctx context.Context
+		err error
+	}{
+		{t.Context(), context.DeadlineExceeded},
+		{expired, lakeapi.ErrProjectWriteSessionLost},
+	} {
+		if got := member.finish(tt.ctx, lakeapi.DirectLiveOutcome{Err: tt.err}); got != tt.err {
+			t.Errorf("direct flush must retry the original batch after %v, got %v", tt.err, got)
+		}
+		if got := prepared.finish(tt.ctx, nil, tt.err); !errors.Is(got, acceptance.ErrNativeFlushTimeout) {
+			t.Errorf("single-project flush must recover before splitting after %v, got %v", tt.err, got)
+		}
+	}
+	isolated := lakeapi.DirectLiveOutcome{Err: context.DeadlineExceeded, MemberTimedOut: true}
+	if got := member.finish(t.Context(), isolated); !errors.Is(got, acceptance.ErrNativeFlushTimeout) {
+		t.Errorf("splittable member must recover after its own timeout, got %v", got)
+	}
+	prepared.canSplit = false
+	if got := member.finish(t.Context(), isolated); got != isolated.Err {
+		t.Errorf("unsplittable member must retry the original batch, got %v", got)
+	}
+}
 
 func TestDuckLakeS3SharedPostgresDirectFlusherSkipsOccupiedProject(t *testing.T) {
 	t.Parallel()
@@ -80,10 +111,15 @@ func checkDirectFlusherGroup(t *testing.T, encrypted bool) {
 	}
 	var metrics strings.Builder
 	flusher.metrics.Write(&metrics, nil)
+	requireMetric(t, metrics.String(), `porcupine_direct_live_phase_duration_seconds_count{profile="hosted",phase="preflight"} 2`)
+	requireMetric(t, metrics.String(), `porcupine_direct_live_phase_duration_seconds_count{profile="hosted",phase="cleanup"} 2`)
 	if encrypted {
 		requireMetric(t, metrics.String(), `porcupine_direct_live_fallbacks_total{profile="hosted",reason="encrypted"} 3`)
-	} else if strings.Contains(metrics.String(), "porcupine_direct_live_fallbacks_total{") {
-		t.Fatal("plaintext project unexpectedly fell back to the DuckDB writer")
+	} else {
+		requireMetric(t, metrics.String(), `porcupine_direct_live_phase_duration_seconds_count{profile="hosted",phase="publish"} 2`)
+		if strings.Contains(metrics.String(), "porcupine_direct_live_fallbacks_total{") {
+			t.Fatal("plaintext project unexpectedly fell back to the DuckDB writer")
+		}
 	}
 	if err := flusher.FlushLiveGroupFallback(ctx, free); err != nil {
 		t.Fatal("write through scheduler fallback", err)

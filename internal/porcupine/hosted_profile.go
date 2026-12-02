@@ -16,6 +16,8 @@ import (
 	"github.com/olup/porcupine/internal/usage"
 )
 
+const hostedDirectMaxProjects = 16
+
 type hostedRuntime struct {
 	maintenance   *hostedMaintenance
 	incarnation   *hostedIncarnation
@@ -141,7 +143,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 			h.flusher.directDedupWindow = 48 * time.Hour
 		}
 		buffer.FlushGroup = &acceptance.FlushGroupConfig{
-			Writer: h.flusher.FlushLiveGroup, MaxProjects: lakeapi.MaxProjectWriteGroup,
+			Writer: h.flusher.FlushLiveGroup, MaxProjects: hostedDirectMaxProjects,
 			MaxBytes: 32 << 20, MaxDuration: 25 * time.Second,
 		}
 	}

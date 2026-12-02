@@ -15,6 +15,11 @@ func (s *ProjectWriteSession) RunControlTx(ctx context.Context, work func(contex
 	return s.RunNative(ctx, func(ctx context.Context) error {
 		s.operations.Lock()
 		defer s.operations.Unlock()
+		// A caller can expire while waiting for the shared group connection.
+		// pgx can close that connection if starting a transaction fails.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		tx, err := s.conn.BeginTx(ctx, nil)
 		if err != nil {
 			return err

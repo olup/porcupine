@@ -16,7 +16,10 @@ import (
 	"github.com/olup/porcupine/internal/output"
 )
 
-const directFallbackSplitRecovery = "split_recovery"
+const (
+	directFallbackSplitRecovery  = "split_recovery"
+	hostedDirectPreflightTimeout = 4 * time.Second
+)
 
 func (f *hostedLiveFlusher) FlushLiveGroup(ctx context.Context, batches []acceptance.FlushBatch) []error {
 	results := make([]error, len(batches))
@@ -84,11 +87,21 @@ func (f *hostedLiveFlusher) flushDirectLive(ctx context.Context, batches []accep
 		for _, index := range indices {
 			results[index] = err
 		}
+		var timeouts int
+		if errors.Is(err, context.DeadlineExceeded) {
+			timeouts = len(indices)
+		}
+		f.metrics.observeDirectLivePhase("preflight", time.Since(started), timeouts)
 		return
 	}
+	var cleanupStarted time.Time
+	var cleanupTimeouts int
 	defer func() {
 		_ = group.Release()
 		f.metrics.observeHostedFlushPhase("coordinator_held", time.Since(acquired))
+		if !cleanupStarted.IsZero() {
+			f.metrics.observeDirectLivePhase("cleanup", time.Since(cleanupStarted), cleanupTimeouts)
+		}
 	}()
 	if f.beginLiveFlush != nil {
 		endLiveFlush := f.beginLiveFlush()
@@ -113,7 +126,13 @@ func (f *hostedLiveFlusher) flushDirectLive(ctx context.Context, batches []accep
 	// member views share one connection, so reserve their event IDs in order.
 	runHostedDirectWorkers(len(members), func(i int) {
 		member := &members[i]
-		results[member.index] = f.loadDirectLiveMember(ctx, member, batches[member.index])
+		work, cancel := context.WithTimeout(ctx, hostedDirectPreflightTimeout)
+		defer cancel()
+		err := f.loadDirectLiveMember(work, member, batches[member.index])
+		if err != nil && errors.Is(work.Err(), context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
+			err = errors.Join(err, work.Err())
+		}
+		results[member.index] = err
 	})
 	ready := make([]lakeapi.DirectLiveMember, 0, len(members))
 	readyMembers := make([]int, 0, len(members))
@@ -135,9 +154,19 @@ func (f *hostedLiveFlusher) flushDirectLive(ctx context.Context, batches []accep
 			ready = append(ready, member.prepared.directMember())
 		}
 	}
+	var preflightTimeouts int
+	for _, index := range indices {
+		if errors.Is(results[index], context.DeadlineExceeded) {
+			preflightTimeouts++
+		}
+	}
+	f.metrics.observeDirectLivePhase("preflight", time.Since(started), preflightTimeouts)
 	if len(ready) > 0 {
 		var outcomes []lakeapi.DirectLiveOutcome
 		outcomes, stats = f.native.CommitDirectLiveGroup(ctx, group, ready)
+		publishStarted := time.Now()
+		var publish bool
+		var publishTimeouts int
 		for i, memberIndex := range readyMembers {
 			member := &members[memberIndex]
 			outcome := outcomes[i]
@@ -145,11 +174,25 @@ func (f *hostedLiveFlusher) flushDirectLive(ctx context.Context, batches []accep
 				fallbacks[member.index] = reason
 				continue
 			}
-			results[member.index] = member.finish(ctx, outcome)
+			err := member.finish(ctx, outcome)
+			results[member.index] = err
+			if outcome.Err == nil {
+				publish = true
+				if errors.Is(err, context.DeadlineExceeded) {
+					publishTimeouts++
+				}
+			}
+		}
+		if publish {
+			f.metrics.observeDirectLivePhase("publish", time.Since(publishStarted), publishTimeouts)
 		}
 	}
 
+	cleanupStarted = time.Now()
 	activityErr := f.finishDirectActivities(ctx, members)
+	if errors.Is(activityErr, context.DeadlineExceeded) {
+		cleanupTimeouts = len(members)
+	}
 	for _, member := range members {
 		index := member.index
 		if activityErr != nil {
@@ -200,6 +243,13 @@ func (p *preparedHostedLiveCommit) directMember() lakeapi.DirectLiveMember {
 }
 
 func (m hostedDirectFlushMember) finish(ctx context.Context, outcome lakeapi.DirectLiveOutcome) error {
+	if outcome.Err != nil {
+		// Only a member-specific timeout can trigger recovery before splitting.
+		if outcome.MemberTimedOut && m.prepared.canSplit {
+			return m.prepared.finish(ctx, nil, outcome.Err)
+		}
+		return outcome.Err
+	}
 	// Publication belongs to the same tenure as the native commit. A lost
 	// coordinator leaves the proof and reservation for the successor to settle.
 	work, cancel := context.WithCancelCause(ctx)
@@ -208,7 +258,7 @@ func (m hostedDirectFlushMember) finish(ctx context.Context, outcome lakeapi.Dir
 	if m.session.Context().Err() != nil {
 		cancel(lakeapi.ErrProjectWriteSessionLost)
 	}
-	return m.prepared.finish(work, outcome.Result, outcome.Err)
+	return m.prepared.finish(work, outcome.Result, nil)
 }
 
 func (f *hostedLiveFlusher) finishDirectActivities(ctx context.Context, members []hostedDirectFlushMember) error {
