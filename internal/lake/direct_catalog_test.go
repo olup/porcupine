@@ -9,6 +9,35 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+func TestDuckLakeS3SharedPostgresDirectCatalogVersion(t *testing.T) {
+	t.Parallel()
+	skipInShort(t)
+	ctx, writer, reader, config := sharedNativeStores(t)
+	key := ProjectWriteKey{SourceID: config.SharedSourceID, ProjectID: "catalog-version"}
+	scope, err := reader.InitializeHostedProject(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := writer.SharedCatalog.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	catalog, err := openDirectCatalog(ctx, writer, scope, tx, nil)
+	if err != nil {
+		t.Fatal("DuckLake 1.1 compatibility", err)
+	}
+	for _, version := range []string{"1.0", "1.2"} {
+		if _, err := tx.ExecContext(ctx, catalog.sql(`UPDATE meta.ducklake_metadata SET value=$1 WHERE scope IS NULL AND key='version'`), version); err != nil {
+			t.Fatal(err)
+		}
+		_, err := openDirectCatalog(ctx, writer, scope, tx, nil)
+		if reason := DirectLiveFallbackReason(err); reason != directFallbackVersion {
+			t.Fatalf("DuckLake %s fallback = %q: %v", version, reason, err)
+		}
+	}
+}
+
 func TestDuckLakeS3SharedPostgresDirectCatalogBatch(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)
@@ -176,7 +205,7 @@ func TestDuckLakeS3SharedPostgresDirectCatalogSavepoint(t *testing.T) {
 	}
 	outcomes, _ := writer.CommitDirectLiveGroup(ctx, group, members)
 	var pg *pgconn.PgError
-	if outcomes[0].Result != nil || !errors.As(outcomes[0].Err, &pg) || pg.Code != "23514" || pg.ConstraintName != "fixture_reject_file" {
+	if outcomes[0].Result != nil || outcomes[0].FallbackReason != "" || !errors.As(outcomes[0].Err, &pg) || pg.Code != "23514" || pg.ConstraintName != "fixture_reject_file" {
 		t.Fatalf("rejected member = %+v", outcomes[0])
 	}
 	if commit, ok := outcomes[1].Result.(CommittedLiveBatch); outcomes[1].Err != nil || !ok || !commit.Fresh || snapshot(scopes[1]) != beforePeer+1 {

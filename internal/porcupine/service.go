@@ -122,6 +122,7 @@ type Service struct {
 	standaloneReader      query.Reader
 	hostedReader          query.HostedReader
 	captureSlots          chan struct{}
+	captureWaiters        chan struct{}
 	flagSlots             chan struct{}
 	featureFlags          featureflags.Store
 	importSlots           chan struct{}
@@ -189,6 +190,9 @@ func newServiceRuntime(c Config, interactiveConfig query.InteractiveQueryConfig)
 	}
 	s.queries = query.New(interactiveConfig, func() time.Time { return s.clock() }, registry)
 	s.captureSlots = make(chan struct{}, 32)
+	if c.Profile == ProfileHosted {
+		s.captureWaiters = make(chan struct{}, hostedCaptureMaxWaiters)
+	}
 	s.flagSlots = make(chan struct{}, 32)
 	s.deliveryMaxEvents = 100
 	s.deliveryMaxBytes = 4 << 20
@@ -596,6 +600,9 @@ func (s *Service) registerCaptureRoutes(m *http.ServeMux) map[string][]string {
 	captureHeaders := make(map[string][]string)
 	register := func(path string, headers []string, handler http.HandlerFunc) {
 		admit := limitConcurrent(s.captureSlots, handler)
+		if s.captureWaiters != nil {
+			admit = limitHostedCapture(s.captureSlots, s.captureWaiters, handler)
+		}
 		m.HandleFunc("POST "+path, func(w http.ResponseWriter, r *http.Request) {
 			// Exact paths pass the origin check before routing. ServeMux also matches legacy subpaths.
 			if r.URL.Path != path && !s.allowCaptureOrigin(w, r) {

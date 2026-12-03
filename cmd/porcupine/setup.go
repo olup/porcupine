@@ -121,6 +121,7 @@ func run(args []string, input io.Reader, output io.Writer) error {
 		if config.Profile == porcupine.ProfileHosted {
 			delete(defaults, "PORCUPINE_DB")
 			delete(defaults, "PORCUPINE_DUCKLAKE_DIR")
+			defaults["PORCUPINE_HOSTED_LIVE_WRITER"] = string(porcupine.DefaultHostedLiveWriter)
 		} else {
 			defaults["PORCUPINE_PROFILE"] = string(porcupine.ProfileStandalone)
 			defaults["PORCUPINE_ACCEPTANCE_MODE"] = string(porcupine.AcceptanceModeDurable)

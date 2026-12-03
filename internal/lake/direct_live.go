@@ -43,7 +43,8 @@ type DirectLiveMember struct {
 type DirectLiveOutcome struct {
 	Result         LiveCommitResult
 	Err            error
-	MemberTimedOut bool // A member's own phase deadline expired during precommit work.
+	FallbackReason string // Preparation refused this batch before staging effects or objects.
+	MemberTimedOut bool   // A member's own phase deadline expired during precommit work.
 }
 
 // DirectLiveCycleStats counts attempted catalog and upload operations, including
@@ -132,6 +133,7 @@ func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *Projec
 		catchup := directLiveCatchupReservation{total: &catchupBytes}
 		p.outcome.Result, p.outcome.Err = s.prepareDirectLive(ctx, p, &catchup)
 		if p.outcome.Err != nil {
+			p.outcome.FallbackReason = DirectLiveFallbackReason(p.outcome.Err)
 			p.effective = nil
 			catchup.release()
 		}
@@ -512,11 +514,6 @@ func (s *DuckLakeStore) writePreparedDirectLive(ctx context.Context, group *Proj
 	}
 	p.catalog.bookkeepingChange = p.bookkeepingChange
 	if err := p.catalog.commitSnapshot(ctx, p.files, p.deletes); err != nil {
-		// Once effects have been staged, a catalog error must be reconciled
-		// by replay. A DuckDB fallback is valid only during preparation.
-		if errors.Is(err, ErrDirectLiveUnsupported) {
-			return fmt.Errorf("direct live metadata could not be committed: %v", err)
-		}
 		return err
 	}
 	if err := s.writeDirectLiveIndex(ctx, tx, p, p.catalog.snapshot.id+1); err != nil {

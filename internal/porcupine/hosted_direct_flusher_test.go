@@ -3,6 +3,7 @@ package porcupine
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -50,6 +51,51 @@ func TestDuckLakeS3SharedPostgresDirectFlusherSkipsOccupiedProject(t *testing.T)
 func TestDuckLakeS3SharedPostgresDirectFlusherEncryptedFallback(t *testing.T) {
 	t.Parallel()
 	checkDirectFlusherGroup(t, true)
+}
+
+func TestDuckLakeS3SharedPostgresDefaultWriterFallsBackPerProject(t *testing.T) {
+	t.Parallel()
+	skipInShort(t)
+	config := hostedJourneyConfig(t, sharedPostgresDSN(t), nativeS3Fixture(t))
+	config.AcceptanceMode = AcceptanceModeDurable
+	config.DBPath = filepath.Join(t.TempDir(), "worker.sqlite")
+	config.HostedFlushInterval = 30 * time.Second
+	config.MetricsEnabled = true
+	service, host, _ := hostedCleanupWorker(t, config)
+	fallback, fallbackIngest := sharedJourneyProject(t, host.URL, defaultTenantID, "DuckDB compression")
+	direct, directIngest := sharedJourneyProject(t, host.URL, defaultTenantID, "Direct writer")
+	p, release, err := service.lake.LeaseProject(t.Context(), fallback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.DB.ExecContext(t.Context(), `CALL ducklake_set_option('lake','parquet_compression','zstd')`)
+	release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{fallbackIngest, directIngest} {
+		ack := sharedJourneyNative(t, host.URL, key, `{"type":"track","message_id":"mixed","name":"mixed writer","actor_id":"test"}`, 200)
+		if ack["durability"] != "durable" || ack["received"] != float64(1) {
+			t.Fatalf("capture acknowledgment = %v", ack)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if err := service.hosted.buffer.Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var metrics strings.Builder
+	service.metrics.Write(&metrics, nil)
+	requireMetric(t, metrics.String(), `porcupine_direct_live_fallbacks_total{profile="hosted",reason="catalog_options"} 1`)
+	requireMetric(t, metrics.String(), `porcupine_direct_live_phase_duration_seconds_count{profile="hosted",phase="publish"} 1`)
+	for _, project := range []string{fallback, direct} {
+		_, reader := sharedJourneyKey(t, host.URL, project, []string{"events:read"})
+		result := sharedJourneyQuery(t, host.URL, project, reader, `SELECT project_id,event FROM events`, 200)
+		rows := result["result"].(map[string]any)["data"].([]any)
+		if len(rows) != 1 || rows[0].(map[string]any)["project_id"] != project || rows[0].(map[string]any)["event"] != "mixed writer" {
+			t.Fatalf("project %s returned %v", project, rows)
+		}
+	}
 }
 
 func checkDirectFlusherGroup(t *testing.T, encrypted bool) {

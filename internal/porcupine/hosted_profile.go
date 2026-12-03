@@ -1,6 +1,7 @@
 package porcupine
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -135,7 +136,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	h.flusher.metrics = s.metrics
 	h.flusher.beginLiveFlush = s.queries.BeginLiveFlush
 	flushLive := h.flusher.FlushLive
-	if c.HostedLiveWriter == HostedLiveWriterDirect {
+	if cmp.Or(c.HostedLiveWriter, DefaultHostedLiveWriter) == HostedLiveWriterDirect {
 		h.native.SharedCatalog.SetMaxIdleConns(lakeapi.DirectLivePrepareWorkers)
 		flushLive = h.flusher.FlushLiveGroupFallback
 		h.flusher.directDedupWindow = c.HostedLiveDedupWindow

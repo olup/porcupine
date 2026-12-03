@@ -45,8 +45,12 @@ func directUnsupported(reason, details string) error {
 	return directUnsupportedError{reason: reason, details: details}
 }
 
-// DirectLiveFallbackReason exposes a bounded metric label for compatibility errors.
+// DirectLiveFallbackReason returns a bounded label for a DuckDB fallback
+// during direct live preparation.
 func DirectLiveFallbackReason(err error) string {
+	if errors.Is(err, ErrNativeEffectsPending) {
+		return "native_catchup"
+	}
 	var unsupported directUnsupportedError
 	if errors.As(err, &unsupported) {
 		return unsupported.reason
@@ -370,11 +374,14 @@ ORDER BY p.table_id,k.partition_key_index`), c.snapshot.id)
 			return fmt.Errorf("%w: unrecognized current_events partition transform", ErrDirectLiveUnsupported)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
 	events := c.tables["current_events"]
 	if !events.year.valid || !events.month.valid || events.year.id != events.month.id {
 		return fmt.Errorf("%w: requires year and month partitions on current_events", ErrDirectLiveUnsupported)
 	}
-	return rows.Err()
+	return nil
 }
 
 func (c *directCatalog) objectURI(base, entry string, relative bool) (string, error) {

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -135,16 +136,16 @@ func TestHostedJournalRestoresSplitBatches(t *testing.T) {
 func TestDuckLakeS3SharedPostgresHostedJournalCrashRecovery(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)
-	runHostedJournalCrashRecovery(t, "")
+	runHostedJournalCrashRecovery(t, false)
 }
 
-func TestDuckLakeS3SharedPostgresHostedDirectJournalCrashRecovery(t *testing.T) {
+func TestDuckLakeS3SharedPostgresHostedJournalWriterSwitch(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)
-	runHostedJournalCrashRecovery(t, HostedLiveWriterDirect)
+	runHostedJournalCrashRecovery(t, true)
 }
 
-func runHostedJournalCrashRecovery(t *testing.T, writer HostedLiveWriter) {
+func runHostedJournalCrashRecovery(t *testing.T, switchWriter bool) {
 	t.Helper()
 	fixture := nativeS3Fixture(t)
 	dsn := sharedPostgresDSN(t)
@@ -155,18 +156,60 @@ func runHostedJournalCrashRecovery(t *testing.T, writer HostedLiveWriter) {
 		t.Fatal("build server", err, string(result))
 	}
 	journal := filepath.Join(t.TempDir(), "worker.sqlite")
-	launch := func(interval string) *sharedJourneyProcess {
+	launch := func(interval string, writer HostedLiveWriter) *sharedJourneyProcess {
 		t.Helper()
 		return startHostedProfileBinary(t, server, dsn, t.TempDir(), fixture, func(config map[string]any) {
-			config["acceptance"] = map[string]string{"mode": "durable", "flush_interval": interval, "live_writer": string(writer)}
+			acceptance := map[string]string{"mode": "durable", "flush_interval": interval}
+			if writer != "" {
+				acceptance["live_writer"] = string(writer)
+			}
+			config["acceptance"] = acceptance
 			config["storage"].(map[string]string)["journal"] = journal
 		})
 	}
-	first := launch("30s")
+	interval := "30s"
+	if switchWriter {
+		interval = "1s"
+	}
+	first := launch(interval, HostedLiveWriterDuckDB)
 	project, ingest := sharedJourneyProject(t, first.origin, defaultTenantID, "persistent worker")
 	other, otherIngest := sharedJourneyProject(t, first.origin, defaultTenantID, "other project")
 	_, reader := sharedJourneyKey(t, first.origin, project, []string{"events:read"})
 	_, otherReader := sharedJourneyKey(t, first.origin, other, []string{"events:read"})
+	control, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer control.Close()
+	usageIs := func(want int) bool {
+		t.Helper()
+		var first, second int
+		err := control.QueryRow(`SELECT coalesce(sum(live_events) FILTER (WHERE project_id=$1),0),
+coalesce(sum(live_events) FILTER (WHERE project_id=$2),0) FROM usage_rollups`, project, other).Scan(&first, &second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return first == want && second == want
+	}
+	wait := func(description string, ok func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(25 * time.Second)
+		for !ok() {
+			if time.Now().After(deadline) {
+				t.Fatal(description)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	const history = `{"type":"track","message_id":"baseline","name":"baseline event","actor_id":"test","timestamp":"2020-01-01T12:00:00Z"}`
+	if switchWriter {
+		for _, key := range []string{ingest, otherIngest} {
+			sharedJourneyNative(t, first.origin, key, history, 200)
+		}
+		wait("DuckDB seed events did not publish", func() bool { return usageIs(1) })
+		first.stopProcess(t, false)
+		first = launch("30s", HostedLiveWriterDuckDB)
+	}
 
 	input := `{"type":"track","message_id":"replay","name":"journal event","actor_id":"test","timestamp":"2020-01-01T12:00:00Z"}`
 	schema := sharedJourneyHTTP(t, first.origin, "GET", "/ingest/v1/schema", "", nil, nil, 200)
@@ -181,6 +224,15 @@ func runHostedJournalCrashRecovery(t *testing.T, writer HostedLiveWriter) {
 			t.Fatal("hosted acknowledgment was not journaled", ack)
 		}
 	}
+	pending, published := 3, 1
+	wantNames := []string{"journal event"}
+	if switchWriter {
+		for _, key := range []string{ingest, otherIngest} {
+			sharedJourneyNative(t, first.origin, key, history, 200)
+		}
+		pending, published = 5, 2
+		wantNames = []string{"baseline event", "journal event"}
+	}
 	first.stopProcess(t, true)
 
 	db, err := openLocalSQLite(journal)
@@ -189,7 +241,7 @@ func runHostedJournalCrashRecovery(t *testing.T, writer HostedLiveWriter) {
 	}
 	defer db.Close()
 	var rows int
-	if err := db.QueryRow("SELECT count(*) FROM requests WHERE batch_id IS NULL").Scan(&rows); err != nil || rows != 3 {
+	if err := db.QueryRow("SELECT count(*) FROM requests WHERE batch_id IS NULL").Scan(&rows); err != nil || rows != pending {
 		t.Fatalf("after SIGKILL before native flush, pending rows = %d: %v", rows, err)
 	}
 	// Hold the journal at the exact boundary after publication.
@@ -197,13 +249,10 @@ func runHostedJournalCrashRecovery(t *testing.T, writer HostedLiveWriter) {
 		t.Fatal(err)
 	}
 
-	control, err := sql.Open("pgx", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer control.Close()
 	schemas := make(map[string]string, 2)
-	if writer == HostedLiveWriterDirect {
+	replayWriter := HostedLiveWriterDuckDB
+	if switchWriter {
+		replayWriter = ""
 		var source string
 		if err := control.QueryRow(`SELECT value FROM metadata WHERE key='shared_source_id'`).Scan(&source); err != nil {
 			t.Fatal(err)
@@ -227,27 +276,9 @@ END $$`); err != nil {
 			}
 		}
 	}
-	second := launch("1s")
-	usage := func(project string) int {
-		t.Helper()
-		var n int
-		if err := control.QueryRow(`SELECT coalesce(sum(live_events),0) FROM usage_rollups WHERE project_id=$1`, project).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n
-	}
-	wait := func(description string, ok func() bool) {
-		t.Helper()
-		deadline := time.Now().Add(25 * time.Second)
-		for !ok() {
-			if time.Now().After(deadline) {
-				t.Fatal(description)
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-	}
-	wait("recovered lots were not published", func() bool { return usage(project) == 1 && usage(other) == 1 })
-	if writer == HostedLiveWriterDirect {
+	second := launch("1s", replayWriter)
+	wait("recovered lots were not published", func() bool { return usageIs(published) })
+	if switchWriter {
 		catalogTransaction := func(project string) string {
 			t.Helper()
 			schema := schemas[project]
@@ -275,18 +306,36 @@ WHERE s.catalog=$1 AND t.table_name='current_events' ORDER BY s.snapshot LIMIT 1
 		t.Fatal(err)
 	}
 
-	third := launch("1s")
+	third := launch("1s", HostedLiveWriterDuckDB)
 	wait("replayed lots were not removed after native publication", func() bool {
 		if err := db.QueryRow("SELECT count(*) FROM requests").Scan(&rows); err != nil {
 			t.Fatal(err)
 		}
 		return rows == 0
 	})
+	if !usageIs(published) {
+		t.Fatal("replay duplicated published usage")
+	}
+	if switchWriter {
+		for _, key := range []string{ingest, otherIngest} {
+			sharedJourneyNative(t, third.origin, key, `{"type":"track","message_id":"rollback","name":"rollback event","actor_id":"test"}`, 200)
+		}
+		wait("new DuckDB writes did not publish after switching back", func() bool { return usageIs(published + 1) })
+		wantNames = append(wantNames, "rollback event")
+	}
 	for _, scope := range []struct{ project, key string }{{project, reader}, {other, otherReader}} {
-		result := sharedJourneyQuery(t, third.origin, scope.project, scope.key, "SELECT project_id,count(*) AS n FROM events WHERE event='journal event' GROUP BY project_id", 200)
+		result := sharedJourneyQuery(t, third.origin, scope.project, scope.key, "SELECT project_id,event FROM events ORDER BY event", 200)
 		data := result["result"].(map[string]any)["data"].([]any)
-		if len(data) != 1 || data[0].(map[string]any)["n"] != "1" || data[0].(map[string]any)["project_id"] != scope.project || usage(scope.project) != 1 {
-			t.Fatalf("replay lost or duplicated an event or its usage for %s: %v", scope.project, data)
+		var names []string
+		for _, value := range data {
+			row := value.(map[string]any)
+			if row["project_id"] != scope.project {
+				t.Fatalf("project %s returned a foreign event: %v", scope.project, row)
+			}
+			names = append(names, row["event"].(string))
+		}
+		if !slices.Equal(names, wantNames) {
+			t.Fatalf("replay lost or duplicated events for %s: got %v, want %v", scope.project, names, wantNames)
 		}
 	}
 }

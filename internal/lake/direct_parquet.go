@@ -413,7 +413,11 @@ func (c *directCatalog) scanParquet(ctx context.Context, f directFile, fields []
 		return err
 	}
 	defer p.Close()
-	return scanDirectParquet(ctx, p, f, fields, deleted, memory.DefaultAllocator, visit)
+	err = scanDirectParquet(ctx, p, f, fields, deleted, memory.DefaultAllocator, visit)
+	if errors.Is(err, arrow.ErrNotImplemented) {
+		return directUnsupported(directFallbackParquet, err.Error())
+	}
+	return err
 }
 
 func scanDirectParquet(ctx context.Context, p *file.Reader, f directFile, fields []directColumn, deleted map[int64]int64, allocator memory.Allocator, visit func(directReadRow) error) error {
@@ -443,7 +447,7 @@ func scanDirectParquet(ctx context.Context, p *file.Reader, f directFile, fields
 		}
 	}
 	if len(indices) == 0 {
-		return errors.New("direct live writer cannot scan rows with every projected field absent")
+		return directUnsupported(directFallbackParquet, "every projected field is absent from the Parquet file")
 	}
 	r, err := reader.GetRecordReader(ctx, indices, nil)
 	if err != nil {

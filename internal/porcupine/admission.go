@@ -2,9 +2,11 @@ package porcupine
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"time"
 )
 
 // Keep concurrent decoding and SQLite waits bounded before caller authentication.
@@ -17,12 +19,61 @@ func limitConcurrent(slots chan struct{}, next http.HandlerFunc) http.HandlerFun
 			defer func() { <-slots }()
 			next(w, r)
 		default:
-			w.Header().Set("Retry-After", "1")
-			w.Header().Set("Cache-Control", "no-store")
-			w.Header().Set("Pragma", "no-cache")
-			problem(w, http.StatusServiceUnavailable, "temporarily_unavailable")
+			writeConcurrencyUnavailable(w)
 		}
 	}
+}
+
+const (
+	hostedCaptureMaxWaiters = 64
+	hostedCaptureMaxWait    = 350 * time.Millisecond
+)
+
+func limitHostedCapture(slots, waiters chan struct{}, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !acquireCaptureSlot(r.Context(), slots, waiters) {
+			writeConcurrencyUnavailable(w)
+			return
+		}
+		defer func() { <-slots }()
+		next(w, r)
+	}
+}
+
+func acquireCaptureSlot(ctx context.Context, slots, waiters chan struct{}) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	select {
+	case slots <- struct{}{}:
+		return true
+	default:
+	}
+	// Acquire a waiting slot before handing the request to a capture decoder.
+	select {
+	case waiters <- struct{}{}:
+		defer func() { <-waiters }()
+	default:
+		return false
+	}
+	wait, cancel := context.WithTimeout(ctx, hostedCaptureMaxWait)
+	defer cancel()
+	select {
+	case slots <- struct{}{}:
+		if wait.Err() == nil {
+			return true
+		}
+		<-slots
+	case <-wait.Done():
+	}
+	return false
+}
+
+func writeConcurrencyUnavailable(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	problem(w, http.StatusServiceUnavailable, "temporarily_unavailable")
 }
 
 const maxCaptureEvents = 1000
