@@ -135,6 +135,9 @@ func (s *DuckLakeStore) runHostedMaintenance(ctx context.Context, session *Proje
 		defer func() {
 			if p != nil {
 				err = errors.Join(err, p.DB.Close())
+				_ = s.Mu.Lock(context.Background())
+				s.privateEngines--
+				s.Mu.Unlock()
 			}
 			if release != nil {
 				release()
@@ -148,8 +151,24 @@ func (s *DuckLakeStore) runHostedMaintenance(ctx context.Context, session *Proje
 			if err != nil {
 				return nil, err
 			}
+			if err := s.Mu.Lock(nativeCtx); err != nil {
+				finish()
+				return nil, err
+			}
+			err = s.reserveHostedEngineLocked(nil)
+			if err == nil {
+				s.privateEngines++
+			}
+			s.Mu.Unlock()
+			if err != nil {
+				finish()
+				return nil, err
+			}
 			p, err = s.openProjectEngine(nativeCtx, scope.Key.ProjectID, nil, true, true)
 			if err != nil {
+				_ = s.Mu.Lock(context.Background())
+				s.privateEngines--
+				s.Mu.Unlock()
 				finish()
 				return nil, err
 			}

@@ -42,6 +42,12 @@ In standalone the generated control path is the journal path plus `.control`. Se
 
 `ducklake.s3`, `backup.s3`, and `export.s3` have distinct destinations. Common fields are `bucket`, `prefix`, `region`, `endpoint`, `path_style`, `access_key_id`, `secret_access_key`, and `session_token`. Empty explicit credentials use the configured AWS credential chain. Analytical and backup S3 also support `ca_cert_file` and `request_timeout_seconds`. A query destination does not configure analytical storage or backups.
 
+## Hosted worker memory
+
+The hosted profile derives a memory budget from the worker's Linux memory cgroup. The budget uses 2 GiB when the process has no visible finite limit. `ducklake.memory_mb` and `ducklake.max_open_projects` remain upper bounds. The budget can reduce both effective limits. Hosted live admission also caps `queue.max_bytes` at one-eighth of the worker limit. The worker also sets a Go runtime soft limit and honors a lower `GOMEMLIMIT`. [Worker memory budget](shared-deployment.md#worker-memory-budget)
+
+For hosted direct uploads, `ducklake.s3.request_timeout_seconds` or `PORCUPINE_DUCKLAKE_S3_REQUEST_TIMEOUT_SECONDS` bounds each PUT after it gets an upload slot. The preset is 5 seconds. The flush deadline can end the request sooner. [Analytical S3 timeouts](ducklake-s3.md)
+
 ## DuckLake Parquet encryption
 
 Set `ducklake.encrypted` to `true` or `PORCUPINE_DUCKLAKE_ENCRYPTED=true` before initializing a new standalone or hosted analytical store. The default is `false`. Startup rejects a setting that differs from the initialized store's encryption mode. Existing stores created before this setting use `false`. All hosted workers for the same analytical store must use the same value.

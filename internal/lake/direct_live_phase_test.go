@@ -84,7 +84,9 @@ func TestDuckLakeS3SharedPostgresDirectLiveSlowUpload(t *testing.T) {
 	outcomes, cycle := writer.CommitDirectLiveGroup(cycleCtx, group, members)
 	cancel()
 	attempted := slowPUTs.Load()
-	if outcomes[0].Result != nil || !errors.Is(outcomes[0].Err, context.DeadlineExceeded) || !outcomes[0].MemberTimedOut || attempted < 2 {
+	// The catalog commit never started, so the same batch can retry through
+	// the direct writer without a DuckDB recovery pass.
+	if outcomes[0].Result != nil || !errors.Is(outcomes[0].Err, context.DeadlineExceeded) || outcomes[0].MemberTimedOut || attempted < 2 {
 		t.Fatalf("slow member = %+v after %d PUTs", outcomes[0], attempted)
 	}
 	healthy, ok := outcomes[1].Result.(CommittedLiveBatch)

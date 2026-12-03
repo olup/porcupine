@@ -25,9 +25,9 @@ import (
 // pending input for that project. The writer must not retain or mutate the batch.
 type FlushFunc func(context.Context, FlushBatch) error
 
-// ErrFlushDeferred means the writer could not acquire this project's write
-// lock and did not attempt the batch. The project can still admit requests
-// within its buffer and journal limits.
+// ErrFlushDeferred means the writer could not obtain the resources for a
+// native commit. The project can still admit requests within its buffer and
+// journal limits.
 var ErrFlushDeferred = errors.New("hosted live flush deferred for an occupied project")
 
 // ErrBatchTooLarge requests a split and proves the batch never reached native commit.

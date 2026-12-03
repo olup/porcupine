@@ -158,8 +158,11 @@ func (s *DuckLakeStore) lockResidentHostedWriter(ctx context.Context, project st
 		s.Mu.Unlock()
 		return func() {}, nil
 	}
-	release := s.addProjectLease(p)
+	release, err := s.leaseResidentProjectLocked(p)
 	s.Mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	if err := p.write.Lock(ctx); err != nil {
 		release()
 		return nil, err

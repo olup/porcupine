@@ -23,6 +23,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/google/uuid"
+	"golang.org/x/sync/semaphore"
 )
 
 const (
@@ -94,12 +95,15 @@ func (c *directCatalog) stage(ctx context.Context, name string, rows [][]any) (d
 }
 
 func (c *directCatalog) stageParquet(ctx context.Context, table *directTable, columns []directColumn, rows [][]any, partitions []string, deletion bool) (directFile, error) {
-	data, f, err := encodeDirectParquet(ctx, columns, rows)
+	limit := int64(maxDirectStagedBytes)
+	if c.bufferBudget != nil {
+		limit = min(limit, c.stageLimit)
+	}
+	buf := directParquetBuffer{budget: c.bufferBudget, limit: int(limit - c.stagedCapacity)}
+	defer buf.release()
+	f, err := encodeDirectParquet(ctx, columns, rows, &buf)
 	if err != nil {
 		return directFile{}, fmt.Errorf("encode %s Parquet: %w", table.name, err)
-	}
-	if f.size > maxDirectStagedBytes-c.stagedBytes {
-		return directFile{}, directUnsupported(directFallbackFileSize, "batch exceeds the direct Parquet staging limit")
 	}
 	id, err := uuid.NewV7()
 	if err != nil {
@@ -119,8 +123,9 @@ func (c *directCatalog) stageParquet(ctx context.Context, table *directTable, co
 	if err != nil {
 		return directFile{}, err
 	}
-	f.data = data
-	c.stagedBytes += f.size
+	f.data = buf.data
+	c.stagedCapacity += int64(cap(buf.data))
+	buf.data = nil
 	return f, nil
 }
 
@@ -155,9 +160,63 @@ func directArrowType(kind string) (arrow.DataType, error) {
 	}
 }
 
-func encodeDirectParquet(ctx context.Context, columns []directColumn, rows [][]any) ([]byte, directFile, error) {
+// ErrDirectBufferBusy indicates that another flush or compaction owns the
+// buffer space. The caller can retry the same batch after that work returns.
+var ErrDirectBufferBusy = errors.New("hosted direct Parquet staging memory is in use")
+
+type directParquetBuffer struct {
+	data   []byte
+	budget *semaphore.Weighted
+	limit  int
+	err    error
+}
+
+func (b *directParquetBuffer) Write(p []byte) (int, error) {
+	if b.err == nil {
+		b.err = b.reserve(len(b.data) + len(p))
+	}
+	if b.err != nil {
+		return 0, b.err
+	}
+	b.data = append(b.data, p...)
+	return len(p), nil
+}
+
+func (b *directParquetBuffer) reserve(length int) error {
+	if length > b.limit {
+		return directUnsupported(directFallbackFileSize, "staged Parquet files exceed the direct batch byte limit")
+	}
+	if length <= cap(b.data) {
+		return nil
+	}
+	capacity := min(b.limit, max(4096, 2*cap(b.data), length))
+	if b.budget != nil && !b.budget.TryAcquire(int64(capacity)) {
+		return ErrDirectBufferBusy
+	}
+	grown := make([]byte, len(b.data), capacity)
+	copy(grown, b.data)
+	b.release()
+	b.data = grown
+	return nil
+}
+
+func (b *directParquetBuffer) release() {
+	if b.budget != nil && cap(b.data) != 0 {
+		b.budget.Release(int64(cap(b.data)))
+	}
+	b.data = nil
+}
+
+func (c *directCatalog) releaseBuffers() {
+	if c != nil && c.bufferBudget != nil && c.stagedCapacity != 0 {
+		c.bufferBudget.Release(c.stagedCapacity)
+		c.stagedCapacity = 0
+	}
+}
+
+func encodeDirectParquet(ctx context.Context, columns []directColumn, rows [][]any, buf *directParquetBuffer) (directFile, error) {
 	if len(rows) == 0 || len(columns) == 0 {
-		return nil, directFile{}, errors.New("direct live writer must stage nonempty rows")
+		return directFile{}, errors.New("direct live writer must stage nonempty rows")
 	}
 	var inputBytes int64
 	for _, row := range rows {
@@ -168,14 +227,14 @@ func encodeDirectParquet(ctx context.Context, columns []directColumn, rows [][]a
 			}
 		}
 		if inputBytes > maxDirectParquetFileBytes {
-			return nil, directFile{}, directUnsupported(directFallbackFileSize, "Parquet source exceeds the direct file input limit")
+			return directFile{}, directUnsupported(directFallbackFileSize, "Parquet source exceeds the direct file input limit")
 		}
 	}
 	fields := make([]arrow.Field, len(columns))
 	for i, col := range columns {
 		typ, err := directArrowType(col.kind)
 		if err != nil {
-			return nil, directFile{}, err
+			return directFile{}, err
 		}
 		fields[i] = arrow.Field{Name: col.name, Type: typ, Nullable: col.nullable,
 			Metadata: arrow.MetadataFrom(map[string]string{"PARQUET:field_id": strconv.FormatInt(int64(col.id), 10)})}
@@ -187,22 +246,22 @@ func encodeDirectParquet(ctx context.Context, columns []directColumn, rows [][]a
 	stats := make([]directColumnStats, len(columns))
 	for _, row := range rows {
 		if err := ctx.Err(); err != nil {
-			return nil, directFile{}, err
+			return directFile{}, err
 		}
 		if len(row) != len(columns) {
-			return nil, directFile{}, errors.New("direct live writer row does not match DuckLake columns")
+			return directFile{}, errors.New("direct live writer row does not match DuckLake columns")
 		}
 		for i, value := range row {
 			if value == nil {
 				if !columns[i].nullable {
-					return nil, directFile{}, fmt.Errorf("direct live writer column %q requires a value", columns[i].name)
+					return directFile{}, fmt.Errorf("direct live writer column %q requires a value", columns[i].name)
 				}
 				builder.Field(i).AppendNull()
 				stats[i].nulls++
 				continue
 			}
 			if err := appendDirectValue(builder.Field(i), value); err != nil {
-				return nil, directFile{}, fmt.Errorf("direct live writer column %q: %w", columns[i].name, err)
+				return directFile{}, fmt.Errorf("direct live writer column %q: %w", columns[i].name, err)
 			}
 			stats[i].observe(value)
 		}
@@ -212,33 +271,38 @@ func encodeDirectParquet(ctx context.Context, columns []directColumn, rows [][]a
 	}
 	record := builder.NewRecordBatch()
 	defer record.Release()
-	var buf bytes.Buffer
-	props := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))
-	writer, err := pqarrow.NewFileWriter(schema, &buf, props, pqarrow.DefaultWriterProps())
-	if err != nil {
-		return nil, directFile{}, err
+	// Arrow's constructor panics if it cannot write the four magic bytes.
+	if err := buf.reserve(4); err != nil {
+		return directFile{}, err
 	}
-	if err := errors.Join(writer.Write(record), writer.Close()); err != nil {
-		return nil, directFile{}, err
+	props := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))
+	writer, err := pqarrow.NewFileWriter(schema, buf, props, pqarrow.DefaultWriterProps())
+	if err != nil {
+		return directFile{}, err
+	}
+	writeErr, closeErr := writer.Write(record), writer.Close()
+	// The pinned Arrow writer can drop a sink error while closing the footer.
+	if err := errors.Join(writeErr, closeErr, buf.err); err != nil {
+		return directFile{}, err
 	}
 	meta, err := writer.FileMetadata()
 	if err != nil {
-		return nil, directFile{}, err
+		return directFile{}, err
 	}
 	for i := 0; i < meta.NumRowGroups(); i++ {
 		group := meta.RowGroup(i)
 		for j := range columns {
 			chunk, err := group.ColumnChunk(j)
 			if err != nil {
-				return nil, directFile{}, err
+				return directFile{}, err
 			}
 			stats[j].size += chunk.TotalCompressedSize()
 		}
 	}
-	data := buf.Bytes()
+	data := buf.data
 	f := directFile{rows: int64(len(rows)), stats: stats, size: int64(len(data)), groups: meta.NumRowGroups(),
 		footer: int64(binary.LittleEndian.Uint32(data[len(data)-8 : len(data)-4]))}
-	return data, f, nil
+	return f, nil
 }
 
 const directSignBit = 1 << 63

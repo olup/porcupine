@@ -47,7 +47,9 @@ func TestDirectCompactionParquetPreservesSortedRows(t *testing.T) {
 	objects := map[string][]byte{}
 	var sourced []directCompactionInput
 	for i, input := range inputs {
-		data, f, err := encodeDirectParquet(ctx, input.columns, input.rows)
+		buf := directParquetBuffer{limit: maxDirectStagedBytes}
+		f, err := encodeDirectParquet(ctx, input.columns, input.rows, &buf)
+		data := buf.data
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -155,7 +157,9 @@ func TestDirectCompactionParquetUnsupportedInput(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
-			data, f, err := encodeDirectParquet(ctx, tt.source, tt.rows)
+			buf := directParquetBuffer{limit: maxDirectStagedBytes}
+			f, err := encodeDirectParquet(ctx, tt.source, tt.rows, &buf)
+			data := buf.data
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -250,11 +254,13 @@ func TestDirectCompactionParquetBoundsDictionaryExpansion(t *testing.T) {
 	ctx := t.Context()
 	column := directColumn{id: 1, name: "properties", kind: "varchar"}
 	payload := strings.Repeat("a", 32<<10)
-	rows := make([][]any, maxDirectCompactionArrowBytes/len(payload))
+	rows := make([][]any, (maxDirectParquetFileBytes/directCompactionReadWorkers)/len(payload))
 	for i := range rows {
 		rows[i] = []any{payload}
 	}
-	data, f, err := encodeDirectParquet(ctx, []directColumn{column}, rows)
+	buf := directParquetBuffer{limit: maxDirectStagedBytes}
+	f, err := encodeDirectParquet(ctx, []directColumn{column}, rows, &buf)
+	data := buf.data
 	if err != nil {
 		t.Fatal(err)
 	}

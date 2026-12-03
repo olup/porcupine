@@ -17,6 +17,18 @@ const (
 	directCompactionCommitReserve  = time.Second
 )
 
+// Each prepare worker can hold remote file data, decoded rows and Arrow
+// buffers. Staged output has a separate limit shared with the live writer.
+func (s *DuckLakeStore) directCompactionMemory() (workers int, inputBytes int64) {
+	if !s.Config.Hosted {
+		return directCompactionPrepareWorkers, maxDirectParquetFileBytes
+	}
+	workspaceBytes := s.memoryBudget.GoBytes() - s.memoryBudget.QueueBytes() - s.memoryBudget.FlushBytes()
+	workers = min(directCompactionPrepareWorkers, max(1, int(workspaceBytes/(3*hostedCompactionUnitBytes))))
+	inputBytes = min(maxDirectParquetFileBytes, workspaceBytes/(3*int64(workers)))
+	return workers, inputBytes
+}
+
 // HostedCompactionActivity keeps project deletion from draining a compaction
 // until its reads, upload and catalog transaction have returned.
 type HostedCompactionActivity func(context.Context, ProjectWriteKey) (finish func() error, err error)
@@ -50,6 +62,14 @@ func (s *DuckLakeStore) compactHostedGroup(ctx context.Context, coordinator *Pos
 	prepared := make([]preparedHostedCompaction, len(plans))
 	defer func() {
 		for i := range prepared {
+			p := &prepared[i]
+			for j := range p.replacements {
+				p.replacements[j].output.data = nil
+			}
+			p.upload = nil
+			p.catalog.releaseBuffers()
+		}
+		for i := range prepared {
 			if finish := prepared[i].finish; finish != nil {
 				outcomes[i].err = errors.Join(outcomes[i].err, finish())
 			}
@@ -59,7 +79,8 @@ func (s *DuckLakeStore) compactHostedGroup(ctx context.Context, coordinator *Pos
 
 	jobs := make(chan int)
 	var workers sync.WaitGroup
-	for range min(directCompactionPrepareWorkers, len(plans)) {
+	prepareWorkers, _ := s.directCompactionMemory()
+	for range min(prepareWorkers, len(plans)) {
 		workers.Go(func() {
 			for i := range jobs {
 				p := &prepared[i]
@@ -139,6 +160,7 @@ func (s *DuckLakeStore) prepareHostedCompaction(ctx context.Context, plan hosted
 		return err
 	}
 	p.catalog, p.scope = catalog, scope
+	_, catalog.compactionInputBytes = s.directCompactionMemory()
 	p.replacements = make([]directCompactionReplacement, len(plan.units))
 	for i, unit := range plan.units {
 		inputs, err := catalog.loadCompactionInputs(ctx, unit)

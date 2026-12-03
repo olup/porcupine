@@ -18,7 +18,7 @@ type directGroupUpload struct {
 	results     []directGroupPUTResult
 	putCtx      context.Context
 	cancelPUT   context.CancelFunc
-	recordError func(context.Context, error, time.Time)
+	recordError func(error)
 	err         error
 }
 
@@ -53,8 +53,11 @@ func (s *DuckLakeStore) uploadDirectLiveGroup(ctx context.Context, prepared []*d
 			continue
 		}
 		p.attemptID = upload.intent.AttemptID
-		upload.recordError = func(ctx context.Context, err error, deadline time.Time) {
-			p.recordPhaseError(ctx, err, deadline, "upload")
+		upload.recordError = func(err error) {
+			p.outcome.Err = err
+			if errors.Is(err, context.DeadlineExceeded) {
+				p.timeout = "upload"
+			}
 		}
 		uploads = append(uploads, upload)
 	}
@@ -104,23 +107,23 @@ func (s *DuckLakeStore) uploadDirectGroup(ctx context.Context, uploads []*direct
 		count := registered[intent.AttemptID]
 		switch {
 		case err != nil:
-			upload.setError(putCtx, err, deadline)
+			upload.setError(directLivePhaseError(putCtx, err))
 			// A lost PostgreSQL reply may have left these rows registered.
 			intent.Pending = intent.Keys
 		case count != len(intent.Keys):
-			upload.setError(putCtx, ErrProjectWriteFenceStale, deadline)
+			upload.setError(ErrProjectWriteFenceStale)
 			if count > 0 {
 				intent.Pending = intent.Keys
 			}
 		default:
-			upload.putCtx, upload.cancelPUT = directLivePhaseContext(upload.ctx, putDeadline)
+			upload.putCtx, upload.cancelPUT = context.WithDeadline(upload.ctx, putDeadline)
 			upload.results = make([]directGroupPUTResult, len(upload.files))
 			authorized = append(authorized, upload)
 		}
 	}
-	runDirectGroupPUTs(authorized)
+	s.runDirectGroupPUTs(authorized)
 	for _, upload := range authorized {
-		upload.recordPUTs(putDeadline, stats)
+		upload.recordPUTs(stats)
 		upload.cancelPUT()
 	}
 
@@ -144,21 +147,21 @@ func (s *DuckLakeStore) uploadDirectGroup(ctx context.Context, uploads []*direct
 			continue
 		}
 		if err != nil {
-			upload.setError(settleCtx, err, deadline)
+			upload.setError(directLivePhaseError(settleCtx, err))
 		} else if settled[upload.intent.AttemptID] != len(upload.files) {
-			upload.setError(settleCtx, ErrProjectWriteFenceStale, deadline)
+			upload.setError(ErrProjectWriteFenceStale)
 		}
 	}
 }
 
-func (u *directGroupUpload) setError(ctx context.Context, err error, deadline time.Time) {
-	u.err = directLivePhaseError(ctx, err)
+func (u *directGroupUpload) setError(err error) {
+	u.err = err
 	if u.recordError != nil {
-		u.recordError(ctx, u.err, deadline)
+		u.recordError(err)
 	}
 }
 
-func runDirectGroupPUTs(uploads []*directGroupUpload) {
+func (s *DuckLakeStore) runDirectGroupPUTs(uploads []*directGroupUpload) {
 	type job struct {
 		upload *directGroupUpload
 		index  int
@@ -175,13 +178,14 @@ func runDirectGroupPUTs(uploads []*directGroupUpload) {
 			for job := range queue {
 				upload, i := job.upload, job.index
 				result := &upload.results[i]
-				if err := context.Cause(upload.putCtx); err != nil {
-					result.err = err
+				select {
+				case s.directPUTSlots <- struct{}{}:
+				case <-upload.putCtx.Done():
+					result.err = context.Cause(upload.putCtx)
 					continue
 				}
-				result.attempted = true
-				result.err = upload.catalog.upload(upload.putCtx, upload.files[i], upload.intent.Keys[i])
-				result.err = directLivePhaseError(upload.putCtx, result.err)
+				result.attempted, result.err = upload.put(i)
+				<-s.directPUTSlots
 			}
 		})
 	}
@@ -198,7 +202,20 @@ func runDirectGroupPUTs(uploads []*directGroupUpload) {
 	workers.Wait()
 }
 
-func (u *directGroupUpload) recordPUTs(deadline time.Time, stats *DirectLiveCycleStats) {
+func (u *directGroupUpload) put(i int) (bool, error) {
+	if err := context.Cause(u.putCtx); err != nil {
+		return false, err
+	}
+	timeout := time.Duration(u.catalog.remote.Config.RequestTimeoutSeconds) * time.Second
+	ctx, cancel := context.WithTimeout(u.putCtx, timeout)
+	defer cancel()
+	if err := u.catalog.upload(ctx, u.files[i], u.intent.Keys[i]); err != nil {
+		return true, directLivePhaseError(ctx, err)
+	}
+	return true, nil
+}
+
+func (u *directGroupUpload) recordPUTs(stats *DirectLiveCycleStats) {
 	var err error
 	for i, result := range u.results {
 		if result.attempted {
@@ -215,5 +232,5 @@ func (u *directGroupUpload) recordPUTs(deadline time.Time, stats *DirectLiveCycl
 			err = result.err
 		}
 	}
-	u.setError(u.putCtx, err, deadline)
+	u.setError(err)
 }
