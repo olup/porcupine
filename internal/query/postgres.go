@@ -74,7 +74,7 @@ func (r *Runtime) acquirePermit(ctx context.Context, project, tenant string) (_ 
 	if err != nil {
 		return InteractiveQueryConfig{}, nil, admissionError(ctx, err)
 	}
-	limits = r.limits.Effective(limits)
+	limits = r.tenantLimits(limits)
 	if _, err = tx.ExecContext(ctx, `DELETE FROM shared_query_permits WHERE tenant_id=$1 AND expires_at<=clock_timestamp()`, tenant); err != nil {
 		return InteractiveQueryConfig{}, nil, admissionError(ctx, err)
 	}

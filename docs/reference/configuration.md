@@ -113,7 +113,7 @@ A tenant budget can lower a deployment ceiling.
 
 | JSON path | Environment equivalent | Default | Accepted range |
 | --- | --- | --- | --- |
-| `query.max_concurrent` | `PORCUPINE_QUERY_MAX_CONCURRENT` | 2 | 2–64 analytical slots per server process |
+| `query.max_concurrent` | `PORCUPINE_QUERY_MAX_CONCURRENT` | 2 in standalone, [resource-based in hosted](shared-deployment.md#size-hosted-query-concurrency) | 2–64 analytical slots per server process |
 | `query.timeout_ms` | `PORCUPINE_QUERY_TIMEOUT_MS` | 5,000 | 1–60,000 ms |
 | `query.max_rows` | `PORCUPINE_QUERY_MAX_ROWS` | 1,000 | 1–100,000 rows |
 | `query.max_result_bytes` | `PORCUPINE_QUERY_MAX_RESULT_BYTES` | 1,048,576 | 256–67,108,864 bytes |

@@ -65,13 +65,8 @@ func (s *DuckLakeStore) withCatalogSnapshot(ctx context.Context, project string,
 	lease := s.LeaseProject
 	var snapshot ExportSnapshot
 	if s.SharedCatalog != nil {
-		key := ProjectWriteKey{SourceID: s.Config.SharedSourceID, ProjectID: project}
-		scope, err := s.lookupHostedProjectScope(ctx, key, false)
-		if err != nil {
-			return err
-		}
-		snapshot.CatalogID = scope.CatalogID
-		lease = s.leaseHostedProjectExisting
+		snapshot.CatalogID = SharedNativeCatalogID(s.Config.SharedSourceID, project)
+		lease = s.leaseHostedRead
 	}
 	p, release, err := lease(ctx, project)
 	if err != nil {

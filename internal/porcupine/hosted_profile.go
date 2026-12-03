@@ -36,6 +36,11 @@ type hostedRuntime struct {
 func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, err error) {
 	ctx, stop := context.WithTimeout(context.Background(), 30*time.Second)
 	defer stop()
+	lakeConfig := *c.DuckLake
+	lakeConfig.Hosted = true
+	if err := lakeConfig.ApplyResourceDefaults(); err != nil {
+		return nil, err
+	}
 	config, err := query.Normalize(c.InteractiveQueries)
 	if err != nil {
 		return nil, err
@@ -44,6 +49,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	if err != nil {
 		return nil, err
 	}
+	s.queries.SizeHostedCapacity(c.InteractiveQueries, lakeConfig)
 	h := &hostedRuntime{recoveryFloor: c.HostedRecoveryFloor, nativeGrace: hostedNativeReturnGrace}
 	s.hosted = h
 	s.shared = &sharedRuntime{workerID: eventapi.NewID()}
@@ -65,8 +71,6 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	if err := initializeSharedControl(ctx, control, c.BootstrapToken, config, s.externalAuthEnabled()); err != nil {
 		return nil, err
 	}
-	lakeConfig := *c.DuckLake
-	lakeConfig.Hosted = true
 	if err := control.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key='shared_source_id'").Scan(&lakeConfig.SharedSourceID); err != nil {
 		return nil, errors.New("hosted analytical source identity unavailable")
 	}

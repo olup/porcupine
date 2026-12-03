@@ -2,6 +2,7 @@ package lake
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"time"
@@ -26,23 +27,114 @@ func NewHostedReader(store *DuckLakeStore) (*HostedReader, error) {
 }
 
 func (r *HostedReader) Query(ctx context.Context, project, rawSQL string, parameters map[string]string, limits QueryExecutionLimits) (AnalyticsResult, error) {
-	return queryProject(ctx, r.lease, project, rawSQL, parameters, limits)
+	return queryProject(ctx, r.store.leaseHostedRead, project, rawSQL, parameters, limits)
 }
 
 func (r *HostedReader) Catalog(ctx context.Context, input EventCatalogInput) (EventCatalog, error) {
-	return catalogProject(ctx, r.lease, input)
+	return catalogProject(ctx, r.store.leaseHostedRead, input)
 }
 
 func (r *HostedReader) Profile(ctx context.Context, project string, options EventProfileOptions, asOf time.Time) (EventProfileRead, error) {
-	return profileProject(ctx, r.lease, project, options, asOf)
+	return profileProject(ctx, r.store.leaseHostedRead, project, options, asOf)
 }
 
-func (r *HostedReader) lease(ctx context.Context, project string) (*ProjectLake, func(), error) {
-	key := ProjectWriteKey{SourceID: r.store.Config.SharedSourceID, ProjectID: project}
-	if _, err := r.store.lookupHostedProjectScope(ctx, key, false); err != nil {
+func (s *DuckLakeStore) leaseHostedRead(ctx context.Context, project string) (*ProjectLake, func(), error) {
+	key := ProjectWriteKey{SourceID: s.Config.SharedSourceID, ProjectID: project}
+	if project == "" || len(project) > 1000 {
+		return nil, nil, ErrHostedProjectNotReady
+	}
+	p, release, err := s.leaseHostedReaderEngine(ctx, key)
+	if err != nil {
 		return nil, nil, err
 	}
-	return r.store.leaseHostedProjectExisting(ctx, project)
+	// Pin the attachment before checking scope. Local eviction and
+	// catalog removal cannot proceed while a validated read is in flight.
+	if err := s.checkHostedReaderScope(ctx, key); err != nil {
+		release()
+		return nil, nil, err
+	}
+	return p, release, nil
+}
+
+func (s *DuckLakeStore) leaseHostedReaderEngine(ctx context.Context, key ProjectWriteKey) (*ProjectLake, func(), error) {
+	checked := false
+	for {
+		if err := s.Mu.Lock(ctx); err != nil {
+			return nil, nil, err
+		}
+		if s.closed {
+			s.Mu.Unlock()
+			return nil, nil, errors.New("DuckLake is closed")
+		}
+		if p := s.Projects[key.ProjectID]; p != nil {
+			release := s.addProjectLease(p)
+			s.Mu.Unlock()
+			return p, release, nil
+		}
+		if pending := s.opening[key.ProjectID]; pending != nil {
+			s.Mu.Unlock()
+			if err := pending.wait(ctx); err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
+		if checked {
+			p, release, err := s.openResidentProjectLocked(ctx, key.ProjectID, true)
+			s.Mu.Unlock()
+			return p, release, err
+		}
+		// Unknown and sealed projects must not evict other attachments.
+		s.Mu.Unlock()
+		if err := s.checkHostedReaderScope(ctx, key); err != nil {
+			return nil, nil, err
+		}
+		checked = true
+	}
+}
+
+func (s *DuckLakeStore) checkHostedReaderScope(ctx context.Context, key ProjectWriteKey) error {
+	registry, ok := s.registry.(*postgresNativeRegistry)
+	if !ok || key.SourceID != registry.source {
+		return ErrProjectWriteFenceStale
+	}
+	metadataCtx, cancel := registry.metadataContext(ctx)
+	defer cancel()
+	expected := SharedNativeCatalogID(key.SourceID, key.ProjectID)
+	var fingerprint, catalog string
+	var ready, deleted, exists bool
+	var streamCatalog, streamID, state sql.NullString
+	var identityReady sql.NullBool
+	// Read scope and catalog presence in the same PostgreSQL statement on
+	// every request. In particular, a resident attachment can outlive a
+	// stream sealed or removed by a different worker.
+	err := registry.db.QueryRowContext(metadataCtx, `SELECT s.fingerprint,p.catalog_id,p.ready<>0,p.deleted<>0,
+h.catalog_id,h.stream_id,h.state,h.identity_ready,to_regclass($3) IS NOT NULL
+FROM pc_native_projects p JOIN pc_native_sources s USING(source_id)
+LEFT JOIN pc_native_hosted_streams h USING(source_id,project_id)
+WHERE p.source_id=$1 AND p.project_id=$2`, key.SourceID, key.ProjectID, SharedNativeSchema(expected)+".ducklake_snapshot").Scan(
+		&fingerprint, &catalog, &ready, &deleted, &streamCatalog, &streamID, &state, &identityReady, &exists)
+	if err != nil {
+		return err
+	}
+	if fingerprint != registry.fingerprint || catalog != expected {
+		return ErrProjectWriteFenceStale
+	}
+	if deleted {
+		return errSharedNativeDeleted
+	}
+	if !ready || !exists {
+		return ErrHostedProjectNotReady
+	}
+	if !streamID.Valid {
+		// Existing restored catalogs can still need the lazy bookkeeping cutover.
+		_, err := s.lookupHostedProjectScope(ctx, key, false)
+		return err
+	}
+	if streamCatalog.String != expected || streamID.String == "" {
+		return ErrProjectWriteFenceStale
+	}
+	_, err = (hostedStreamState{State: state.String, IdentityReady: identityReady.Bool}).openScope(false)
+	return err
 }
 
 const duckLakeListEventBoundsSQL = `SELECT coalesce(min(id),0),coalesce(max(id),0) FROM (
@@ -55,7 +147,7 @@ const duckLakeListEventsSQL = `SELECT id,project_id,uuid,event,distinct_id,prope
 
 // ListEvents returns a bounded view of recently retained public event rows.
 func (r *HostedReader) ListEvents(ctx context.Context, project string, maxRows, maxBytes int) ([]event.Event, error) {
-	p, release, err := r.lease(ctx, project)
+	p, release, err := r.store.leaseHostedRead(ctx, project)
 	if err != nil {
 		return nil, DuckLakeQueryError(ctx, err)
 	}

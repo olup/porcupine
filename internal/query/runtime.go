@@ -15,21 +15,22 @@ import (
 )
 
 type Runtime struct {
-	limits   InteractiveQueryConfig
-	capacity capacity
-	control  *sql.DB
-	worker   string
-	ioGrace  time.Duration
-	keeper   keeper
-	hosted   *hostedQueries
-	recorder *usage.Recorder
-	clock    func() time.Time
-	metrics  metrics
+	limits        InteractiveQueryConfig
+	tenantCeiling int
+	capacity      capacity
+	control       *sql.DB
+	worker        string
+	ioGrace       time.Duration
+	keeper        keeper
+	hosted        *hostedQueries
+	recorder      *usage.Recorder
+	clock         func() time.Time
+	metrics       metrics
 }
 
 func New(limits InteractiveQueryConfig, clock func() time.Time, registry *observability.Registry) *Runtime {
 	return &Runtime{limits: limits, clock: clock, metrics: metrics{Registry: registry},
-		capacity: capacity{max: limits.MaxConcurrent, byTenant: make(map[string]int)}}
+		tenantCeiling: limits.MaxConcurrent, capacity: capacity{max: limits.MaxConcurrent, byTenant: make(map[string]int)}}
 }
 
 func (r *Runtime) Bind(control *sql.DB, worker string, ioGrace time.Duration) {
@@ -41,7 +42,19 @@ func (r *Runtime) SetLocalRecorder(recorder *usage.Recorder) {
 }
 
 func (r *Runtime) Limits() InteractiveQueryConfig {
+	limits := r.limits
+	limits.MaxConcurrent = r.capacity.max
+	return limits
+}
+
+func (r *Runtime) TenantDefaults() InteractiveQueryConfig {
 	return r.limits
+}
+
+func (r *Runtime) tenantLimits(tenant InteractiveQueryConfig) InteractiveQueryConfig {
+	deployment := r.limits
+	deployment.MaxConcurrent = r.tenantCeiling
+	return deployment.Effective(tenant)
 }
 
 type ResponseBounds struct {
@@ -128,7 +141,8 @@ func (r *Runtime) admit(ctx context.Context, project string) (context.Context, I
 		return nil, InteractiveQueryConfig{}, reservation{}, lake.DuckLakeQueryError(ctx, err)
 	}
 	started := time.Now()
-	limits = r.limits.Effective(limits)
+	limits = r.tenantLimits(limits)
+	deadline := started.Add(limits.timeout())
 	localTenant := tenant
 	if r.worker != "" {
 		localTenant = ""
@@ -136,7 +150,7 @@ func (r *Runtime) admit(ctx context.Context, project string) (context.Context, I
 	var releaseSlot func()
 	if r.hosted != nil {
 		// Queue before acquiring the shared permit and project activity blocker.
-		releaseSlot, err = r.capacity.acquireHosted(ctx, min(hostedQueryMaxWait, limits.timeout()))
+		releaseSlot, err = r.capacity.acquireHosted(ctx, project, tenant, limits.MaxConcurrent, min(hostedQueryMaxWait, time.Until(deadline)))
 	} else {
 		releaseSlot, err = r.capacity.tryAcquire(localTenant, limits.MaxConcurrent)
 	}
@@ -148,15 +162,24 @@ func (r *Runtime) admit(ctx context.Context, project string) (context.Context, I
 	}
 	var permit *permit
 	if r.worker != "" {
-		limits, permit, err = r.acquirePermit(ctx, project, tenant)
+		permitCtx := ctx
+		if r.hosted != nil {
+			bounded, cancel := context.WithDeadline(ctx, deadline)
+			defer cancel()
+			permitCtx = bounded
+		}
+		limits, permit, err = r.acquirePermit(permitCtx, project, tenant)
 		if err != nil {
 			releaseSlot()
 			return nil, InteractiveQueryConfig{}, reservation{}, err
 		}
+		updatedDeadline := started.Add(limits.timeout())
+		if r.hosted == nil || updatedDeadline.Before(deadline) {
+			deadline = updatedDeadline
+		}
 	}
 
 	// Shared admission uses part of the execution budget.
-	deadline := started.Add(limits.timeout())
 	native, cancel := context.WithDeadline(ctx, deadline)
 	finish := sync.OnceValue(func() error {
 		defer releaseSlot()

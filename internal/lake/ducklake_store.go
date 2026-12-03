@@ -59,8 +59,9 @@ type ProjectLake struct {
 
 type projectLease struct{ started time.Time }
 type projectOpening struct {
-	done chan struct{}
-	err  error
+	done     chan struct{}
+	err      error
+	canceled bool
 }
 
 func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
@@ -279,16 +280,10 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 	}
 	if pending := s.opening[project]; pending != nil {
 		s.Mu.Unlock()
-		select {
-		case <-ctx.Done():
-		case <-pending.done:
-		}
+		err := pending.wait(ctx)
 		_ = s.Mu.Lock(context.Background())
-		if err := ctx.Err(); err != nil {
+		if err != nil {
 			return nil, nil, err
-		}
-		if pending.err != nil {
-			return nil, nil, pending.err
 		}
 		return s.leaseProjectModeLocked(ctx, project, existingOnly)
 	}
@@ -301,6 +296,12 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 		}
 		return p, s.addProjectLease(p), nil
 	}
+	return s.openResidentProjectLocked(ctx, project, existingOnly)
+}
+
+// The caller holds s.Mu and has checked that the project is neither resident
+// nor opening. The reservation keeps this slot pinned until open completes.
+func (s *DuckLakeStore) openResidentProjectLocked(ctx context.Context, project string, existingOnly bool) (*ProjectLake, func(), error) {
 	if len(s.Projects)+len(s.opening) >= s.Config.MaxOpenProjects {
 		oldest := ""
 		for id, candidate := range s.Projects {
@@ -323,18 +324,35 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 	p, err := s.openProjectMode(ctx, project, nil, existingOnly)
 	_ = s.Mu.Lock(context.Background())
 	delete(s.opening, project)
-	pending.err = err
 	defer close(pending.done)
-	if err != nil {
-		return nil, nil, err
+	if err == nil {
+		if _, err = s.sourceIDLocked(ctx); err != nil {
+			p.DB.Close()
+		}
 	}
-	if _, err := s.sourceIDLocked(ctx); err != nil {
-		p.DB.Close()
+	if err != nil {
 		pending.err = err
+		pending.canceled = ctx.Err() != nil
 		return nil, nil, err
 	}
 	s.Projects[project] = p
 	return p, s.addProjectLease(p), nil
+}
+
+// A surviving request may retry when the cold open's owner was canceled.
+func (pending *projectOpening) wait(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-pending.done:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if pending.canceled {
+		return nil
+	}
+	return pending.err
 }
 
 // Caller holds s.mu. Each lease records its own start so continuous traffic

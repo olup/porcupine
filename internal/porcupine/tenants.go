@@ -127,7 +127,7 @@ func monthlyAllowanceValue(value *int64) any {
 }
 
 func (s *Service) defaultTenantBudgets() TenantBudgets {
-	limits := s.queries.Limits()
+	limits := s.queries.TenantDefaults()
 	return TenantBudgets{HotQueryMaxConcurrent: limits.MaxConcurrent, HotQueryTimeoutMS: limits.TimeoutMS, HotQueryMaxRows: limits.MaxRows, HotQueryMaxResultBytes: limits.MaxResultBytes}
 }
 
