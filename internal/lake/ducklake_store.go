@@ -542,6 +542,7 @@ func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, i
 			return fail(err)
 		}
 	}
+	createSharedBase := s.SharedCatalog != nil && !ready
 	if ready {
 		var actual string
 		if err = db.QueryRowContext(ctx, "SELECT id FROM lake.catalog_identity").Scan(&actual); err != nil || actual != catalogID {
@@ -567,13 +568,22 @@ func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, i
 			tx.Rollback()
 			return fail(err)
 		}
+		if createSharedBase {
+			// Commit the initial shared tables with the catalog identity in one snapshot.
+			if _, err = tx.ExecContext(ctx, duckLakeSchema); err != nil {
+				tx.Rollback()
+				return fail(err)
+			}
+		}
 		if err = tx.Commit(); err != nil {
 			return fail(err)
 		}
 	}
 	if !existingOnly {
-		if _, err = db.ExecContext(ctx, duckLakeSchema); err != nil {
-			return fail(err)
+		if !createSharedBase {
+			if _, err = db.ExecContext(ctx, duckLakeSchema); err != nil {
+				return fail(err)
+			}
 		}
 		if err = migrateLakeCatalog(ctx, db); err != nil {
 			return fail(err)

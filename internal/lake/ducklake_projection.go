@@ -661,9 +661,9 @@ func applicationCatalogVersion(ctx context.Context, db *sql.DB, catalog string, 
 	if initializing && version == 0 && len(tables) == 0 {
 		return 0, nil
 	}
-	// Catalog identity commits before application tables are created. Only an
-	// unfinished opening may fill missing known tables; ready catalogs must be
-	// complete, even if they predate the explicit schema version.
+	// Catalog identity is committed before or with the application tables.
+	// Only an unfinished opening may fill missing known tables; ready catalogs
+	// must be complete, even if they predate the explicit schema version.
 	if tables["catalog_identity"] == nil {
 		return 0, errors.New("DuckLake catalog identity is missing")
 	}
