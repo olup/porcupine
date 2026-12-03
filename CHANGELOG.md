@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Hosted workers default to the direct live writer. Set `acceptance.live_writer` or `PORCUPINE_HOSTED_LIVE_WRITER` to `duckdb` to keep the previous writer. Ineligible catalogs fall back to DuckDB per project. [Upgrade from v0.28.0](docs/hosting.md#upgrade-from-v0280)
+- Hosted capture requests can wait briefly for a processing slot before the worker returns a retryable HTTP 503. Durable workers still acknowledge after SQLite commits the complete request.
+
 ## 0.28.0
 
 - Hosted workers run up to 8 live flushes by default instead of 4. Set `acceptance.flush_concurrency` or `PORCUPINE_HOSTED_FLUSH_CONCURRENCY` from 1 through 16. Each flush seals whole requests up to 4,096 rows, 1,000 identity commands and 5 MiB, and inserts event rows through a typed DuckDB appender. A live flush reserves one query slot, and new readers queue for up to 2 seconds. Durable admission now defaults to a 30-second flush timer. Buffered admission keeps 2 seconds. (#215, #216, #217, #219, #221) [Hosted flush settings](docs/reference/shared-deployment.md#size-hosted-flush-concurrency)

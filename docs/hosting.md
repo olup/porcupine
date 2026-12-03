@@ -64,6 +64,12 @@ Review [persistent storage and memory settings](reference/hosting-options.md#per
 
 Follow the steps for your installed version.
 
+### Upgrade from v0.28.0
+
+Hosted workers use the direct live writer when `acceptance.live_writer` and `PORCUPINE_HOSTED_LIVE_WRITER` are unset. The direct writer defaults to a 48-hour UUID deduplication window. To keep the DuckDB writer, set either option to `duckdb` before restarting. Use the same writer setting on every hosted worker. Both writers use the same catalogs and replay pending durable batches from the same journal. Keep the journal volume attached when switching writers. [Hosted writer settings and UUID deduplication](reference/shared-deployment.md#choose-the-hosted-live-writer)
+
+Pause producers and drain hosted workers before upgrading. Keep the PostgreSQL, analytical storage, and worker journal recovery point. After restart, verify SQL visibility on a test event before resuming producers. To switch back to DuckDB on the new version, set the writer to `duckdb` and restart the workers.
+
 ### Upgrade from v0.27.1
 
 Standalone v0.28.0 applies no migrations and keeps its defaults. Restart on the new image.

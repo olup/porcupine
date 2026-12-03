@@ -157,6 +157,9 @@ func TestHostedConfigurationRefusesUnsafeInputs(t *testing.T) {
 	if err := run([]string{"config", "check", "--config", path}, nil, &output); err != nil {
 		t.Fatal(err)
 	}
+	if !strings.Contains(output.String(), `"PORCUPINE_HOSTED_LIVE_WRITER": "direct"`) {
+		t.Fatal("hosted config check did not show the default direct writer")
+	}
 	for _, local := range []string{"PORCUPINE_DB", "PORCUPINE_CONTROL_DB", "PORCUPINE_DUCKLAKE_DIR"} {
 		if strings.Contains(output.String(), `"`+local+`"`) {
 			t.Fatalf("hosted config check showed local storage %s", local)

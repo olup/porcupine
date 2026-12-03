@@ -143,7 +143,7 @@ func (f *hostedLiveFlusher) flushDirectLive(ctx context.Context, batches []accep
 			fence := member.session.Fence(member.batch.Scope.StreamID)
 			member.prepared, err = f.prepareLiveCommit(ctx, member.session, fence, member.batch, batches[index].CanSplit())
 		}
-		if reason := directLiveFallbackReason(err); reason != "" {
+		if reason := lakeapi.DirectLiveFallbackReason(err); reason != "" {
 			fallbacks[index] = reason
 			results[index] = nil
 		} else {
@@ -170,7 +170,7 @@ func (f *hostedLiveFlusher) flushDirectLive(ctx context.Context, batches []accep
 		for i, memberIndex := range readyMembers {
 			member := &members[memberIndex]
 			outcome := outcomes[i]
-			if reason := directLiveFallbackReason(outcome.Err); reason != "" {
+			if reason := outcome.FallbackReason; reason != "" {
 				fallbacks[member.index] = reason
 				continue
 			}
@@ -281,13 +281,6 @@ WHERE hosted_project_activity.project_id=returned.project_id AND hosted_project_
 		}
 	}
 	return err
-}
-
-func directLiveFallbackReason(err error) string {
-	if errors.Is(err, lakeapi.ErrNativeEffectsPending) {
-		return "native_catchup"
-	}
-	return lakeapi.DirectLiveFallbackReason(err)
 }
 
 func (f *hostedLiveFlusher) flushDirectFallback(ctx context.Context, batch acceptance.FlushBatch, reason string) error {

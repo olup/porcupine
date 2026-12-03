@@ -21,6 +21,9 @@ const (
 	HostedLiveWriterDirect HostedLiveWriter = "direct"
 )
 
+// DefaultHostedLiveWriter applies only to the hosted profile.
+const DefaultHostedLiveWriter = HostedLiveWriterDirect
+
 func validateDeploymentProfile(c Config) error {
 	switch c.Profile {
 	case "", ProfileStandalone:

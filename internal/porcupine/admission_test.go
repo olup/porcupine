@@ -1,12 +1,16 @@
 package porcupine
 
 import (
+	"context"
 	"encoding/json"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 type slowUpload struct {
@@ -48,6 +52,106 @@ func TestCapturePressureLeavesTokenExchangeAvailable(t *testing.T) {
 	// Exchange using the actual HTTP server while the capture slot is occupied.
 	f.token(t, "bootstrap", adminToken, f.host.URL+"/api/v1")
 }
+
+func TestHostedCaptureWaitsBeforeDecoding(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s := &Service{captureSlots: make(chan struct{}, 1), captureWaiters: make(chan struct{}, 1)}
+		mux := http.NewServeMux()
+		handler := s.ingestionCORS(s.registerCaptureRoutes(mux), mux)
+		s.captureSlots <- struct{}{}
+		waitingBody := &slowUpload{started: make(chan struct{}), Reader: strings.NewReader("invalid")}
+		waiting := httptest.NewRecorder()
+		go handler.ServeHTTP(waiting, httptest.NewRequest(http.MethodPost, "/batch/", waitingBody))
+		synctest.Wait()
+		if len(s.captureWaiters) != 1 {
+			t.Fatal("capture did not queue at the active request limit")
+		}
+		select {
+		case <-waitingBody.started:
+			t.Fatal("queued capture read its body")
+		default:
+		}
+
+		overflowBody := &slowUpload{started: make(chan struct{}), Reader: strings.NewReader("invalid")}
+		overflow := httptest.NewRequest(http.MethodPost, "/capture/", overflowBody)
+		overflow.Header.Set("Origin", "https://app.example.test")
+		rejected := httptest.NewRecorder()
+		handler.ServeHTTP(rejected, overflow)
+		checkCaptureConcurrencyResponse(t, rejected)
+		if rejected.Header().Get("Access-Control-Allow-Origin") != "*" || rejected.Header().Get("Access-Control-Expose-Headers") != "Retry-After" {
+			t.Fatal("browser cannot read the overload retry header")
+		}
+		select {
+		case <-overflowBody.started:
+			t.Fatal("overflow capture read its body")
+		default:
+		}
+
+		<-s.captureSlots
+		synctest.Wait()
+		if waiting.Code != http.StatusBadRequest || !strings.Contains(waiting.Body.String(), "invalid event JSON") {
+			t.Fatalf("queued capture did not run after slot release: %d %s", waiting.Code, waiting.Body)
+		}
+		if len(s.captureWaiters) != 0 || len(s.captureSlots) != 0 {
+			t.Fatal("processed capture retained an admission slot")
+		}
+	})
+}
+
+func TestHostedCaptureAbandonsWait(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"timeout", "cancellation"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				slots, waiters := make(chan struct{}, 1), make(chan struct{}, 1)
+				slots <- struct{}{}
+				handler := limitHostedCapture(slots, waiters, func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusNoContent)
+				})
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/capture/", nil)
+				reply := httptest.NewRecorder()
+				go handler.ServeHTTP(reply, req)
+				synctest.Wait()
+				if len(waiters) != 1 {
+					t.Fatal("capture did not wait")
+				}
+				started := time.Now()
+				if name == "timeout" {
+					time.Sleep(hostedCaptureMaxWait)
+				} else {
+					cancel()
+				}
+				synctest.Wait()
+				checkCaptureConcurrencyResponse(t, reply)
+				if name == "cancellation" && time.Since(started) != 0 {
+					t.Fatal("canceled capture waited for its timer")
+				}
+				if len(waiters) != 0 || len(slots) != 1 {
+					t.Fatal("abandoned capture changed active capacity or retained a waiter")
+				}
+				<-slots
+				retry := httptest.NewRecorder()
+				handler.ServeHTTP(retry, httptest.NewRequest(http.MethodPost, "/capture/", nil))
+				if retry.Code != http.StatusNoContent || len(slots) != 0 {
+					t.Fatal("capture could not reuse the active slot")
+				}
+			})
+		})
+	}
+}
+
+func checkCaptureConcurrencyResponse(t *testing.T, reply *httptest.ResponseRecorder) {
+	t.Helper()
+	if reply.Code != http.StatusServiceUnavailable || reply.Body.String() != "{\"error\":\"temporarily_unavailable\"}\n" ||
+		reply.Header().Get("Retry-After") != "1" || reply.Header().Get("Cache-Control") != "no-store" || reply.Header().Get("Pragma") != "no-cache" {
+		t.Fatalf("unexpected overload response: %d %v %s", reply.Code, reply.Header(), reply.Body)
+	}
+}
+
 func TestCaptureBatchLimit(t *testing.T) {
 	t.Parallel()
 	s := service(t, 2000)

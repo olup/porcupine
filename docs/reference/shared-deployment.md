@@ -34,6 +34,8 @@ The hosted profile runs replaceable Porcupine workers behind an ingress. Postgre
 
 The worker admits or rejects each request as a unit. Live requests have a 1 MiB body limit, including after decompression. A full or draining worker returns HTTP 503 with `Retry-After`. Reuse the same producer IDs on retry. [Live acknowledgment contract](native-event-contract.md#acknowledgment-metadata)
 
+Each worker processes up to 32 capture requests at a time. When all slots are occupied, up to 64 additional requests can wait for up to 350 milliseconds before the capture handler reads their bodies. The worker returns HTTP 503 with `Retry-After: 1` if the waiting queue is full or the wait expires.
+
 | Buffer setting | Default |
 | --- | --- |
 | Dispatch trigger | 30 seconds in durable mode or 2 seconds in buffered mode, or 5 MiB for one project |
@@ -59,9 +61,9 @@ In the hosted profile, set `acceptance.flush_interval` or `PORCUPINE_ACCEPTANCE_
 
 ### Choose the hosted live writer
 
-`acceptance.live_writer` selects `duckdb` (the default) or `direct`. The direct writer is opt-in while its validation continues. Set `PORCUPINE_HOSTED_LIVE_WRITER` to override the file. The direct writer groups eligible projects at a worker-wide flush tick. The 5 MiB and event count triggers can still flush a project early. Each group admits up to 16 projects and 32 MiB of buffered work, with a 25-second deadline. Later groups take the remaining due projects. Busy projects retry on a subsequent tick.
+`acceptance.live_writer` defaults to `direct` in hosted mode. Set it to `duckdb` to use the DuckDB writer for all live flushes. `PORCUPINE_HOSTED_LIVE_WRITER` overrides the file. The direct writer groups eligible projects at a worker-wide flush tick. The 5 MiB and event count triggers can still flush a project early. Each group admits up to 16 projects and 32 MiB of buffered work, with a 25-second deadline. Later groups take the remaining due projects. Busy projects retry on a subsequent tick.
 
-The direct writer supports the pinned unencrypted DuckLake 1.1 layout. Encrypted catalogs and incompatible formats or layouts use DuckDB. DuckDB serves queries and runs imports, mutations, and history cleanup. Hosted compaction uses Go for compatible Parquet and DuckDB for exceptional files. [Hosted maintenance](ducklake-cleanup.md#hosted-profile)
+The direct writer supports the pinned unencrypted DuckLake 1.1 layout. A live flush for an encrypted catalog or another incompatible layout uses DuckDB for that project. The worker logs the project and reason and increments `porcupine_direct_live_fallbacks_total{reason}`. DuckDB serves queries and runs imports, mutations, and history cleanup. Hosted compaction uses Go for compatible Parquet and DuckDB for exceptional files. [Hosted maintenance](ducklake-cleanup.md#hosted-profile)
 
 With the direct writer, `acceptance.live_dedup_window` sets the UUID deduplication window on arrival time. It defaults to `48h`. Use `PORCUPINE_HOSTED_LIVE_DEDUP_WINDOW` to override the file. An event with the same UUID arriving outside the window can be accepted again. A replay of the same sealed journal batch still uses its original committed outcome. If two retained events share a UUID, a correction by UUID can be ambiguous. Use the same writer and window on every hosted worker.
 
