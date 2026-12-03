@@ -1,6 +1,6 @@
 # Host Porcupine
 
-Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.28.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
+Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.29.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
 
 <a id="choose-a-storage-mode"></a>
 
@@ -66,9 +66,13 @@ Follow the steps for your installed version.
 
 ### Upgrade from v0.28.0
 
+Standalone v0.29.0 applies no migrations and keeps its defaults. Restart on the new image.
+
+Hosted startup advances the PostgreSQL DuckLake native registry to version 12. The new steps add the PostgreSQL writer bookkeeping, the Go compaction schedule and the scoped UUID index, and rewrite the existing UUID index. The first use of each existing hosted project copies its writer guard and proof history into PostgreSQL once. The control schema and worker journals are unchanged. v0.28.0 refuses a version 12 registry.
+
 Hosted workers use the direct live writer when `acceptance.live_writer` and `PORCUPINE_HOSTED_LIVE_WRITER` are unset. The direct writer defaults to a 48-hour UUID deduplication window. To keep the DuckDB writer, set either option to `duckdb` before restarting. Use the same writer setting on every hosted worker. Both writers use the same catalogs and replay pending durable batches from the same journal. Keep the journal volume attached when switching writers. [Hosted writer settings and UUID deduplication](reference/shared-deployment.md#choose-the-hosted-live-writer)
 
-Pause producers and drain hosted workers before upgrading. Keep the PostgreSQL, analytical storage, and worker journal recovery point. After restart, verify SQL visibility on a test event before resuming producers. To switch back to DuckDB on the new version, set the writer to `duckdb` and restart the workers.
+Pause producers and drain all hosted workers; earlier binaries must not run alongside v0.29.0. Take a recovery point that covers PostgreSQL, analytical storage and persistent worker journals. Start v0.29.0, wait for readiness, and verify SQL visibility on a test event before resuming producers. To switch back to DuckDB on v0.29.0, set the writer to `duckdb` and restart the workers. To return to v0.28.0, restore the pre-upgrade recovery point and reconcile writes accepted since the upgrade. [Backup and recovery methods](backup-and-restore.md#choose-a-method)
 
 ### Upgrade from v0.27.1
 
