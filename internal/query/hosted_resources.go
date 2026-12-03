@@ -31,7 +31,7 @@ func (r *Runtime) sizeHostedCapacity(raw *InteractiveQueryConfig, engine lake.Du
 
 func hostedQuerySlots(cpus float64, engineThreads int, engineMemory, workerMemory uint64, ceiling int) int {
 	// Allow two single-threaded readers per scheduler CPU to overlap I/O.
-	cpuSlots := max(1, int(2*min(cpus, 64)/float64(engineThreads)))
+	cpuSlots := max(1, int(min(64, 2*cpus/float64(engineThreads))))
 	memorySlots := uint64(2)
 	if workerMemory != 0 {
 		// Leave half the worker budget for ingestion, caches, and the heaps.

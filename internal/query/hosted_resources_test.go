@@ -29,6 +29,7 @@ func TestHostedQuerySlots(t *testing.T) {
 		{"explicit ceiling limits resources", 2, 1, 4 << 30, 3, 3},
 		{"unknown memory keeps conservative capacity", 4, 1, 0, 64, 2},
 		{"upper deployment bound", 100, 1, 100 << 30, 64, 64},
+		{"upper deployment bound after accounting for engine threads", 128, 4, 100 << 30, 64, 64},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
