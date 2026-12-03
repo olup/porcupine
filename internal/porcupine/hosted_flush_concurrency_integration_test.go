@@ -15,14 +15,33 @@ import (
 func TestDuckLakeS3SharedPostgresHostedFlushConcurrency(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)
+	for _, writer := range []struct {
+		name  string
+		value HostedLiveWriter
+	}{{name: "default"}, {name: "duckdb", value: HostedLiveWriterDuckDB}} {
+		t.Run(writer.name, func(t *testing.T) {
+			t.Parallel()
+			checkHostedFlushConcurrency(t, writer.value)
+		})
+	}
+}
 
+func checkHostedFlushConcurrency(t *testing.T, writer HostedLiveWriter) {
+	t.Helper()
 	const concurrency = 6
 	fixture := nativeS3Fixture(t)
 	config := hostedJourneyConfig(t, sharedPostgresDSN(t), fixture)
+	config.HostedLiveWriter = writer
 	config.HostedFlushConcurrency = concurrency
 	config.HostedFlushInterval = time.Second
 	config.DuckLake.MaxOpenProjects = concurrency
-	worker, err := Open(config)
+	buffer := defaultBufferConfig(config)
+	if writer == "" {
+		// A direct age tick coalesces projects onto one coordinator session.
+		// A threshold crossing starts a separate cycle for each due project.
+		buffer.FlushEvents = 1
+	}
+	worker, err := open(config, buffer)
 	if err != nil {
 		t.Fatal(err)
 	}

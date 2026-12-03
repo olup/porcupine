@@ -35,6 +35,7 @@ func TestSharedHostedLeaseRecoversAfterPostgresOutage(t *testing.T) {
 	config := hostedJourneyConfig(t, pg.dsn("hosted"), fixture)
 	config.OAuth = &OAuthConfig{Issuer: "https://porcupine-lease-outage.invalid"}
 	config.Pipelines = &output.PipelineConfig{Key: bytes.Repeat([]byte{1}, 32)}
+	config.MetricsEnabled = true
 	worker, host, _ := hostedCleanupWorker(t, config)
 	worker.pipelines.Stop()
 	admin := accountTestToken(t, worker)
@@ -57,7 +58,7 @@ func TestSharedHostedLeaseRecoversAfterPostgresOutage(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Model a native call that ignores cancellation until its transport returns.
-	// Its physical advisory lock holds the real buffered flush until PostgreSQL stops.
+	// Its physical advisory lock makes the direct writer defer the buffered flush.
 	entered := make(chan context.Context, 1)
 	resume := make(chan struct{})
 	finished := make(chan error, 1)
@@ -93,11 +94,8 @@ func TestSharedHostedLeaseRecoversAfterPostgresOutage(t *testing.T) {
 	}
 	ids := admit()
 	snapshot := worker.hosted.buffer.Snapshot
-	waitHostedLeaseCondition(t, "buffered flush waiting for the advisory lock", 10*time.Second, func(ctx context.Context) bool {
-		var waiting bool
-		err := control.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted
-AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))`).Scan(&waiting)
-		return err == nil && waiting
+	waitHostedLeaseCondition(t, "buffered flush deferred for the occupied project", 10*time.Second, func(context.Context) bool {
+		return strings.Contains(scrape(t, worker), `porcupine_flush_retries_total{profile="hosted",reason="coordinator_busy"} `)
 	})
 	if got := snapshot().Events; got != len(ids) {
 		t.Fatalf("buffer contains %d of %d acknowledged events before outage", got, len(ids))

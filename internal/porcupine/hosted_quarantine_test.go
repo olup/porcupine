@@ -148,6 +148,8 @@ func TestDuckLakeS3SharedPostgresHostedQuarantineEvidenceGap(t *testing.T) {
 	skipInShort(t)
 	c := testBufferConfig()
 	c.FlushBytes = 1
+	// The grouped scheduler retries the sealed batch on a later age tick.
+	c.FlushInterval = time.Second
 	c.RetryMin, c.RetryMax = 20*time.Millisecond, 100*time.Millisecond
 	a, b := sharedNativeJourneyPairWithBuffer(t, nativeS3Fixture(t), c)
 	project, ingest := sharedJourneyProject(t, a.host.URL, defaultTenantID, "checkpoint repair")
