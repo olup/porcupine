@@ -15,6 +15,7 @@ import (
 	"github.com/olup/porcupine/internal/output"
 	"github.com/olup/porcupine/internal/query"
 	"github.com/olup/porcupine/internal/usage"
+	"github.com/olup/porcupine/internal/workermemory"
 )
 
 const hostedDirectMaxProjects = 16
@@ -170,11 +171,9 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		buffer.MaxEvents = c.QueueMaxEvents
 		buffer.ProjectMaxEvents = min(buffer.ProjectMaxEvents, buffer.MaxEvents)
 	}
-	if c.QueueMaxBytes > 0 {
-		buffer.MaxBytes = c.QueueMaxBytes
-		buffer.ProjectMaxBytes = min(buffer.ProjectMaxBytes, buffer.MaxBytes)
-		buffer.FlushBytes = min(buffer.FlushBytes, buffer.ProjectMaxBytes)
-	}
+	buffer.MaxBytes = min(cmp.Or(c.QueueMaxBytes, buffer.MaxBytes), workermemory.Detect().QueueBytes())
+	buffer.ProjectMaxBytes = min(buffer.ProjectMaxBytes, buffer.MaxBytes)
+	buffer.FlushBytes = min(buffer.FlushBytes, buffer.ProjectMaxBytes)
 	lifetime, cancel := context.WithCancel(context.Background())
 	h.stopBuffer = cancel
 	keys := (hostedCookielessKeys{control}).CookielessKey

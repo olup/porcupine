@@ -17,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"golang.org/x/sync/semaphore"
 )
 
 var (
@@ -67,15 +68,18 @@ type directSnapshot struct {
 }
 
 type directCatalog struct {
-	bookkeepingChange string
-	tx                *sql.Tx
-	stats             *DirectLiveCycleStats
-	remote            *DuckLakeObjectStore
-	meta              string
-	dataPath          string
-	snapshot          directSnapshot
-	tables            map[string]*directTable
-	stagedBytes       int64
+	bookkeepingChange    string
+	tx                   *sql.Tx
+	stats                *DirectLiveCycleStats
+	remote               *DuckLakeObjectStore
+	meta                 string
+	dataPath             string
+	snapshot             directSnapshot
+	tables               map[string]*directTable
+	stagedCapacity       int64
+	bufferBudget         *semaphore.Weighted
+	stageLimit           int64
+	compactionInputBytes int64
 }
 
 type directTable struct {
@@ -146,6 +150,7 @@ func openDirectCatalog(ctx context.Context, store *DuckLakeStore, scope HostedPr
 	}
 	c := &directCatalog{
 		tx: tx, stats: stats, remote: store.Remote,
+		bufferBudget: store.directBuffers, stageLimit: store.memoryBudget.FlushBytes() / 2,
 		meta: SharedNativeSchema(scope.CatalogID), dataPath: store.Remote.projectPath(scope.Key.ProjectID),
 		tables: make(map[string]*directTable),
 	}

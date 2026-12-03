@@ -16,6 +16,8 @@ import (
 	"github.com/olup/porcupine/internal/apierr"
 	"github.com/olup/porcupine/internal/event"
 	"github.com/olup/porcupine/internal/syncx"
+	"github.com/olup/porcupine/internal/workermemory"
+	"golang.org/x/sync/semaphore"
 )
 
 type DuckLakeStore struct {
@@ -38,6 +40,10 @@ type DuckLakeStore struct {
 	checkpointActive int
 	backupPins       map[string]int
 	SharedCatalog    *sql.DB
+	memoryBudget     workermemory.Budget
+	privateEngines   int
+	directBuffers    *semaphore.Weighted
+	directPUTSlots   chan struct{}
 	// cacheBudget bounds the external file cache bytes that resident engines
 	// last reported together. Zero disables the check.
 	cacheBudget int64
@@ -51,8 +57,10 @@ type ProjectLake struct {
 	directory          string
 	catalogInfo        os.FileInfo
 	leases             map[*projectLease]struct{}
+	leasesStarted      uint64
 	lastUsed           time.Time
 	cachedBytes        int64
+	idleMemoryBytes    int64
 	shared             bool
 	sharedStore        *DuckLakeStore
 	projectID          string
@@ -82,6 +90,15 @@ func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
 	if err := config.ApplyResourceDefaults(); err != nil {
 		return nil, err
 	}
+	var budget workermemory.Budget
+	if config.Hosted {
+		budget = workermemory.Detect()
+		maxEngineMB := int((budget.EngineBytes() - hostedEngineOverhead) >> 20)
+		if maxEngineMB < 64 {
+			return nil, errors.New("hosted worker memory limit cannot accommodate a DuckDB engine")
+		}
+		config.MemoryLimitMB = min(config.MemoryLimitMB, maxEngineMB)
+	}
 	root, err := filepath.Abs(config.Directory)
 	if err != nil {
 		return nil, err
@@ -105,7 +122,11 @@ func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
 		return nil, errors.New("DuckLake directory already has a writer")
 	}
 	s := &DuckLakeStore{Root: root, Config: config, owner: owner, Projects: make(map[string]*ProjectLake), opening: make(map[string]*projectOpening)}
-	if config.S3 != nil && config.MaxOpenProjects > DuckLakeCacheBudgetEngines {
+	s.memoryBudget = budget
+	s.directPUTSlots = make(chan struct{}, directGroupUploadWorkers)
+	if config.Hosted {
+		s.directBuffers = semaphore.NewWeighted(budget.FlushBytes())
+	} else if config.S3 != nil && config.MaxOpenProjects > DuckLakeCacheBudgetEngines {
 		s.cacheBudget = int64(DuckLakeCacheBudgetEngines*config.MemoryLimitMB) << 20
 	}
 	fail := func(err error) (*DuckLakeStore, error) {
@@ -300,21 +321,24 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 				return nil, nil, errors.New("DuckLake project catalog changed")
 			}
 		}
-		return p, s.addProjectLease(p), nil
+		release, err := s.leaseResidentProjectLocked(p)
+		if err != nil {
+			return nil, nil, err
+		}
+		return p, release, nil
+	}
+	if err := s.reserveHostedEngineLocked(nil); err != nil {
+		return nil, nil, err
 	}
 	if len(s.Projects)+len(s.opening) >= s.Config.MaxOpenProjects {
-		oldest := ""
-		for id, candidate := range s.Projects {
-			if len(candidate.leases) == 0 && (oldest == "" || candidate.lastUsed.Before(s.Projects[oldest].lastUsed)) {
-				oldest = id
-			}
-		}
+		oldest := s.oldestIdleProjectLocked(nil)
 		if oldest == "" {
+			if s.Config.Hosted {
+				return nil, nil, ErrHostedEngineMemory
+			}
 			return nil, nil, apierr.Detailed(429, "active_project_limit", "DuckLake active project limit reached", "Retry after active project work finishes. The deployment operator can adjust the resident-project limit if memory allows.", "")
 		}
-		err := s.Projects[oldest].DB.Close()
-		delete(s.Projects, oldest)
-		if err != nil {
+		if err := s.closeIdleProjectLocked(oldest); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -343,8 +367,11 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 func (s *DuckLakeStore) addProjectLease(p *ProjectLake) func() {
 	lease := &projectLease{started: time.Now()}
 	p.leases[lease] = struct{}{}
+	if s.Config.Hosted {
+		p.leasesStarted++
+		return func() { s.releaseHostedEngineLease(p, lease) }
+	}
 	return func() {
-		// Measure while the lease still keeps the engine open.
 		cached := int64(-1)
 		if s.cacheBudget > 0 {
 			cached = externalCacheBytes(p.DB)
@@ -648,7 +675,7 @@ func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, i
 	if err != nil {
 		return fail(err)
 	}
-	p := &ProjectLake{DB: db, directory: directory, catalogInfo: info, leases: make(map[*projectLease]struct{}), lastUsed: time.Now()}
+	p := &ProjectLake{DB: db, directory: directory, catalogInfo: info, projectID: project, leases: make(map[*projectLease]struct{}), lastUsed: time.Now()}
 	// An opened catalog can have work left by a previous process or engine.
 	p.maintenancePending.Store(true)
 	return p, nil
@@ -840,7 +867,7 @@ func (s *DuckLakeStore) leaseMaintenanceProject(ctx context.Context, id string, 
 			return nil, errors.New("DuckLake project catalog changed")
 		}
 	}
-	return s.addProjectLease(p), nil
+	return s.leaseResidentProjectLocked(p)
 }
 
 func (p *ProjectLake) maintainPolicy(ctx context.Context, maxCompactions int, serialized bool, maxFileSize int64) (stats DuckLakeMaintenanceStats, err error) {

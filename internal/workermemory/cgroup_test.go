@@ -1,0 +1,55 @@
+package workermemory
+
+import (
+	"testing"
+	"testing/fstest"
+)
+
+func TestDetectWorkerMemoryLimit(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name  string
+		files fstest.MapFS
+		want  int64
+	}{
+		{
+			name: "private namespace",
+			files: fstest.MapFS{
+				"proc/self/cgroup":         {Data: []byte("0::/\n")},
+				"sys/fs/cgroup/memory.max": {Data: []byte("2147483648\n")},
+			},
+			want: 2 << 30,
+		},
+		{
+			name: "tightest ancestor wins",
+			files: fstest.MapFS{
+				"proc/self/cgroup":                       {Data: []byte("0::/shared/worker\n")},
+				"sys/fs/cgroup/memory.max":               {Data: []byte("max\n")},
+				"sys/fs/cgroup/shared/memory.max":        {Data: []byte("1073741824\n")},
+				"sys/fs/cgroup/shared/worker/memory.max": {Data: []byte("2147483648\n")},
+			},
+			want: 1 << 30,
+		},
+		{
+			name: "version one",
+			files: fstest.MapFS{
+				"proc/self/cgroup":                                  {Data: []byte("4:memory:/worker\n")},
+				"sys/fs/cgroup/memory/memory.limit_in_bytes":        {Data: []byte("9223372036854771712\n")},
+				"sys/fs/cgroup/memory/worker/memory.limit_in_bytes": {Data: []byte("3221225472\n")},
+			},
+			want: 3 << 30,
+		},
+		{name: "unlimited", want: 2 << 30},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			got := detect(test.files)
+			if got.limit != test.want {
+				t.Fatalf("effective limit = %d, want %d", got.limit, test.want)
+			}
+			if got.EngineBytes()+got.GoBytes() > test.want*4/5 || got.FlushBytes() > got.GoBytes() {
+				t.Fatalf("budget exceeds its allocation: %+v", got)
+			}
+		})
+	}
+}

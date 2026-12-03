@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Hosted workers budget DuckDB engines, Parquet caches and staged upload buffers against the worker's memory cgroup. Idle engines close when they would exceed the shared budget. Queries get `worker_limited` when active engines occupy the available space. [Worker memory budget](docs/reference/shared-deployment.md#worker-memory-budget)
+- Hosted direct PUTs use the object-request timeout after obtaining an upload slot. A slow PUT no longer invalidates a successful peer upload or sends the timed-out batch to DuckDB split recovery. [Analytical S3 timeouts](docs/reference/ducklake-s3.md)
+
 ## 0.29.0
 
 - Hosted workers default to the direct live writer. Set `acceptance.live_writer` or `PORCUPINE_HOSTED_LIVE_WRITER` to `duckdb` to keep the previous writer. A project whose catalog is encrypted or otherwise ineligible falls back to DuckDB for its live flushes; the worker logs the reason and increments `porcupine_direct_live_fallbacks_total{reason}`. The direct writer deduplicates UUIDs within a 48-hour arrival window by default. `config check` reports the effective writer. (#232) [Choose the hosted live writer](docs/reference/shared-deployment.md#choose-the-hosted-live-writer)

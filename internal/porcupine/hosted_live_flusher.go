@@ -188,6 +188,9 @@ FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p
 }
 
 func (f *hostedLiveFlusher) finishLiveFlush(ctx context.Context, session *lakeapi.ProjectWriteSession, project string, quarantined bool, err error) error {
+	if errors.Is(err, lakeapi.ErrHostedEngineMemory) {
+		err = errors.Join(acceptance.ErrFlushDeferred, err)
+	}
 	if code, _ := hostedFlushError(err); code != "" || err == nil && quarantined {
 		err = errors.Join(err, session.RunControlTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 			_, e := tx.ExecContext(ctx, `INSERT INTO hosted_recovery_pending(project_id,quarantine_code) VALUES($1,NULLIF($2,''))

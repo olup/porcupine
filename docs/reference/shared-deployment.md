@@ -79,13 +79,13 @@ Set `acceptance.flush_concurrency` or `PORCUPINE_HOSTED_FLUSH_CONCURRENCY` to an
 
 The eight slots let more projects make progress while other flushes wait for PostgreSQL and S3. In the OVH test, an average of 3.48 of the four coordinator slots were busy while the engine and PostgreSQL used about one CPU core combined. On a two-core worker, eight flushes can still saturate CPU if batches grow or provider latency drops. Measure CPU with production-sized batches, queries, and maintenance before raising the limit.
 
-At 256 MiB per engine, eight active flush engines have a combined 2 GiB DuckDB buffer-manager budget. Small flushes use much less than that. Sixteen have 4 GiB before accounting for other work and allocations. Hosted analytical admission sets aside one of the two default query slots while live flushes are active. Queries already running can finish alongside flushes. Fallback compaction and history cleanup can use a separate engine within the shared coordinator limit. Include queries, compaction, idle engines, native allocations, and the Go heap when sizing worker memory.
+Hosted analytical admission sets aside one of the two default query slots while live flushes are active. Queries already running can finish alongside flushes. Fallback compaction and history cleanup use a private engine within the worker memory budget.
 
 ## Resident project engines
 
 Live flushes that fall back to DuckDB use the project's engine. A hosted worker keeps up to `ducklake.max_open_projects` engines open and closes the least recently used idle engine when it needs another. Reopening an engine is expensive. In the OVH test above, an isolated 25-event flush used 0.52 CPU-seconds with a resident engine and 1.94 CPU-seconds when the engine had to reopen.
 
-Hosted workers default to these engine settings. Explicit values override them.
+Hosted workers use these defaults. The worker memory budget can reduce the effective per-engine limit and the number of resident engines.
 
 | Setting | Hosted default |
 | --- | --- |
@@ -95,15 +95,25 @@ Hosted workers default to these engine settings. Explicit values override them.
 
 In the same test, 52 active projects sent events with a 10-second timer: 2 at 300 events/s and 50 at 2 events/s. With 4 resident engines, 24% of events were acknowledged and each flush used 2.45 combined CPU-seconds. With all 52 engines resident at 64 MiB and one thread, 85% were acknowledged and each flush used 0.47 CPU-seconds. With 35 small projects, a second thread per engine raised CPU per 1,000 events by 79% and reduced acknowledgments.
 
-The memory setting caps each engine's DuckDB buffer manager. It does not reserve memory, so the product of resident engines and the setting overstates use. At the defaults that product is 16 GiB. In the test, each additional resident engine added about 7 MiB of RSS at 64 MiB. With 50 small and 2 large projects at 128 MiB and one thread, engine RSS peaked at 819 MiB. Measure RSS with your active projects and queries.
-
 The 256 MiB default comes from a later OVH test on the same worker size. Three projects held 1.1 GB of aged history in 818 files, and readers replayed catalog, trend, funnel and retention requests for 10 minutes. At 128 MiB, 6% of requests finished within the 5-second deadline because each engine evicted Parquet blocks it was about to read again: the replay issued 8,419 S3 range requests. At 256 MiB, 86% succeeded with 1,051 range requests, and every failure fell in the first 2 minutes after the restart. Peak worker RSS rose from 457 to 567 MiB. 512 MiB and two threads reached 94% at 637 MiB.
 
-An idle engine keeps the remote Parquet blocks that it read in DuckDB's file cache until it closes. When more than four engines can stay resident, each engine reports its cache size when a lease ends. While the reported caches together exceed four times `memory_mb`, the worker closes the idle engine with the largest cache. At the defaults, the cached data stays within 1 GiB. Engines in use are never closed, and a closed engine reopens on its next request. The limit covers the cache only. Active queries, flushes and maintenance can still use up to `memory_mb` each.
+### Worker memory budget
 
-In a local Linux test with a 2 GiB container, 12 projects each read about 200 MB of Parquet from S3-compatible storage at 256 MiB and one thread. Each read left about 170 MiB of cache and added about 205 MiB of RSS. Without the cache limit, the process reached 1,951 MiB of RSS after 9 engines and the container killed it. With the limit, 6 engines stayed resident and RSS held near 1,330 MiB through two passes over all 12 projects. Writes also fill the cache: an engine that wrote 21,000 events held 10 MiB.
+At startup, a hosted worker uses the smallest finite Linux memory cgroup limit it can read, including parent limits. If no finite limit is visible, it budgets for 2 GiB. The budget is per worker process.
 
-The 256 MiB setting also applies to interactive queries and exports on that engine. DuckDB can spill to the engine's temporary directory up to 256 MiB. Raise `memory_mb` or `threads`, or lower `max_open_projects`, on workers that run large queries.
+| Allocation | Share of worker limit | With a 2 GiB limit |
+| --- | ---: | ---: |
+| Project and private DuckDB engines | 50% | 1,024 MiB |
+| Go runtime soft limit | 30% | 614 MiB |
+| Live admission, within the Go share | 12.5% | 256 MiB |
+| Staged direct Parquet buffers, within the Go share | 6.25% | 128 MiB |
+| Other native allocations and operating system headroom | 20% | 410 MiB |
+
+An opening or leased engine charges its configured DuckDB memory limit and 16 MiB for native overhead. An idle engine charges its last reported DuckDB memory use, including cached remote Parquet blocks, plus the same overhead. When the total would exceed the engine share, the worker closes idle engines in least-recently-used order. If active work still occupies the budget, queries return HTTP 429 with `worker_limited` and live flushes retry. The worker can also close idle engines or refuse new engine leases when cgroup usage excluding inactive file pages reaches 80% of the limit.
+
+The Go runtime includes journal data, HTTP handlers, and direct Parquet work. Direct compaction divides the Go space outside the queue and staging limits between its preparation workers. A 2 GiB worker prepares up to two compactions at once and uses up to 38 MiB per unit for each of the input, decoded-row, and Arrow limits. Lower `queue.max_bytes` and `GOMEMLIMIT` settings still apply. The live admission limit takes effect for new requests. A worker can replay a journal that exceeds a newly lowered limit. Direct flushes and compaction share a staged Parquet buffer budget and can run up to 64 PUTs across the worker. A direct PUT starts its [object-request timeout](ducklake-s3.md) after getting a slot, within the group deadline. A successful PUT keeps its result while peers finish. A timed-out PUT leaves the object's state for the upload ledger to reconcile and the sealed batch retries with its original ID.
+
+DuckDB's memory limit covers its buffer manager. The 16 MiB charge and cgroup headroom account for other memory approximately, so measure total process and cgroup usage with your workload. DuckDB can spill up to 256 MiB to each engine's temporary directory.
 
 Budget a PostgreSQL metadata connection for each resident engine and extra connections for transient engine work. Each coordinator session pins one connection from the control pool. That pool allows 16 connections plus one per configured flush slot above four, for 20 by default and 28 at 16 slots. The analytical registry pool has a separate ceiling of `max_open_projects` plus 16, or 80 by default. Multiply the per-worker budget by the number of workers and leave space for other PostgreSQL clients. Lower `max_open_projects` if resident engines exceed the database budget.
 

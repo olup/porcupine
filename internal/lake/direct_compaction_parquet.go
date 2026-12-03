@@ -20,8 +20,7 @@ import (
 )
 
 const (
-	directCompactionReadWorkers   = 4
-	maxDirectCompactionArrowBytes = maxDirectParquetFileBytes / directCompactionReadWorkers
+	directCompactionReadWorkers = 4
 )
 
 // DuckLake uses DuckDB's reserved field IDs to recover row and snapshot IDs.
@@ -29,6 +28,11 @@ var directCompactionRowIDColumn = directColumn{id: 2147483540, name: "_ducklake_
 
 type directCompactionReadBudget struct {
 	decoded, pages atomic.Int64
+	inputBytes     int64
+}
+
+func (b *directCompactionReadBudget) limit() int64 {
+	return cmp.Or(b.inputBytes, maxDirectParquetFileBytes)
 }
 
 func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directCompactionInput) (directFile, error) {
@@ -41,6 +45,8 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 	rowIDIndex := len(columns) - 2
 	columns[len(columns)-1].nullable = false
 	rowBytes := int64(directParquetCellBytes * len(columns))
+	budget := directCompactionReadBudget{inputBytes: c.compactionInputBytes}
+	limit := budget.limit()
 	var rows, compressedBytes int64
 	begin, lastSnapshot := inputs[0].begin, inputs[0].begin
 	for _, input := range inputs {
@@ -50,8 +56,8 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 		if input.begin < 0 || input.partialMax.Valid && input.partialMax.Int64 < input.begin {
 			return directFile{}, directUnsupported(directFallbackParquet, "invalid compaction input snapshot bounds")
 		}
-		if input.rows <= 0 || input.rows > maxDirectParquetFileBytes/rowBytes-rows ||
-			input.size <= 0 || input.size > maxDirectParquetFileBytes-compressedBytes {
+		if input.rows <= 0 || input.rows > limit/rowBytes-rows ||
+			input.size <= 0 || input.size > limit-compressedBytes {
 			return directFile{}, directUnsupported(directFallbackFileSize, "compaction exceeds the Parquet input limit")
 		}
 		rows += input.rows
@@ -63,7 +69,6 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 		}
 	}
 
-	var budget directCompactionReadBudget
 	budget.decoded.Store(rows * rowBytes)
 	batches := make([][][]any, len(inputs))
 	group, readCtx := errgroup.WithContext(ctx)
@@ -153,7 +158,7 @@ func readCompactionParquet(ctx context.Context, reader *file.Reader, input direc
 		maxSnapshot = input.partialMax.Int64
 	}
 	rows = make([][]any, 0, input.rows)
-	err = scanDirectParquet(ctx, reader, input.directFile, columns, nil, &directCompactionAllocator{}, func(row directReadRow) error {
+	err = scanDirectParquet(ctx, reader, input.directFile, columns, nil, &directCompactionAllocator{limit: int(budget.limit()) / directCompactionReadWorkers}, func(row directReadRow) error {
 		if row.Values[rowIDIndex] == nil {
 			if row.Position > math.MaxInt64-input.rowIDStart.Int64 {
 				return directUnsupported(directFallbackParquet, "compaction input row ID overflows")
@@ -174,7 +179,7 @@ func readCompactionParquet(ctx context.Context, reader *file.Reader, input direc
 				stringsBytes += int64(len(s))
 			}
 		}
-		if budget.decoded.Add(stringsBytes) > maxDirectParquetFileBytes {
+		if budget.decoded.Add(stringsBytes) > budget.limit() {
 			return directUnsupported(directFallbackFileSize, "decoded compaction input exceeds the Parquet input limit")
 		}
 		for i, value := range row.Values {
@@ -245,13 +250,13 @@ func validateCompactionParquet(reader *file.Reader, input directCompactionInput,
 				}
 			}
 			size := chunk.TotalUncompressedSize()
-			if size < 0 || size > maxDirectParquetFileBytes-uncompressedBytes {
+			if size < 0 || size > budget.limit()-uncompressedBytes {
 				return directUnsupported(directFallbackFileSize, "compaction Parquet pages exceed the input limit")
 			}
 			uncompressedBytes += size
 		}
 	}
-	if budget.pages.Add(uncompressedBytes) > maxDirectParquetFileBytes {
+	if budget.pages.Add(uncompressedBytes) > budget.limit() {
 		return directUnsupported(directFallbackFileSize, "compaction Parquet pages exceed the input limit")
 	}
 	return nil
@@ -263,11 +268,11 @@ var errDirectCompactionArrowBudget = directUnsupported(directFallbackFileSize, "
 // sentinel at the reader boundary so a dictionary cannot expand unchecked.
 type directCompactionAllocator struct {
 	memory.GoAllocator
-	allocated int
+	allocated, limit int
 }
 
 func (a *directCompactionAllocator) Allocate(size int) []byte {
-	if size > maxDirectCompactionArrowBytes-a.allocated {
+	if size > a.limit-a.allocated {
 		panic(errDirectCompactionArrowBudget)
 	}
 	a.allocated += size

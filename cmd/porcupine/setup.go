@@ -12,10 +12,12 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 
 	"github.com/olup/porcupine/internal/porcupine"
+	"github.com/olup/porcupine/internal/workermemory"
 )
 
 func run(args []string, input io.Reader, output io.Writer) error {
@@ -137,6 +139,10 @@ func run(args []string, input io.Reader, output io.Writer) error {
 		encoder := json.NewEncoder(output)
 		encoder.SetIndent("", "  ")
 		return encoder.Encode(values)
+	}
+	if config.Profile == porcupine.ProfileHosted {
+		previous := debug.SetMemoryLimit(min(debug.SetMemoryLimit(-1), workermemory.Detect().GoBytes()))
+		defer debug.SetMemoryLimit(previous)
 	}
 	return serve(config, addr, metricsAddr)
 }

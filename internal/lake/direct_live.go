@@ -135,6 +135,7 @@ func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *Projec
 		if p.outcome.Err != nil {
 			p.outcome.FallbackReason = DirectLiveFallbackReason(p.outcome.Err)
 			p.effective = nil
+			p.catalog.releaseBuffers()
 			catchup.release()
 		}
 	})
@@ -147,6 +148,15 @@ func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *Projec
 		p.outcome.Err = s.stageDirectLiveProof(ctx, p)
 	})
 	stats.UploadDuration = s.uploadDirectLiveGroup(ctx, uploads, workDeadline, &stats)
+	for _, p := range prepared {
+		for i := range p.files {
+			p.files[i].data = nil
+		}
+		for i := range p.deletes {
+			p.deletes[i].file.data = nil
+		}
+		p.catalog.releaseBuffers()
+	}
 
 	started := time.Now()
 	s.commitPreparedDirectLive(ctx, group, prepared, &stats)
