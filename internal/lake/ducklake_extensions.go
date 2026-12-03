@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"sync"
 
 	_ "github.com/duckdb/duckdb-go/v2"
@@ -13,18 +14,14 @@ import (
 var processExtensions extensionCache
 
 type verifiedExtension struct {
-	source string
-	info   os.FileInfo
-	path   string
-	digest [32]byte
-	handle *os.File
+	path string
+	info os.FileInfo
 }
 
 type extensionCache struct {
-	mu        sync.Mutex
-	files     map[string]verifiedExtension
-	changed   sync.Once
-	directory *os.File
+	mu      sync.Mutex
+	files   map[string]verifiedExtension
+	changed sync.Once
 }
 
 // prepare verifies each requested extension at most once per process. A
@@ -47,6 +44,72 @@ func (c *extensionCache) prepare(names []string) {
 	}
 }
 
+func (c *extensionCache) verify(names []string) {
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return
+	}
+	// An absolute LOAD uses DuckDB's core signature check without install metadata.
+	db, err := sql.Open("duckdb", "?threads=1&async_threads=0&"+noExtensionAutoload)
+	if err != nil {
+		return
+	}
+	defer db.Close()
+	var version, platform string
+	if err := db.QueryRow("SELECT version()").Scan(&version); err != nil {
+		return
+	}
+	if err := db.QueryRow("PRAGMA platform").Scan(&platform); err != nil {
+		return
+	}
+	for _, name := range names {
+		path := filepath.ToSlash(filepath.Join(home, ".duckdb", "extensions", version, platform, name+".duckdb_extension"))
+		c.files[name] = c.verifyFile(db, name, path)
+	}
+}
+
+func (c *extensionCache) verifyFile(db *sql.DB, name, path string) verifiedExtension {
+	file := verifiedExtension{path: path}
+	info, err := os.Stat(path)
+	if err != nil {
+		c.warnChanged(name)
+		return file
+	}
+	if !info.Mode().IsRegular() {
+		return file
+	}
+	// On Windows, SameFile reads the volume and file index on its first call.
+	// Capture them before LOAD, together with the size and modification time.
+	if !os.SameFile(info, info) {
+		return file
+	}
+	// LOAD would skip signature verification if a dependency had already loaded the name.
+	var loaded bool
+	if err := db.QueryRow("SELECT EXISTS (SELECT 1 FROM duckdb_extensions() WHERE extension_name=? AND loaded)", name).Scan(&loaded); err != nil || loaded {
+		return file
+	}
+	if _, err := db.Exec("LOAD " + LakeLiteral(path)); err != nil {
+		return file
+	}
+	after, err := os.Stat(path)
+	if err != nil || !sameExtensionFile(info, after) {
+		c.warnChanged(name)
+		return file
+	}
+	file.info = info
+	return file
+}
+
+func sameExtensionFile(before, after os.FileInfo) bool {
+	return os.SameFile(before, after) && before.Size() == after.Size() && before.ModTime().Equal(after.ModTime())
+}
+
+func (c *extensionCache) warnChanged(name string) {
+	c.changed.Do(func() {
+		slog.Warn("DuckDB extension file changed or is unavailable, using signed loads", "extension", name)
+	})
+}
+
 func (c *extensionCache) verifiedPaths(names []string) []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -54,16 +117,19 @@ func (c *extensionCache) verifiedPaths(names []string) []string {
 	for _, name := range names {
 		file := c.files[name]
 		if file.path == "" {
-			return nil
+			continue
 		}
-		info, err := os.Stat(file.source)
-		if err != nil || !os.SameFile(info, file.info) || info.Size() != file.info.Size() || !info.ModTime().Equal(file.info.ModTime()) {
-			c.changed.Do(func() {
-				slog.Warn("DuckDB extension file changed, using signed loads", "extension", name)
-			})
-			return nil
+		info, err := os.Stat(file.path)
+		if err != nil || (file.info != nil && !sameExtensionFile(file.info, info)) {
+			c.warnChanged(name)
+			continue
 		}
-		paths = append(paths, file.path)
+		if file.info != nil {
+			paths = append(paths, file.path)
+		}
+	}
+	if len(paths) != len(names) {
+		return nil
 	}
 	return paths
 }
@@ -80,6 +146,8 @@ func (c *extensionCache) open(ctx context.Context, dsn string, names []string) (
 	if len(paths) == 0 {
 		return sql.Open("duckdb", dsn)
 	}
+	// The paths must live on a trusted filesystem. A file can change between
+	// the stat and LOAD, or be edited in place with its size and mtime preserved.
 	separator := "?"
 	if dsn != "" {
 		separator = "&"

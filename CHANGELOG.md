@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- On Linux, workers verify signed DuckDB extensions once per process and reuse the verified files when opening engines. If the installed files change or cannot be cached safely, engines use DuckDB's signed loader. [Resident project engines](docs/reference/shared-deployment.md#resident-project-engines)
+- Workers verify installed DuckDB extensions at startup. Engine opens reuse the installed files when their device, inode, size, and modification time match. A changed or missing file triggers signed loading. In-place edits that preserve size and modification time pass this check. Production container images store the extensions on a read-only filesystem. [Resident project engines](docs/reference/shared-deployment.md#resident-project-engines)
 
 ## 0.30.0
 
