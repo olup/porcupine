@@ -45,7 +45,7 @@ func (r *directLiveCatchupReservation) release() {
 	}
 }
 
-func (c *directCatalog) directLiveSelections(ctx context.Context, batch LiveCommitBatch, now time.Time, window time.Duration, catchup *directLiveCatchupReservation) ([]int, []LiveCommitInput, error) {
+func (c *directCatalog) directLiveSelections(ctx context.Context, batch LiveCommitBatch, now time.Time, window time.Duration, catchup *directLiveCatchupReservation) ([]int, []LiveCommitInput, bool, error) {
 	earliest := now
 	for _, input := range batch.Inputs {
 		if !input.AdmittedAt.IsZero() && input.AdmittedAt.Before(earliest) {
@@ -53,23 +53,18 @@ func (c *directCatalog) directLiveSelections(ctx context.Context, batch LiveComm
 		}
 	}
 	c.stats.AttemptedPGStatements++
-	known, err := loadDirectLiveUUIDs(ctx, c.tx, batch.Scope, batch.Inputs, earliest, window)
+	watermark, known, err := loadDirectLiveUUIDs(ctx, c.tx, batch.Scope, batch.Inputs)
 	if err != nil {
-		return nil, nil, err
-	}
-	c.stats.AttemptedPGStatements++
-	watermark, err := loadDirectLiveUUIDSnapshot(ctx, c.tx, batch.Scope)
-	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	if watermark > c.snapshot.id {
-		return nil, nil, ErrNativeEvidenceGap
+		return nil, nil, false, ErrNativeEvidenceGap
 	}
 	var recent map[string]time.Time
 	if watermark < c.snapshot.id {
 		recent, err = c.recentNativeHeads(ctx, watermark, earliest.Add(-window), catchup)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, false, err
 		}
 	}
 	positions := make([]int, 0, len(batch.Inputs))
@@ -81,7 +76,7 @@ func (c *directCatalog) directLiveSelections(ctx context.Context, batch LiveComm
 			arrival = now
 		}
 		admitted, indexed := known[uuid]
-		if at := recent[uuid]; at.After(admitted) {
+		if at, found := recent[uuid]; found && (!indexed || at.After(admitted)) {
 			admitted, indexed = at, true
 		}
 		if seen[uuid] || indexed && !admitted.Before(arrival.Add(-window)) {
@@ -96,7 +91,9 @@ func (c *directCatalog) directLiveSelections(ctx context.Context, batch LiveComm
 			Event: event.Event{UUID: uuid}, AdmittedAt: admitted,
 		})
 	}
-	return positions, seed, nil
+	// The project write fence and pinned catalog snapshot protect this absence
+	// through commit. Selected inputs also contain each UUID at most once.
+	return positions, seed, len(known) == 0 && len(seed) == 0, nil
 }
 
 func (c *directCatalog) recentNativeHeads(ctx context.Context, after int64, cutoff time.Time, catchup *directLiveCatchupReservation) (map[string]time.Time, error) {

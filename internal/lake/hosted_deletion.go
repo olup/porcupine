@@ -427,7 +427,9 @@ AND next_effect_seq=$5 AND ack_effect_seq=$5 AND sealed_effect_seq=$5`, scope.Ke
 	// A server might still be handling a disconnected PUT whose object was
 	// absent at inventory time. Leave its exact key attached to the tombstone.
 	if _, err := tx.ExecContext(ctx, `WITH uuids AS (
- DELETE FROM pc_native_direct_live_uuids WHERE source_id=$1 AND project_id=$2
+ DELETE FROM pc_native_direct_live_uuids USING pc_native_direct_live_positions
+ WHERE pc_native_direct_live_uuids.scope_id=pc_native_direct_live_positions.scope_id
+ AND source_id=$1 AND project_id=$2
 ), positions AS (
  DELETE FROM pc_native_direct_live_positions WHERE source_id=$1 AND project_id=$2
 ), duplicates AS (

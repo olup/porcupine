@@ -85,7 +85,7 @@ func checkDirectFlusherGroup(t *testing.T, encrypted bool) {
 	defer held.Release()
 	batches := []acceptance.FlushBatch{free, busy}
 	results := flusher.FlushLiveGroup(ctx, batches)
-	if len(results) != 2 || results[0] != nil || !errors.Is(results[1], lakeapi.ErrProjectWriteBusy) {
+	if len(results) != 2 || results[0] != nil || !errors.Is(results[1], lakeapi.ErrProjectWriteBusy) || !errors.Is(results[1], acceptance.ErrFlushDeferred) {
 		t.Fatalf("group with an occupied project returned %v", results)
 	}
 	freeSequence, _, err := flusher.publisher.checkpoint(ctx, freeScope, defaultTenantID)

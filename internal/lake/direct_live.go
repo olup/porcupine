@@ -65,6 +65,7 @@ type directPreparedLive struct {
 	evidence             NativeCommitEvidence
 	eligible             []event.Event
 	effective            []LiveCommitInput
+	uuidInsertOnly       bool
 	files                []directFile
 	deletes              []directDelete
 	attemptID            string
@@ -308,13 +309,14 @@ func (s *DuckLakeStore) prepareDirectLive(ctx context.Context, p *directPrepared
 		return nil, errors.New("direct live deduplication window must be positive")
 	}
 	started = time.Now()
-	positions, seed, err := c.directLiveSelections(ctx, batch, p.now, p.window, catchup)
+	positions, seed, insertOnly, err := c.directLiveSelections(ctx, batch, p.now, p.window, catchup)
 	member.Observe.since(LiveCommitHeads, started)
 	if err != nil {
 		return nil, err
 	}
 	p.catalog = c
 	p.effective = slices.Grow(seed, len(positions))
+	p.uuidInsertOnly = insertOnly
 	if len(positions) == 0 {
 		p.duplicateFingerprint = fingerprint
 		return nil, nil
@@ -532,11 +534,13 @@ func (s *DuckLakeStore) writePreparedDirectLive(ctx context.Context, group *Proj
 
 func (s *DuckLakeStore) writeDirectLiveIndex(ctx context.Context, tx *sql.Tx, p *directPreparedLive, snapshot int64) error {
 	scope := p.member.Batch.Scope
-	if len(p.effective) > 0 {
-		if err := writeDirectLiveUUIDs(ctx, tx, scope, p.effective, p.now, p.window, &p.stats); err != nil {
-			return err
-		}
-	}
 	p.stats.AttemptedPGStatements++
-	return writeDirectLiveUUIDSnapshot(ctx, tx, scope, snapshot, p.window)
+	scopeID, err := writeDirectLiveUUIDSnapshot(ctx, tx, scope, snapshot, p.window)
+	if err != nil {
+		return err
+	}
+	if len(p.effective) > 0 {
+		return writeDirectLiveUUIDs(ctx, tx, scopeID, p.effective, p.now, p.window, p.uuidInsertOnly, &p.stats)
+	}
+	return nil
 }
