@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.30.0
 
-- Hosted workers budget DuckDB engines, Parquet caches and staged upload buffers against the worker's memory cgroup. Idle engines close when they would exceed the shared budget. Queries get `worker_limited` when active engines occupy the available space. [Worker memory budget](docs/reference/shared-deployment.md#worker-memory-budget)
-- Hosted direct PUTs use the object-request timeout after obtaining an upload slot. A slow PUT no longer invalidates a successful peer upload or sends the timed-out batch to DuckDB split recovery. [Analytical S3 timeouts](docs/reference/ducklake-s3.md)
+- Hosted workers budget memory against the smallest finite Linux memory cgroup limit they can read, or 2 GiB when none is visible. Project engines and private maintenance engines share half of that limit. An opening or leased engine counts at its `ducklake.memory_mb` plus 16 MiB, and an idle engine counts at its last reported DuckDB memory use, including cached Parquet blocks. When the total would exceed the share, or cgroup usage excluding inactive file pages reaches 80% of the limit, the worker closes idle engines in least-recently-used order. If active work still holds the budget, queries return HTTP 429 with `worker_limited` and live flushes retry. `ducklake.memory_mb` and `ducklake.max_open_projects` remain upper bounds. This replaces the hosted cache limit of four times `memory_mb`; standalone keeps that limit. (#236) [Worker memory budget](docs/reference/shared-deployment.md#worker-memory-budget)
+- Hosted workers set a Go runtime soft memory limit at 30% of the worker limit, or keep a lower `GOMEMLIMIT`. Within it, live admission caps `queue.max_bytes` at one-eighth of the worker limit, and direct flushes and compaction share staged Parquet buffers up to one-sixteenth. A direct flush that cannot get buffer space retries later with the same batch. (#236) [Hosted worker memory](docs/reference/configuration.md#hosted-worker-memory)
+- Hosted direct compaction sizes its preparation workers and per-unit input limits from the Go space left outside the admission and staging limits. A 2 GiB worker prepares up to two compactions at once. (#236) [Worker memory budget](docs/reference/shared-deployment.md#worker-memory-budget)
+- Hosted direct PUTs start the object-request timeout, `ducklake.s3.request_timeout_seconds` (5 seconds by default), after getting one of 64 worker-wide upload slots, within the group deadline. A slow PUT no longer invalidates a successful peer upload or sends its batch to DuckDB split recovery. The sealed batch retries with its original ID. (#236) [Analytical S3 timeouts](docs/reference/ducklake-s3.md)
+- No migrations. [Upgrade from v0.29.0](docs/hosting.md#upgrade-from-v0290)
 
 ## 0.29.0
 

@@ -1,6 +1,6 @@
 # Host Porcupine
 
-Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.29.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
+Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.30.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
 
 <a id="choose-a-storage-mode"></a>
 
@@ -63,6 +63,14 @@ Review [persistent storage and memory settings](reference/hosting-options.md#per
 ## Upgrade
 
 Follow the steps for your installed version.
+
+### Upgrade from v0.29.0
+
+v0.30.0 applies no migrations. The control schemas, native registry, worker journals and analytical table layouts are unchanged. Standalone keeps its defaults.
+
+Hosted workers now size their engines, Go heap, live admission and direct Parquet buffers from the worker's memory cgroup limit. Without a visible finite limit they budget for 2 GiB, even on a larger host. Give each worker a container or cgroup memory limit that matches the memory it can use. A worker refuses to start when half its limit leaves less than 64 MiB for one DuckDB engine. Under memory pressure, queries can return `worker_limited` instead of `active_project_limit`. [Worker memory budget](reference/shared-deployment.md#worker-memory-budget)
+
+Drain and restart hosted workers on the new image; durable workers replay pending batches after restart. To return to v0.29.0, restart on that image; no restore is needed.
 
 ### Upgrade from v0.28.0
 

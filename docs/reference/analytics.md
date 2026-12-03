@@ -173,7 +173,7 @@ Queries do not wait for queued originals or corrections. Read [hosted delivery s
 
 Invalid SQL, bindings or reversed or empty time ranges return `400`. Missing or malformed bounds return `422`. Invalid credentials return `401`; missing authority returns `403`. Concurrency and resource limits return `429`. Unavailable storage or invalid storage responses return `503`. Storage errors exclude server messages, SQL text, and credentials.
 
-Porcupine returns `429` with `code: "active_project_limit"` when every resident project engine is in use and another project cannot open within the configured count limit. Retry after active work finishes. This applies to SQL, catalog reads, and export validation. The operator can adjust `PORCUPINE_DUCKLAKE_MAX_OPEN_PROJECTS` within the deployment's memory budget.
+Porcupine returns `429` with `code: "active_project_limit"` when every resident project engine is in use and another project cannot open within the configured count limit. Retry after active work finishes. This applies to SQL, catalog reads, and export validation. The operator can adjust `PORCUPINE_DUCKLAKE_MAX_OPEN_PROJECTS` within the deployment's memory budget. Hosted workers return `worker_limited` instead when active analytical work occupies the [worker memory budget](shared-deployment.md#worker-memory-budget) or every resident engine.
 
 DuckDB query errors can also include `code`, `hint` and a safe `field`. HTTP, MCP and CLI receive the same envelope. For example:
 
