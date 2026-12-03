@@ -202,6 +202,25 @@ WHERE project_id IN ($1,$2,$3,$4)`, projectA, projectB, projectC, hostedProject)
 			t.Fatalf("restore target has %d direct-written projects, want 4: %v", directProjects, err)
 		}
 	}
+	// Commit an empty history pass before creating the restore point.
+	idleAt := time.Now()
+	restoreFloor.Store(&idleAt)
+	for range 4 {
+		if err := hosted.hosted.native.CleanupHostedDue(t.Context(), idleAt, hosted.hosted.flusher.coordinator, hosted.cleanupHostedHistory); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertIdlePass := func(s *Service) {
+		t.Helper()
+		var state string
+		var success, snapshots, files int64
+		err := s.control.QueryRowContext(t.Context(), `SELECT state,last_success,snapshots_expired,files_deleted FROM pc_native_cleanup WHERE project_id=$1`,
+			projectA).Scan(&state, &success, &snapshots, &files)
+		if err != nil || state != "ok" || success != idleAt.UnixMilli() || snapshots != 0 || files != 0 {
+			t.Fatalf("idle history pass: state=%q last_success=%d expired=%d deleted=%d (%v)", state, success, snapshots, files, err)
+		}
+	}
+	assertIdlePass(hosted)
 	restoreAt := time.Now()
 	restoreFloor.Store(&restoreAt)
 	if _, err := postgresAdmin.ExecContext(t.Context(), "SELECT pg_create_restore_point($1)", pitrRestorePoint); err != nil {
@@ -270,6 +289,7 @@ WHERE project_id IN ($1,$2,$3,$4)`, projectA, projectB, projectC, hostedProject)
 	pg.recover(pitrRestorePoint)
 	hostedConfig.DuckLake.Directory = t.TempDir()
 	restoredHosted, restoredHTTP, _ := hostedCleanupWorker(t, hostedConfig)
+	assertIdlePass(restoredHosted)
 	restored := pitrWorker{restoredHTTP, restoredHosted}
 	pitrAssertEvent(t, restored.URL, hostedProject, hostedReader, "hosted")
 	pitrAssertEvent(t, restored.URL, projectA, revoked, "original")

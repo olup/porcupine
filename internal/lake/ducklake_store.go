@@ -28,6 +28,7 @@ type DuckLakeStore struct {
 	owner            *os.File
 	Mu               syncx.ContextMutex
 	cleanup          syncx.ContextMutex
+	maintaining      bool // Hosted maintenance may run without a project lease.
 	Projects         map[string]*ProjectLake
 	closed           bool
 	Remote           *DuckLakeObjectStore
@@ -972,7 +973,7 @@ func (s *DuckLakeStore) Close() error {
 	if s.closed {
 		return nil
 	}
-	if len(s.opening) != 0 || s.deletionActive || s.checkpointActive != 0 {
+	if len(s.opening) != 0 || s.deletionActive || s.checkpointActive != 0 || s.maintaining {
 		return errors.New("DuckLake is in use")
 	}
 	for _, p := range s.Projects {

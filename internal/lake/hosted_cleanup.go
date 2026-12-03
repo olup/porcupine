@@ -57,7 +57,7 @@ func (s *DuckLakeStore) CleanupHostedProject(ctx context.Context, session *Proje
 	if !ok {
 		return stats, ErrHostedProjectNotReady
 	}
-	err = s.runHostedMaintenance(ctx, session, func(ctx context.Context, p *ProjectLake, fence ProjectWriteFence, scope HostedProjectScope) error {
+	err = s.runHostedMaintenance(ctx, session, func(ctx context.Context, fence ProjectWriteFence, scope HostedProjectScope, open func() (*ProjectLake, error)) error {
 		orphanFiles, moreUploads, err := s.reconcileDirectUploads(ctx, scope, fence, now, fileBefore)
 		stats.FilesDeleted = orphanFiles
 		if err != nil {
@@ -68,8 +68,21 @@ func (s *DuckLakeStore) CleanupHostedProject(ctx context.Context, session *Proje
 			return err
 		}
 		var native DuckLakeMaintenanceStats
-		if err := p.hostedMaintenanceStatement(ctx, session, fence, "CALL ducklake_rewrite_data_files('lake',delete_threshold=>0,max_compacted_files=>1)", false, &native); err != nil {
+		run := func(statement string, forceSnapshot bool) error {
+			p, err := open()
+			if err != nil {
+				return err
+			}
+			return p.hostedMaintenanceStatement(ctx, session, fence, statement, forceSnapshot, &native)
+		}
+		rewrite, _, err := registry.hostedMaintenanceCandidates(ctx, scope, fence, false)
+		if err != nil {
 			return err
+		}
+		if rewrite {
+			if err := run(hostedRewriteDeletes, false); err != nil {
+				return err
+			}
 		}
 		schema := `"` + SharedNativeSchema(scope.CatalogID) + `"`
 		versions, more, err := registry.expirableSnapshots(ctx, schema, snapshotBefore)
@@ -81,7 +94,7 @@ func (s *DuckLakeStore) CleanupHostedProject(ctx context.Context, session *Proje
 			for i, version := range versions {
 				ids[i] = strconv.FormatInt(version, 10)
 			}
-			if err := p.hostedMaintenanceStatement(ctx, session, fence, "CALL ducklake_expire_snapshots('lake',versions=>["+strings.Join(ids, ",")+"])", true, &native); err != nil {
+			if err := run("CALL ducklake_expire_snapshots('lake',versions=>["+strings.Join(ids, ",")+"])", true); err != nil {
 				return err
 			}
 			stats.SnapshotsExpired = int64(len(versions))
@@ -104,7 +117,7 @@ func (s *DuckLakeStore) CleanupHostedProject(ctx context.Context, session *Proje
 			}
 			if files != 0 && witness.signature.String == signature {
 				statement := "CALL ducklake_cleanup_old_files('lake',older_than=>TIMESTAMPTZ " + LakeLiteral(witness.cutoff.Time.UTC().Format(time.RFC3339Nano)) + ")"
-				if err := p.hostedMaintenanceStatement(ctx, session, fence, statement, true, &native); err != nil {
+				if err := run(statement, true); err != nil {
 					return err
 				}
 				stats.FilesDeleted += files
