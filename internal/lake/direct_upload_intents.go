@@ -18,7 +18,7 @@ import (
 	"github.com/olup/porcupine/internal/s3client"
 )
 
-var directUploadName = regexp.MustCompile(`^ducklake-[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(-delete)?\.parquet$`)
+var directUploadName = regexp.MustCompile(`^ducklake-[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(-delete|-compact-[12])?\.parquet$`)
 
 func (s *DuckLakeStore) directUploadRegistry(scope HostedProjectScope, fence ProjectWriteFence) (*postgresNativeRegistry, error) {
 	r, ok := s.registry.(*postgresNativeRegistry)

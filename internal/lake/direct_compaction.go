@@ -1,0 +1,262 @@
+package lake
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	directCompactionPrepareWorkers = 4
+	directCompactionPrepareBudget  = 10 * time.Second
+	directCompactionLockBudget     = 4 * time.Second
+	directCompactionCommitReserve  = time.Second
+)
+
+// HostedCompactionActivity keeps project deletion from draining a compaction
+// until its reads, upload and catalog transaction have returned.
+type HostedCompactionActivity func(context.Context, ProjectWriteKey) (finish func() error, err error)
+
+type hostedCompactionOutcome struct {
+	stats DuckLakeMaintenanceStats
+	raw   hostedCompactionRawSchedule
+	err   error
+}
+
+type preparedHostedCompaction struct {
+	catalog      *directCatalog
+	scope        HostedProjectScope
+	replacements []directCompactionReplacement
+	session      *ProjectWriteSession
+	fence        ProjectWriteFence
+	upload       *directGroupUpload
+	finish       func() error
+}
+
+func (s *DuckLakeStore) compactHostedGroup(ctx context.Context, coordinator *PostgresProjectCoordinator, activity HostedCompactionActivity, plans []hostedCompactionPlan) []hostedCompactionOutcome {
+	started := time.Now()
+	ctx, cancelCycle := context.WithTimeout(ctx, hostedCompactionTimeout)
+	defer cancelCycle()
+	deadline, _ := ctx.Deadline()
+	reserve := min(directCompactionLockBudget, max(0, time.Until(deadline))/2)
+	preparing, cancelPrepare := context.WithDeadline(ctx, deadline.Add(-reserve))
+	defer cancelPrepare()
+
+	outcomes := make([]hostedCompactionOutcome, len(plans))
+	prepared := make([]preparedHostedCompaction, len(plans))
+	defer func() {
+		for i := range prepared {
+			if finish := prepared[i].finish; finish != nil {
+				outcomes[i].err = errors.Join(outcomes[i].err, finish())
+			}
+			outcomes[i].stats.CompactMS = float64(time.Since(started)) / float64(time.Millisecond)
+		}
+	}()
+
+	jobs := make(chan int)
+	var workers sync.WaitGroup
+	for range min(directCompactionPrepareWorkers, len(plans)) {
+		workers.Go(func() {
+			for i := range jobs {
+				p := &prepared[i]
+				member, cancel := context.WithTimeout(preparing, directCompactionPrepareBudget)
+				if activity != nil {
+					p.finish, outcomes[i].err = activity(member, plans[i].key)
+				}
+				if outcomes[i].err == nil {
+					outcomes[i].err = s.prepareHostedCompaction(member, plans[i], p)
+				}
+				cancel()
+			}
+		})
+	}
+	for i := range plans {
+		jobs <- i
+	}
+	close(jobs)
+	workers.Wait()
+
+	keys := make([]ProjectWriteKey, 0, len(plans))
+	for i, plan := range plans {
+		if outcomes[i].err == nil {
+			keys = append(keys, plan.key)
+		}
+	}
+	if len(keys) == 0 {
+		return outcomes
+	}
+
+	// All GETs, decoding and encoding have completed. A busy project is
+	// skipped. Only ledger authorization, immutable PUTs and the metadata
+	// transaction consume the writer-side lock budget.
+	lockStarted := time.Now()
+	locked, cancel := context.WithTimeout(ctx, directCompactionLockBudget)
+	defer cancel()
+	group, err := coordinator.TryAcquireGroup(locked, keys)
+	if err != nil {
+		for i := range outcomes {
+			if outcomes[i].err == nil {
+				outcomes[i].err = err
+			}
+		}
+		return outcomes
+	}
+	defer func() {
+		_ = group.Release()
+		for i := range prepared {
+			if prepared[i].session != nil {
+				outcomes[i].stats.LockHeldMS = float64(time.Since(lockStarted)) / float64(time.Millisecond)
+			}
+		}
+	}()
+	s.installHostedCompactionGroup(locked, group, prepared, outcomes)
+	return outcomes
+}
+
+func (s *DuckLakeStore) prepareHostedCompaction(ctx context.Context, plan hostedCompactionPlan, p *preparedHostedCompaction) error {
+	if err := s.checkDirectLiveCatalog(plan.key); err != nil {
+		return err
+	}
+	tx, err := s.SharedCatalog.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stream, err := readHostedStream(ctx, tx, plan.key)
+	if err != nil {
+		return err
+	}
+	scope, err := stream.openScope(false)
+	if err != nil {
+		return err
+	}
+	catalog, err := openDirectCatalog(ctx, s, scope, tx, nil)
+	if err != nil {
+		return err
+	}
+	p.catalog, p.scope = catalog, scope
+	p.replacements = make([]directCompactionReplacement, len(plan.units))
+	for i, unit := range plan.units {
+		inputs, err := catalog.loadCompactionInputs(ctx, unit)
+		if err != nil {
+			return err
+		}
+		p.replacements[i].inputs = inputs
+	}
+	// Reads are pinned to immutable files. The install transaction rereads
+	// the input inventory before publishing the replacement.
+	if err := tx.Rollback(); err != nil {
+		return err
+	}
+	for i, unit := range plan.units {
+		replacement := &p.replacements[i]
+		output, err := catalog.stageCompaction(ctx, replacement.inputs)
+		if err != nil {
+			return err
+		}
+		output.path = strings.TrimSuffix(output.path, ".parquet") + fmt.Sprintf("-compact-%d.parquet", unit.tier)
+		output.uri, err = catalog.objectURI(output.table.path, output.path, true)
+		if err != nil {
+			return err
+		}
+		replacement.output = output
+	}
+	return nil
+}
+
+func (s *DuckLakeStore) installHostedCompactionGroup(ctx context.Context, group *ProjectWriteGroup, prepared []preparedHostedCompaction, outcomes []hostedCompactionOutcome) {
+	var stats DirectLiveCycleStats
+	uploads := make([]*directGroupUpload, 0, len(prepared))
+	for i := range prepared {
+		p := &prepared[i]
+		if outcomes[i].err != nil {
+			continue
+		}
+		p.session = group.Session(p.scope.Key)
+		if p.session == nil {
+			outcomes[i].err = ErrProjectWriteBusy
+			continue
+		}
+		p.fence = p.session.Fence(p.scope.StreamID)
+		files := make([]directFile, len(p.replacements))
+		for j := range p.replacements {
+			files[j] = p.replacements[j].output
+		}
+		p.upload, outcomes[i].err = s.prepareDirectGroupUpload(p.session.Context(), p.catalog, p.scope, p.fence, p.session, files)
+		if outcomes[i].err == nil {
+			uploads = append(uploads, p.upload)
+		}
+	}
+	if len(uploads) == 0 {
+		return
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(directCompactionLockBudget)
+	}
+	reserve := min(directCompactionCommitReserve, max(0, time.Until(deadline))/2)
+	s.uploadDirectGroup(ctx, uploads, deadline.Add(-reserve), &stats)
+	ready := make([]int, 0, len(uploads))
+	for i := range prepared {
+		if outcomes[i].err != nil {
+			continue
+		}
+		if err := prepared[i].upload.err; err != nil {
+			outcomes[i].err = err
+		} else {
+			ready = append(ready, i)
+		}
+	}
+	if len(ready) == 0 {
+		return
+	}
+	err := group.RunControlTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `SELECT set_config('lock_timeout','250ms',true),set_config('statement_timeout','750ms',true)`); err != nil {
+			return err
+		}
+		for _, i := range ready {
+			p := &prepared[i]
+			if _, err := tx.ExecContext(ctx, "SAVEPOINT pc_direct_compaction_member"); err != nil {
+				return err
+			}
+			outcomes[i].err = s.writePreparedHostedCompaction(ctx, group, tx, p)
+			if outcomes[i].err != nil {
+				if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT pc_direct_compaction_member"); err != nil {
+					return fmt.Errorf("rollback direct compaction member: %w", err)
+				}
+			}
+			if _, err := tx.ExecContext(ctx, "RELEASE SAVEPOINT pc_direct_compaction_member"); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	for _, i := range ready {
+		if outcomes[i].err != nil {
+			continue
+		}
+		outcomes[i].err = err
+		if err == nil {
+			for _, r := range prepared[i].replacements {
+				outcomes[i].stats.FilesProcessed += int64(len(r.inputs))
+				outcomes[i].stats.FilesCreated++
+			}
+			outcomes[i].stats.Completed = true
+		}
+	}
+}
+
+func (s *DuckLakeStore) writePreparedHostedCompaction(ctx context.Context, group *ProjectWriteGroup, tx *sql.Tx, p *preparedHostedCompaction) error {
+	stream, err := readHostedStream(ctx, tx, p.fence.Key)
+	if err != nil {
+		return err
+	}
+	if stream.Scope != p.scope {
+		return ErrProjectWriteFenceStale
+	}
+	return s.writeDirectCompaction(ctx, group, tx, p.catalog, stream, p.fence, p.replacements, p.upload.intent.AttemptID)
+}

@@ -70,7 +70,75 @@ CREATE TABLE pc_native_direct_live_duplicates (
  FOREIGN KEY(source_id,project_id) REFERENCES pc_native_projects(source_id,project_id));`,
 	nativeRegistryDirectUploadSeal,
 	hostedBookkeepingRegistryStep,
+	hostedCompactionRegistryStep,
+	hostedCompactionAgeRegistryStep,
 }
+
+const hostedCompactionAgeRegistryStep = `ALTER TABLE pc_native_compaction
+ ADD COLUMN raw_singleton_after bigint NOT NULL DEFAULT 0;
+CREATE OR REPLACE FUNCTION pc_native_note_compaction(source_key text, project_key text, admitted_rows bigint) RETURNS void
+LANGUAGE sql SET search_path FROM CURRENT AS $$
+ INSERT INTO pc_native_compaction AS schedule(source_id,project_id,attempt_id,next_attempt,last_attempt,state,
+   pending_files,pending_weight)
+ SELECT source_key,project_key,'',0,0,'ok',1,least(67108864,admitted_rows::numeric*672)::bigint
+ WHERE admitted_rows>0
+ ON CONFLICT (source_id,project_id) DO UPDATE SET
+   pending_files=least(16,schedule.pending_files+excluded.pending_files),
+   pending_weight=least(67108864,schedule.pending_weight+excluded.pending_weight),
+   next_attempt=CASE WHEN schedule.state='ok'
+     THEN least(schedule.next_attempt, CASE
+       WHEN schedule.pending_files+excluded.pending_files >=16 OR schedule.pending_weight+excluded.pending_weight >=67108864
+       THEN floor(extract(epoch FROM statement_timestamp())*1000)::bigint + mod(abs(hashtext(schedule.project_id)::bigint),60000)
+       WHEN schedule.raw_singleton_after>0 THEN greatest(schedule.raw_singleton_after,schedule.last_attempt+60000,
+         floor(extract(epoch FROM statement_timestamp())*1000)::bigint)
+       ELSE floor(extract(epoch FROM statement_timestamp())*1000)::bigint+600000 END)
+     ELSE schedule.next_attempt END;
+$$;
+UPDATE pc_native_compaction p SET next_attempt=least(p.next_attempt,
+  floor(extract(epoch FROM statement_timestamp())*1000)::bigint + mod(abs(hashtext(p.project_id)::bigint),60000))
+FROM pc_native_projects c
+WHERE p.source_id=c.source_id AND p.project_id=c.project_id AND p.state='ok' AND c.ready=1 AND c.deleted=0;`
+
+const hostedCompactionRegistryStep = `ALTER TABLE pc_native_compaction
+ ADD COLUMN sweep_after bigint NOT NULL DEFAULT 0,
+ ADD COLUMN pending_files bigint NOT NULL DEFAULT 0 CHECK(pending_files>=0),
+ ADD COLUMN pending_weight bigint NOT NULL DEFAULT 0 CHECK(pending_weight>=0),
+ ADD COLUMN native_pending boolean NOT NULL DEFAULT false;
+CREATE INDEX pc_native_compaction_due ON pc_native_compaction(source_id,next_attempt);
+INSERT INTO pc_native_compaction(source_id,project_id,attempt_id,next_attempt,last_attempt,state)
+SELECT source_id,project_id,'',0,0,'ok' FROM pc_native_projects WHERE ready=1 AND deleted=0
+ON CONFLICT DO NOTHING;
+
+CREATE FUNCTION pc_native_note_compaction(source_key text, project_key text, admitted_rows bigint) RETURNS void
+LANGUAGE sql SET search_path FROM CURRENT AS $$
+ INSERT INTO pc_native_compaction AS schedule(source_id,project_id,attempt_id,next_attempt,last_attempt,state,
+   pending_files,pending_weight)
+ SELECT source_key,project_key,'',0,0,'ok',1,least(67108864,admitted_rows::numeric*672)::bigint
+ WHERE admitted_rows>0
+ ON CONFLICT (source_id,project_id) DO UPDATE SET
+   pending_files=least(32,schedule.pending_files+excluded.pending_files),
+   pending_weight=least(67108864,schedule.pending_weight+excluded.pending_weight),
+   next_attempt=CASE WHEN schedule.state='ok' AND
+      (schedule.pending_files+excluded.pending_files >=32 OR schedule.pending_weight+excluded.pending_weight >=67108864)
+     THEN least(schedule.next_attempt, floor(extract(epoch FROM statement_timestamp())*1000)::bigint
+       + mod(abs(hashtext(schedule.project_id)::bigint),60000))
+     ELSE schedule.next_attempt END;
+$$;
+CREATE OR REPLACE FUNCTION pc_native_capture_hosted_commit() RETURNS trigger
+LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+DECLARE change jsonb;
+BEGIN
+ IF NEW.author='porcupine-bookkeeping-v1' THEN
+   change := NEW.commit_extra_info::jsonb;
+   PERFORM pc_native_apply_hosted_commit(TG_TABLE_SCHEMA,change);
+   IF (change->>'compaction_rows')::bigint>0 THEN
+     PERFORM pc_native_note_compaction(change->>'source',change->>'project',(change->>'compaction_rows')::bigint);
+   END IF;
+   NEW.commit_extra_info := NULL;
+ END IF;
+ RETURN NEW;
+END
+$$;`
 
 const nativeRegistryDirectUploadSeal = `ALTER TABLE pc_native_projects ADD COLUMN direct_uploads_sealed boolean NOT NULL DEFAULT false;
 UPDATE pc_native_projects p SET direct_uploads_sealed=true FROM pc_native_hosted_deletion d

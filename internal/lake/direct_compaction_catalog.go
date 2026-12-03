@@ -1,0 +1,342 @@
+package lake
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+type directCompactionInput struct {
+	directFile
+	pathRelative bool
+	partitionID  sql.NullInt64
+	rowIDStart   sql.NullInt64
+	partialMax   sql.NullInt64
+}
+
+type directCompactionReplacement struct {
+	inputs []directCompactionInput
+	output directFile
+}
+
+func (c *directCatalog) loadCompactionInputs(ctx context.Context, unit hostedCompactionUnit) ([]directCompactionInput, error) {
+	table := c.tables[unit.table]
+	if table == nil || len(unit.fileIDs) < 2 {
+		return nil, directUnsupported(directFallbackLayout, "unrecognized DuckLake compaction unit")
+	}
+	rows, err := c.query(ctx, c.sql(`
+SELECT d.data_file_id,d.path,d.path_is_relative,d.record_count,d.file_size_bytes,d.footer_size,d.row_group_count,
+       d.begin_snapshot,d.row_id_start,d.partial_max,d.partition_id,d.file_format,d.encryption_key,d.mapping_id,d.file_order,
+       coalesce(p.partition_values,'[]'::jsonb)::text,
+       EXISTS (SELECT 1 FROM meta.ducklake_delete_file df WHERE df.data_file_id=d.data_file_id),
+       EXISTS (SELECT 1 FROM meta.ducklake_sort_info s WHERE s.table_id=d.table_id
+               AND s.begin_snapshot<=$1 AND (s.end_snapshot IS NULL OR s.end_snapshot>$1))
+FROM meta.ducklake_data_file d
+LEFT JOIN LATERAL (
+ SELECT jsonb_agg(jsonb_build_object('index',partition_key_index,'value',partition_value)
+                 ORDER BY partition_key_index) AS partition_values
+ FROM meta.ducklake_file_partition_value
+ WHERE table_id=d.table_id AND data_file_id=d.data_file_id
+) p ON true
+WHERE d.table_id=$2 AND d.data_file_id=ANY($3::bigint[]) AND d.begin_snapshot<=$1 AND d.end_snapshot IS NULL
+ORDER BY d.data_file_id`), c.snapshot.id, table.id, unit.fileIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	inputs := make([]directCompactionInput, 0, len(unit.fileIDs))
+	var size int64
+	for rows.Next() {
+		f := directCompactionInput{directFile: directFile{table: table}}
+		var footer, groups, mapping, fileOrder sql.NullInt64
+		var format, rawPartition string
+		var key sql.NullString
+		var hasDeletes, sorted bool
+		if err := rows.Scan(&f.id, &f.path, &f.pathRelative, &f.rows, &f.size, &footer, &groups, &f.begin,
+			&f.rowIDStart, &f.partialMax, &f.partitionID, &format, &key, &mapping, &fileOrder, &rawPartition, &hasDeletes, &sorted); err != nil {
+			return nil, err
+		}
+		if hasDeletes {
+			return nil, errDirectSnapshotConflict
+		}
+		if sorted || format != "parquet" || key.Valid || mapping.Valid || fileOrder.Valid ||
+			f.id < 0 || f.begin < 0 || f.rows <= 0 || f.size <= 0 || f.size > math.MaxInt64-size ||
+			(f.rowIDStart.Valid && (f.rowIDStart.Int64 < 0 || f.rowIDStart.Int64 > math.MaxInt64-f.rows+1)) ||
+			(f.partialMax.Valid && (f.partialMax.Int64 < f.begin || f.partialMax.Int64 > c.snapshot.id)) {
+			return nil, directUnsupported(directFallbackParquet, "unrecognized DuckLake compaction input metadata")
+		}
+		f.footer, f.groups = footer.Int64, int(groups.Int64)
+		f.schemaSnapshot = f.begin
+		if f.partialMax.Valid {
+			f.schemaSnapshot = f.partialMax.Int64
+		}
+		for _, col := range table.columns {
+			if col.begin > f.schemaSnapshot {
+				return nil, directUnsupported(directFallbackLayout, "DuckLake compaction input predates its current column layout")
+			}
+		}
+		f.uri, err = c.objectURI(table.path, f.path, f.pathRelative)
+		if err != nil {
+			return nil, err
+		}
+		if err := f.loadPartition(rawPartition); err != nil {
+			return nil, err
+		}
+		if len(inputs) > 0 && !slices.Equal(f.partitions, inputs[0].partitions) {
+			return nil, directUnsupported(directFallbackLayout, "DuckLake compaction inputs span partitions")
+		}
+		size += f.size
+		inputs = append(inputs, f)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(inputs) != len(unit.fileIDs) || unit.bytes > 0 && size != unit.bytes {
+		return nil, errDirectSnapshotConflict
+	}
+	return inputs, nil
+}
+
+func (f *directCompactionInput) loadPartition(raw string) error {
+	var values []struct {
+		Index int     `json:"index"`
+		Value *string `json:"value"`
+	}
+	if err := json.Unmarshal([]byte(raw), &values); err != nil {
+		return err
+	}
+	table := f.table
+	if table.year.valid && f.partitionID.Valid && f.partitionID.Int64 == table.year.id && len(values) == 2 &&
+		values[0].Index == table.year.index && values[1].Index == table.month.index && values[0].Value != nil && values[1].Value != nil {
+		year, yearErr := strconv.Atoi(*values[0].Value)
+		month, monthErr := strconv.Atoi(*values[1].Value)
+		if yearErr == nil && monthErr == nil && strconv.Itoa(year) == *values[0].Value &&
+			strconv.Itoa(month) == *values[1].Value && month >= 1 && month <= 12 {
+			f.partitions = []string{*values[0].Value, *values[1].Value}
+			return nil
+		}
+	}
+	if !table.year.valid && !f.partitionID.Valid && len(values) == 0 {
+		return nil
+	}
+	return directUnsupported(directFallbackLayout, "unrecognized DuckLake compaction partition")
+}
+
+func (f directCompactionInput) matches(other directCompactionInput) bool {
+	return f.id == other.id && f.table.id == other.table.id && f.table.name == other.table.name &&
+		f.uri == other.uri && f.path == other.path && f.pathRelative == other.pathRelative &&
+		f.rows == other.rows && f.size == other.size && f.footer == other.footer && f.groups == other.groups &&
+		f.begin == other.begin && f.schemaSnapshot == other.schemaSnapshot && f.rowIDStart == other.rowIDStart &&
+		f.partialMax == other.partialMax && f.partitionID == other.partitionID && slices.Equal(f.partitions, other.partitions)
+}
+
+func (s *DuckLakeStore) writeDirectCompaction(ctx context.Context, group *ProjectWriteGroup, tx *sql.Tx, prepared *directCatalog, stream hostedStreamState, fence ProjectWriteFence, units []directCompactionReplacement, attemptID string) error {
+	if err := group.OwnsFence(ctx, tx, fence); err != nil {
+		return err
+	}
+	if prepared.meta != SharedNativeSchema(stream.Scope.CatalogID) || len(units) == 0 || attemptID == "" {
+		return ErrProjectWriteFenceStale
+	}
+	catalog := *prepared
+	c := &catalog
+	c.tx = tx
+	latest, err := c.latest(ctx)
+	if err != nil {
+		return err
+	}
+	if latest.id < c.snapshot.id || latest.schemaVersion != c.snapshot.schemaVersion {
+		return errDirectSnapshotConflict
+	}
+	if latest.id > c.snapshot.id {
+		// An unrelated append can advance the catalog during the object reads.
+		// Validate the current contract and recheck all selected files below.
+		c, err = openDirectCatalog(ctx, s, stream.Scope, tx, c.stats)
+		if err != nil {
+			return err
+		}
+		if c.snapshot.schemaVersion != prepared.snapshot.schemaVersion {
+			return errDirectSnapshotConflict
+		}
+	}
+	if err := c.claimSnapshot(ctx, int64(len(units)), directSnapshotInsertSQL); err != nil {
+		return err
+	}
+	outputs := make([]directFile, 0, len(units))
+	objectKeys := make([]string, 0, len(units))
+	tables := make(map[int64]bool)
+	retired := make(map[int64]string)
+	for _, unit := range units {
+		f := unit.output
+		if len(unit.inputs) < 2 || f.table == nil || c.tables[f.table.name] == nil ||
+			f.table.id != c.tables[f.table.name].id || f.rows <= 0 || f.size <= 0 || f.footer <= 0 || f.groups <= 0 ||
+			len(f.stats) != len(f.table.columns) || f.rowIDStart.Valid || !f.partialMax.Valid {
+			return errors.New("invalid direct compaction output")
+		}
+		plan := hostedCompactionUnit{table: f.table.name, fileIDs: make([]int64, 0, len(unit.inputs))}
+		for _, input := range unit.inputs {
+			plan.fileIDs = append(plan.fileIDs, input.id)
+		}
+		current, err := c.loadCompactionInputs(ctx, plan)
+		if err != nil {
+			return err
+		}
+		var count int64
+		begin, end := int64(math.MaxInt64), int64(0)
+		for i, input := range current {
+			if !input.matches(unit.inputs[i]) {
+				return errDirectSnapshotConflict
+			}
+			if _, duplicate := retired[input.id]; duplicate || input.rows > math.MaxInt64-count || input.uri == f.uri {
+				return errors.New("invalid direct compaction input set")
+			}
+			retired[input.id] = strings.TrimPrefix(input.uri, c.dataPath)
+			count += input.rows
+			begin, end = min(begin, input.begin), max(end, input.schemaSnapshot)
+		}
+		if count != f.rows || begin != f.begin || end != f.partialMax.Int64 || !slices.Equal(f.partitions, current[0].partitions) {
+			return errors.New("direct compaction output does not match its inputs")
+		}
+		uri, err := c.objectURI(c.tables[f.table.name].path, f.path, true)
+		if err != nil || uri != f.uri || f.path == "" {
+			return errors.New("invalid direct compaction output path")
+		}
+		key, err := s.directUploadKey(stream.Scope, uri)
+		if err != nil {
+			return err
+		}
+		tables[f.table.id] = true
+		outputs, objectKeys = append(outputs, f), append(objectKeys, key)
+	}
+	if err := c.recordCompactionSnapshot(ctx, stream, fence, tables); err != nil {
+		return err
+	}
+	if err := c.retireCompactionInputs(ctx, retired); err != nil {
+		return err
+	}
+	if err := c.registerCompactionOutputs(ctx, outputs); err != nil {
+		return err
+	}
+	return s.finishDirectCompactionUploads(ctx, tx, stream.Scope, fence, attemptID, objectKeys)
+}
+
+func (c *directCatalog) recordCompactionSnapshot(ctx context.Context, stream hostedStreamState, fence ProjectWriteFence, tables map[int64]bool) error {
+	if stream.Epoch < fence.Epoch {
+		// Advancing maintenance ownership must preserve acknowledgement of
+		// pending effects. The checkpointed live envelope would move Ack.
+		result, err := c.exec(ctx, `UPDATE pc_native_hosted_streams h
+SET fence_epoch=$5,fence_nonce=$6,generation=h.generation+1
+WHERE `+readyHostedStream+` AND h.state='open' AND h.generation=$7 AND h.fence_epoch<$5`,
+			fence.Key.SourceID, fence.Key.ProjectID, stream.Scope.CatalogID, fence.StreamID,
+			fence.Epoch, fence.AcquisitionID, stream.Generation)
+		if err := directUploadRowCount(result, err, 1); err != nil {
+			return err
+		}
+		stream.Epoch, stream.Nonce, stream.Generation = fence.Epoch, fence.AcquisitionID, stream.Generation+1
+	}
+	change, err := encodeHostedBookkeepingChange(fence, stream, nil, false)
+	if err != nil {
+		return err
+	}
+	_, err = c.exec(ctx, c.sql(`
+INSERT INTO meta.ducklake_snapshot_changes(snapshot_id,changes_made,author,commit_extra_info)
+VALUES($1,$2,'porcupine-bookkeeping-v1',$3)`), c.snapshot.id+1, strings.Join(directChanges("merge_adjacent:", tables), ","), change)
+	return err
+}
+
+func (c *directCatalog) retireCompactionInputs(ctx context.Context, paths map[int64]string) error {
+	type input struct {
+		ID   int64  `json:"id"`
+		Path string `json:"path"`
+	}
+	files := make([]input, 0, len(paths))
+	for id, path := range paths {
+		files = append(files, input{id, path})
+	}
+	encoded, err := json.Marshal(files)
+	if err != nil {
+		return err
+	}
+	// Like native merge_adjacent, the replacement covers the input files'
+	// original snapshots. Old objects remain available through cleanup grace
+	// for readers that already opened a transaction on the old layout.
+	result, err := c.exec(ctx, c.sql(`
+WITH retired AS (
+ DELETE FROM meta.ducklake_data_file d USING jsonb_to_recordset($1::jsonb) AS f(id bigint,path text)
+ WHERE d.data_file_id=f.id AND d.end_snapshot IS NULL
+ AND NOT EXISTS (SELECT 1 FROM meta.ducklake_delete_file df WHERE df.data_file_id=d.data_file_id)
+ RETURNING d.data_file_id,f.path
+), columns AS (
+ DELETE FROM meta.ducklake_file_column_stats WHERE data_file_id IN (SELECT data_file_id FROM retired)
+), partitions AS (
+ DELETE FROM meta.ducklake_file_partition_value WHERE data_file_id IN (SELECT data_file_id FROM retired)
+), variants AS (
+ DELETE FROM meta.ducklake_file_variant_stats WHERE data_file_id IN (SELECT data_file_id FROM retired)
+)
+INSERT INTO meta.ducklake_files_scheduled_for_deletion(data_file_id,path,path_is_relative,schedule_start)
+SELECT data_file_id,path,true,statement_timestamp() FROM retired`), string(encoded))
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n != int64(len(files)) {
+		return errDirectSnapshotConflict
+	}
+	return err
+}
+
+func (c *directCatalog) registerCompactionOutputs(ctx context.Context, outputs []directFile) error {
+	data, err := encodeDirectFiles(c.snapshot.nextFileID, outputs)
+	if err != nil {
+		return err
+	}
+	_, err = c.exec(ctx, c.sql(`
+WITH files AS (
+ SELECT * FROM jsonb_to_recordset($1::jsonb) AS f(`+directFileMetadataColumns+`,begin_snapshot bigint,row_id_start bigint,partial_max bigint)
+), registered AS (
+ INSERT INTO meta.ducklake_data_file(data_file_id,table_id,begin_snapshot,path,path_is_relative,file_format,
+   record_count,file_size_bytes,footer_size,row_id_start,partition_id,row_group_count,partial_max)
+ SELECT data_file_id,table_id,begin_snapshot,path,true,'parquet',record_count,file_size_bytes,footer_size,
+   row_id_start,partition_id,row_group_count,partial_max FROM files
+ RETURNING data_file_id,table_id
+)`+directWriteFileStatsSQL), string(data))
+	if err != nil {
+		return err
+	}
+	tables := make(map[int64]bool, len(outputs))
+	for _, f := range outputs {
+		tables[f.table.id] = true
+	}
+	ids := make([]int64, 0, len(tables))
+	for id := range tables {
+		ids = append(ids, id)
+	}
+	result, err := c.exec(ctx, c.sql(`
+UPDATE meta.ducklake_table_stats t SET file_size_bytes=(
+ SELECT coalesce(sum(d.file_size_bytes),0) FROM meta.ducklake_data_file d
+ WHERE d.table_id=t.table_id AND d.end_snapshot IS NULL
+) WHERE t.table_id=ANY($1::bigint[])`), ids)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n != int64(len(tables)) {
+		return fmt.Errorf("direct compaction expected %d DuckLake table statistics rows, updated %d", len(tables), n)
+	}
+	return err
+}
+
+func (s *DuckLakeStore) finishDirectCompactionUploads(ctx context.Context, tx *sql.Tx, scope HostedProjectScope, fence ProjectWriteFence, attempt string, keys []string) error {
+	if _, err := s.directUploadRegistry(scope, fence); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `DELETE FROM pc_native_direct_uploads
+WHERE `+directUploadAttemptFilter+` AND state='uploaded' AND object_key=ANY($8::text[])`,
+		scope.Key.SourceID, scope.Key.ProjectID, scope.CatalogID, scope.StreamID, fence.Epoch, fence.AcquisitionID, attempt, keys)
+	return directUploadRowCount(result, err, len(keys))
+}

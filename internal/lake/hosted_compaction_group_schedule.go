@@ -1,0 +1,274 @@
+package lake
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/olup/porcupine/internal/event"
+)
+
+const hostedCompactionDispatchSpread = time.Minute
+
+type hostedGroupedCompactionClaim struct {
+	nativeCleanupAttempt
+	sweep         time.Time
+	nativePending bool
+	threshold     bool
+}
+
+type hostedCompactionScheduleResult struct {
+	Project       string `json:"project"`
+	State         string `json:"state"`
+	Next          int64  `json:"next_attempt"`
+	Sweep         int64  `json:"sweep_after"`
+	RawSingleton  int64  `json:"raw_singleton_after"`
+	NativePending bool   `json:"native_pending"`
+}
+
+// CompactHostedGroupsDue claims one bounded group of projects. It plans and
+// prepares immutable inputs off the write locks. The executor revalidates the
+// exact inputs under their coordinator sessions. Each pass schedules at most
+// one native fallback, which uses the existing maintenance fence.
+func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Time, coordinator *PostgresProjectCoordinator, activity HostedCompactionActivity, nativeFallback func(context.Context, *ProjectWriteSession) (DuckLakeMaintenanceStats, error)) error {
+	registry, ok := s.registry.(*postgresNativeRegistry)
+	if coordinator == nil || nativeFallback == nil || s.SharedCatalog == nil || !ok {
+		return ErrHostedProjectNotReady
+	}
+	ctx, cancel := context.WithTimeout(ctx, hostedCompactionTimeout)
+	defer cancel()
+	if err := s.Mu.Lock(ctx); err != nil {
+		return err
+	}
+	closed := s.closed
+	s.Mu.Unlock()
+	if closed {
+		return errors.New("DuckLake is closed")
+	}
+	attempt, claims, err := registry.claimHostedCompactionGroup(ctx, now)
+	if err != nil || len(claims) == 0 {
+		return err
+	}
+
+	started := time.Now()
+	results := make([]hostedCompactionOutcome, len(claims))
+	native := make([]bool, len(claims))
+	plans := make([]hostedCompactionPlan, 0, len(claims))
+	members := make([]int, 0, len(claims))
+	var groupBytes int64
+	var groupFiles int
+	for i, claim := range claims {
+		key := ProjectWriteKey{SourceID: registry.source, ProjectID: claim.ProjectID}
+		sweep := !claim.sweep.After(now)
+		if claim.nativePending {
+			native[i] = true
+			continue
+		}
+		if !s.Config.Encrypted {
+			unit, raw, err := registry.planHostedCompaction(ctx, key, now, sweep)
+			if err != nil {
+				if errors.Is(err, ErrDirectLiveUnsupported) {
+					native[i] = true
+				} else {
+					results[i].err = err
+				}
+				continue
+			}
+			if len(unit.fileIDs) > 0 {
+				if groupBytes+unit.bytes > hostedCompactionGroupBytes || groupFiles+len(unit.fileIDs) > hostedCompactionGroupFiles {
+					results[i].stats.More = true
+					continue
+				}
+				members = append(members, i)
+				plans = append(plans, hostedCompactionPlan{key: key, units: []hostedCompactionUnit{unit}})
+				groupBytes += unit.bytes
+				groupFiles += len(unit.fileIDs)
+				continue
+			}
+			results[i].raw = raw
+		}
+		if sweep || claim.threshold || s.Config.Encrypted {
+			native[i], results[i].err = registry.hostedCompactionNeedsNative(ctx, claim.ProjectID, s.Config.Encrypted)
+			if errors.Is(results[i].err, ErrDirectLiveUnsupported) {
+				native[i], results[i].err = true, nil
+			}
+		}
+	}
+	ranFallback := false
+	runFallback := func(i int) {
+		ranFallback = true
+		key := ProjectWriteKey{SourceID: registry.source, ProjectID: claims[i].ProjectID}
+		result := &results[i]
+		result.stats, result.err = runHostedCompaction(ctx, coordinator, key, nativeFallback)
+		native[i] = result.err != nil || result.stats.More
+	}
+	// Honor the least recently attempted project when a known fallback
+	// reaches the front. It can otherwise wait indefinitely behind groups
+	// whose preparations consume the pass budget.
+	if first := slices.Index(native, true); first >= 0 && (len(members) == 0 || first < members[0]) {
+		runFallback(first)
+	}
+	if len(plans) > 0 {
+		for i, item := range s.compactHostedGroup(ctx, coordinator, activity, plans) {
+			member := members[i]
+			results[member] = item
+			if errors.Is(item.err, ErrDirectLiveUnsupported) {
+				native[member], results[member].err = true, nil
+			}
+		}
+	}
+
+	finished := make([]hostedCompactionScheduleResult, len(claims))
+	for i, claim := range claims {
+		if native[i] && !ranFallback && ctx.Err() == nil && time.Since(started) < hostedCompactionBudget {
+			runFallback(i)
+		}
+		var result hostedCompactionOutcome
+		result, finished[i] = scheduleHostedCompactionResult(ctx, now, claim, results[i], native[i])
+		err = errors.Join(err, result.err)
+	}
+	record, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer stop()
+	return errors.Join(err, registry.finishHostedCompactionGroup(record, attempt, now, finished))
+}
+
+func scheduleHostedCompactionResult(ctx context.Context, now time.Time, claim hostedGroupedCompactionClaim, result hostedCompactionOutcome, native bool) (hostedCompactionOutcome, hostedCompactionScheduleResult) {
+	sweep, next, state := claim.sweep, claim.sweep, "ok"
+	switch {
+	case errors.Is(result.err, ErrProjectWriteBusy):
+		state, next, result.err = "waiting", now.Add(hostedCompactionRetry), nil
+	case ctx.Err() != nil:
+		state, next, result.err = "interrupted", now.Add(hostedCompactionRetry), errors.Join(result.err, ctx.Err())
+	case result.err != nil:
+		state, next = "failed", now.Add(hostedCompactionRetry)
+	case native || result.stats.More || result.stats.FilesProcessed > 0:
+		next = now
+	default:
+		if !sweep.After(now) {
+			sweep = nextHostedCompactionSweep(now, claim.ProjectID)
+		}
+		next = sweep
+		if !result.raw.pair.IsZero() && result.raw.pair.Before(next) {
+			next = result.raw.pair
+		}
+	}
+	var singleton int64
+	if !result.raw.singleton.IsZero() {
+		singleton = result.raw.singleton.UnixMilli()
+	}
+	return result, hostedCompactionScheduleResult{
+		Project: claim.ProjectID, State: state, Next: next.UnixMilli(),
+		Sweep: sweep.UnixMilli(), RawSingleton: singleton, NativePending: native,
+	}
+}
+
+func nextHostedCompactionSweep(at time.Time, project string) time.Time {
+	hash := sha256.Sum256([]byte(project))
+	offset := binary.BigEndian.Uint64(hash[:8]) % uint64(hostedCompactionSweep)
+	next := at.Truncate(hostedCompactionSweep).Add(time.Duration(offset))
+	if !next.After(at) {
+		next = next.Add(hostedCompactionSweep)
+	}
+	return next
+}
+
+func (r *postgresNativeRegistry) claimHostedCompactionGroup(ctx context.Context, at time.Time) (string, []hostedGroupedCompactionClaim, error) {
+	ctx, cancel := r.metadataContext(ctx)
+	defer cancel()
+	id := event.NewID()
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `
+WITH source AS MATERIALIZED (
+ SELECT 1 FROM pc_native_sources WHERE source_id=$1 AND fingerprint=$2
+), candidates AS MATERIALIZED (
+ SELECT p.source_id,p.project_id,p.last_attempt,p.pending_files >= $7 OR p.pending_weight >= $8 AS threshold
+ FROM pc_native_compaction p
+ JOIN pc_native_projects c USING(source_id,project_id)
+ WHERE p.source_id=$1 AND p.next_attempt<=$3 AND c.ready=1 AND c.deleted=0
+   AND EXISTS(SELECT 1 FROM source)
+ ORDER BY p.last_attempt,p.project_id
+ FOR UPDATE OF p SKIP LOCKED LIMIT $6
+), claimed AS (
+ UPDATE pc_native_compaction p SET attempt_id=$4,last_attempt=$3,next_attempt=$5,state='running',
+   pending_files=0,pending_weight=0
+ FROM candidates c WHERE p.source_id=c.source_id AND p.project_id=c.project_id
+ RETURNING p.project_id,p.sweep_after,p.native_pending,c.last_attempt,c.threshold
+)
+SELECT EXISTS(SELECT 1 FROM source),c.project_id,c.sweep_after,c.native_pending,c.threshold
+FROM (SELECT 1) v LEFT JOIN claimed c ON true ORDER BY c.last_attempt,c.project_id`,
+		r.source, r.fingerprint, at.UnixMilli(), id, at.Add(hostedCompactionClaimTTL).UnixMilli(), hostedCompactionGroupProjects,
+		hostedCompactionTierOneFiles, hostedCompactionGroupBytes)
+	if err != nil {
+		return "", nil, err
+	}
+	defer rows.Close()
+	var claims []hostedGroupedCompactionClaim
+	for rows.Next() {
+		var valid bool
+		var project sql.NullString
+		var sweep sql.NullInt64
+		var native, threshold sql.NullBool
+		if err := rows.Scan(&valid, &project, &sweep, &native, &threshold); err != nil {
+			return "", nil, err
+		}
+		if !valid {
+			return "", nil, errors.New("DuckLake source unavailable")
+		}
+		if project.Valid {
+			claims = append(claims, hostedGroupedCompactionClaim{
+				nativeCleanupAttempt: nativeCleanupAttempt{ProjectID: project.String, ID: id},
+				sweep:                time.UnixMilli(sweep.Int64), nativePending: native.Bool, threshold: threshold.Bool,
+			})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", nil, err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return "", nil, context.DeadlineExceeded
+	}
+	return id, claims, tx.Commit()
+}
+
+func (r *postgresNativeRegistry) finishHostedCompactionGroup(ctx context.Context, attempt string, now time.Time, finished []hostedCompactionScheduleResult) error {
+	ctx, cancel := r.metadataContext(ctx)
+	defer cancel()
+	encoded, err := json.Marshal(finished)
+	if err != nil {
+		return err
+	}
+	// Live groups can increment several of these rows in one catalog
+	// transaction. Finish locks the same rows in project ID order.
+	_, err = r.db.ExecContext(ctx, `
+WITH results AS (
+ SELECT * FROM jsonb_to_recordset($3::jsonb) AS f(
+   project text,state text,next_attempt bigint,sweep_after bigint,raw_singleton_after bigint,native_pending boolean)
+), locked AS MATERIALIZED (
+ SELECT f.* FROM results f JOIN pc_native_compaction p ON p.project_id=f.project
+ WHERE p.source_id=$1 AND p.attempt_id=$2 AND p.state='running'
+ ORDER BY p.project_id COLLATE "C" FOR UPDATE OF p
+)
+UPDATE pc_native_compaction p SET state=f.state,sweep_after=f.sweep_after,native_pending=f.native_pending,
+ raw_singleton_after=f.raw_singleton_after,
+ next_attempt=CASE WHEN f.state='ok' AND p.pending_files>0
+   THEN least(f.next_attempt, CASE
+     WHEN p.pending_files >= $5 OR p.pending_weight >= $6 THEN
+       $4::bigint + mod(abs(hashtext(p.project_id)::bigint),$7::bigint)
+     WHEN f.raw_singleton_after>0 THEN greatest(f.raw_singleton_after,$4::bigint+$7::bigint)
+     ELSE $4::bigint+$8::bigint END)
+   ELSE f.next_attempt END
+FROM locked f
+WHERE p.source_id=$1 AND p.attempt_id=$2 AND p.project_id=f.project AND p.state='running'`,
+		r.source, attempt, string(encoded), now.UnixMilli(), hostedCompactionTierOneFiles,
+		hostedCompactionGroupBytes, hostedCompactionDispatchSpread.Milliseconds(), hostedCompactionTierOneAge.Milliseconds())
+	return err
+}

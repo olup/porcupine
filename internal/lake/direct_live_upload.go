@@ -8,18 +8,21 @@ import (
 	"time"
 )
 
-const directLiveUploadWorkers = 64
+const directGroupUploadWorkers = 64
 
-type directLiveUpload struct {
-	prepared *directPreparedLive
-	intent   directUploadIntent
-	files    []directFile
-	results  []directLivePUTResult
-	ctx      context.Context
-	cancel   context.CancelFunc
+type directGroupUpload struct {
+	ctx         context.Context
+	catalog     *directCatalog
+	intent      directUploadIntent
+	files       []directFile
+	results     []directGroupPUTResult
+	putCtx      context.Context
+	cancelPUT   context.CancelFunc
+	recordError func(context.Context, error, time.Time)
+	err         error
 }
 
-type directLivePUTResult struct {
+type directGroupPUTResult struct {
 	attempted bool
 	err       error
 }
@@ -29,15 +32,7 @@ func (s *DuckLakeStore) uploadDirectLiveGroup(ctx context.Context, prepared []*d
 		return 0
 	}
 	started := time.Now()
-	// PUTs can end with ambiguous outcomes. Leave time to record the known
-	// outcomes and keep unrelated, successful members eligible for commit.
-	settleReserve := min(time.Second, max(0, time.Until(deadline))/2)
-	putDeadline := deadline.Add(-settleReserve)
-	putCtx, cancel := context.WithDeadline(ctx, putDeadline)
-	defer cancel()
-
-	uploads := make([]*directLiveUpload, 0, len(prepared))
-	intents := make([]directUploadIntent, 0, len(prepared))
+	uploads := make([]*directGroupUpload, 0, len(prepared))
 	for _, p := range prepared {
 		if p.outcome.Err != nil || p.outcome.Result != nil {
 			continue
@@ -46,46 +41,87 @@ func (s *DuckLakeStore) uploadDirectLiveGroup(ctx context.Context, prepared []*d
 			p.recordPhaseError(p.ctx, err, deadline, "upload")
 			continue
 		}
-		upload, err := s.prepareDirectLiveUpload(p)
+		files := slices.Clone(p.files)
+		for _, d := range p.deletes {
+			if !d.wholeFile {
+				files = append(files, d.file)
+			}
+		}
+		upload, err := s.prepareDirectGroupUpload(p.ctx, p.catalog, p.evidence.Scope, p.fence, p.member.Session, files)
 		if err != nil {
 			p.outcome.Err = err
 			continue
 		}
+		p.attemptID = upload.intent.AttemptID
+		upload.recordError = func(ctx context.Context, err error, deadline time.Time) {
+			p.recordPhaseError(ctx, err, deadline, "upload")
+		}
 		uploads = append(uploads, upload)
-		intents = append(intents, upload.intent)
 	}
-	if len(uploads) == 0 {
-		return time.Since(started)
-	}
+	s.uploadDirectGroup(ctx, uploads, deadline, stats)
+	return time.Since(started)
+}
 
+func (s *DuckLakeStore) prepareDirectGroupUpload(ctx context.Context, catalog *directCatalog, scope HostedProjectScope, fence ProjectWriteFence, session *ProjectWriteSession, files []directFile) (*directGroupUpload, error) {
+	if len(files) == 0 {
+		return nil, errors.New("direct catalog commit has no objects to upload")
+	}
+	uris := make([]string, len(files))
+	for i, file := range files {
+		if len(file.data) == 0 || file.size != int64(len(file.data)) {
+			return nil, errors.New("invalid prepared direct writer object")
+		}
+		uris[i] = file.uri
+	}
+	intent, err := s.directUploadIntent(scope, fence, session, uris)
+	if err != nil {
+		return nil, err
+	}
+	return &directGroupUpload{ctx: ctx, catalog: catalog, intent: intent, files: files}, nil
+}
+
+// Share the upload ledger between live writes and compaction. An ambiguous PUT
+// stays started until reconciliation witnesses the object.
+func (s *DuckLakeStore) uploadDirectGroup(ctx context.Context, uploads []*directGroupUpload, deadline time.Time, stats *DirectLiveCycleStats) {
+	if len(uploads) == 0 {
+		return
+	}
+	settleReserve := min(time.Second, max(0, time.Until(deadline))/2)
+	putDeadline := deadline.Add(-settleReserve)
+	putCtx, cancel := context.WithDeadline(ctx, putDeadline)
+	defer cancel()
+
+	intents := make([]directUploadIntent, len(uploads))
+	for i, upload := range uploads {
+		intents[i] = upload.intent
+	}
 	registry := s.registry.(*postgresNativeRegistry)
 	stats.AttemptedPGStatements++
 	registered, err := registry.writeDirectUploadGroup(putCtx, registerDirectUploadGroupSQL, intents)
-	authorized := make([]*directLiveUpload, 0, len(uploads))
+	authorized := make([]*directGroupUpload, 0, len(uploads))
 	for _, upload := range uploads {
-		p, intent := upload.prepared, &upload.intent
+		intent := &upload.intent
 		count := registered[intent.AttemptID]
 		switch {
 		case err != nil:
-			p.recordPhaseError(putCtx, err, deadline, "upload")
+			upload.setError(putCtx, err, deadline)
 			// A lost PostgreSQL reply may have left these rows registered.
 			intent.Pending = intent.Keys
 		case count != len(intent.Keys):
-			p.outcome.Err = ErrProjectWriteFenceStale
+			upload.setError(putCtx, ErrProjectWriteFenceStale, deadline)
 			if count > 0 {
 				intent.Pending = intent.Keys
 			}
 		default:
-			p.attemptID = intent.AttemptID
-			upload.ctx, upload.cancel = directLivePhaseContext(p.ctx, putDeadline)
-			upload.results = make([]directLivePUTResult, len(upload.files))
+			upload.putCtx, upload.cancelPUT = directLivePhaseContext(upload.ctx, putDeadline)
+			upload.results = make([]directGroupPUTResult, len(upload.files))
 			authorized = append(authorized, upload)
 		}
 	}
-	runDirectLivePUTs(authorized)
+	runDirectGroupPUTs(authorized)
 	for _, upload := range authorized {
-		upload.recordPUTs(putDeadline)
-		upload.cancel()
+		upload.recordPUTs(putDeadline, stats)
+		upload.cancelPUT()
 	}
 
 	intents = intents[:0]
@@ -96,53 +132,35 @@ func (s *DuckLakeStore) uploadDirectLiveGroup(ctx context.Context, prepared []*d
 			intents = append(intents, intent)
 		}
 	}
-	if len(intents) > 0 {
-		settleCtx, cancel := context.WithDeadline(ctx, deadline)
-		defer cancel()
-		stats.AttemptedPGStatements++
-		settled, err := registry.writeDirectUploadGroup(settleCtx, settleDirectUploadGroupSQL, intents)
-		for _, upload := range authorized {
-			p := upload.prepared
-			if p.outcome.Err != nil {
-				continue
-			}
-			if err != nil {
-				p.recordPhaseError(settleCtx, err, deadline, "upload")
-			} else if settled[p.attemptID] != len(upload.files) {
-				p.outcome.Err = ErrProjectWriteFenceStale
-			}
+	if len(intents) == 0 {
+		return
+	}
+	settleCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	stats.AttemptedPGStatements++
+	settled, err := registry.writeDirectUploadGroup(settleCtx, settleDirectUploadGroupSQL, intents)
+	for _, upload := range authorized {
+		if upload.err != nil {
+			continue
+		}
+		if err != nil {
+			upload.setError(settleCtx, err, deadline)
+		} else if settled[upload.intent.AttemptID] != len(upload.files) {
+			upload.setError(settleCtx, ErrProjectWriteFenceStale, deadline)
 		}
 	}
-	return time.Since(started)
 }
 
-func (s *DuckLakeStore) prepareDirectLiveUpload(p *directPreparedLive) (*directLiveUpload, error) {
-	files := slices.Clone(p.files)
-	for _, d := range p.deletes {
-		if !d.wholeFile {
-			files = append(files, d.file)
-		}
+func (u *directGroupUpload) setError(ctx context.Context, err error, deadline time.Time) {
+	u.err = directLivePhaseError(ctx, err)
+	if u.recordError != nil {
+		u.recordError(ctx, u.err, deadline)
 	}
-	if len(files) == 0 {
-		return nil, errors.New("direct live commit has no objects to upload")
-	}
-	uris := make([]string, len(files))
-	for i, file := range files {
-		if len(file.data) == 0 || file.size != int64(len(file.data)) {
-			return nil, errors.New("invalid prepared direct writer object")
-		}
-		uris[i] = file.uri
-	}
-	intent, err := s.directUploadIntent(p.evidence.Scope, p.fence, p.member.Session, uris)
-	if err != nil {
-		return nil, err
-	}
-	return &directLiveUpload{prepared: p, intent: intent, files: files}, nil
 }
 
-func runDirectLivePUTs(uploads []*directLiveUpload) {
+func runDirectGroupPUTs(uploads []*directGroupUpload) {
 	type job struct {
-		upload *directLiveUpload
+		upload *directGroupUpload
 		index  int
 	}
 	var total, maxFiles int
@@ -152,18 +170,18 @@ func runDirectLivePUTs(uploads []*directLiveUpload) {
 	}
 	queue := make(chan job)
 	var workers sync.WaitGroup
-	for range min(directLiveUploadWorkers, total) {
+	for range min(directGroupUploadWorkers, total) {
 		workers.Go(func() {
 			for job := range queue {
 				upload, i := job.upload, job.index
 				result := &upload.results[i]
-				if err := context.Cause(upload.ctx); err != nil {
+				if err := context.Cause(upload.putCtx); err != nil {
 					result.err = err
 					continue
 				}
 				result.attempted = true
-				result.err = upload.prepared.catalog.upload(upload.ctx, upload.files[i], upload.intent.Keys[i])
-				result.err = directLivePhaseError(upload.ctx, result.err)
+				result.err = upload.catalog.upload(upload.putCtx, upload.files[i], upload.intent.Keys[i])
+				result.err = directLivePhaseError(upload.putCtx, result.err)
 			}
 		})
 	}
@@ -180,13 +198,12 @@ func runDirectLivePUTs(uploads []*directLiveUpload) {
 	workers.Wait()
 }
 
-func (u *directLiveUpload) recordPUTs(deadline time.Time) {
-	p := u.prepared
+func (u *directGroupUpload) recordPUTs(deadline time.Time, stats *DirectLiveCycleStats) {
 	var err error
 	for i, result := range u.results {
 		if result.attempted {
-			p.stats.AttemptedPUTs++
-			p.stats.CompressedBytes += u.files[i].size
+			stats.AttemptedPUTs++
+			stats.CompressedBytes += u.files[i].size
 		}
 		switch {
 		case !result.attempted:
@@ -198,5 +215,5 @@ func (u *directLiveUpload) recordPUTs(deadline time.Time) {
 			err = result.err
 		}
 	}
-	p.recordPhaseError(u.ctx, err, deadline, "upload")
+	u.setError(u.putCtx, err, deadline)
 }

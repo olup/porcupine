@@ -28,6 +28,7 @@ import (
 const (
 	maxDirectParquetFileBytes = 64 << 20
 	maxDirectStagedBytes      = 64 << 20
+	directParquetCellBytes    = 16 // Fixed-width values, string offsets, and validity bits.
 )
 
 func (c *directCatalog) stageDirectEvents(ctx context.Context, events []PreparedLakeProjection) ([]directFile, error) {
@@ -161,7 +162,7 @@ func encodeDirectParquet(ctx context.Context, columns []directColumn, rows [][]a
 	var inputBytes int64
 	for _, row := range rows {
 		for _, value := range row {
-			inputBytes += 16 // Fixed-width values, string offsets, and validity bits.
+			inputBytes += directParquetCellBytes
 			if s, ok := value.(string); ok {
 				inputBytes += int64(len(s))
 			}
@@ -412,10 +413,14 @@ func (c *directCatalog) scanParquet(ctx context.Context, f directFile, fields []
 		return err
 	}
 	defer p.Close()
+	return scanDirectParquet(ctx, p, f, fields, deleted, memory.DefaultAllocator, visit)
+}
+
+func scanDirectParquet(ctx context.Context, p *file.Reader, f directFile, fields []directColumn, deleted map[int64]int64, allocator memory.Allocator, visit func(directReadRow) error) error {
 	if p.NumRows() != f.rows {
 		return errors.New("direct live writer Parquet row count differs from catalog")
 	}
-	reader, err := pqarrow.NewFileReader(p, pqarrow.ArrowReadProperties{BatchSize: 4096}, memory.DefaultAllocator)
+	reader, err := pqarrow.NewFileReader(p, pqarrow.ArrowReadProperties{BatchSize: 4096}, allocator)
 	if err != nil {
 		return err
 	}
@@ -507,7 +512,7 @@ func (c *directCatalog) scanParquet(ctx context.Context, f directFile, fields []
 }
 
 func (f directFile) allowsMissingColumn(column directColumn) bool {
-	if column.id == directDeleteSnapshotColumn.id {
+	if column.id == directDeleteSnapshotColumn.id || column.id == directCompactionRowIDColumn.id {
 		return true
 	}
 	// Hosted schema 4 added tenant_id with a NULL default. Initialization
