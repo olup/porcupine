@@ -200,6 +200,9 @@ func TestDuckLakeS3SharedPostgresHostedDeletionInventoryAndDrop(t *testing.T) {
 	if counts := writeDirectUploadTestGroup(t, registry, settleDirectUploadGroupSQL, attempt); len(counts) != 0 {
 		t.Fatalf("retired keys were reusable after project drop = %v", counts)
 	}
+	if err := owner.Release(); err != nil {
+		t.Fatal(err)
+	}
 	b.Config.Hosted, b.Config.DisableCleanup = true, false
 	b.Config.RestoreWindow, b.Config.RestoreMaxReaderTime, b.Config.RestoreSafetyMargin = time.Second, time.Second, time.Second
 	b.Config.SnapshotRetention, b.Config.CleanupGrace = time.Second, 3*time.Second
