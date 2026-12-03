@@ -85,6 +85,8 @@ Hosted analytical admission sets aside one of the two default query slots while 
 
 Live flushes that fall back to DuckDB use the project's engine. A hosted worker keeps up to `ducklake.max_open_projects` engines open and closes the least recently used idle engine when it needs another. Reopening an engine is expensive. In the OVH test above, an isolated 25-event flush used 0.52 CPU-seconds with a resident engine and 1.94 CPU-seconds when the engine had to reopen.
 
+On Linux, workers verify the installed DuckDB extensions once per process and reuse sealed copies for later engine opens. If an installed file changes or the worker cannot create a sealed copy, DuckDB verifies signatures during engine open.
+
 Hosted workers use these defaults. The worker memory budget can reduce the effective per-engine limit and the number of resident engines.
 
 | Setting | Hosted default |

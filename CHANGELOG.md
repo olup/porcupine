@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- On Linux, workers verify signed DuckDB extensions once per process and reuse the verified files when opening engines. If the installed files change or cannot be cached safely, engines use DuckDB's signed loader. [Resident project engines](docs/reference/shared-deployment.md#resident-project-engines)
+
 ## 0.30.0
 
 - Hosted workers budget memory against the smallest finite Linux memory cgroup limit they can read, or 2 GiB when none is visible. Project engines and private maintenance engines share half of that limit. An opening or leased engine counts at its `ducklake.memory_mb` plus 16 MiB, and an idle engine counts at its last reported DuckDB memory use, including cached Parquet blocks. When the total would exceed the share, or cgroup usage excluding inactive file pages reaches 80% of the limit, the worker closes idle engines in least-recently-used order. If active work still holds the budget, queries return HTTP 429 with `worker_limited` and live flushes retry. `ducklake.memory_mb` and `ducklake.max_open_projects` remain upper bounds. This replaces the hosted cache limit of four times `memory_mb`; standalone keeps that limit. (#236) [Worker memory budget](docs/reference/shared-deployment.md#worker-memory-budget)

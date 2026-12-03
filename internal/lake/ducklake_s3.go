@@ -116,12 +116,15 @@ func (s *DuckLakeObjectStore) Configure(ctx context.Context, db *sql.DB, project
 	return s.configureNamed(ctx, db, project, "pc_analytics_s3")
 }
 
-func (s *DuckLakeObjectStore) configureNamed(ctx context.Context, db *sql.DB, project, secretName string) (string, error) {
-	extensions := []string{"httpfs"}
-	if s.Config.AccessKeyID == "" {
-		extensions = append(extensions, "aws")
+func (c DuckLakeS3Config) duckDBExtensions() []string {
+	if c.AccessKeyID == "" {
+		return []string{"httpfs", "aws"}
 	}
-	for _, extension := range extensions {
+	return []string{"httpfs"}
+}
+
+func (s *DuckLakeObjectStore) configureNamed(ctx context.Context, db *sql.DB, project, secretName string) (string, error) {
+	for _, extension := range s.Config.duckDBExtensions() {
 		if _, err := db.ExecContext(ctx, "LOAD "+extension); err != nil {
 			if _, err := db.ExecContext(ctx, "INSTALL "+extension+"; LOAD "+extension); err != nil {
 				return "", analyticalS3ConfigurationFailure(ctx, "extension loading")
