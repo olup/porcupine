@@ -93,6 +93,6 @@ With `capture_pageleave` and `request_batching` enabled, `posthog-js` sends
 `/e/`, `/i/v0/e/`, `/capture/`, and `/batch/` accept this
 [base64 form encoding](native-and-segment-ingestion.md#base64-form-encoding).
 The browser reports whether it queued a beacon. To see server-side refusals,
-check [ingestion rejection metrics](observability.md#read-the-dashboard).
+check [ingestion rejection metrics](observability.md#interpret-metrics).
 
 For fixture provenance, test commands, and SDK upgrade checks, see [SDK compatibility tests](../design/sdk-compatibility-tests.md).
