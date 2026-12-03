@@ -54,6 +54,12 @@ func (c *extensionCache) verify(names []string) {
 	// DuckDB's second open to a different file.
 	directory := fmt.Sprintf("/proc/self/fd/%d", c.directory.Fd())
 	for _, name := range names {
+		// LOAD is a no-op for a name already loaded by a dependency. Only
+		// cache an extension when this LOAD will check the sealed file.
+		var loaded bool
+		if err := db.QueryRow("SELECT EXISTS (SELECT 1 FROM duckdb_extensions() WHERE extension_name=? AND loaded)", name).Scan(&loaded); err != nil || loaded {
+			continue
+		}
 		source := filepath.Join(home, ".duckdb", "extensions", version, platform, name+".duckdb_extension")
 		path := filepath.Join(directory, name+".duckdb_extension")
 		file, err := sealExtensionFile(source, path)
