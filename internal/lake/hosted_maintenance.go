@@ -2,16 +2,19 @@ package lake
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
+
+const hostedRewriteDeletes = "CALL ducklake_rewrite_data_files('lake',delete_threshold=>0,max_compacted_files=>1)"
 
 // MaintainHostedProject compacts an existing open hosted catalog under the caller's
 // already-held coordinator session. Callers own the maintenance cadence and must
 // not call Release inside it. CleanupHostedProject owns history expiry.
-// One extra engine per store is allowed while cleanup is held. Its normal resource
-// limits apply, and its resident project lease prevents store close until it returns.
+// The store limits maintenance to one private engine at a time.
 //
 // The pass runs bounded units, each one guarded native transaction: merges of at
 // most about hostedMergeUnitFiles input files, then one rewrite of files with
@@ -21,10 +24,18 @@ import (
 // files. That first unit always runs, so constant ingestion cannot starve
 // compaction.
 func (s *DuckLakeStore) MaintainHostedProject(ctx context.Context, session *ProjectWriteSession) (stats DuckLakeMaintenanceStats, err error) {
-	err = s.runHostedMaintenance(ctx, session, func(ctx context.Context, p *ProjectLake, fence ProjectWriteFence, scope HostedProjectScope) error {
+	err = s.runHostedMaintenance(ctx, session, func(ctx context.Context, fence ProjectWriteFence, scope HostedProjectScope, open func() (*ProjectLake, error)) error {
 		registry, ok := s.registry.(*postgresNativeRegistry)
 		if !ok {
 			return ErrHostedProjectNotReady
+		}
+		rewrite, merge, err := registry.hostedMaintenanceCandidates(ctx, scope, fence, true)
+		if err != nil || (!rewrite && !merge) {
+			return err
+		}
+		p, err := open()
+		if err != nil {
+			return err
 		}
 		started := time.Now()
 		defer func() { stats.CompactMS = float64(time.Since(started)) / float64(time.Millisecond) }()
@@ -38,7 +49,7 @@ func (s *DuckLakeStore) MaintainHostedProject(ctx context.Context, session *Proj
 			return session.Contended(ctx)
 		}
 		schema := `"` + SharedNativeSchema(scope.CatalogID) + `"`
-		for window := hostedMergeUnitFiles; ; {
+		for window := hostedMergeUnitFiles; merge; {
 			if stop, err := yield(); err != nil || stop {
 				stats.More = err == nil
 				return err
@@ -68,19 +79,23 @@ func (s *DuckLakeStore) MaintainHostedProject(ctx context.Context, session *Proj
 			// partition. Widen it rather than stall behind those files.
 			window *= 2
 		}
+		if !rewrite {
+			return nil
+		}
 		if stop, err := yield(); err != nil || stop {
 			stats.More = err == nil
 			return err
 		}
-		return p.hostedMaintenanceStatement(ctx, session, fence, "CALL ducklake_rewrite_data_files('lake',delete_threshold=>0,max_compacted_files=>1)", false, &stats)
+		return p.hostedMaintenanceStatement(ctx, session, fence, hostedRewriteDeletes, false, &stats)
 	})
 	stats.Completed = err == nil
 	return stats, err
 }
 
-// runHostedMaintenance advances the session's fence and opens a private engine.
-// Every native transaction rereads the PostgreSQL fence and checks it at commit.
-func (s *DuckLakeStore) runHostedMaintenance(ctx context.Context, session *ProjectWriteSession, work func(context.Context, *ProjectLake, ProjectWriteFence, HostedProjectScope) error) error {
+// runHostedMaintenance advances the session's fence before reading candidates.
+// Work opens a private engine only when it needs a DuckLake command. Every native
+// transaction rereads the PostgreSQL fence and checks it at commit.
+func (s *DuckLakeStore) runHostedMaintenance(ctx context.Context, session *ProjectWriteSession, work func(context.Context, ProjectWriteFence, HostedProjectScope, func() (*ProjectLake, error)) error) error {
 	if session == nil || s.SharedCatalog == nil || session.key.SourceID != s.Config.SharedSourceID {
 		return ErrProjectWriteFenceStale
 	}
@@ -91,6 +106,22 @@ func (s *DuckLakeStore) runHostedMaintenance(ctx context.Context, session *Proje
 			return err
 		}
 		defer s.cleanup.Unlock()
+		if err := s.Mu.Lock(nativeCtx); err != nil {
+			return err
+		}
+		_, err = s.sourceIDLocked(nativeCtx)
+		if err == nil {
+			s.maintaining = true
+		}
+		s.Mu.Unlock()
+		if err != nil {
+			return err
+		}
+		defer func() {
+			_ = s.Mu.Lock(context.Background())
+			s.maintaining = false
+			s.Mu.Unlock()
+		}()
 		scope, err := s.LookupHostedProjectExisting(nativeCtx, session.key)
 		if err != nil {
 			return err
@@ -99,18 +130,70 @@ func (s *DuckLakeStore) runHostedMaintenance(ctx context.Context, session *Proje
 		if err := s.AdvanceWriteFence(nativeCtx, fence); err != nil {
 			return err
 		}
-		_, release, err := s.leaseHostedProjectExisting(nativeCtx, scope.Key.ProjectID)
-		if err != nil {
+		var p *ProjectLake
+		var release func()
+		defer func() {
+			if p != nil {
+				err = errors.Join(err, p.DB.Close())
+			}
+			if release != nil {
+				release()
+			}
+		}()
+		open := func() (*ProjectLake, error) {
+			if p != nil {
+				return p, nil
+			}
+			_, finish, err := s.leaseHostedProjectExisting(nativeCtx, scope.Key.ProjectID)
+			if err != nil {
+				return nil, err
+			}
+			p, err = s.openProjectEngine(nativeCtx, scope.Key.ProjectID, nil, true, true)
+			if err != nil {
+				finish()
+				return nil, err
+			}
+			release = finish
+			return p, nil
+		}
+		if err := work(nativeCtx, fence, scope, open); err != nil {
 			return err
 		}
-		defer release()
-		p, err := s.openProjectEngine(nativeCtx, scope.Key.ProjectID, nil, true, true)
-		if err != nil {
-			return err
-		}
-		defer func() { err = errors.Join(err, p.DB.Close()) }()
-		return work(nativeCtx, p, fence, scope)
+		return nativeCtx.Err()
 	})
+}
+
+// DuckLake 1.1 needs an active delete file or inlined file deletions to rewrite,
+// and at least two active files below its merge size limit in one table.
+// These are necessary conditions. DuckLake checks the remaining eligibility.
+func (r *postgresNativeRegistry) hostedMaintenanceCandidates(ctx context.Context, scope HostedProjectScope, fence ProjectWriteFence, checkMerge bool) (rewrite, merge bool, err error) {
+	bounded, cancel := r.metadataContext(ctx)
+	defer cancel()
+	schema := SharedNativeSchema(scope.CatalogID)
+	var known bool
+	err = r.db.QueryRowContext(bounded, strings.ReplaceAll(`
+SELECT coalesce((SELECT count(*)=1 AND bool_and(value='1.1') FROM meta.ducklake_metadata
+                 WHERE scope IS NULL AND key='version'),false),
+       EXISTS (SELECT 1 FROM meta.ducklake_delete_file WHERE end_snapshot IS NULL)
+       OR EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                  WHERE n.nspname=$8 AND starts_with(c.relname,'ducklake_inlined_delete_')),
+       $7 AND EXISTS (
+           SELECT 1 FROM meta.ducklake_data_file WHERE end_snapshot IS NULL AND file_size_bytes<$9
+           GROUP BY table_id HAVING count(*)>=2)
+FROM pc_native_hosted_streams h WHERE `+ownedHostedStream+` AND h.state='open'`, "meta.", `"`+schema+`".`),
+		directCatalogArgs([]any{scope.Key.SourceID, scope.Key.ProjectID, scope.CatalogID, scope.StreamID,
+			fence.Epoch, fence.AcquisitionID, checkMerge, schema, hostedMergeFileSize})...).Scan(&known, &rewrite, &merge)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, ErrProjectWriteFenceStale
+	}
+	if ctx.Err() != nil {
+		return false, false, ctx.Err()
+	}
+	if err != nil || !known {
+		// Metadata we cannot interpret does not prove that the pass is idle.
+		return true, checkMerge, nil
+	}
+	return rewrite, merge, nil
 }
 
 func (p *ProjectLake) hostedMaintenanceStatement(ctx context.Context, session *ProjectWriteSession, fence ProjectWriteFence, statement string, forceSnapshot bool, stats *DuckLakeMaintenanceStats) error {

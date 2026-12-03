@@ -1,6 +1,7 @@
 package lake
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -199,10 +200,30 @@ func TestDuckLakeS3SharedPostgresHostedDeletionInventoryAndDrop(t *testing.T) {
 	if counts := writeDirectUploadTestGroup(t, registry, settleDirectUploadGroupSQL, attempt); len(counts) != 0 {
 		t.Fatalf("retired keys were reusable after project drop = %v", counts)
 	}
+	if err := owner.Release(); err != nil {
+		t.Fatal(err)
+	}
 	b.Config.Hosted, b.Config.DisableCleanup = true, false
 	b.Config.RestoreWindow, b.Config.RestoreMaxReaderTime, b.Config.RestoreSafetyMargin = time.Second, time.Second, time.Second
 	b.Config.SnapshotRetention, b.Config.CleanupGrace = time.Second, 3*time.Second
+	b.Config.CleanupInterval = time.Minute
 	now := time.Now().UTC()
+	passes := 0
+	for range 2 {
+		err := b.CleanupHostedDue(ctx, now, coordinator, func(ctx context.Context, session *ProjectWriteSession, at time.Time) (HostedCleanupStats, error) {
+			if session.key != other.Key {
+				t.Fatalf("scheduled history cleanup reopened the dropped project: %v", session.key)
+			}
+			passes++
+			return b.CleanupHostedProject(ctx, session, at, now)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if passes != 1 {
+		t.Fatalf("scheduled history cleanup ran %d passes for the remaining project", passes)
+	}
 	if err := b.CleanupHostedRetiredDirectUploads(ctx, now, now); err != nil {
 		t.Fatal("retired intent should wait for the missing object", err)
 	}

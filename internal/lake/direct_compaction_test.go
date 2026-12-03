@@ -46,7 +46,11 @@ func TestDuckLakeS3SharedPostgresDirectCompactionEquivalence(t *testing.T) {
 
 	owner := acquireFenceSession(t, coordinator, native.Key)
 	var baseline DuckLakeMaintenanceStats
-	err := reader.runHostedMaintenance(ctx, owner, func(ctx context.Context, p *ProjectLake, fence ProjectWriteFence, _ HostedProjectScope) error {
+	err := reader.runHostedMaintenance(ctx, owner, func(ctx context.Context, fence ProjectWriteFence, _ HostedProjectScope, open func() (*ProjectLake, error)) error {
+		p, err := open()
+		if err != nil {
+			return err
+		}
 		return p.hostedMaintenanceStatement(ctx, owner, fence, "CALL ducklake_merge_adjacent_files('lake','current_events',max_compacted_files=>1)", false, &baseline)
 	})
 	if err != nil || baseline.FilesProcessed != 3 || baseline.FilesCreated != 1 {

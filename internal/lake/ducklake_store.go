@@ -28,6 +28,7 @@ type DuckLakeStore struct {
 	owner            *os.File
 	Mu               syncx.ContextMutex
 	cleanup          syncx.ContextMutex
+	maintaining      bool // Hosted maintenance may run without a project lease.
 	Projects         map[string]*ProjectLake
 	closed           bool
 	Remote           *DuckLakeObjectStore
@@ -541,6 +542,7 @@ func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, i
 			return fail(err)
 		}
 	}
+	createSharedBase := s.SharedCatalog != nil && !ready
 	if ready {
 		var actual string
 		if err = db.QueryRowContext(ctx, "SELECT id FROM lake.catalog_identity").Scan(&actual); err != nil || actual != catalogID {
@@ -566,13 +568,22 @@ func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, i
 			tx.Rollback()
 			return fail(err)
 		}
+		if createSharedBase {
+			// Commit the initial shared tables with the catalog identity in one snapshot.
+			if _, err = tx.ExecContext(ctx, duckLakeSchema); err != nil {
+				tx.Rollback()
+				return fail(err)
+			}
+		}
 		if err = tx.Commit(); err != nil {
 			return fail(err)
 		}
 	}
 	if !existingOnly {
-		if _, err = db.ExecContext(ctx, duckLakeSchema); err != nil {
-			return fail(err)
+		if !createSharedBase {
+			if _, err = db.ExecContext(ctx, duckLakeSchema); err != nil {
+				return fail(err)
+			}
 		}
 		if err = migrateLakeCatalog(ctx, db); err != nil {
 			return fail(err)
@@ -972,7 +983,7 @@ func (s *DuckLakeStore) Close() error {
 	if s.closed {
 		return nil
 	}
-	if len(s.opening) != 0 || s.deletionActive || s.checkpointActive != 0 {
+	if len(s.opening) != 0 || s.deletionActive || s.checkpointActive != 0 || s.maintaining {
 		return errors.New("DuckLake is in use")
 	}
 	for _, p := range s.Projects {
