@@ -27,7 +27,7 @@ func verifyCheckpointReferences(ctx context.Context, checkpoint *NativeCheckpoin
 }
 
 func verifyCheckpointCatalogReferences(ctx context.Context, checkpoint *NativeCheckpoint, catalog NativeBackupCatalog, objects map[string]nativeCheckpointObject) (result error) {
-	db, err := sql.Open("duckdb", "")
+	db, err := openDuckDB(ctx, "", "ducklake")
 	if err != nil {
 		return err
 	}

@@ -287,7 +287,7 @@ func (p *ProjectLake) markSharedDeleted(ctx context.Context) error {
 }
 
 func (s *DuckLakeStore) openSharedDeletionProject(ctx context.Context, project, catalogID string) (*ProjectLake, error) {
-	db, err := sql.Open("duckdb", "")
+	db, err := openDuckDB(ctx, "", s.duckDBExtensions()...)
 	if err != nil {
 		return nil, err
 	}

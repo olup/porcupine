@@ -16,6 +16,10 @@ func RestoreNativeProject(ctx context.Context, target *DuckLakeStore, reader Nat
 	if err != nil {
 		return err
 	}
+	var archiveExtensions []string
+	if archive, ok := reader.(*NativeBackupS3); ok {
+		archiveExtensions = archive.config.duckDBExtensions()
+	}
 	project, err := target.openProjectInitialized(ctx, c.ProjectID, func(ctx context.Context, db *sql.DB) error {
 		dataPath := ""
 		archiveCA := ""
@@ -122,7 +126,7 @@ func RestoreNativeProject(ctx context.Context, target *DuckLakeStore, reader Nat
 			}
 		}
 		return nil
-	})
+	}, archiveExtensions...)
 	if err != nil {
 		return err
 	}
@@ -145,7 +149,11 @@ func RestoreNativeProject(ctx context.Context, target *DuckLakeStore, reader Nat
 // Attach its catalog read-only and translate rows while copying, leaving the
 // verified archive unchanged.
 func validateNativeRestoreCatalog(ctx context.Context, reader NativeBackupReader, m NativeBackupManifest, c NativeBackupCatalog, stage string, targetEncrypted bool) (legacy bool, result error) {
-	db, err := sql.Open("duckdb", "")
+	extensions := []string{"ducklake"}
+	if archive, ok := reader.(*NativeBackupS3); ok {
+		extensions = append(extensions, archive.config.duckDBExtensions()...)
+	}
+	db, err := openDuckDB(ctx, "", extensions...)
 	if err != nil {
 		return false, err
 	}

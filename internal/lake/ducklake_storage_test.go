@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/olup/porcupine/internal/event"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/olup/porcupine/internal/event"
 )
 
 func openLakeStorageTest(t *testing.T, directory string, maxOpen int) *DuckLakeStore {
@@ -245,6 +247,57 @@ func TestDuckLakeStorageChangedOpenCatalogAndLockdown(t *testing.T) {
 	}
 	if _, err := s.Load(ctx, "a", "a"); err == nil {
 		t.Fatal("open catalog replacement was ignored")
+	}
+}
+
+func TestDuckLakeSealedEngineRefusesExtensionSQL(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := openLakeStorageTest(t, t.TempDir(), 1)
+	p, release, err := s.LeaseProject(ctx, "extensions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+
+	inside := filepath.Join(p.directory, "httpfs.duckdb_extension")
+	outside := filepath.Join(t.TempDir(), "httpfs.duckdb_extension")
+	for _, path := range []string{inside, outside} {
+		if err := os.WriteFile(path, []byte("extension sentinel"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var readable string
+	if err := p.DB.QueryRowContext(ctx, "SELECT content FROM read_text("+LakeLiteral(inside)+")").Scan(&readable); err != nil || readable != "extension sentinel" {
+		t.Fatalf("the test file must be readable under the engine's allowlist: %v", err)
+	}
+	for _, query := range []string{
+		"LOAD " + LakeLiteral(inside),
+		"LOAD " + LakeLiteral(outside),
+		"INSTALL httpfs",
+		"SET allow_unsigned_extensions=true",
+		"SET allow_unsigned_extensions=false",
+		"SET enable_external_access=true",
+	} {
+		t.Run(query, func(t *testing.T) {
+			if _, err := p.DB.ExecContext(ctx, query); err == nil ||
+				!strings.Contains(strings.ToLower(err.Error()), "configuration") {
+				t.Fatalf("want DuckDB configuration rejection, got %v", err)
+			}
+		})
+	}
+	var unsigned, external, autoinstall, autoload, locked bool
+	err = p.DB.QueryRowContext(ctx, `SELECT current_setting('allow_unsigned_extensions'),
+		current_setting('enable_external_access'), current_setting('autoinstall_known_extensions'),
+		current_setting('autoload_known_extensions'), current_setting('lock_configuration')`).
+		Scan(&unsigned, &external, &autoinstall, &autoload, &locked)
+	if err != nil || unsigned || external || autoinstall || autoload || !locked {
+		t.Fatalf("unsafe sealed configuration: unsigned=%v external=%v autoinstall=%v autoload=%v locked=%v err=%v",
+			unsigned, external, autoinstall, autoload, locked, err)
+	}
+	limits := QueryExecutionLimits{Timeout: time.Second, MaxRows: 10, MaxResultBytes: 4096}
+	if _, err := s.Query(ctx, "extensions", "LOAD "+LakeLiteral(filepath.Join(p.directory, "ducklake.duckdb_extension")), nil, limits); err == nil {
+		t.Fatal("client SQL allowed a LOAD for the name of an already-loaded extension")
 	}
 }
 

@@ -12,7 +12,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	_ "github.com/duckdb/duckdb-go/v2"
 	"github.com/olup/porcupine/internal/apierr"
 	"github.com/olup/porcupine/internal/event"
 	"github.com/olup/porcupine/internal/syncx"
@@ -206,6 +205,7 @@ func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
 			return fail(err)
 		}
 	}
+	processExtensions.prepare(s.duckDBExtensions())
 	return s, nil
 }
 
@@ -431,15 +431,15 @@ func (s *DuckLakeStore) openProject(ctx context.Context, project string) (*Proje
 
 // The offline restore initializer runs only while creating a fresh catalog,
 // before its configuration is sealed or published through opening reservations.
-func (s *DuckLakeStore) openProjectInitialized(ctx context.Context, project string, initialize func(context.Context, *sql.DB) error) (*ProjectLake, error) {
-	return s.openProjectMode(ctx, project, initialize, false)
+func (s *DuckLakeStore) openProjectInitialized(ctx context.Context, project string, initialize func(context.Context, *sql.DB) error, extensions ...string) (*ProjectLake, error) {
+	return s.openProjectEngine(ctx, project, initialize, false, false, extensions...)
 }
 
 func (s *DuckLakeStore) openProjectMode(ctx context.Context, project string, initialize func(context.Context, *sql.DB) error, existingOnly bool) (*ProjectLake, error) {
 	return s.openProjectEngine(ctx, project, initialize, existingOnly, false)
 }
 
-func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, initialize func(context.Context, *sql.DB) error, existingOnly, maintenanceOnly bool) (*ProjectLake, error) {
+func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, initialize func(context.Context, *sql.DB) error, existingOnly, maintenanceOnly bool, extraExtensions ...string) (*ProjectLake, error) {
 	directory := s.ProjectDirectory(project)
 	var catalogID string
 	var ready bool
@@ -479,7 +479,7 @@ func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, i
 		return nil, err
 	}
 	// DuckDB 2.0.0 can deadlock aborting async COPY writes (duckdb/duckdb@de37cee9).
-	db, err := sql.Open("duckdb", "?async_threads=0")
+	db, err := openDuckDB(ctx, "?async_threads=0", append(s.duckDBExtensions(), extraExtensions...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -645,7 +645,12 @@ func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, i
 		allowedPaths = "[" + LakeLiteral(caFile) + "]"
 	}
 
-	seal := []string{"SET autoinstall_known_extensions=false", "SET autoload_known_extensions=false", "SET lock_configuration=true"}
+	seal := []string{
+		"SET GLOBAL allow_unsigned_extensions=false",
+		"SET autoinstall_known_extensions=false",
+		"SET autoload_known_extensions=false",
+		"SET lock_configuration=true",
+	}
 	if initialize == nil {
 		seal = append([]string{"SET allowed_directories=[" + allowedDirectories + "]", "SET allowed_paths=" + allowedPaths, "SET enable_external_access=false"}, seal...)
 	} else {
