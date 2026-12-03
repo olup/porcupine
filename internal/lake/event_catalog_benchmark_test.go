@@ -120,7 +120,7 @@ func withCatalogBenchmarkReader(t *testing.T, config DuckLakeConfig, key Project
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, release, err := store.leaseHostedRead(t.Context(), key.ProjectID)
+	p, release, err := reader.lease(t.Context(), key.ProjectID)
 	if err != nil {
 		t.Fatal(err)
 	}

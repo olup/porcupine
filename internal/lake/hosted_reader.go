@@ -27,15 +27,19 @@ func NewHostedReader(store *DuckLakeStore) (*HostedReader, error) {
 }
 
 func (r *HostedReader) Query(ctx context.Context, project, rawSQL string, parameters map[string]string, limits QueryExecutionLimits) (AnalyticsResult, error) {
-	return queryProject(ctx, r.store.leaseHostedRead, project, rawSQL, parameters, limits)
+	return queryProject(ctx, r.lease, project, rawSQL, parameters, limits)
 }
 
 func (r *HostedReader) Catalog(ctx context.Context, input EventCatalogInput) (EventCatalog, error) {
-	return catalogProject(ctx, r.store.leaseHostedRead, input)
+	return catalogProject(ctx, r.lease, input)
 }
 
 func (r *HostedReader) Profile(ctx context.Context, project string, options EventProfileOptions, asOf time.Time) (EventProfileRead, error) {
-	return profileProject(ctx, r.store.leaseHostedRead, project, options, asOf)
+	return profileProject(ctx, r.lease, project, options, asOf)
+}
+
+func (r *HostedReader) lease(ctx context.Context, project string) (*ProjectLake, func(), error) {
+	return r.store.leaseHostedRead(ctx, project)
 }
 
 func (s *DuckLakeStore) leaseHostedRead(ctx context.Context, project string) (*ProjectLake, func(), error) {
@@ -147,7 +151,7 @@ const duckLakeListEventsSQL = `SELECT id,project_id,uuid,event,distinct_id,prope
 
 // ListEvents returns a bounded view of recently retained public event rows.
 func (r *HostedReader) ListEvents(ctx context.Context, project string, maxRows, maxBytes int) ([]event.Event, error) {
-	p, release, err := r.store.leaseHostedRead(ctx, project)
+	p, release, err := r.lease(ctx, project)
 	if err != nil {
 		return nil, DuckLakeQueryError(ctx, err)
 	}
