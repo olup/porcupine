@@ -1,9 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.29.0
 
-- Hosted workers default to the direct live writer. Set `acceptance.live_writer` or `PORCUPINE_HOSTED_LIVE_WRITER` to `duckdb` to keep the previous writer. Ineligible catalogs fall back to DuckDB per project. [Upgrade from v0.28.0](docs/hosting.md#upgrade-from-v0280)
-- Hosted capture requests can wait briefly for a processing slot before the worker returns a retryable HTTP 503. Durable workers still acknowledge after SQLite commits the complete request.
+- Hosted workers default to the direct live writer. Set `acceptance.live_writer` or `PORCUPINE_HOSTED_LIVE_WRITER` to `duckdb` to keep the previous writer. A project whose catalog is encrypted or otherwise ineligible falls back to DuckDB for its live flushes; the worker logs the reason and increments `porcupine_direct_live_fallbacks_total{reason}`. The direct writer deduplicates UUIDs within a 48-hour arrival window by default. `config check` reports the effective writer. (#232) [Choose the hosted live writer](docs/reference/shared-deployment.md#choose-the-hosted-live-writer)
+- Hosted capture queues short bursts. Each worker processes up to 32 capture requests at a time, and up to 64 more can wait up to 350 ms for a slot before the worker returns HTTP 503 with `Retry-After: 1`. The handler reads a request body only after it gets a slot. Durable workers still acknowledge after SQLite commits the complete request. (#232) [Live ingestion](docs/reference/shared-deployment.md#live-ingestion-and-delivery)
+- The direct writer authorizes a group's Parquet uploads in one PostgreSQL statement, runs up to 64 uploads in parallel, and settles them in one statement. The hosted writer guard, commit proofs and cumulative usage move to PostgreSQL and update in the DuckLake snapshot transaction, so an ordinary single-month flush writes only event and head files. Identity files are written only when a profile, link or import ownership changes. (#227)
+- Hosted capture checks project policy with one PostgreSQL query per request instead of three and builds PostHog context from the already decoded properties, which reduces allocations. (#230)
+- Hosted compaction merges compatible event and head Parquet files in Go. The first tier combines up to 16 flush files, or as few as two once the oldest is 10 minutes old; the second tier combines up to seven first-tier outputs. Replacements share the live writer's upload ledger and are installed in one PostgreSQL transaction with a savepoint per project. DuckDB still handles files with deletes and history cleanup. (#229) [Hosted compaction](docs/reference/ducklake-cleanup.md#hosted-profile)
+- The direct writer's UUID index uses a numeric key per source, project and stream and inserts unseen UUIDs in a batch. When the writer skips a project because another session holds its write lock, durable admission stays open and the original sealed batch retries with its stable ID. (#231)
+- Hosted maintenance checks PostgreSQL catalog metadata before opening a DuckDB engine. Upload reconciliation, UUID pruning and cleanup bookkeeping run without one, so a project with no snapshot expiry, file deletion or DuckDB compaction due opens no engine. Project creation commits the four initial hosted tables in the catalog identity transaction. (#233)
+- Hosted startup advances the PostgreSQL native registry to version 12 (steps 8 to 12). Each existing hosted project copies its writer guard and proof history into PostgreSQL once. v0.28.0 refuses the new registry, so drain all earlier workers before upgrading. Standalone applies no migrations. [Upgrade from v0.28.0](docs/hosting.md#upgrade-from-v0280)
 
 ## 0.28.0
 

@@ -52,7 +52,7 @@ Delivery and assembly verify the stored bodies they consume. Delivery retries ca
 
 ### Grouped direct writes
 
-The opt-in direct writer uses PostgreSQL and S3 for live appends to supported catalogs. It acquires available project advisory locks in project order on one PostgreSQL connection. A group can skip a busy project and continue. The worker keeps each member's activity ticket through the catalog commit and publication.
+The direct writer, the hosted default, uses PostgreSQL and S3 for live appends to supported catalogs. Other catalogs fall back to DuckDB per project. It acquires available project advisory locks in project order on one PostgreSQL connection. A group can skip a busy project and continue. The worker keeps each member's activity ticket through the catalog commit and publication.
 
 The worker prepares Parquet and persists an upload intent before each object can be written. After uploading, it commits the prepared catalogs on the connection holding the locks. A savepoint lets it exclude a member whose fence is stale. Each successful member advances its own DuckLake snapshot and registers its data, usage, identity changes, and proof. Either PostgreSQL commits all successful members together or it rolls them all back. Publication and durable journal release still use each project's committed outcome.
 
