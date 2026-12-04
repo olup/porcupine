@@ -69,7 +69,8 @@ func needsJournalAnchor(operation string) bool {
 	switch operation {
 	case "query-events", "get-event-catalog", "get-event-catalog-refresh", "refresh-event-catalog", "set-catalog-description", "get-event-profile", "get-event-input-contract", "rename-project",
 		"get-client-ingestion-key", "ensure-client-ingestion-key", "delete-events", "get-event-deletion", "edit-events", "get-event-correction", "undo-event-correction", "put-source-map", "get-error-stack", "list-error-groups", "get-error-group", "get-error-issue", "triage-error-group",
-		"list-feature-flags", "put-feature-flag", "delete-feature-flag":
+		"list-feature-flags", "put-feature-flag", "delete-feature-flag",
+		"get-import", "list-imports", "list-import-blocks":
 		return false
 	default:
 		return true

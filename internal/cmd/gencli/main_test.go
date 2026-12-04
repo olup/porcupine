@@ -36,7 +36,7 @@ func TestCatalogFromSerializedOpenAPI(t *testing.T) {
 		`ID: "invite-human"`,
 		`ID: "create-service-api-key"`,
 		`ContentType: "application/octet-stream", BodyRequired: true`,
-		`Name: "Upload-Offset", In: "header"`,
+		`Name: "X-Import-Encoded-SHA256", In: "header"`,
 		`"sql (string, required)`,
 		`ID: "create-import", Method: "POST", Path: "/api/v1/projects/{id}/imports"`,
 	} {

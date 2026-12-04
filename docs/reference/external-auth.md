@@ -104,7 +104,11 @@ A completed export keeps normal result retention. A freshly authorized user can 
 
 Permanent pipelines require a request authenticated with a native machine key holding the required project permissions. An external human JWT receives `403` with `execution_credential_required` and instructions to use a team key. Porcupine never borrows another account by ID or turns a human JWT into indefinite authority. Builtin pipeline behavior is unchanged.
 
-Historical imports reauthorize each request and check again before checkpoint commit. A refreshed token can resume the same issuer/subject/tenant's import. A different subject cannot take it over. Expiry does not undo events already accepted durably.
+Historical imports separate source upload from background acceptance. Each HTTP request needs current authority. At creation or explicit renewal, an external human JWT can grant a finite execution delegation for that exact project, job, and immutable manifest, with an explicit TTL capped at 24 hours. The delegation may outlive the submitting access token; no token or refresh secret is retained. It cannot authorize another manifest or create indefinite human authority.
+
+Before each new batch, the worker checks delegation expiry and revocation, the configured issuer, active tenant, and current project ownership. Expiry pauses acceptance while retaining the durable cursor until source retention expires. A fresh token for the same stable issuer/subject/tenant can renew the job, or an authorized administrator can explicitly take responsibility. A retry or repeated upload does not renew authority. Use `porcupine import authorize IMPORT_ID --project PROJECT_ID --execution-ttl 24h` to request renewal.
+
+Issuer-side permission revocation is not discovered by introspecting an expired JWT. An integration must revoke or cancel the job through the authenticated API; otherwise the hard delegation TTL bounds execution. Native machine keys and builtin interactive grants keep their existing current-authority checks at each batch. Already admitted work may finish; cancellation waits for the acceptance boundary before reporting success. Expiry or revocation never undoes accepted events or prevents publication of their already committed proof.
 
 ## Disabled builtin routes
 

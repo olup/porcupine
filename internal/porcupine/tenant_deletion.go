@@ -280,7 +280,8 @@ func (s *Service) finishTenantDeletion(ctx context.Context, tenant string) error
 		return errors.New("tenant local cleanup pending")
 	}
 	var held bool
-	if err := s.control.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM restored_artifact_holds WHERE tenant_id=$1)`, tenant).Scan(&held); err != nil {
+	if err := s.control.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM restored_artifact_holds WHERE tenant_id=$1)
+OR EXISTS(SELECT 1 FROM import_source_restore_holds WHERE tenant_id=$1)`, tenant).Scan(&held); err != nil {
 		return err
 	}
 	if held {

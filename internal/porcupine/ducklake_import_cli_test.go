@@ -15,8 +15,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/olup/porcupine/internal/importer"
 )
 
 func TestDuckLakeCLIHistoricalFormatsAndInterruptedResume(t *testing.T) {
@@ -38,6 +36,7 @@ func TestDuckLakeCLIHistoricalFormatsAndInterruptedResume(t *testing.T) {
 			_, token := key(t, s, []string{"imports:write", "events:write", "events:read"}, []string{projectID})
 			var cut atomic.Bool
 			committed := make(chan struct{})
+			releaseInterrupted := make(chan struct{})
 			if format == "native" {
 				cut.Store(true)
 			}
@@ -45,17 +44,21 @@ func TestDuckLakeCLIHistoricalFormatsAndInterruptedResume(t *testing.T) {
 			host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == "PUT" && cut.CompareAndSwap(true, false) {
 					record := httptest.NewRecorder()
-					handler.ServeHTTP(record, r)
+					handler.ServeHTTP(importInterruptedResponse{ResponseRecorder: record, transport: w}, r)
 					if record.Code != 200 {
 						t.Errorf("first upload failed: %d %s", record.Code, record.Body.String())
 					}
 					close(committed)
-					<-r.Context().Done()
+					select {
+					case <-r.Context().Done():
+					case <-releaseInterrupted:
+					}
 					return
 				}
 				handler.ServeHTTP(w, r)
 			}))
 			defer host.Close()
+			defer close(releaseInterrupted)
 			data := historicalJourney(t, format)
 			expected := "2"
 			if format == "native" {
@@ -123,12 +126,12 @@ func TestDuckLakeCLIHistoricalFormatsAndInterruptedResume(t *testing.T) {
 				}
 				first.Process.Kill()
 				first.Wait()
-				var offset, size int64
-				if err := s.db.QueryRow(`SELECT offset_bytes,size_bytes FROM import_upload_files`).Scan(&offset, &size); err != nil {
+				var uploaded int64
+				if err := s.db.QueryRow(`SELECT uploaded_encoded_bytes FROM import_uploads`).Scan(&uploaded); err != nil {
 					t.Fatal(err)
 				}
-				if offset <= 0 || offset >= size {
-					t.Fatalf("test did not interrupt a multi-chunk file: %d/%d", offset, size)
+				if uploaded <= 0 || uploaded >= int64(len(data)) || eventCount(t, s) != 0 {
+					t.Fatalf("interrupted compressed source upload accepted rows or lost compression: %d/%d", uploaded, len(data))
 				}
 			}
 			deliveryCtx, cancelDelivery := context.WithCancel(t.Context())
@@ -142,6 +145,10 @@ func TestDuckLakeCLIHistoricalFormatsAndInterruptedResume(t *testing.T) {
 						done <- nil
 						return
 					case <-ticker.C:
+						if _, err := s.imports.runImportQuantum(deliveryCtx, projectID); err != nil {
+							done <- err
+							return
+						}
 						if err := s.flushDelivery(t.Context()); err != nil {
 							done <- err
 							return
@@ -162,14 +169,14 @@ func TestDuckLakeCLIHistoricalFormatsAndInterruptedResume(t *testing.T) {
 			if deliveryErr != nil && deliveryErr != context.Canceled {
 				t.Fatal(deliveryErr)
 			}
-			var job importer.ImportUploadJob
+			var job ImportJob
 			if err = json.Unmarshal(output.Bytes(), &job); err != nil {
 				t.Fatal(err)
 			}
-			if job.State != "completed" || job.Counts.Invalid != 0 || job.Delivery == nil || !job.Delivery.Ready || job.Delivery.Pending != 0 {
+			if job.State != "completed" || job.Counts.Invalid != 0 || !job.Delivery.Ready || job.Delivery.PendingThroughCursor != 0 {
 				t.Fatalf("import did not become queryable: %s", output.String())
 			}
-			if !strings.Contains(diagnostic.String(), "queryable") {
+			if !strings.Contains(diagnostic.String(), "delivered=true") {
 				t.Fatal("CLI omitted analytical completion")
 			}
 			rows := duckLakeJourneyQuery(t, s, projectID, token, "SELECT count(*) AS total FROM events", nil)
@@ -192,7 +199,7 @@ func TestDuckLakeCLIHistoricalFormatsAndInterruptedResume(t *testing.T) {
 			if err = again.Run(); err != nil {
 				t.Fatal("explicit resume of completed job failed", err)
 			}
-			var replayed importer.ImportUploadJob
+			var replayed ImportJob
 			json.Unmarshal(repeated.Bytes(), &replayed)
 			if replayed.ID != job.ID || replayed.Counts != job.Counts {
 				t.Fatal("completed-job resume changed counts")
@@ -203,4 +210,17 @@ func TestDuckLakeCLIHistoricalFormatsAndInterruptedResume(t *testing.T) {
 			}
 		})
 	}
+}
+
+type importInterruptedResponse struct {
+	*httptest.ResponseRecorder
+	transport http.ResponseWriter
+}
+
+func (w importInterruptedResponse) SetReadDeadline(deadline time.Time) error {
+	return http.NewResponseController(w.transport).SetReadDeadline(deadline)
+}
+
+func (w importInterruptedResponse) SetWriteDeadline(deadline time.Time) error {
+	return http.NewResponseController(w.transport).SetWriteDeadline(deadline)
 }

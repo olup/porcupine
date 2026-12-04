@@ -219,6 +219,10 @@ func (s settings) serviceConfig() (string, porcupine.Config, error) {
 	if err != nil {
 		return "", porcupine.Config{}, err
 	}
+	importSourceConfig, err := s.importSourceConfiguration()
+	if err != nil {
+		return "", porcupine.Config{}, err
+	}
 	sharedConfig, err := s.sharedConfiguration()
 	if err != nil {
 		return "", porcupine.Config{}, err
@@ -256,6 +260,7 @@ func (s settings) serviceConfig() (string, porcupine.Config, error) {
 		}
 	}
 	return addr, porcupine.Config{
+		ImportSource:           importSourceConfig,
 		Profile:                porcupine.DeploymentProfile(s.get("PORCUPINE_PROFILE")),
 		AcceptanceMode:         porcupine.AcceptanceMode(s.get("PORCUPINE_ACCEPTANCE_MODE")),
 		HostedFlushInterval:    flushInterval,

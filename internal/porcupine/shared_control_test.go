@@ -189,17 +189,39 @@ func checkSharedImportMetadata(ctx context.Context, db oauthQueryer) error {
 	allowed := map[string]map[string]string{}
 	for table, typedColumns := range map[string]map[string]string{
 		"import_uploads": {
-			"text":   "id project_id actor_id source_id format idempotency_hash request_hash state created_at updated_at completed_at error",
-			"bigint": "delivery_cursor",
+			"text":    "id project_id actor_id source_id format idempotency_hash request_hash state created_at updated_at completed_at error submitted_at tenant_id manifest_json policy_json authority_json source_generation source_store_id wait_reason cleanup_state",
+			"bigint":  "delivery_cursor retry_at_ms authority_revision authority_expires_at_ms revision reserved_encoded_bytes reserved_decoded_bytes reserved_metadata_bytes uploaded_encoded_bytes uploaded_decoded_bytes expires_at_ms cleanup_after_ms",
+			"integer": "capacity_released",
 		},
 		"import_upload_files": {
-			"text":    "id job_id path kind sha256 state parser_key parser_version parser_sha256 last_sha256 error",
+			"text":    "id job_id path kind sha256 state parser_key parser_version parser_sha256 last_sha256 error blocks_sha256",
 			"integer": "ordinal",
-			"bigint":  "size_bytes offset_bytes line_number generation parser_bytes last_offset last_size rows accepted duplicates ignored unresolved invalid",
+			"bigint":  "size_bytes offset_bytes line_number generation parser_bytes last_offset last_size rows accepted duplicates ignored unresolved invalid encoded_bytes block_count uploaded_blocks uploaded_encoded_bytes uploaded_decoded_bytes",
 		},
 		"import_upload_samples": {
 			"text":   "job_id file_id reason",
 			"bigint": "row_number",
+		},
+		"import_source_capacity": {
+			"text":   "scope",
+			"bigint": "encoded_bytes decoded_bytes metadata_bytes reserved_jobs",
+		},
+		"import_source_writes": {
+			"text":    "id project_id job_id file_id source_generation store_id descriptor_json state error_code object_key object_version object_sha256",
+			"bigint":  "ordinal cleanup_after_ms created_at_ms deadline_ms object_bytes",
+			"integer": "cleanup_complete cleanup_rounds",
+		},
+		"import_source_blocks": {
+			"text":   "job_id file_id intent_id encoding encoded_sha256 decoded_sha256 object_key object_version",
+			"bigint": "ordinal encoded_bytes decoded_bytes",
+		},
+		"import_source_cleanup": {
+			"text":    "project_id job_id source_generation tenant_id store_id state parser_after_file",
+			"bigint":  "revision after_ms marked_at_ms write_deadline_ms encoded_bytes decoded_bytes metadata_bytes",
+			"integer": "parser_complete capacity_released",
+		},
+		"import_source_restore_holds": {
+			"text": "tenant_id project_id job_id source_generation store_id",
 		},
 	} {
 		allowed[table] = map[string]string{}
@@ -210,7 +232,7 @@ func checkSharedImportMetadata(ctx context.Context, db oauthQueryer) error {
 		}
 	}
 	columns, err := db.QueryContext(ctx, `SELECT table_name,column_name,data_type FROM information_schema.columns
-WHERE table_schema=current_schema() AND table_name IN ('import_uploads','import_upload_files','import_upload_samples')
+WHERE table_schema=current_schema() AND table_name IN ('import_uploads','import_upload_files','import_upload_samples','import_source_capacity','import_source_writes','import_source_blocks','import_source_cleanup','import_source_restore_holds')
 ORDER BY table_name,column_name`)
 	if err != nil {
 		return err

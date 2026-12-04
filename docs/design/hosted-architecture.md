@@ -115,9 +115,13 @@ The inventory maps versioned standalone journal tables to their hosted equivalen
 | `export_jobs` | PostgreSQL | At least once | Authorization, query, snapshot, attempt. |
 | `identity_links` | DuckLake | Exactly once | Versioned links. |
 | `identity_profiles` | DuckLake | Exactly once | Profiles commit with links. |
-| `import_upload_files` | PostgreSQL | At least once | Offsets, digests, S3 references. |
+| `import_source_blocks` | PostgreSQL | Exactly once | Immutable block descriptors and source object references. |
+| `import_source_capacity` | PostgreSQL | Exactly once | Reserved source bytes and retained job capacity. |
+| `import_source_cleanup` | PostgreSQL | At least once | Scoped cleanup progress and recovery floors. |
+| `import_source_writes` | PostgreSQL | At least once | Bounded upload intents and orphan ownership. |
+| `import_upload_files` | PostgreSQL | At least once | Source manifests and processing offsets. |
 | `import_upload_samples` | PostgreSQL | Exactly once | Bounded line/reason samples. |
-| `import_uploads` | PostgreSQL | At least once | Checkpoint and chunk outcome. |
+| `import_uploads` | PostgreSQL | At least once | Execution authority, processing checkpoints, and batch outcomes. |
 | `journal_actor_tenants` | Removed | Exactly once | Job audit state replaces local anchors. |
 | `metadata` | PostgreSQL | Exactly once | Durable source, schema, and job keys. |
 | `mutation_audit` | PostgreSQL | Exactly once | Revision, request hash, actor, state. |

@@ -29,6 +29,7 @@ The generated file groups settings by purpose. Keep existing generated secrets w
 | `shared` | `control_database_url` or `control_database_url_file`: hosted PostgreSQL connection |
 | `pipeline` | `key` or `key_file` for destination encryption, plus allowed `s3_endpoints` |
 | `export` | Separate export-result `s3` settings and job/output limits |
+| `import_source` | Durable import source `store`, `directory` or `s3`, encoded/decoded capacity, active-job limit, and retention. [Import source storage](#import-source-storage) |
 | `backup` | `directory` or separate backup `s3`, plus `interval`, `timeout`, and `retain` |
 
 `PORCUPINE_PROFILE` and `PORCUPINE_ACCEPTANCE_MODE` override `profile` and
@@ -47,6 +48,31 @@ In standalone the generated control path is the journal path plus `.control`. Se
 The hosted profile derives a memory budget from the worker's Linux memory cgroup. The budget uses 2 GiB when the process has no visible finite limit. `ducklake.memory_mb` and `ducklake.max_open_projects` remain upper bounds. The budget can reduce both effective limits. Hosted live admission also caps `queue.max_bytes` at one-eighth of the worker limit. The worker also sets a Go runtime soft limit and honors a lower `GOMEMLIMIT`. [Worker memory budget](shared-deployment.md#worker-memory-budget)
 
 For hosted direct uploads, `ducklake.s3.request_timeout_seconds` or `PORCUPINE_DUCKLAKE_S3_REQUEST_TIMEOUT_SECONDS` bounds each PUT after it gets an upload slot. The preset is 5 seconds. The flush deadline can end the request sooner. [Analytical S3 timeouts](ducklake-s3.md)
+
+## Import source storage
+
+Import source bytes have their own durable storage and capacity reservations, separate from the event queue and analytical data. An upload succeeds only after an immutable block has been verified and registered in the job store. It does not yet count as an accepted event. See [historical imports](../imports.md).
+
+Standalone defaults to `import_source.store: "local"`, with a private `import-sources` directory beside `storage.journal`. Set `import_source.directory` to choose another durable directory. Preserve that directory, including its private `.store` identity file, with backups; moving a restored directory must retain its identity. An in-memory journal needs an explicitly configured durable source store to admit imports.
+
+Hosted defaults to `import_source.store: "s3"` and uses the analytical S3 configuration under its prefix plus `/import-sources`. Hosted cannot select local source storage. To use a separate destination, configure `import_source.s3` with `bucket`, `prefix`, and `region`; optional fields are `endpoint`, `path_style`, `access_key_id`, `secret_access_key`, `session_token`, and `ca_cert_file`. Empty explicit credentials use the AWS credential chain. Selecting S3 disables the local provider. A source store with retained job ownership cannot be replaced silently at startup.
+
+The S3 policy needs `GetObject`, `GetObjectVersion`, `PutObject`, `DeleteObject`, `DeleteObjectVersion`, `ListBucketVersions`, `ListBucketMultipartUploads`, and `AbortMultipartUpload` for its owned bucket/prefix. Inventory includes failed uploads and object versions, not just registered source blocks. [Replacement contract](../design/control-plane-contracts.md#durable-import-source-storage)
+
+| JSON key under `import_source` | Default |
+| --- | --- |
+| `project_encoded_bytes` | 68,719,476,736 (64 GiB), including reserved metadata |
+| `project_decoded_bytes` | 549,755,813,888 (512 GiB) |
+| `tenant_encoded_bytes` | 137,438,953,472 (128 GiB), including reserved metadata |
+| `tenant_decoded_bytes` | 1,099,511,627,776 (1 TiB) |
+| `global_encoded_bytes` | 274,877,906,944 (256 GiB), including reserved metadata |
+| `global_decoded_bytes` | 2,199,023,255,552 (2 TiB) |
+| `active_jobs` | 4 |
+| `retention` | `"168h"` (seven days) |
+
+Metadata reservation adds 4,096 bytes per block and 1,024 bytes per file. Encoded capacity is independent of decoded capacity. These defaults accommodate a 9.52 GB encoded, 54.57 GB decoded source; available capacity still depends on other jobs. Source retention is separate from the maximum 24-hour external execution delegation. Completed delivery, cancellation, failure, and retention expiry schedule cleanup subject to publication, delivery, and restore holds. Terminal job status does not mean physical purge has already finished.
+
+Environment equivalents include `PORCUPINE_IMPORT_SOURCE_STORE`, `PORCUPINE_IMPORT_SOURCE_DIR`, `PORCUPINE_IMPORT_SOURCE_PROJECT_ENCODED_BYTES`, `PORCUPINE_IMPORT_SOURCE_ACTIVE_JOBS`, and `PORCUPINE_IMPORT_SOURCE_RETENTION`. S3 settings include `PORCUPINE_IMPORT_SOURCE_S3_BUCKET`, `PORCUPINE_IMPORT_SOURCE_S3_PREFIX`, and `PORCUPINE_IMPORT_SOURCE_S3_REGION`. Environment values override matching JSON values. Native batch limits are fixed in the policy stored at job creation; upload framing remains 8 MiB decoded per block.
 
 ## DuckLake Parquet encryption
 

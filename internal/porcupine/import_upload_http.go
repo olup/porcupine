@@ -2,29 +2,28 @@ package porcupine
 
 import (
 	"context"
-	"crypto/sha256"
-	"database/sql"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/danielgtaylor/huma/v2"
-
 	"github.com/danielgtaylor/huma/v2/adapters/humago"
 	"github.com/olup/porcupine/internal/apierr"
 	"github.com/olup/porcupine/internal/auth"
 	eventapi "github.com/olup/porcupine/internal/event"
 	"github.com/olup/porcupine/internal/importer"
+	"github.com/olup/porcupine/internal/importsource"
 )
 
 type ImportUploadCreateInput struct {
 	ID   string `path:"id"`
 	Body struct {
-		Format         string                          `json:"format,omitempty" enum:"native,posthog,segment" default:"posthog"`
-		IdempotencyKey string                          `json:"idempotency_key" minLength:"1" maxLength:"200"`
-		Files          []importer.ImportUploadFileSpec `json:"files" minItems:"1" maxItems:"4096"`
+		Manifest            importer.SourceManifest `json:"manifest"`
+		IdempotencyKey      string                  `json:"idempotency_key" minLength:"1" maxLength:"200"`
+		ExecutionTTLSeconds int64                   `json:"execution_ttl_seconds,omitempty" minimum:"0" maximum:"86400" doc:"External identities must explicitly grant 1–86400 seconds of execution for this immutable job; it may outlive the access token."`
 	}
 }
 type ImportUploadInput struct {
@@ -36,499 +35,358 @@ type ImportUploadFileInput struct {
 	ImportID string `path:"import_id"`
 	FileID   string `path:"file_id"`
 }
-type ImportUploadChunkInput struct {
-	ID       string `path:"id"`
-	ImportID string `path:"import_id"`
-	FileID   string `path:"file_id"`
-	Offset   string `header:"Upload-Offset" required:"true"`
-	SHA256   string `header:"X-Chunk-SHA256" required:"true"`
-	RawBody  []byte `contentType:"application/octet-stream"`
+type ImportBlockInput struct {
+	ID            string `path:"id"`
+	ImportID      string `path:"import_id"`
+	FileID        string `path:"file_id"`
+	Ordinal       string `path:"ordinal"`
+	Encoding      string `header:"X-Import-Encoding" required:"true"`
+	EncodedBytes  string `header:"X-Import-Encoded-Bytes" required:"true"`
+	DecodedBytes  string `header:"X-Import-Decoded-Bytes" required:"true"`
+	EncodedSHA256 string `header:"X-Import-Encoded-SHA256" required:"true"`
+	DecodedSHA256 string `header:"X-Import-Decoded-SHA256" required:"true"`
 }
-type ImportUploadOutput struct{ Body importer.ImportUploadJob }
+type ImportBlockOutput struct {
+	Body struct {
+		Block importer.SourceBlock `json:"block"`
+	}
+}
+type ImportUploadOutput struct{ Body ImportJob }
 type ImportUploadListInput struct {
 	ID     string `path:"id"`
 	Limit  int    `query:"limit" default:"20" minimum:"1" maximum:"100"`
 	Offset int    `query:"offset" default:"0" minimum:"0"`
 }
 type ImportUploadList struct {
-	Jobs       []importer.ImportUploadJob `json:"jobs"`
-	Limit      int                        `json:"limit"`
-	Offset     int                        `json:"offset"`
-	NextOffset *int                       `json:"next_offset,omitempty"`
+	Jobs       []ImportJob `json:"jobs"`
+	Limit      int         `json:"limit"`
+	Offset     int         `json:"offset"`
+	NextOffset *int        `json:"next_offset,omitempty"`
 }
 type ImportUploadListOutput struct{ Body ImportUploadList }
+type ImportBlocksListInput struct {
+	ID       string `path:"id"`
+	ImportID string `path:"import_id"`
+	FileID   string `path:"file_id"`
+	After    int64  `query:"after" default:"-1" minimum:"-1"`
+	Limit    int    `query:"limit" default:"100" minimum:"1" maximum:"1000"`
+}
+type ImportBlocksListOutput struct {
+	Body struct {
+		Blocks    []importer.SourceBlock `json:"blocks"`
+		NextAfter *int64                 `json:"next_after,omitempty"`
+	}
+}
+type ImportAuthorizeInput struct {
+	ID       string `path:"id"`
+	ImportID string `path:"import_id"`
+	Body     struct {
+		ExecutionTTLSeconds int64 `json:"execution_ttl_seconds" minimum:"1" maximum:"86400"`
+	}
+}
+type importBodyKey struct{}
+type importRequestBody struct {
+	io.Reader
+	io.Closer
+	setReadDeadline func(time.Time) error
+}
+
+func (b importRequestBody) stopRead() { _ = b.setReadDeadline(time.Now()); _ = b.Close() }
 
 func (s *Service) registerImportUploads(api huma.API, op func(string, string, string, string, auth.OperationAccess, int) huma.Operation) {
 	access := auth.OperationAccess{Permission: "imports:write", AdditionalPermissions: []string{"events:write"}, ProjectParameter: "id"}
 	operation := func(id, method, path, summary string, status int) huma.Operation {
 		o := op(id, method, path, summary, access, status)
-		o.Metadata["http_only"] = true
 		o.Middlewares = append(o.Middlewares, func(ctx huma.Context, next func(huma.Context)) {
 			req, w := humago.Unwrap(ctx)
-			if method == "PUT" || id == "create-import" || id == "complete-import-file" {
+			if method == "PUT" {
 				select {
 				case s.importSlots <- struct{}{}:
 					defer func() { <-s.importSlots }()
 				default:
 					w.Header().Set("Retry-After", "1")
-					problem(w, 429, "import request concurrency limit reached")
+					problem(w, 429, "import upload concurrency limit reached")
 					return
 				}
-			}
-			if s.resources != nil {
-				raw, err := auth.BearerCredential(req)
-				if err != nil || (!s.externalAuthEnabled() && !strings.HasPrefix(raw, "pc_at_") && !strings.HasPrefix(raw, serviceKeyPrefix)) {
-					s.authChallenge(w, s.resources.apiResource, true)
-					problem(w, 401, "imports require an API access token or service key")
+				if strings.ToLower(strings.TrimSpace(strings.Split(req.Header.Get("Content-Type"), ";")[0])) != "application/octet-stream" {
+					problem(w, 415, "import blocks require application/octet-stream")
 					return
 				}
-				if _, err := s.authenticateResource(ctx.Context(), raw, s.resources.apiResource); err != nil {
-					if writeAuthenticationUnavailable(w, err) {
-						return
-					}
-					s.authChallenge(w, s.resources.apiResource, true)
-					problem(w, 401, "imports require an API access token or service key")
+				if len(req.Header.Values("Content-Encoding")) != 0 {
+					problem(w, 400, "use X-Import-Encoding; HTTP Content-Encoding is not supported")
 					return
 				}
-			}
-			if method == "PUT" {
-				if strings.ToLower(strings.TrimSpace(strings.Split(ctx.Header("Content-Type"), ";")[0])) != "application/octet-stream" {
-					problem(w, 415, "upload chunks require application/octet-stream")
-					return
-				}
-				for _, header := range []string{"Upload-Offset", "X-Chunk-SHA256"} {
-					if len(req.Header.Values(header)) != 1 {
-						problem(w, 400, "upload headers must occur exactly once")
+				for _, h := range []string{"X-Import-Encoding", "X-Import-Encoded-Bytes", "X-Import-Decoded-Bytes", "X-Import-Encoded-SHA256", "X-Import-Decoded-SHA256"} {
+					if len(req.Header.Values(h)) != 1 {
+						problem(w, 400, "import block headers must occur exactly once")
 						return
 					}
 				}
+				if req.ContentLength > importer.MaxEncodedBlockBytes {
+					problem(w, 413, "encoded block exceeds upload limit")
+					return
+				}
+				controller := http.NewResponseController(w)
+				if err := controller.SetWriteDeadline(time.Now().Add(importSourceWriteTimeout + 15*time.Second)); err != nil {
+					problem(w, 503, "import transport does not support bounded streaming writes")
+					return
+				}
+				if err := controller.SetReadDeadline(time.Now().Add(importSourceWriteTimeout)); err != nil {
+					problem(w, 503, "import transport does not support bounded streaming reads")
+					return
+				}
+				uploadCtx, cancel := context.WithTimeout(ctx.Context(), importSourceWriteTimeout)
+				defer cancel()
+				stopClose := context.AfterFunc(uploadCtx, func() { _ = controller.SetReadDeadline(time.Now()); _ = req.Body.Close() })
+				defer stopClose()
+				ctx = huma.WithContext(ctx, context.WithValue(uploadCtx, importBodyKey{}, importRequestBody{Reader: io.LimitReader(req.Body, importer.MaxEncodedBlockBytes+1), Closer: req.Body, setReadDeadline: controller.SetReadDeadline}))
 			}
 			next(ctx)
 		})
 		return o
 	}
 	base := "/api/v1/projects/{id}/imports"
-	create := operation("create-import", "POST", base, "Create a resumable native, PostHog or Segment JSONL import; persons files precede events", 201)
+	create := operation("create-import", "POST", base, "Reserve immutable import sources and finite execution authority; no events are accepted", 201)
 	create.MaxBodyBytes = 4 << 20
 	huma.Register(api, create, s.imports.createImportUpload)
-	huma.Register(api, operation("list-imports", "GET", base, "List bounded project import progress summaries", 200), s.imports.listImportUploads)
-	huma.Register(api, operation("get-import", "GET", base+"/{import_id}", "Read authoritative per-file byte offsets, counts and safe row samples", 200), s.imports.getImportUpload)
-	upload := operation("upload-import-chunk", "PUT", base+"/{import_id}/files/{file_id}", "Upload raw JSONL bytes with exact byte offset and SHA-256; cursor and accepted rows commit atomically", 200)
-	upload.MaxBodyBytes = importer.MaxChunkBytes
-	huma.Register(api, upload, s.imports.uploadImportChunk)
-	huma.Register(api, operation("complete-import-file", "POST", base+"/{import_id}/files/{file_id}/complete", "Validate final file SHA-256 and process the final JSONL row", 200), s.imports.completeImportFile)
-	huma.Register(api, operation("complete-import", "POST", base+"/{import_id}/complete", "Complete an import after every file completes; downstream delivery remains asynchronous", 200), s.imports.completeImportUpload)
-	huma.Register(api, operation("cancel-import", "DELETE", base+"/{import_id}", "Cancel future upload acceptance and clear private partial rows; already accepted records remain", 200), s.imports.cancelImportUpload)
+	huma.Register(api, operation("list-imports", "GET", base, "List source, processing and delivery progress without waiting for analytical writes", 200), s.imports.listImportUploads)
+	huma.Register(api, operation("get-import", "GET", base+"/{import_id}", "Read durable source and processing progress, execution authority and cleanup status", 200), s.imports.getImportUpload)
+	put := operation("put-import-block", "PUT", base+"/{import_id}/files/{file_id}/blocks/{ordinal}", "Store and verify an immutable binary source block; accepts no events", 200)
+	put.Metadata["http_only"] = true
+	put.MaxBodyBytes = importer.MaxEncodedBlockBytes
+	put.RequestBody = &huma.RequestBody{Required: true, Content: map[string]*huma.MediaType{"application/octet-stream": {Schema: &huma.Schema{Type: "string", Format: "binary"}}}}
+	// No RawBody field: Huma validates headers while our bounded reader streams
+	// directly into durable storage. The request body is documented above.
+	huma.Register(api, put, s.imports.putImportBlock)
+	huma.Register(api, operation("list-import-blocks", "GET", base+"/{import_id}/files/{file_id}/blocks", "List a bounded page of registered source block descriptors", 200), s.imports.getImportBlocks)
+	huma.Register(api, operation("submit-import", "POST", base+"/{import_id}/submit", "Seal verified sources and queue detached background processing", 202), s.imports.submitImport)
+	huma.Register(api, operation("authorize-import", "POST", base+"/{import_id}/authorize", "Renew finite execution authority for this exact immutable manifest", 200), s.imports.authorizeImport)
+	huma.Register(api, operation("cancel-import", "DELETE", base+"/{import_id}", "Cancel at the acceptance boundary; earlier accepted records remain and source cleanup is tracked separately", 200), s.imports.cancelImportUpload)
 }
 
-func (m *importManager) createImportUpload(ctx context.Context, input *ImportUploadCreateInput) (*ImportUploadOutput, error) {
-	if m.hosted != nil {
-		return m.withHostedImport(ctx, input.ID, func(ctx context.Context) (*ImportUploadOutput, error) {
-			return m.createImportUploadHeld(ctx, input)
-		})
+func (m *importManager) createImportUpload(ctx context.Context, in *ImportUploadCreateInput) (*ImportUploadOutput, error) {
+	if in.Body.ExecutionTTLSeconds < 0 || in.Body.ExecutionTTLSeconds > 86400 {
+		return nil, apierr.New(400, "invalid execution TTL")
 	}
-	return m.createImportUploadHeld(ctx, input)
+	job, err := m.createJob(ctx, in.ID, principal(ctx), importCreateRequest{Manifest: in.Body.Manifest, IdempotencyKey: in.Body.IdempotencyKey, ExecutionTTL: time.Duration(in.Body.ExecutionTTLSeconds) * time.Second})
+	if err != nil {
+		return nil, importHTTPError(err)
+	}
+	return m.importOutput(ctx, job)
 }
-
-func (m *importManager) createImportUploadHeld(ctx context.Context, input *ImportUploadCreateInput) (*ImportUploadOutput, error) {
-	if err := m.projectExists(ctx, input.ID); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(input.Body.IdempotencyKey) == "" || len(input.Body.IdempotencyKey) > 200 {
-		return nil, apierr.New(400, "idempotency_key must contain 1 to 200 bytes")
-	}
-	files, err := importer.NormalizeManifest(input.Body.Files)
+func (m *importManager) getImportUpload(ctx context.Context, in *ImportUploadInput) (*ImportUploadOutput, error) {
+	job, err := m.loadJob(ctx, in.ID, in.ImportID)
 	if err != nil {
-		return nil, apierr.New(400, err.Error())
+		return nil, importHTTPError(err)
 	}
-	format := input.Body.Format
-	if format == "" {
-		format = "posthog"
-	}
-	if format != "native" && format != "posthog" && format != "segment" {
-		return nil, apierr.New(400, "format must be native, posthog or segment")
-	}
-	for _, file := range files {
-		if file.Kind == "persons" && format != "posthog" {
-			return nil, apierr.New(400, "persons files are supported only for PostHog snapshots")
-		}
-	}
-	manifest, _ := json.Marshal(files)
-	requestHash, keyHash := hash(format+"\x00"+string(manifest)), hash(input.Body.IdempotencyKey)
-	a := principal(ctx)
-	tx, err := m.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, apierr.New(503, "import storage unavailable")
-	}
-	defer tx.Rollback()
-	if err := m.writeLock(ctx, tx); err != nil {
-		return nil, err
-	}
-	if err := importCheckAuthority(ctx, m.authorityQuery(tx), a, input.ID, m.rules.clock()); err != nil {
-		return nil, err
-	}
-	var id, previousHash string
-	err = tx.QueryRowContext(ctx, `SELECT id,request_hash FROM import_uploads WHERE project_id=$1 AND actor_id=$2 AND idempotency_hash=$3`, input.ID, a.ID, keyHash).Scan(&id, &previousHash)
-	if err == nil {
-		if previousHash != requestHash {
-			return nil, apierr.New(409, "idempotency_key was used with a different manifest")
-		}
-		tx.Rollback()
-		job, err := m.loadImportJob(ctx, input.ID, id)
-		if err != nil {
-			return nil, err
-		}
-		return &ImportUploadOutput{Body: job}, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return nil, apierr.New(503, "import storage unavailable")
-	}
-	var active int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM import_uploads WHERE state='uploading'`).Scan(&active); err != nil {
-		return nil, apierr.New(503, "import storage unavailable")
-	}
-	if active >= importer.MaxActiveJobs {
-		return nil, apierr.New(503, "active import limit reached")
-	}
-	id = eventapi.NewID()
-	source := a.SourceID
-	if source == "" {
-		source = format
-	}
-	now := m.importTime()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO import_uploads(id,project_id,actor_id,source_id,format,idempotency_hash,request_hash,state,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,'uploading',$8,$9)`, id, input.ID, a.ID, source, format, keyHash, requestHash, now, now); err != nil {
-		return nil, apierr.New(503, "import storage unavailable")
-	}
-	hashState, err := importer.HashState(sha256.New())
-	if err != nil {
-		return nil, apierr.New(503, "import checksum unavailable")
-	}
-	for index, file := range files {
-		q := `INSERT INTO import_upload_files(id,job_id,ordinal,path,kind,size_bytes,sha256) VALUES($1,$2,$3,$4,$5,$6,$7)`
-		args := []any{eventapi.NewID(), id, index, file.Path, file.Kind, file.SizeBytes, file.SHA256}
-		if m.hosted == nil {
-			q = `INSERT INTO import_upload_files(id,job_id,ordinal,path,kind,size_bytes,sha256,hash_state) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`
-			args = append(args, hashState)
-		}
-		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
-			return nil, apierr.New(503, "import manifest unavailable")
-		}
-	}
-	if a.External != nil {
-		if err := importCheckAuthority(ctx, m.authorityQuery(tx), a, input.ID, m.rules.clock()); err != nil {
-			return nil, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, apierr.New(503, "import manifest unavailable")
-	}
-	job, err := m.loadImportJob(ctx, input.ID, id)
-	if err != nil {
-		return nil, err
-	}
-	return &ImportUploadOutput{Body: job}, nil
+	return m.importOutput(ctx, job)
 }
-
-func (m *importManager) getImportUpload(ctx context.Context, input *ImportUploadInput) (*ImportUploadOutput, error) {
-	if m.hosted != nil {
-		return m.withHostedImport(ctx, input.ID, func(ctx context.Context) (*ImportUploadOutput, error) {
-			return m.getImportUploadHeld(ctx, input)
-		})
-	}
-	return m.getImportUploadHeld(ctx, input)
-}
-
-func (m *importManager) getImportUploadHeld(ctx context.Context, input *ImportUploadInput) (*ImportUploadOutput, error) {
-	job, err := m.loadImportJob(ctx, input.ID, input.ImportID)
-	if err != nil {
-		return nil, err
-	}
-	return &ImportUploadOutput{Body: job}, nil
-}
-
-func (m *importManager) listImportUploads(ctx context.Context, input *ImportUploadListInput) (*ImportUploadListOutput, error) {
-	if input.Limit < 1 || input.Limit > 100 || input.Offset < 0 {
+func (m *importManager) listImportUploads(ctx context.Context, in *ImportUploadListInput) (*ImportUploadListOutput, error) {
+	if in.Limit < 1 || in.Limit > 100 || in.Offset < 0 {
 		return nil, apierr.New(400, "invalid import pagination")
 	}
-	if err := m.projectExists(ctx, input.ID); err != nil {
-		return nil, err
-	}
-	order := "rowid DESC"
-	if m.hosted != nil {
-		order = "created_at DESC,id DESC"
-		if _, err := m.withHostedImport(ctx, input.ID, func(context.Context) (*ImportUploadOutput, error) { return nil, nil }); err != nil {
-			return nil, err
-		}
-	}
-	rows, err := m.db.QueryContext(ctx, `SELECT `+importJobColumns+` FROM import_uploads WHERE project_id=$1 ORDER BY `+order+` LIMIT $2 OFFSET $3`, input.ID, input.Limit+1, input.Offset)
+	jobs, err := m.listJobs(ctx, in.ID, in.Limit+1, in.Offset)
 	if err != nil {
-		return nil, apierr.New(503, "import storage unavailable")
+		return nil, importHTTPError(err)
 	}
-	jobs := []importer.ImportUploadJob{}
-	for rows.Next() {
-		job, err := scanImportJob(rows)
-		if err != nil {
-			rows.Close()
-			return nil, apierr.New(503, "import storage unavailable")
-		}
-		jobs = append(jobs, job.ImportUploadJob)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, apierr.New(503, "import storage unavailable")
-	}
-	result := ImportUploadList{Jobs: []importer.ImportUploadJob{}, Limit: input.Limit, Offset: input.Offset}
-	if len(jobs) > input.Limit {
-		next := input.Offset + input.Limit
-		result.NextOffset = &next
-		jobs = jobs[:input.Limit]
+	out := &ImportUploadListOutput{Body: ImportUploadList{Jobs: []ImportJob{}, Limit: in.Limit, Offset: in.Offset}}
+	if len(jobs) > in.Limit {
+		next := in.Offset + in.Limit
+		out.Body.NextOffset = &next
+		jobs = jobs[:in.Limit]
 	}
 	for _, job := range jobs {
-		if err := m.db.QueryRowContext(ctx, `SELECT coalesce(sum(rows),0),coalesce(sum(accepted),0),coalesce(sum(duplicates),0),coalesce(sum(ignored),0),coalesce(sum(unresolved),0),coalesce(sum(invalid),0) FROM import_upload_files WHERE job_id=$1`, job.ID).Scan(&job.Counts.Rows, &job.Counts.Accepted, &job.Counts.Duplicates, &job.Counts.Ignored, &job.Counts.Unresolved, &job.Counts.Invalid); err != nil {
-			return nil, apierr.New(503, "import progress unavailable")
-		}
-		result.Jobs = append(result.Jobs, job)
-	}
-	return &ImportUploadListOutput{Body: result}, nil
-}
-
-func (m *importManager) loadImportFileForWrite(ctx context.Context, project, jobID, fileID string, a auth.Principal) (storedImportUploadFile, error) {
-	job, err := scanImportJob(m.db.QueryRowContext(ctx, `SELECT `+importJobColumns+` FROM import_uploads WHERE project_id=$1 AND id=$2`, project, jobID))
-	if err != nil {
-		return storedImportUploadFile{}, importLookupError(err)
-	}
-	if job.ActorID != a.ID && !a.Admin() {
-		return storedImportUploadFile{}, apierr.New(403, "only the import creator or an administrator can upload")
-	}
-	if job.State != "uploading" && job.State != "completed" {
-		return storedImportUploadFile{}, apierr.New(409, "import is terminal")
-	}
-	file, err := scanImportFile(m.db.QueryRowContext(ctx, `SELECT `+m.importFileColumns()+` FROM import_upload_files WHERE job_id=$1 AND id=$2`, jobID, fileID))
-	if err != nil {
-		return file, importLookupError(err)
-	}
-	if file.State == "uploading" {
-		var next string
-		if err := m.db.QueryRowContext(ctx, `SELECT id FROM import_upload_files WHERE job_id=$1 AND state!='completed' ORDER BY ordinal LIMIT 1`, jobID).Scan(&next); err != nil {
-			return file, apierr.New(503, "import progress unavailable")
-		}
-		if next != file.ID {
-			return file, apierr.New(409, "upload files in the order returned by import status")
-		}
-	}
-	file.SourceID = job.SourceID
-	file.Format = job.Format
-	return file, nil
-}
-
-func (m *importManager) uploadImportChunk(ctx context.Context, input *ImportUploadChunkInput) (*ImportUploadOutput, error) {
-	if m.hosted != nil {
-		return m.withHostedImport(ctx, input.ID, func(ctx context.Context) (*ImportUploadOutput, error) {
-			return m.uploadImportChunkHeld(ctx, input)
-		})
-	}
-	return m.uploadImportChunkHeld(ctx, input)
-}
-
-func (m *importManager) uploadImportChunkHeld(ctx context.Context, input *ImportUploadChunkInput) (*ImportUploadOutput, error) {
-	offset, err := strconv.ParseUint(input.Offset, 10, 63)
-	if err != nil || input.Offset == "" || strings.ContainsAny(input.Offset, "+ -\t\r\n") {
-		return nil, apierr.New(400, "Upload-Offset must be a nonnegative decimal byte offset")
-	}
-	if len(input.RawBody) == 0 || len(input.RawBody) > importer.MaxChunkBytes {
-		return nil, apierr.New(413, "chunk must contain 1 to 262144 bytes")
-	}
-	sum := sha256.Sum256(input.RawBody)
-	digest := hex.EncodeToString(sum[:])
-	if !importer.ValidSHA256(input.SHA256) || digest != strings.ToLower(input.SHA256) {
-		return nil, apierr.New(400, "chunk SHA-256 mismatch")
-	}
-	a := principal(ctx)
-	file, err := m.loadImportFileForWrite(ctx, input.ID, input.ImportID, input.FileID, a)
-	if err != nil {
-		return nil, err
-	}
-	if file.LastOffset == int64(offset) && file.LastSize == int64(len(input.RawBody)) && file.LastSHA256 == digest {
-		job, err := m.loadImportJob(ctx, input.ID, input.ImportID)
+		view, err := m.importOutput(ctx, job)
 		if err != nil {
-			return nil, err
+			return nil, importHTTPError(err)
 		}
-		return &ImportUploadOutput{Body: job}, nil
+		out.Body.Jobs = append(out.Body.Jobs, view.Body)
 	}
-	if file.State != "uploading" || file.OffsetBytes != int64(offset) {
-		return nil, apierr.New(409, "upload offset conflicts with durable progress; reload import status")
+	return out, nil
+}
+func importDecimal(value string) (int64, error) {
+	if value == "" || strings.IndexFunc(value, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+		return 0, apierr.New(400, "block lengths and ordinal must be unsigned decimal integers")
 	}
-	if int64(len(input.RawBody)) > file.SizeBytes-file.OffsetBytes {
-		return nil, apierr.New(413, "chunk exceeds manifest file size")
+	n, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return 0, apierr.New(400, "block integer exceeds supported range")
 	}
-	if m.hosted != nil {
-		if err := m.openHostedImportParser(ctx, input.ImportID, &file); err != nil {
-			return nil, err
+	return n, nil
+}
+func (m *importManager) putImportBlock(ctx context.Context, in *ImportBlockInput) (*ImportBlockOutput, error) {
+	ordinal, err := importDecimal(in.Ordinal)
+	if err != nil {
+		return nil, importHTTPError(err)
+	}
+	encoded, err := importDecimal(in.EncodedBytes)
+	if err != nil {
+		return nil, importHTTPError(err)
+	}
+	decoded, err := importDecimal(in.DecodedBytes)
+	if err != nil {
+		return nil, importHTTPError(err)
+	}
+	block := importer.SourceBlock{Ordinal: ordinal, Encoding: in.Encoding, EncodedBytes: encoded, DecodedBytes: decoded, EncodedSHA256: in.EncodedSHA256, DecodedSHA256: in.DecodedSHA256}
+	if err := importer.ValidateSourceBlock(block); err != nil {
+		return nil, apierr.New(400, err.Error())
+	}
+	body, ok := ctx.Value(importBodyKey{}).(importRequestBody)
+	if !ok {
+		return nil, apierr.New(400, "binary HTTP request required")
+	}
+	if m.sourceStore == nil {
+		return nil, apierr.New(503, "import source storage unavailable")
+	}
+	ctx, finish, err := m.beginImportSourceActivity(ctx, in.ID)
+	if err != nil {
+		return nil, importHTTPError(err)
+	}
+	defer finish()
+	stopBody := context.AfterFunc(ctx, body.stopRead)
+	defer stopBody()
+	actor := principal(ctx)
+	intent, err := m.beginBlockWrite(ctx, in.ID, in.ImportID, in.FileID, actor, block)
+	if err != nil {
+		return nil, importHTTPError(err)
+	}
+	if intent.StoreID != m.sourceStore.ID() {
+		return nil, apierr.New(503, "import source store configuration changed")
+	}
+	if intent.Registered {
+		if err := importer.VerifySourceBlock(ctx, body, block); err != nil {
+			return nil, apierr.New(400, "retry body does not match registered block")
 		}
-	}
-	work, err := parseImportUploadChunk(ctx, file, input.RawBody, false)
-	if err != nil {
-		return nil, err
-	}
-	h, err := importer.RestoreHash(file.HashState)
-	if err != nil {
-		return nil, apierr.New(503, "import checksum unavailable")
-	}
-	h.Write(input.RawBody)
-	work.file.HashState, err = importer.HashState(h)
-	if err != nil {
-		return nil, apierr.New(503, "import checksum unavailable")
-	}
-	work.file.OffsetBytes += int64(len(input.RawBody))
-	work.file.LastOffset = int64(offset)
-	work.file.LastSize = int64(len(input.RawBody))
-	work.file.LastSHA256 = digest
-	if err := prepareImportUploadWork(input.ID, file.SourceID, &work); err != nil {
-		return nil, apierr.New(400, "invalid configured import source metadata")
-	}
-	if err := m.commitImportChunk(ctx, input.ID, input.ImportID, file, work, a, false); err != nil {
-		return nil, err
-	}
-	job, err := m.loadImportJob(ctx, input.ID, input.ImportID)
-	if err != nil {
-		return nil, err
-	}
-	return &ImportUploadOutput{Body: job}, nil
-}
-
-func (m *importManager) completeImportFile(ctx context.Context, input *ImportUploadFileInput) (*ImportUploadOutput, error) {
-	if m.hosted != nil {
-		return m.withHostedImport(ctx, input.ID, func(ctx context.Context) (*ImportUploadOutput, error) {
-			return m.completeImportFileHeld(ctx, input)
-		})
-	}
-	return m.completeImportFileHeld(ctx, input)
-}
-
-func (m *importManager) completeImportFileHeld(ctx context.Context, input *ImportUploadFileInput) (*ImportUploadOutput, error) {
-	a := principal(ctx)
-	file, err := m.loadImportFileForWrite(ctx, input.ID, input.ImportID, input.FileID, a)
-	if err != nil {
-		return nil, err
-	}
-	if file.State == "completed" {
-		job, err := m.loadImportJob(ctx, input.ID, input.ImportID)
+		// Recheck request authority and lifecycle even for an already stored retry.
+		if err := m.registerBlock(ctx, intent, intent.Ref, actor); err != nil {
+			return nil, importHTTPError(err)
+		}
+	} else {
+		remaining := intent.Deadline.Sub(m.rules.clock())
+		if remaining <= 0 {
+			return nil, apierr.New(409, "source write deadline expired")
+		}
+		var cancel context.CancelFunc
+		if err := body.setReadDeadline(time.Now().Add(remaining)); err != nil {
+			return nil, apierr.New(503, "import transport deadline unavailable")
+		}
+		ctx, cancel = context.WithTimeout(ctx, remaining)
+		defer cancel()
+		stopDeadline := context.AfterFunc(ctx, body.stopRead)
+		defer stopDeadline()
+		registered := false
+		defer func() {
+			if !registered {
+				retireCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				_ = m.retireBlockWrite(retireCtx, intent, "upload did not register")
+			}
+		}()
+		ref, err := m.sourceStore.PutImmutable(ctx, importsource.Write{Scope: intent.Scope, IntentID: intent.IntentID, FileID: intent.FileID, Ordinal: block.Ordinal, SHA256: block.EncodedSHA256, Bytes: block.EncodedBytes}, body)
 		if err != nil {
-			return nil, err
+			if errors.Is(err, importsource.ErrIntegrity) || errors.Is(err, importsource.ErrInvalid) {
+				return nil, apierr.New(400, "encoded block length or checksum mismatch")
+			}
+			return nil, apierr.New(503, "import source upload unavailable")
 		}
-		return &ImportUploadOutput{Body: job}, nil
-	}
-	if file.OffsetBytes != file.SizeBytes {
-		return nil, apierr.New(409, "file upload is incomplete")
-	}
-	if m.hosted != nil {
-		if err := m.openHostedImportParser(ctx, input.ImportID, &file); err != nil {
-			return nil, err
-		}
-	}
-	if !importDigestMatches(file.HashState, file.SHA256) {
-		if err := m.failImportDigest(ctx, input.ID, input.ImportID, file.ID, a); err != nil {
-			return nil, err
-		}
-		if m.hosted != nil {
-			return nil, apierr.New(409, "file SHA-256 mismatch; previously accepted records remain queryable")
-		}
-		return nil, apierr.New(409, "file SHA-256 mismatch; previously accepted records remain queued")
-	}
-	work, err := parseImportUploadChunk(ctx, file, nil, true)
-	if err != nil {
-		return nil, err
-	}
-	if err := prepareImportUploadWork(input.ID, file.SourceID, &work); err != nil {
-		return nil, apierr.New(400, "invalid configured import source metadata")
-	}
-	if err := m.commitImportChunk(ctx, input.ID, input.ImportID, file, work, a, true); err != nil {
-		return nil, err
-	}
-	job, err := m.loadImportJob(ctx, input.ID, input.ImportID)
-	if err != nil {
-		return nil, err
-	}
-	return &ImportUploadOutput{Body: job}, nil
-}
-
-func (m *importManager) completeImportUpload(ctx context.Context, input *ImportUploadInput) (*ImportUploadOutput, error) {
-	return m.finishImportUpload(ctx, input, false)
-}
-func (m *importManager) cancelImportUpload(ctx context.Context, input *ImportUploadInput) (*ImportUploadOutput, error) {
-	return m.finishImportUpload(ctx, input, true)
-}
-func (m *importManager) finishImportUpload(ctx context.Context, input *ImportUploadInput, cancel bool) (*ImportUploadOutput, error) {
-	if m.hosted != nil {
-		return m.withHostedImport(ctx, input.ID, func(ctx context.Context) (*ImportUploadOutput, error) {
-			return m.finishImportUploadHeld(ctx, input, cancel)
-		})
-	}
-	return m.finishImportUploadHeld(ctx, input, cancel)
-}
-
-func (m *importManager) finishImportUploadHeld(ctx context.Context, input *ImportUploadInput, cancel bool) (*ImportUploadOutput, error) {
-	a := principal(ctx)
-	tx, err := m.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, apierr.New(503, "import storage unavailable")
-	}
-	defer tx.Rollback()
-	if err := m.writeLock(ctx, tx); err != nil {
-		return nil, err
-	}
-	if err := importCheckAuthority(ctx, m.authorityQuery(tx), a, input.ID, m.rules.clock()); err != nil {
-		return nil, err
-	}
-	job, err := scanImportJob(tx.QueryRowContext(ctx, `SELECT `+importJobColumns+` FROM import_uploads WHERE project_id=$1 AND id=$2`, input.ID, input.ImportID))
-	if err != nil {
-		return nil, importLookupError(err)
-	}
-	if job.ActorID != a.ID && !a.Admin() {
-		return nil, apierr.New(403, "only the import creator or an administrator can complete or cancel it")
-	}
-	target := "completed"
-	if cancel {
-		target = "cancelled"
-	}
-	if job.State == target {
-		tx.Rollback()
-		result, err := m.loadImportJob(ctx, input.ID, input.ImportID)
+		stored, err := m.sourceStore.Open(ctx, intent.Scope, ref)
 		if err != nil {
-			return nil, err
+			return nil, apierr.New(503, "stored import source unavailable")
 		}
-		return &ImportUploadOutput{Body: result}, nil
-	}
-	if job.State != "uploading" {
-		return nil, apierr.New(409, "import is terminal")
-	}
-	if !cancel {
-		var unfinished int
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM import_upload_files WHERE job_id=$1 AND state!='completed'`, job.ID).Scan(&unfinished); err != nil {
-			return nil, apierr.New(503, "import progress unavailable")
+		err = importer.VerifySourceBlock(ctx, stored, block)
+		closeErr := stored.Close()
+		if err != nil {
+			return nil, apierr.New(400, "source block encoding, length or checksum mismatch")
 		}
-		if unfinished > 0 {
-			return nil, apierr.New(409, "complete every manifest file before completing the import")
+		if closeErr != nil {
+			return nil, apierr.New(503, "stored import source unavailable")
 		}
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE import_uploads SET state=$1,updated_at=$2,completed_at=$3 WHERE id=$4`, target, m.importTime(), m.importTime(), job.ID); err != nil {
-		return nil, apierr.New(503, "import checkpoint unavailable")
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE import_upload_files SET `+m.clearImportParserSQL()+` WHERE job_id=$1`, job.ID); err != nil {
-		return nil, apierr.New(503, "import cleanup unavailable")
-	}
-	if a.External != nil {
-		if err := importCheckAuthority(ctx, m.authorityQuery(tx), a, input.ID, m.rules.clock()); err != nil {
-			return nil, err
+		if err := m.registerBlock(ctx, intent, ref, actor); err != nil {
+			return nil, importHTTPError(err)
 		}
+		registered = true
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, apierr.New(503, "import checkpoint unavailable")
+	out := &ImportBlockOutput{}
+	out.Body.Block = block
+	return out, nil
+}
+func (m *importManager) getImportBlocks(ctx context.Context, in *ImportBlocksListInput) (*ImportBlocksListOutput, error) {
+	if in.After < -1 || in.Limit < 1 || in.Limit > 1000 {
+		return nil, apierr.New(400, "invalid block pagination")
 	}
-	result, err := m.loadImportJob(ctx, input.ID, input.ImportID)
+	blocks, err := m.listImportBlocks(ctx, in.ID, in.ImportID, in.FileID, in.After, in.Limit+1)
 	if err != nil {
-		return nil, err
+		return nil, importHTTPError(err)
 	}
-	return &ImportUploadOutput{Body: result}, nil
+	out := &ImportBlocksListOutput{}
+	out.Body.Blocks = blocks
+	if blocks == nil {
+		out.Body.Blocks = []importer.SourceBlock{}
+	}
+	if len(blocks) > in.Limit {
+		after := blocks[in.Limit-1].Ordinal
+		out.Body.NextAfter = &after
+		out.Body.Blocks = blocks[:in.Limit]
+	}
+	return out, nil
+}
+func (m *importManager) submitImport(ctx context.Context, in *ImportUploadInput) (*ImportUploadOutput, error) {
+	if err := m.submitJob(ctx, in.ID, in.ImportID, principal(ctx)); err != nil {
+		return nil, importHTTPError(err)
+	}
+	m.wake()
+	return m.getImportUpload(ctx, in)
+}
+func (m *importManager) authorizeImport(ctx context.Context, in *ImportAuthorizeInput) (*ImportUploadOutput, error) {
+	if in.Body.ExecutionTTLSeconds < 1 || in.Body.ExecutionTTLSeconds > 86400 {
+		return nil, apierr.New(400, "execution_ttl_seconds must be 1 to 86400")
+	}
+	job, err := m.renewImportAuthority(ctx, in.ID, in.ImportID, principal(ctx), time.Duration(in.Body.ExecutionTTLSeconds)*time.Second)
+	if err != nil {
+		return nil, importHTTPError(err)
+	}
+	m.wake()
+	return m.importOutput(ctx, job)
+}
+func (m *importManager) cancelImportUpload(ctx context.Context, in *ImportUploadInput) (*ImportUploadOutput, error) {
+	if err := m.cancelJob(ctx, in.ID, in.ImportID, principal(ctx)); err != nil {
+		return nil, importHTTPError(err)
+	}
+	return m.getImportUpload(ctx, in)
+}
+
+func importHTTPError(err error) error {
+	var managed *apierr.Error
+	if errors.As(err, &managed) {
+		return err
+	}
+	return apierr.New(503, "import metadata unavailable")
+}
+
+// Source writes participate in deletion drains without taking an analytical
+// writer session. The persisted intent deadline separately fences cleanup of a
+// terminal job, including a retry of an interrupted write.
+func (m *importManager) beginImportSourceActivity(ctx context.Context, project string) (context.Context, func(), error) {
+	if m.service == nil {
+		return ctx, nil, apierr.New(503, "import lifecycle unavailable")
+	}
+	ctx, finishLocal, active := m.service.activity.begin(ctx, project)
+	if !active {
+		return ctx, nil, apierr.New(404, "project unavailable")
+	}
+	if m.hosted == nil {
+		return ctx, finishLocal, nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	finishLease := m.hosted.incarnation.cancelOnLoss(cancel)
+	ticket := eventapi.NewID()
+	admission, finishAdmission := context.WithTimeout(ctx, hostedActivityControlTimeout)
+	err := m.hosted.incarnation.beginActivity(admission, m.hosted.publisher.control, project, ticket)
+	finishAdmission()
+	if err != nil {
+		finishLease()
+		finishLocal()
+		return ctx, nil, apierr.New(503, "import project admission unavailable")
+	}
+	return ctx, func() { _ = m.hosted.finishProjectActivity(ctx, project, ticket); finishLease(); finishLocal() }, nil
 }

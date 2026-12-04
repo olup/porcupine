@@ -45,7 +45,11 @@ func TestHostedJournalExclusiveAndBoundToSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(unlock)
+	t.Cleanup(func() {
+		if err := unlock(); err != nil {
+			t.Error(err)
+		}
+	})
 	t.Cleanup(func() { _ = db.Close() })
 }
 

@@ -1,11 +1,8 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,8 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/urfave/cli/v3"
 )
 
 type importClient struct {
@@ -30,7 +25,10 @@ type importHTTPError struct {
 }
 
 func (e *importHTTPError) Error() string { return e.err.Error() }
-func (i *importClient) call(ctx context.Context, id string, parameters map[string]string, headers map[string]string, body []byte, result *importJob) error {
+func (i *importClient) call(ctx context.Context, id string, parameters map[string]string, headers map[string]string, body []byte, result any) error {
+	return i.callQuery(ctx, id, parameters, nil, headers, body, result)
+}
+func (i *importClient) callQuery(ctx context.Context, id string, parameters map[string]string, query url.Values, headers map[string]string, body []byte, result any) error {
 	var op operation
 	for _, candidate := range operations {
 		if candidate.ID == id {
@@ -51,8 +49,14 @@ func (i *importClient) call(ctx context.Context, id string, parameters map[strin
 	if strings.Contains(path, "{") {
 		return fmt.Errorf("missing import path parameter")
 	}
+	if len(query) > 0 {
+		path += "?" + query.Encode()
+	}
 	var last error
 	for attempt := 0; attempt < 8; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		token := i.apiKey
 		var err error
 		if token == "" {
@@ -122,95 +126,131 @@ func (i *importClient) call(ctx context.Context, id string, parameters map[strin
 	return last
 }
 
-func (i *importClient) upload(ctx context.Context, c *cli.Command, parameters map[string]string, job *importJob, local importLocalFile, file importFileProgress) error {
-	// Each invocation reopens the original stream and skips the authoritative
-	// decompressed byte offset. No local cursor or credential sidecar is needed.
-	reader, err := openImportFile(local.filename)
+type importBlockPage struct {
+	Blocks    []importBlock `json:"blocks"`
+	NextAfter *int64        `json:"next_after,omitempty"`
+}
+
+func (i *importClient) uploadedBlocks(ctx context.Context, parameters map[string]string, local importLocalFile) (map[int64]importBlock, error) {
+	blocks := make(map[int64]importBlock)
+	after := int64(-1)
+	for {
+		var page importBlockPage
+		if err := i.callQuery(ctx, "list-import-blocks", parameters, url.Values{"after": {strconv.FormatInt(after, 10)}, "limit": {"1000"}}, nil, nil, &page); err != nil {
+			return nil, err
+		}
+		if len(page.Blocks) > 1000 {
+			return nil, fmt.Errorf("server returned an oversized import block page")
+		}
+		previous := after
+		for _, block := range page.Blocks {
+			if block.Ordinal <= previous || block.Ordinal >= int64(len(local.blocks)) {
+				return nil, fmt.Errorf("server returned an invalid source block ordinal")
+			}
+			if block != local.blocks[block.Ordinal] {
+				return nil, fmt.Errorf("server source block %d conflicts with local descriptor", block.Ordinal)
+			}
+			blocks[block.Ordinal] = block
+			previous = block.Ordinal
+		}
+		if page.NextAfter == nil {
+			return blocks, nil
+		}
+		if len(page.Blocks) == 0 || *page.NextAfter != previous || *page.NextAfter <= after {
+			return nil, fmt.Errorf("server returned an invalid source block page cursor")
+		}
+		after = *page.NextAfter
+	}
+}
+func (i *importClient) upload(ctx context.Context, output io.Writer, parameters map[string]string, local importLocalFile, file importFileProgress) error {
+	parameters["file_id"] = file.ID
+	defer delete(parameters, "file_id")
+	uploaded, err := i.uploadedBlocks(ctx, parameters, local)
 	if err != nil {
 		return err
 	}
-	defer reader.Close()
-	if _, err = io.CopyN(io.Discard, reader, file.Offset); err != nil {
-		return fmt.Errorf("local file is shorter than its acknowledged offset")
-	}
-	buffered := bufio.NewReaderSize(reader, job.Limits.ChunkBytes)
-	parameters["file_id"] = file.ID
-	defer delete(parameters, "file_id")
-	for offset := file.Offset; offset < file.Size; {
-		chunk, err := readImportChunk(buffered, job.Limits.ChunkBytes, job.Limits.ChunkRows)
-		if err != nil {
+	seen := int64(0)
+	err = walkImportBlocks(ctx, local.filename, func(block importBlock, encoded []byte) error {
+		if block.Ordinal >= int64(len(local.blocks)) || block != local.blocks[block.Ordinal] {
+			return fmt.Errorf("local source changed after preflight")
+		}
+		seen++
+		if _, ok := uploaded[block.Ordinal]; ok {
+			return nil
+		}
+		parameters["ordinal"] = strconv.FormatInt(block.Ordinal, 10)
+		defer delete(parameters, "ordinal")
+		headers := map[string]string{
+			"Content-Type":            "application/octet-stream",
+			"X-Import-Encoding":       block.Encoding,
+			"X-Import-Encoded-Bytes":  strconv.FormatInt(block.EncodedBytes, 10),
+			"X-Import-Decoded-Bytes":  strconv.FormatInt(block.DecodedBytes, 10),
+			"X-Import-Encoded-SHA256": block.EncodedSHA256,
+			"X-Import-Decoded-SHA256": block.DecodedSHA256,
+		}
+		var response struct {
+			Block importBlock `json:"block"`
+		}
+		if err := i.call(ctx, "put-import-block", parameters, headers, encoded, &response); err != nil {
 			return err
 		}
-		if len(chunk) == 0 {
-			return fmt.Errorf("local file changed after validation")
+		if response.Block != block {
+			return fmt.Errorf("server acknowledgement differs from the submitted block; resume to reload authoritative descriptors")
 		}
-		sum := sha256.Sum256(chunk)
-		headers := map[string]string{"Upload-Offset": strconv.FormatInt(offset, 10), "X-Chunk-SHA256": hex.EncodeToString(sum[:])}
-		err = i.call(ctx, "upload-import-chunk", parameters, headers, chunk, job)
-		if err != nil {
-			return err
-		}
-		expected := offset + int64(len(chunk))
-		acknowledged := false
-		for _, remote := range job.Files {
-			if remote.ID == file.ID && remote.Offset == expected {
-				acknowledged = true
-			}
-		}
-		if !acknowledged {
-			return fmt.Errorf("server acknowledgement differs from the submitted chunk; rerun to reload its authoritative offset")
-		}
-		offset = expected
-		fmt.Fprintf(c.Root().ErrWriter, "%q: %d/%d bytes accepted\n", file.Path, offset, file.Size)
+		fmt.Fprintf(output, "%q: uploaded block %d/%d (%d encoded bytes); event acceptance is pending.\n", local.Path, block.Ordinal+1, local.BlockCount, block.EncodedBytes)
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	return i.call(ctx, "complete-import-file", parameters, nil, nil, job)
+	if seen != local.BlockCount {
+		return fmt.Errorf("local source became shorter after preflight")
+	}
+	return nil
 }
-func readImportChunk(reader *bufio.Reader, maxBytes, maxRows int) ([]byte, error) {
-	data, err := reader.Peek(maxBytes)
-	if err != nil && err != io.EOF {
-		return nil, err
+func (i *importClient) wait(ctx context.Context, parameters map[string]string, job *importJob, until string, timeout time.Duration) error {
+	if err := validateImportWait(until, timeout); err != nil {
+		return err
 	}
-	end := len(data)
-	rows := 0
-	for pos, value := range data {
-		if value == '\n' {
-			rows++
-			if rows == maxRows {
-				end = pos + 1
-				break
-			}
-		}
-	}
-	chunk := bytes.Clone(data[:end])
-	_, err = reader.Discard(end)
-	return chunk, err
-}
-func (i *importClient) wait(ctx context.Context, c *cli.Command, parameters map[string]string, job *importJob) error {
-	wait, cancel := context.WithTimeout(ctx, c.Duration("wait-timeout"))
+	wait, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	for {
-		if job.Delivery == nil {
-			return fmt.Errorf("import accepted, but this server does not report analytical readiness")
+		switch job.State {
+		case "cancelled", "failed", "expired":
+			return fmt.Errorf("import %s is %s; accepted=%d; inspect import status", job.ID, job.State, job.Counts.Accepted)
 		}
-		if !job.Delivery.Enabled {
-			return fmt.Errorf("import accepted, but analytical storage is not configured; use --no-wait for acceptance only")
-		}
-		if job.Delivery.Quarantined > 0 {
-			return fmt.Errorf("import accepted, but analytical delivery is blocked by quarantined events")
-		}
-		if job.Delivery.Ready && job.Delivery.Pending == 0 {
-			fmt.Fprintln(c.Root().ErrWriter, "Import is queryable.")
+		if until == "uploaded" && job.Source.Complete && job.State != "uploading" {
 			return nil
+		}
+		if until == "delivered" && job.Processing.Complete && job.Delivery != nil && job.Delivery.Ready && job.Delivery.Pending == 0 {
+			return nil
+		}
+		if until == "delivered" && job.Processing.Complete && job.Delivery != nil && !job.Delivery.Enabled {
+			return fmt.Errorf("import %s processed; analytical storage is not configured; inspect import status for acceptance counts", job.ID)
+		}
+		if until == "delivered" && job.Delivery != nil && job.Delivery.Quarantined > 0 {
+			return fmt.Errorf("import %s delivery is blocked by quarantined events; the job was not cancelled", job.ID)
 		}
 		timer := time.NewTimer(time.Second)
 		select {
 		case <-wait.Done():
 			timer.Stop()
-			return fmt.Errorf("import accepted; analytical delivery is still pending. Rerun with --resume %s to check again", job.ID)
+			return importWaitError(job, until, wait.Err())
 		case <-timer.C:
 		}
-		if err := i.call(wait, "get-import", parameters, nil, nil, job); err != nil {
-			return err
+		var next importJob
+		if err := i.call(wait, "get-import", parameters, nil, nil, &next); err != nil {
+			if wait.Err() != nil {
+				return importWaitError(job, until, wait.Err())
+			}
+			return fmt.Errorf("import %s status unavailable; the job was not cancelled: %w", job.ID, err)
 		}
+		if next.ID != parameters["import_id"] || next.Project != parameters["id"] {
+			return fmt.Errorf("server returned a different import job")
+		}
+		*job = next
 	}
+}
+func importWaitError(job *importJob, until string, err error) error {
+	return fmt.Errorf("import %s wait for %s stopped (state=%s, wait_reason=%s, uploaded=%d bytes, processed=%d rows, accepted=%d); the job was not cancelled; use import wait %s --project %s: %w", job.ID, until, job.State, job.WaitReason, job.Source.UploadedEncodedBytes, job.Processing.Rows, job.Counts.Accepted, job.ID, job.Project, err)
 }

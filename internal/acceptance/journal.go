@@ -14,7 +14,7 @@ import (
 // request order must reach the writer on every attempt.
 type journal struct {
 	db     *sql.DB
-	unlock func()
+	unlock func() error
 }
 
 type journalRequest struct {

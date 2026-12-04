@@ -111,7 +111,7 @@ func (s *DuckLakeStore) runHostedMaintenance(ctx context.Context, session *Proje
 		}
 		_, err = s.sourceIDLocked(nativeCtx)
 		if err == nil {
-			s.maintaining = true
+			s.maintaining = session.key.ProjectID
 		}
 		s.Mu.Unlock()
 		if err != nil {
@@ -119,7 +119,7 @@ func (s *DuckLakeStore) runHostedMaintenance(ctx context.Context, session *Proje
 		}
 		defer func() {
 			_ = s.Mu.Lock(context.Background())
-			s.maintaining = false
+			s.maintaining = ""
 			s.Mu.Unlock()
 		}()
 		scope, err := s.LookupHostedProjectExisting(nativeCtx, session.key)
@@ -131,7 +131,6 @@ func (s *DuckLakeStore) runHostedMaintenance(ctx context.Context, session *Proje
 			return err
 		}
 		var p *ProjectLake
-		var release func()
 		defer func() {
 			if p != nil {
 				err = errors.Join(err, p.DB.Close())
@@ -139,20 +138,14 @@ func (s *DuckLakeStore) runHostedMaintenance(ctx context.Context, session *Proje
 				s.privateEngines--
 				s.Mu.Unlock()
 			}
-			if release != nil {
-				release()
-			}
 		}()
 		open := func() (*ProjectLake, error) {
 			if p != nil {
 				return p, nil
 			}
-			_, finish, err := s.leaseHostedProjectExisting(nativeCtx, scope.Key.ProjectID)
-			if err != nil {
-				return nil, err
-			}
+			// The coordinator and maintenance marker protect the project. Leasing
+			// an unused resident engine would reserve a second full engine budget.
 			if err := s.Mu.Lock(nativeCtx); err != nil {
-				finish()
 				return nil, err
 			}
 			err = s.reserveHostedEngineLocked(nil)
@@ -161,7 +154,6 @@ func (s *DuckLakeStore) runHostedMaintenance(ctx context.Context, session *Proje
 			}
 			s.Mu.Unlock()
 			if err != nil {
-				finish()
 				return nil, err
 			}
 			p, err = s.openProjectEngine(nativeCtx, scope.Key.ProjectID, nil, true, true)
@@ -169,10 +161,8 @@ func (s *DuckLakeStore) runHostedMaintenance(ctx context.Context, session *Proje
 				_ = s.Mu.Lock(context.Background())
 				s.privateEngines--
 				s.Mu.Unlock()
-				finish()
 				return nil, err
 			}
-			release = finish
 			return p, nil
 		}
 		if err := work(nativeCtx, fence, scope, open); err != nil {

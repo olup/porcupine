@@ -79,6 +79,13 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		}
 		lakeConfig.Directory = h.scratch
 	}
+	s.imports = &importManager{db: control, control: control, rules: s.eventRules, service: s, deliveryEnabled: true}
+	if err := s.initializeImportSource(ctx, c); err != nil {
+		return nil, err
+	}
+	if err := s.imports.validateImportSourceBindings(ctx); err != nil {
+		return nil, err
+	}
 	if err := s.initializeDuckLake(lakeConfig); err != nil {
 		return nil, err
 	}
@@ -127,7 +134,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		ensureCapacity:        p.EnsureHostedPipelineCapacityTx,
 		loadRule:              p.HostedPipelineRule,
 		cancelMutationWebhook: effects.CancelHostedWebhookEventTx,
-		checkpointImport:      checkpointHostedImport,
+		checkpointImport:      s.imports.publishImportProgressTx,
 		wakeWebhook:           p.WakeWebhook,
 	})
 	if err != nil {
@@ -149,7 +156,8 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 			MaxBytes: 32 << 20, MaxDuration: 25 * time.Second,
 		}
 	}
-	s.imports = newHostedImportManager(s.eventRules, h.flusher)
+	s.imports.hosted = h.flusher
+	h.flusher.imports = s.imports
 	s.hostedMutations = h.flusher
 	s.sealHostedProject = h.flusher.sealProject
 	if err := s.attachHostedWebhookWorker(p, h.flusher, execution); err != nil {
@@ -185,8 +193,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		h.flusher.liveDurability = acceptance.Durable
 		h.buffer, err = acceptance.NewJournalBuffer(ctx, lifetime, buffer, flushLive, h.flusher.lockLiveAdmission, keys, db, unlock)
 		if err != nil {
-			_ = db.Close()
-			unlock()
+			err = errors.Join(err, db.Close(), unlock())
 		}
 	} else {
 		h.buffer, err = acceptance.NewBuffer(lifetime, buffer, flushLive, h.flusher.lockLiveAdmission, keys)
@@ -296,7 +303,7 @@ func (s *Service) closeHosted() error {
 	if h.scratch != "" {
 		cleanupErr = os.RemoveAll(h.scratch)
 	}
-	return errors.Join(lakeErr, s.control.Close(), cleanupErr)
+	return errors.Join(s.imports.close(), lakeErr, s.control.Close(), cleanupErr)
 }
 
 // awaitHostedNativeReturn waits, up to grace, for canceled analytical calls and
@@ -305,6 +312,10 @@ func (s *Service) closeHosted() error {
 func (s *Service) awaitHostedNativeReturn(grace time.Duration) error {
 	var maintenance <-chan struct{}
 	var catalog <-chan struct{}
+	var recovery <-chan struct{}
+	if s.hosted.stopRecovery != nil {
+		recovery = s.hosted.recoveryDone
+	}
 	if s.hosted.maintenance != nil {
 		maintenance = s.hosted.maintenance.done
 	}
@@ -320,6 +331,13 @@ func (s *Service) awaitHostedNativeReturn(grace time.Duration) error {
 		if maintenance != nil {
 			select {
 			case <-maintenance:
+			default:
+				running = true
+			}
+		}
+		if recovery != nil {
+			select {
+			case <-recovery:
 			default:
 				running = true
 			}
@@ -341,7 +359,7 @@ func (s *Service) awaitHostedNativeReturn(grace time.Duration) error {
 		case <-deadline.C:
 			var err error
 			if running {
-				err = errors.New("hosted maintenance is still running")
+				err = errors.New("hosted background native work is still running")
 			}
 			if refreshing {
 				err = errors.Join(err, errors.New("hosted catalog refresh is still running"))
@@ -374,6 +392,12 @@ func (s *Service) initializeHostedUsage(ctx context.Context, c *usage.Config) er
 }
 
 func (s *Service) BeginDrain() {
+	if s.imports != nil && s.imports.stop != nil {
+		s.imports.stop()
+	}
+	if s.hosted != nil && s.hosted.stopRecovery != nil {
+		s.hosted.stopRecovery()
+	}
 	s.queries.Drain()
 	if s.eventCatalogRefresh != nil {
 		s.eventCatalogRefresh.Stop()

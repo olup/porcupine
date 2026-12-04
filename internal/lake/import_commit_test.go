@@ -59,7 +59,18 @@ func commitNativeImport(t *testing.T, s *DuckLakeStore, session *ProjectWriteSes
 func TestDuckLakeS3SharedPostgresNativeImportBatchWrites(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)
+	for _, rows := range []int{4096, 8192} {
+		t.Run(fmt.Sprintf("rows_%d", rows), func(t *testing.T) { t.Parallel(); nativeImportBatchWrites(t, rows, int64(rows)*2048) })
+	}
+}
+
+func nativeImportBatchWrites(t *testing.T, batchRows int, decodedBytes int64) {
+	t.Helper()
 	ctx, store, other, config := sharedNativeStores(t)
+	// A large native transaction needs its own engine budget in addition to the
+	// bounded Go representations; the shared fixture defaults to only 128 MiB.
+	store.Config.MemoryLimitMB = DefaultHostedDuckLakeMemoryMB
+	other.Config.MemoryLimitMB = DefaultHostedDuckLakeMemoryMB
 	control, coordinator := nativeFenceControl(t)
 	if _, err := control.ExecContext(ctx, `CREATE SEQUENCE shared_event_id_sequence AS BIGINT INCREMENT BY 1024 MINVALUE 1 CACHE 1 NO CYCLE`); err != nil {
 		t.Fatal(err)
@@ -74,10 +85,11 @@ func TestDuckLakeS3SharedPostgresNativeImportBatchWrites(t *testing.T) {
 	if err = store.AdvanceWriteFence(ctx, fence); err != nil {
 		t.Fatal(err)
 	}
-	const accepted = 64
+	accepted := batchRows - 3
 	rows := make([]importer.Row, accepted)
 	for i := range rows {
 		rows[i] = nativeImportRow(key.ProjectID, event.NewID(), "page", "browser")
+		rows[i].Event.Properties = json.RawMessage(`{"payload":"` + strings.Repeat("x", 1536) + `"}`)
 	}
 	rows[0].Kind = "persons"
 	rows[0].Person = importer.Person{InternalID: "internal", IdentifiedID: "person", PersonVersion: 1, MappingVersion: 1, Properties: json.RawMessage(`{"archived":true}`), Timestamp: time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC)}
@@ -88,7 +100,8 @@ func TestDuckLakeS3SharedPostgresNativeImportBatchWrites(t *testing.T) {
 	ignored.Kind = "persons"
 	rows = append([]importer.Row{invalid, ignored}, rows...)
 	rows = append(rows, duplicate)
-	input := nativeImportInput(t, store, scope, "job", "events", ImportFileCheckpoint{}, "bytes", rows...)
+	input := nativeImportInput(t, store, scope, "job", "events", ImportFileCheckpoint{}, "final-bytes", rows...)
+	input.Key.ExpectedEnd = decodedBytes
 	input.Candidates[0].InvalidReason = "invalid_row"
 	ids, err := owner.ReserveEventIDs(ctx, scope.StreamID, input.Key.ID(), len(rows))
 	if err != nil {
@@ -132,7 +145,7 @@ func TestDuckLakeS3SharedPostgresNativeImportBatchWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("committed %d canonical import rows in %s", accepted, time.Since(started))
-	if proof.Sequence != 1 || proof.Import.Delta != (importer.ImportCounts{Rows: accepted + 3, Accepted: accepted, Duplicates: 1, Invalid: 1, Ignored: 1, Unresolved: 2}) {
+	if proof.Sequence != 1 || !proof.Import.Next.Completed || proof.Import.Next.Offset != decodedBytes || proof.Import.Delta != (importer.ImportCounts{Rows: int64(accepted + 3), Accepted: int64(accepted), Duplicates: 1, Invalid: 1, Ignored: 1, Unresolved: 2}) {
 		t.Fatal("unexpected sequence or classifications", proof.Sequence, proof.Import.Delta)
 	}
 	for i, row := range proof.Import.Rows[2 : accepted+2] {
@@ -153,7 +166,7 @@ func TestDuckLakeS3SharedPostgresNativeImportBatchWrites(t *testing.T) {
 		if err := store.SharedCatalog.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(d.record_count),0)
 FROM `+schema+`.ducklake_data_file d JOIN `+schema+`.ducklake_table t USING(table_id)
 WHERE t.table_name=$1 AND t.end_snapshot IS NULL AND d.end_snapshot IS NULL
-AND d.begin_snapshot=(SELECT max(snapshot_id) FROM `+schema+`.ducklake_snapshot)`, table).Scan(&files, &records); err != nil || files != 1 || records != accepted {
+AND d.begin_snapshot=(SELECT max(snapshot_id) FROM `+schema+`.ducklake_snapshot)`, table).Scan(&files, &records); err != nil || files != 1 || records != int64(accepted) {
 			t.Fatalf("%s snapshot has %d files for %d rows, want 1 file for %d rows: %v", table, files, records, accepted, err)
 		}
 	}
@@ -161,6 +174,11 @@ AND d.begin_snapshot=(SELECT max(snapshot_id) FROM `+schema+`.ducklake_snapshot)
 	if err := p.DB.QueryRowContext(ctx, `SELECT traits FROM lake.identity_profiles WHERE identified_id='person'`).Scan(&traits); err != nil || traits != `{"archived":true}` {
 		t.Fatal("retry lost the rolled-back identity update", traits, err)
 	}
+	var jsonBytes, storedBytes int64
+	if err := store.SharedCatalog.QueryRowContext(ctx, `SELECT octet_length(evidence_json),pg_column_size(evidence_json) FROM pc_native_hosted_proofs WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 AND operation_id=$4`, scope.Key.SourceID, scope.Key.ProjectID, scope.StreamID, input.Key.ID()).Scan(&jsonBytes, &storedBytes); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("IMPORT_PROOF rows=%d json_bytes=%d pg_column_bytes=%d json_per_row=%.2f pg_column_per_row=%.2f", len(input.Candidates), jsonBytes, storedBytes, float64(jsonBytes)/float64(len(input.Candidates)), float64(storedBytes)/float64(len(input.Candidates)))
 	if replay := commitNativeImport(t, other, owner, input); !reflect.DeepEqual(replay, proof) {
 		t.Fatal("retry changed the committed batch outcome", replay, proof)
 	}
@@ -248,6 +266,8 @@ func TestDuckLakeS3SharedPostgresNativeImportOutcomes(t *testing.T) {
 	live = LiveCommitBatch{ID: "new-live", TenantID: "tenant-a", Scope: scope, Inputs: []LiveCommitInput{newLiveInput(t, key.ProjectID, "live", liveID, "", `{}`)}}
 	commitLiveFixture(t, a, owner, live, &liveProofStager{objects: a.Remote, attempt: fence.AcquisitionID})
 	duplicates := nativeImportInput(t, a, scope, "job", "events", result.Import.Next, "bytes", row, nativeImportRow(key.ProjectID, liveID, "old-live", ""))
+	duplicates.Candidates[0].InvalidReason = "invalid_metadata"
+	duplicates.Candidates[1].Row.Kind = "persons"
 	duplicateResult := commitNativeImport(t, a, owner, duplicates)
 	if duplicateResult.Sequence != 3 || duplicateResult.Import.Delta.Duplicates != 2 || duplicateResult.AcceptedImport != 0 || duplicateResult.Totals[0].Live != 1 || duplicateResult.Totals[0].Import != 0 {
 		t.Fatal(duplicateResult)
@@ -484,11 +504,11 @@ func TestDuckLakeS3SharedPostgresNativeImportSampleBound(t *testing.T) {
 	// accidentally reserve a dummy candidate ID.
 	invalid := func(file string) ImportChunkInput {
 		data := []byte(strings.Repeat("invalid-json\n", 25))
-		parsed, err := importer.ParseChunk(ctx, importer.ChunkState{FileID: file, Kind: "events", Format: "posthog"}, data, false)
+		parsed, err := importer.BuildBatch(ctx, strings.NewReader(string(data)), importer.ChunkState{FileID: file, Kind: "events", Format: "posthog"}, int64(len(data)), importer.DefaultBatchPolicy())
 		if err != nil {
 			t.Fatal(err)
 		}
-		input := nativeImportInput(t, a, scope, "job", file, ImportFileCheckpoint{}, "bytes")
+		input := nativeImportInput(t, a, scope, "job", file, ImportFileCheckpoint{}, "final-bytes")
 		input.Key.ExpectedEnd = int64(len(data))
 		input.InputSHA256 = nativeDigest(data)
 		input.LineNumber = parsed.State.LineNumber
@@ -535,7 +555,7 @@ func TestDuckLakeS3SharedPostgresNativeImportPrivatePersonUUID(t *testing.T) {
 		t.Fatal(err)
 	}
 	data := []byte(`{"person_id":"internal","distinct_id":"person","properties":{"plan":"archive"},"person_version":1,"person_distinct_id_version":1,"created_at":"2001-01-01T00:00:00Z"}` + "\n")
-	parsed, err := importer.ParseChunk(ctx, importer.ChunkState{FileID: "people", Kind: "persons", Format: "posthog"}, data, false)
+	parsed, err := importer.BuildBatch(ctx, strings.NewReader(string(data)), importer.ChunkState{FileID: "people", Kind: "persons", Format: "posthog"}, int64(len(data)), importer.DefaultBatchPolicy())
 	if err != nil || len(parsed.Rows) != 1 {
 		t.Fatal(parsed, err)
 	}
@@ -545,7 +565,7 @@ func TestDuckLakeS3SharedPostgresNativeImportPrivatePersonUUID(t *testing.T) {
 	if !strings.HasPrefix(row.Event.UUID, importer.PostHogPersonUUIDPrefix) || len(row.Event.UUID) <= 128 {
 		t.Fatal("fixture did not parse real private person UUID", row.Event.UUID)
 	}
-	input := nativeImportInput(t, a, scope, "job", "people", ImportFileCheckpoint{}, "bytes", row)
+	input := nativeImportInput(t, a, scope, "job", "people", ImportFileCheckpoint{}, "final-bytes", row)
 	input.SourceID = "posthog"
 	input.Key.ExpectedEnd = int64(len(data))
 	input.InputSHA256 = nativeDigest(data)

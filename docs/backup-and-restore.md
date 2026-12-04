@@ -26,7 +26,9 @@ Offline CLI recovery resets old machine credentials, rotates ingestion keys, and
 
 ## Make a stopped-volume copy
 
-Use this procedure when all analytical files are local. Include both SQLite databases and their WAL state, the DuckLake registry, every project catalog, and all referenced data files. Preserve their paths and ownership.
+Use this procedure when all analytical files are local. Include both SQLite databases and their WAL state, the DuckLake registry, every project catalog, and all referenced data files. Preserve their paths, ownership, and permissions.
+
+To resume uploaded import sources, also copy the complete local source directory, including its private `.store` identity file. By default this is `import-sources` beside the journal; include any configured alternate directory in the same stopped recovery point. Preserve its directory mode `0700` and file mode `0600`. Native recovery bundles omit these uploaded source objects and cancel pending imports; they do not resume uploads. An import source store on S3 requires its matching retained objects and versions rather than a local volume copy.
 
 Standalone uses one SQLite journal and a separate SQLite control database. The default control pathname is the journal pathname followed by `.control`. If `PORCUPINE_CONTROL_DB` places it outside the main volume, include that location in the same stopped recovery point. Take the journal and control database from the same recovery point.
 

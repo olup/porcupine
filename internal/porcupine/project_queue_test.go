@@ -22,7 +22,7 @@ func TestProjectQueueLimitsIsolateLiveAdmission(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { s.Close() })
-			fixedQueueClock(s)
+			fixedQueueClock(t, s)
 			idA, ingestA := project(t, s)
 			idB, ingestB := project(t, s)
 			size := queueFixtureBytes(idA, "one")

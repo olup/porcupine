@@ -4,6 +4,18 @@ package main
 
 var operations = []operation{
 	{
+		ID: "authorize-import", Method: "POST", Path: "/api/v1/projects/{id}/imports/{import_id}/authorize",
+		Summary: "Renew finite execution authority for this exact immutable manifest",
+		Params: []parameter{
+			{Name: "id", In: "path", Type: "string", Description: "", Required: true},
+			{Name: "import_id", In: "path", Type: "string", Description: "", Required: true},
+		},
+		ContentType: "application/json", BodyRequired: true,
+		BodyFields: []string{
+			"execution_ttl_seconds (integer, required)",
+		},
+	},
+	{
 		ID: "cancel-event-export", Method: "DELETE", Path: "/api/v1/projects/{id}/exports/{export_id}",
 		Summary: "Request cancellation; restricted to the creator or an instance administrator",
 		Params: []parameter{
@@ -13,25 +25,8 @@ var operations = []operation{
 	},
 	{
 		ID: "cancel-import", Method: "DELETE", Path: "/api/v1/projects/{id}/imports/{import_id}",
-		Summary: "Cancel future upload acceptance and clear private partial rows; already accepted records remain",
+		Summary: "Cancel at the acceptance boundary; earlier accepted records remain and source cleanup is tracked separately",
 		Params: []parameter{
-			{Name: "id", In: "path", Type: "string", Description: "", Required: true},
-			{Name: "import_id", In: "path", Type: "string", Description: "", Required: true},
-		},
-	},
-	{
-		ID: "complete-import", Method: "POST", Path: "/api/v1/projects/{id}/imports/{import_id}/complete",
-		Summary: "Complete an import after every file completes; downstream delivery remains asynchronous",
-		Params: []parameter{
-			{Name: "id", In: "path", Type: "string", Description: "", Required: true},
-			{Name: "import_id", In: "path", Type: "string", Description: "", Required: true},
-		},
-	},
-	{
-		ID: "complete-import-file", Method: "POST", Path: "/api/v1/projects/{id}/imports/{import_id}/files/{file_id}/complete",
-		Summary: "Validate final file SHA-256 and process the final JSONL row",
-		Params: []parameter{
-			{Name: "file_id", In: "path", Type: "string", Description: "", Required: true},
 			{Name: "id", In: "path", Type: "string", Description: "", Required: true},
 			{Name: "import_id", In: "path", Type: "string", Description: "", Required: true},
 		},
@@ -63,15 +58,15 @@ var operations = []operation{
 	},
 	{
 		ID: "create-import", Method: "POST", Path: "/api/v1/projects/{id}/imports",
-		Summary: "Create a resumable native, PostHog or Segment JSONL import; persons files precede events",
+		Summary: "Reserve immutable import sources and finite execution authority; no events are accepted",
 		Params: []parameter{
 			{Name: "id", In: "path", Type: "string", Description: "", Required: true},
 		},
 		ContentType: "application/json", BodyRequired: true,
 		BodyFields: []string{
-			"files (array of object, required)",
-			"format (string) [native posthog segment]",
+			"execution_ttl_seconds (integer) External identities must explicitly grant 1–86400 seconds of execution for this immutable job; it may outlive the access token.",
 			"idempotency_key (string, required)",
+			"manifest (object, required)",
 		},
 	},
 	{
@@ -389,7 +384,7 @@ var operations = []operation{
 	},
 	{
 		ID: "get-import", Method: "GET", Path: "/api/v1/projects/{id}/imports/{import_id}",
-		Summary: "Read authoritative per-file byte offsets, counts and safe row samples",
+		Summary: "Read durable source and processing progress, execution authority and cleanup status",
 		Params: []parameter{
 			{Name: "id", In: "path", Type: "string", Description: "", Required: true},
 			{Name: "import_id", In: "path", Type: "string", Description: "", Required: true},
@@ -534,8 +529,19 @@ var operations = []operation{
 		},
 	},
 	{
+		ID: "list-import-blocks", Method: "GET", Path: "/api/v1/projects/{id}/imports/{import_id}/files/{file_id}/blocks",
+		Summary: "List a bounded page of registered source block descriptors",
+		Params: []parameter{
+			{Name: "file_id", In: "path", Type: "string", Description: "", Required: true},
+			{Name: "id", In: "path", Type: "string", Description: "", Required: true},
+			{Name: "import_id", In: "path", Type: "string", Description: "", Required: true},
+			{Name: "after", In: "query", Type: "integer", Description: "(server default: -1)", Required: false},
+			{Name: "limit", In: "query", Type: "integer", Description: "(server default: 100)", Required: false},
+		},
+	},
+	{
 		ID: "list-imports", Method: "GET", Path: "/api/v1/projects/{id}/imports",
-		Summary: "List bounded project import progress summaries",
+		Summary: "List source, processing and delivery progress without waiting for analytical writes",
 		Params: []parameter{
 			{Name: "id", In: "path", Type: "string", Description: "", Required: true},
 			{Name: "limit", In: "query", Type: "integer", Description: "(server default: 20)", Required: false},
@@ -670,6 +676,22 @@ var operations = []operation{
 			"payloads (object)",
 			"variants (array of object)",
 		},
+	},
+	{
+		ID: "put-import-block", Method: "PUT", Path: "/api/v1/projects/{id}/imports/{import_id}/files/{file_id}/blocks/{ordinal}",
+		Summary: "Store and verify an immutable binary source block; accepts no events",
+		Params: []parameter{
+			{Name: "X-Import-Decoded-Bytes", In: "header", Type: "string", Description: "", Required: true},
+			{Name: "X-Import-Decoded-SHA256", In: "header", Type: "string", Description: "", Required: true},
+			{Name: "X-Import-Encoded-Bytes", In: "header", Type: "string", Description: "", Required: true},
+			{Name: "X-Import-Encoded-SHA256", In: "header", Type: "string", Description: "", Required: true},
+			{Name: "X-Import-Encoding", In: "header", Type: "string", Description: "", Required: true},
+			{Name: "file_id", In: "path", Type: "string", Description: "", Required: true},
+			{Name: "id", In: "path", Type: "string", Description: "", Required: true},
+			{Name: "import_id", In: "path", Type: "string", Description: "", Required: true},
+			{Name: "ordinal", In: "path", Type: "string", Description: "", Required: true},
+		},
+		ContentType: "application/octet-stream", BodyRequired: true,
 	},
 	{
 		ID: "put-source-map", Method: "PUT", Path: "/api/v1/projects/{id}/source-maps",
@@ -820,6 +842,14 @@ var operations = []operation{
 		},
 	},
 	{
+		ID: "submit-import", Method: "POST", Path: "/api/v1/projects/{id}/imports/{import_id}/submit",
+		Summary: "Seal verified sources and queue detached background processing",
+		Params: []parameter{
+			{Name: "id", In: "path", Type: "string", Description: "", Required: true},
+			{Name: "import_id", In: "path", Type: "string", Description: "", Required: true},
+		},
+	},
+	{
 		ID: "triage-error-group", Method: "POST", Path: "/api/v1/projects/{id}/error-groups/{fingerprint}/triage",
 		Summary: "Update team error triage or attach and detach a build fingerprint using the expected issue revision",
 		Params: []parameter{
@@ -925,17 +955,5 @@ var operations = []operation{
 			"projects (array of string, required) The single project belonging to this tenant. Immutable after creation.",
 			"source_id (string) Optional producer source, requiring events:write. Immutable after creation.",
 		},
-	},
-	{
-		ID: "upload-import-chunk", Method: "PUT", Path: "/api/v1/projects/{id}/imports/{import_id}/files/{file_id}",
-		Summary: "Upload raw JSONL bytes with exact byte offset and SHA-256; cursor and accepted rows commit atomically",
-		Params: []parameter{
-			{Name: "Upload-Offset", In: "header", Type: "string", Description: "", Required: true},
-			{Name: "X-Chunk-SHA256", In: "header", Type: "string", Description: "", Required: true},
-			{Name: "file_id", In: "path", Type: "string", Description: "", Required: true},
-			{Name: "id", In: "path", Type: "string", Description: "", Required: true},
-			{Name: "import_id", In: "path", Type: "string", Description: "", Required: true},
-		},
-		ContentType: "application/octet-stream", BodyRequired: true,
 	},
 }

@@ -17,3 +17,7 @@ func FileLock(*os.File, bool) error {
 
 // FileLockBusy reports whether err means another holder has the lock.
 func FileLockBusy(error) bool { return false }
+
+func ReleaseFileLock(file *os.File) error {
+	return errors.Join(errors.New("file locking unavailable on this platform"), file.Close())
+}

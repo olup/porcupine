@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/olup/porcupine/internal/auth"
+	"github.com/olup/porcupine/internal/importer"
 )
 
 func TestImportChunkCommitContextBounds(t *testing.T) {
@@ -35,7 +35,7 @@ func TestImportChunkCommitContextBounds(t *testing.T) {
 				}
 				return errors.New("stop before opening the transaction")
 			}
-			if err := s.imports.commitImportChunk(ctx, project, "", storedImportUploadFile{}, importChunkWork{}, auth.Principal{}, false); err == nil || !checked {
+			if err := s.imports.commitJournalBatch(ctx, storedImportJob{ProjectID: project}, importer.Batch{}); err == nil || !checked {
 				t.Fatalf("policy check not reached with bounded context: checked=%v error=%v", checked, err)
 			}
 		})

@@ -11,7 +11,7 @@ import (
 	"github.com/olup/porcupine/internal/syncx"
 )
 
-func openHostedJournal(ctx context.Context, path, source string) (_ *sql.DB, _ func(), err error) {
+func openHostedJournal(ctx context.Context, path, source string) (_ *sql.DB, _ func() error, err error) {
 	path, err = filepath.Abs(path)
 	if err != nil {
 		return nil, nil, err
@@ -34,21 +34,27 @@ func openHostedJournal(ctx context.Context, path, source string) (_ *sql.DB, _ f
 	if err != nil {
 		return nil, nil, err
 	}
+	locked := false
 	defer func() {
 		if err != nil {
-			_ = lock.Close()
+			if locked {
+				err = errors.Join(err, syncx.ReleaseFileLock(lock))
+			} else {
+				err = errors.Join(err, lock.Close())
+			}
 		}
 	}()
 	if err := syncx.FileLock(lock, true); err != nil {
 		return nil, nil, fmt.Errorf("lock hosted ingestion journal: %w", err)
 	}
+	locked = true
 	db, err := openLocalSQLite(path)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer func() {
 		if err != nil {
-			_ = db.Close()
+			err = errors.Join(err, db.Close())
 		}
 	}()
 	if err := migrateSQLite(ctx, db, hostedJournalSchema); err != nil {
@@ -64,5 +70,5 @@ func openHostedJournal(ctx context.Context, path, source string) (_ *sql.DB, _ f
 	if owner != source {
 		return nil, nil, errors.New("hosted ingestion journal belongs to a different shared source")
 	}
-	return db, func() { _ = lock.Close() }, nil
+	return db, func() error { return syncx.ReleaseFileLock(lock) }, nil
 }

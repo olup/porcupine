@@ -44,14 +44,16 @@ func queueBody(token, uuid string) string {
 	return string(value)
 }
 
-func fixedQueueClock(s *Service) {
+func fixedQueueClock(t *testing.T, s *Service) {
+	t.Helper()
+	stopImportTestWorker(t, s)
 	s.clock = func() time.Time { return time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC) }
 }
 
 func TestQueueByteCapacityAndDuplicateRetry(t *testing.T) {
 	t.Parallel()
 	s := service(t, 100)
-	fixedQueueClock(s)
+	fixedQueueClock(t, s)
 	id, ingest := project(t, s)
 	size := queueFixtureBytes(id, "one")
 	s.queueMaxBytes = size
@@ -77,7 +79,7 @@ func TestQueueByteCapacityAndDuplicateRetry(t *testing.T) {
 func TestQueueByteBatchRollbackAndGlobalScope(t *testing.T) {
 	t.Parallel()
 	s := service(t, 100)
-	fixedQueueClock(s)
+	fixedQueueClock(t, s)
 	a, ingestA := project(t, s)
 	_, ingestB := project(t, s)
 	single := queueFixtureBytes(a, "one")
@@ -156,7 +158,7 @@ func TestQueueByteCapacityReleasedByDeliveryAndMutation(t *testing.T) {
 	for _, mode := range []string{"delivery", "mutation"} {
 		t.Run(mode, func(t *testing.T) {
 			s := service(t, 100)
-			fixedQueueClock(s)
+			fixedQueueClock(t, s)
 			id, ingest := project(t, s)
 			request(t, s, "POST", "/capture/", "", queueBody(ingest, "one"), 200)
 			_, bytes := queueUsage(t, s)
@@ -222,7 +224,7 @@ func TestQueueByteAccountingSurvivesRestart(t *testing.T) {
 func TestConcurrentQueueByteCapacity(t *testing.T) {
 	t.Parallel()
 	s := service(t, 100)
-	fixedQueueClock(s)
+	fixedQueueClock(t, s)
 	_, ingest := project(t, s)
 	request(t, s, "POST", "/capture/", "", queueBody(ingest, "000"), 200)
 	_, single := queueUsage(t, s)
@@ -302,7 +304,7 @@ func TestQueueByteCapacityAcrossServiceInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { first.Close() })
-	fixedQueueClock(first)
+	fixedQueueClock(t, first)
 	_, ingest := project(t, first)
 	request(t, first, "POST", "/capture/", "", queueBody(ingest, "000"), 200)
 	_, single := queueUsage(t, first)
@@ -315,7 +317,7 @@ func TestQueueByteCapacityAcrossServiceInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { second.Close() })
-	fixedQueueClock(second)
+	fixedQueueClock(t, second)
 	var group sync.WaitGroup
 	codes := make(chan int, 12)
 	for i := 0; i < 12; i++ {

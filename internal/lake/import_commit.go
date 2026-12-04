@@ -10,12 +10,9 @@ import (
 	"math"
 	"reflect"
 	"sort"
-	"strconv"
 	"time"
 
-	"github.com/olup/porcupine/internal/event"
 	"github.com/olup/porcupine/internal/importer"
-	"github.com/olup/porcupine/internal/ingest"
 )
 
 var ErrImportChunkConflict = errors.New("native import chunk input or predecessor conflicts with original outcome")
@@ -47,7 +44,7 @@ func validateImportInput(fence ProjectWriteFence, input ImportChunkInput, ids Ev
 	if k.JobID == "" || len(k.JobID) > 200 || k.FileID == "" || len(k.FileID) > 200 || input.TenantID == "" || input.SourceID == "" || len(input.SourceID) > 200 {
 		return "", errors.New("invalid native import identity")
 	}
-	if k.Start < 0 || k.ExpectedEnd < k.Start || k.ExpectedEnd-k.Start > importer.MaxChunkBytes || !(k.Phase == "bytes" && k.ExpectedEnd > k.Start || k.Phase == "finalize" && k.ExpectedEnd == k.Start) {
+	if k.Start < 0 || k.ExpectedEnd < k.Start || k.ExpectedEnd-k.Start > MaxNativeImportBatchBytes || !((k.Phase == "bytes" || k.Phase == "final-bytes") && k.ExpectedEnd > k.Start || k.Phase == "finalize" && k.ExpectedEnd == k.Start) {
 		return "", errors.New("invalid native import range or phase")
 	}
 	if !(input.Format == "native" || input.Format == "segment" || input.Format == "posthog") || !validNativeHash(input.ManifestSHA256) || !validNativeHash(input.InputSHA256) || !validImportParserRef(input.Parser) {
@@ -56,7 +53,7 @@ func validateImportInput(fence ProjectWriteFence, input ImportChunkInput, ids Ev
 	if input.Previous.Generation < 0 || input.Previous.Generation == math.MaxInt64 || input.Previous.Offset != k.Start || input.Previous.Completed || input.Previous.LineNumber < 0 || input.LineNumber == math.MaxInt64 || input.LineNumber < input.Previous.LineNumber || !validImportCounts(input.Previous.Counts) || len(input.Previous.Samples) > importer.MaxSamples {
 		return "", errors.New("invalid native import predecessor")
 	}
-	if len(input.Candidates) > importer.MaxChunkRows || len(input.Samples) > importer.MaxSamples || input.Parsed.Rows != input.Parsed.Invalid+int64(len(input.Candidates)) || input.Parsed.Rows > importer.MaxChunkRows || input.Parsed.Invalid != int64(len(input.Failures)) || input.Parsed.Accepted != 0 || input.Parsed.Duplicates != 0 || input.Parsed.Ignored != 0 || input.Parsed.Unresolved != 0 {
+	if len(input.Candidates) > MaxNativeImportBatchRows || len(input.Samples) > importer.MaxSamples || input.Parsed.Rows != input.Parsed.Invalid+int64(len(input.Candidates)) || input.Parsed.Rows > MaxNativeImportBatchRows || input.Parsed.Invalid != int64(len(input.Failures)) || input.Parsed.Accepted != 0 || input.Parsed.Duplicates != 0 || input.Parsed.Ignored != 0 || input.Parsed.Unresolved != 0 {
 		return "", errors.New("invalid native import parsed counts")
 	}
 	if k.Phase == "finalize" && input.InputSHA256 != nativeDigest(nil) {
@@ -90,6 +87,9 @@ func validateImportInput(fence ProjectWriteFence, input ImportChunkInput, ids Ev
 			return "", errors.New("invalid import parser sample")
 		}
 	}
+	if _, _, err := historicalBatchInputs(input.Candidates); err != nil {
+		return "", err
+	}
 	return importInputFingerprint(input)
 }
 func nativeDigest(raw []byte) string { sum := sha256.Sum256(raw); return fmt.Sprintf("%x", sum) }
@@ -111,13 +111,13 @@ func validateImportOutcome(o ImportChunkOutcome) error {
 	if o.Key.JobID == "" || len(o.Key.JobID) > 200 || o.Key.FileID == "" || len(o.Key.FileID) > 200 || !validNativeHash(o.ManifestSHA256) || !validNativeHash(o.InputSHA256) || o.SourceID == "" || o.AccountedAt.IsZero() {
 		return errors.New("invalid original native import identity")
 	}
-	if o.Key.Start < 0 || o.Previous.Offset != o.Key.Start || o.Key.ExpectedEnd < o.Key.Start || o.Key.ExpectedEnd-o.Key.Start > importer.MaxChunkBytes || !(o.Key.Phase == "bytes" && o.Key.ExpectedEnd > o.Key.Start || o.Key.Phase == "finalize" && o.Key.ExpectedEnd == o.Key.Start && o.InputSHA256 == nativeDigest(nil)) {
+	if o.Key.Start < 0 || o.Previous.Offset != o.Key.Start || o.Key.ExpectedEnd < o.Key.Start || o.Key.ExpectedEnd-o.Key.Start > MaxNativeImportBatchBytes || !((o.Key.Phase == "bytes" || o.Key.Phase == "final-bytes") && o.Key.ExpectedEnd > o.Key.Start || o.Key.Phase == "finalize" && o.Key.ExpectedEnd == o.Key.Start && o.InputSHA256 == nativeDigest(nil)) {
 		return errors.New("invalid original native import range")
 	}
-	if o.Previous.Generation < 0 || o.Previous.Generation == math.MaxInt64 || o.Previous.Completed || o.Next.Generation != o.Previous.Generation+1 || o.Next.Offset != o.Key.ExpectedEnd || o.Previous.LineNumber < 0 || o.Next.LineNumber == math.MaxInt64 || o.Next.LineNumber < o.Previous.LineNumber || o.Next.Completed != (o.Key.Phase == "finalize") || !validImportParserRef(o.Next.Parser) || (o.Previous.Generation > 0 && !validImportParserRef(o.Previous.Parser)) {
+	if o.Previous.Generation < 0 || o.Previous.Generation == math.MaxInt64 || o.Previous.Completed || o.Next.Generation != o.Previous.Generation+1 || o.Next.Offset != o.Key.ExpectedEnd || o.Previous.LineNumber < 0 || o.Next.LineNumber == math.MaxInt64 || o.Next.LineNumber < o.Previous.LineNumber || o.Next.Completed != (o.Key.Phase != "bytes") || !validImportParserRef(o.Next.Parser) || (o.Previous.Generation > 0 && !validImportParserRef(o.Previous.Parser)) {
 		return errors.New("invalid original native import checkpoint")
 	}
-	if len(o.Rows) > importer.MaxChunkRows || int64(len(o.Rows)) != o.Delta.Rows || len(o.Samples) > importer.MaxSamples || len(o.Next.Samples) > importer.MaxSamples || !validImportCounts(o.Previous.Counts) || !validImportCounts(o.Delta) || !validImportCounts(o.Next.Counts) {
+	if len(o.Rows) > MaxNativeImportBatchRows || int64(len(o.Rows)) != o.Delta.Rows || len(o.Samples) > importer.MaxSamples || len(o.Next.Samples) > importer.MaxSamples || !validImportCounts(o.Previous.Counts) || !validImportCounts(o.Delta) || !validImportCounts(o.Next.Counts) {
 		return errors.New("invalid original native import counts")
 	}
 	expected, err := addImportCounts(o.Previous.Counts, o.Delta)
@@ -207,42 +207,47 @@ func (s *DuckLakeStore) CommitImportChunk(ctx context.Context, fence ProjectWrit
 		}
 		at := s.liveCommitTime()
 		outcome := ImportChunkOutcome{Key: input.Key, ManifestSHA256: input.ManifestSHA256, SourceID: input.SourceID, Format: input.Format, InputSHA256: input.InputSHA256, Previous: input.Previous, AccountedAt: at, Delta: input.Parsed, Rows: []ImportRowOutcome{}, Samples: append([]importer.ImportRowSample(nil), input.Samples...)}
-		outcome.Next = ImportFileCheckpoint{Generation: input.Previous.Generation + 1, Offset: input.Key.ExpectedEnd, LineNumber: input.LineNumber, Completed: input.Key.Phase == "finalize", Parser: input.Parser, Samples: append([]importer.ImportRowSample(nil), input.Previous.Samples...)}
+		outcome.Next = ImportFileCheckpoint{Generation: input.Previous.Generation + 1, Offset: input.Key.ExpectedEnd, LineNumber: input.LineNumber, Completed: input.Key.Phase != "bytes", Parser: input.Parser, Samples: append([]importer.ImportRowSample(nil), input.Previous.Samples...)}
 		var exceptions int64
 		accepted := make([]PreparedLakeProjection, 0, len(input.Candidates))
-		acceptedIDs := make(map[string]int64, len(input.Candidates))
+		knownIDs, err := loadNativeImportHeads(ctx, tx, input.Candidates)
+		if err != nil {
+			return err
+		}
+		stateIDs, retained, err := historicalBatchInputs(input.Candidates)
+		if err != nil {
+			return err
+		}
+		eligible := make([]ImportCandidate, 0, len(input.Candidates))
+		for _, c := range input.Candidates {
+			if knownIDs[c.Row.Event.UUID] == 0 && c.InvalidReason == "" {
+				eligible = append(eligible, c)
+			}
+		}
+		stateIDs, _, err = historicalBatchInputs(eligible)
+		if err != nil {
+			return err
+		}
+		identities, err := loadHistoricalBatchStateRetained(ctx, tx, stateIDs, retained)
+		if err != nil {
+			return err
+		}
 		for position, c := range input.Candidates {
 			rowResult := ImportRowOutcome{Position: c.Position, UUID: c.Row.Event.UUID, ReceivedAt: at, Counts: importer.ImportCounts{Rows: 1}}
 			// Canonical writes are deferred, but later rows still deduplicate against
 			// accepted predecessors in this transaction.
-			existing, found := acceptedIDs[c.Row.Event.UUID]
-			err = nil
-			if !found {
-				err = tx.QueryRowContext(ctx, `SELECT event_id FROM lake.heads WHERE uuid=?`, c.Row.Event.UUID).Scan(&existing)
-			}
+			existing, found := knownIDs[c.Row.Event.UUID]
 			switch {
-			case err == nil:
+			case found:
 				rowResult.EventID = existing
 				rowResult.Counts.Duplicates = 1
-			case !errors.Is(err, sql.ErrNoRows):
-				return err
 			case c.InvalidReason != "":
 				rowResult.Counts.Invalid = 1
 				rowResult.Reason = c.InvalidReason
 				outcome.Samples = appendImportSample(outcome.Samples, input.Key.FileID, c.Position, c.InvalidReason)
 			default:
 				target, anonymous := importer.HistoricalStateIDs(c.Row)
-				state := importer.HistoricalState{}
-				state.Target, err = loadNativeHistoricalState(ctx, tx, target)
-				if err != nil {
-					return err
-				}
-				if anonymous != "" && anonymous != target {
-					state.Anonymous, err = loadNativeHistoricalState(ctx, tx, anonymous)
-					if err != nil {
-						return err
-					}
-				}
+				state := identities.State(target, anonymous)
 				decision, e := importer.ReduceHistorical(c.Row, state, at)
 				if errors.Is(e, importer.ErrRow) {
 					rowResult.Counts.Invalid = 1
@@ -258,7 +263,7 @@ func (s *DuckLakeStore) CommitImportChunk(ctx context.Context, fence ProjectWrit
 					canonical := decision.Event
 					canonical.ID = ids.ids[position]
 					canonical.ReceivedAt = at.Format(time.RFC3339Nano)
-					canonical, err = applyNativeHistoricalDecision(ctx, tx, canonical, decision)
+					canonical, err = identities.Apply(canonical, decision)
 					if err != nil {
 						return err
 					}
@@ -267,13 +272,13 @@ func (s *DuckLakeStore) CommitImportChunk(ctx context.Context, fence ProjectWrit
 						return e
 					}
 					accepted = append(accepted, prepared)
-					acceptedIDs[canonical.UUID] = canonical.ID
+					knownIDs[canonical.UUID] = canonical.ID
 					if canonical.Event == "$exception" {
 						exceptions++
 					}
 					rowResult.EventID = canonical.ID
 				} else if decision.Person != nil {
-					if err = saveNativeImportedPerson(ctx, tx, target, *decision.Person, 0); err != nil {
+					if err = identities.savePerson(target, *decision.Person, 0); err != nil {
 						return err
 					}
 				}
@@ -294,7 +299,10 @@ func (s *DuckLakeStore) CommitImportChunk(ctx context.Context, fence ProjectWrit
 			}
 			outcome.Rows = append(outcome.Rows, rowResult)
 		}
-		if err = insertCanonicalEvents(ctx, tx, accepted); err != nil {
+		if err = identities.Write(ctx, tx); err != nil {
+			return err
+		}
+		if err = insertImportCanonicalEvents(ctx, tx, accepted); err != nil {
 			return err
 		}
 		if exceptions > 0 && checkExceptions != nil {
@@ -346,6 +354,40 @@ func (s *DuckLakeStore) CommitImportChunk(ctx context.Context, fence ProjectWrit
 	}
 	return result, nil
 }
+
+func loadNativeImportHeads(ctx context.Context, tx *sql.Tx, candidates []ImportCandidate) (map[string]int64, error) {
+	known := make(map[string]int64, len(candidates))
+	if len(candidates) == 0 {
+		return known, nil
+	}
+	uuids := make([]string, len(candidates))
+	for i, candidate := range candidates {
+		uuids[i] = candidate.Row.Event.UUID
+	}
+	// Deleted events still own their UUIDs. Include invalid candidates too:
+	// a previously accepted UUID takes precedence over reclassification.
+	rows, err := tx.QueryContext(ctx, `SELECT uuid,event_id FROM lake.heads WHERE uuid IN (SELECT unnest(CAST(? AS VARCHAR[])))`, uuids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var uuid string
+		var id int64
+		if err := rows.Scan(&uuid, &id); err != nil {
+			return nil, err
+		}
+		if id <= 0 || known[uuid] != 0 && known[uuid] != id {
+			return nil, errors.New("invalid DuckLake event receipt")
+		}
+		known[uuid] = id
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	return known, nil
+}
+
 func validImportReason(reason string) bool {
 	return reason == "" || reason == "invalid_row" || reason == "invalid_metadata" || reason == "row_too_large" || reason == "unresolved_identity" || reason == "ignored_row"
 }
@@ -412,76 +454,6 @@ func matchImportPredecessor(ctx context.Context, tx, bookkeeping *sql.Tx, high i
 		return ErrImportChunkConflict
 	}
 	return nil
-}
-func loadNativeHistoricalState(ctx context.Context, tx *sql.Tx, id string) (importer.HistoricalIdentityState, error) {
-	var state importer.HistoricalIdentityState
-	if id == "" {
-		return state, nil
-	}
-	p := &state.Person
-	err := tx.QueryRowContext(ctx, `SELECT person_id,person_version,mapping_version,profile_version,deleted,source_id FROM lake.import_person_state WHERE distinct_id=?`, id).Scan(&p.PersonID, &p.PersonVersion, &p.MappingVersion, &p.ProfileVersion, &p.Deleted, &p.SourceID)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return state, err
-	}
-	p.Found = err == nil
-	var traits string
-	err = tx.QueryRowContext(ctx, `SELECT traits,version,is_identified FROM lake.identity_profiles WHERE identified_id=?`, id).Scan(&traits, &state.ProfileVersion, &state.Profile.Identified)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return state, err
-	}
-	if err == nil {
-		state.ProfileFound = true
-		state.Profile.Traits = json.RawMessage(traits)
-	}
-	err = tx.QueryRowContext(ctx, `SELECT identified_id,version FROM lake.identity_links WHERE anonymous_id=?`, id).Scan(&state.Link.Target, &state.Link.Version)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = nil
-	}
-	return state, err
-}
-func saveNativeImportedPerson(ctx context.Context, tx *sql.Tx, target string, p importer.HistoricalPersonState, version uint64) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM lake.import_person_state WHERE distinct_id=?`, target); err != nil {
-		return err
-	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO lake.import_person_state VALUES(?,?,CAST(? AS UBIGINT),CAST(? AS UBIGINT),?,?,?)`, target, p.PersonID, strconv.FormatUint(p.PersonVersion, 10), strconv.FormatUint(p.MappingVersion, 10), version, p.Deleted, p.SourceID)
-	return err
-}
-func applyNativeHistoricalDecision(ctx context.Context, tx *sql.Tx, e event.Event, d importer.HistoricalDecision) (event.Event, error) {
-	if !d.Control {
-		return e, nil
-	}
-	snapshot := emptyLiveIdentitySnapshot(fmt.Sprint(e.ID))
-	if profile := d.Profile; profile != nil {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM lake.identity_profiles WHERE identified_id=?`, profile.Target); err != nil {
-			return e, err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO lake.identity_profiles VALUES(?,?,?,?)`, profile.Target, uint64(e.ID), string(profile.Traits), profile.Identified); err != nil {
-			return e, err
-		}
-		snapshot.IdentifiedID, snapshot.Identified = profile.Target, profile.Identified
-		if err := ingest.DecodeJSON(profile.Traits, &snapshot.Traits); err != nil {
-			return e, err
-		}
-		if link := profile.Link; link != nil {
-			version := link.Version
-			if link.Create {
-				version = uint64(e.ID)
-				if _, err := tx.ExecContext(ctx, `INSERT INTO lake.identity_links VALUES(?,?,?)`, link.Anonymous, link.Target, version); err != nil {
-					return e, err
-				}
-			}
-			snapshot.Links = append(snapshot.Links, IdentityLinkSnapshot{AnonymousID: link.Anonymous, IdentifiedID: link.Target, Version: fmt.Sprint(version)})
-		}
-	}
-	if d.Person != nil {
-		target := snapshot.IdentifiedID
-		if err := saveNativeImportedPerson(ctx, tx, target, *d.Person, uint64(e.ID)); err != nil {
-			return e, err
-		}
-	}
-	var err error
-	e.IdentitySnapshot, err = encodeNativeLiveSnapshot(snapshot)
-	return e, err
 }
 
 // FindImportChunk checks retained proof continuity and returns the original

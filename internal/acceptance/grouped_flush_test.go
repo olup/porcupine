@@ -207,7 +207,7 @@ func TestGroupedFlushJournalRestoresFailedMember(t *testing.T) {
 	defer stop()
 	start := func(ctx context.Context, db *sql.DB) *Buffer {
 		t.Helper()
-		b, err := NewJournalBuffer(t.Context(), ctx, c, unexpectedSingleFlush(t), nil, nil, db, func() {})
+		b, err := NewJournalBuffer(t.Context(), ctx, c, unexpectedSingleFlush(t), nil, nil, db, func() error { return nil })
 		if err != nil {
 			_ = db.Close()
 			t.Fatal(err)
@@ -273,7 +273,7 @@ func TestGroupedFlushDeferredMemberKeepsJournalAdmission(t *testing.T) {
 	}
 	start := func(ctx context.Context, db *sql.DB) *Buffer {
 		t.Helper()
-		b, err := NewJournalBuffer(t.Context(), ctx, c, unexpectedSingleFlush(t), nil, nil, db, func() {})
+		b, err := NewJournalBuffer(t.Context(), ctx, c, unexpectedSingleFlush(t), nil, nil, db, func() error { return nil })
 		if err != nil {
 			_ = db.Close()
 			t.Fatal(err)

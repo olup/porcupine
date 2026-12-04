@@ -73,6 +73,7 @@ func service(t *testing.T, max int) *Service {
 	if err != nil {
 		t.Fatal(err)
 	}
+	stopImportTestWorker(t, s)
 	t.Cleanup(func() { s.Close() })
 	return s
 }

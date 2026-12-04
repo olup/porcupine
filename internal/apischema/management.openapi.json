@@ -2721,6 +2721,80 @@
         ],
         "type": "object"
       },
+      "ImportAuthorityStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "revision": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "revoked": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "kind",
+          "revision",
+          "revoked"
+        ],
+        "type": "object"
+      },
+      "ImportAuthorizeInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "execution_ttl_seconds": {
+            "format": "int64",
+            "maximum": 86400,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "execution_ttl_seconds"
+        ],
+        "type": "object"
+      },
+      "ImportBlockOutputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "block": {
+            "$ref": "#/components/schemas/SourceBlock"
+          }
+        },
+        "required": [
+          "block"
+        ],
+        "type": "object"
+      },
+      "ImportBlocksListOutputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "blocks": {
+            "items": {
+              "$ref": "#/components/schemas/SourceBlock"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "next_after": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "blocks"
+        ],
+        "type": "object"
+      },
       "ImportCounts": {
         "additionalProperties": false,
         "properties": {
@@ -2759,18 +2833,17 @@
         ],
         "type": "object"
       },
-      "ImportDelivery": {
+      "ImportDeliveryProgress": {
         "additionalProperties": false,
         "properties": {
           "enabled": {
             "type": "boolean"
           },
-          "pending": {
-            "description": "Undelivered project events up to the import acceptance cursor, including earlier work and quarantine. Later live events do not delay this count.",
+          "pending_through_cursor": {
             "format": "int64",
             "type": "integer"
           },
-          "quarantined": {
+          "quarantined_through_cursor": {
             "format": "int64",
             "type": "integer"
           },
@@ -2780,9 +2853,186 @@
         },
         "required": [
           "enabled",
-          "pending",
-          "quarantined",
-          "ready"
+          "ready",
+          "pending_through_cursor",
+          "quarantined_through_cursor"
+        ],
+        "type": "object"
+      },
+      "ImportFile": {
+        "additionalProperties": false,
+        "properties": {
+          "block_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "blocks_sha256": {
+            "type": "string"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/ImportCounts"
+          },
+          "decoded_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "encoded_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "processing": {
+            "$ref": "#/components/schemas/ImportProcessingProgress"
+          },
+          "source": {
+            "$ref": "#/components/schemas/ImportSourceProgress"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "source",
+          "processing",
+          "counts",
+          "path",
+          "kind",
+          "encoded_bytes",
+          "decoded_bytes",
+          "block_count",
+          "blocks_sha256"
+        ],
+        "type": "object"
+      },
+      "ImportJob": {
+        "additionalProperties": false,
+        "properties": {
+          "authority": {
+            "$ref": "#/components/schemas/ImportAuthorityStatus"
+          },
+          "cleanup_state": {
+            "type": "string"
+          },
+          "completed_at": {
+            "type": "string"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/ImportCounts"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "delivery": {
+            "$ref": "#/components/schemas/ImportDeliveryProgress"
+          },
+          "error": {
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/ImportFile"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "manifest": {
+            "$ref": "#/components/schemas/SourceManifest"
+          },
+          "manifest_sha256": {
+            "type": "string"
+          },
+          "processing": {
+            "$ref": "#/components/schemas/ImportProcessingProgress"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "retry_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "samples": {
+            "items": {
+              "$ref": "#/components/schemas/ImportRowSample"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/ImportSourceProgress"
+          },
+          "state": {
+            "type": "string"
+          },
+          "submitted_at": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "wait_reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "state",
+          "manifest",
+          "manifest_sha256",
+          "files",
+          "source",
+          "processing",
+          "counts",
+          "delivery",
+          "authority",
+          "created_at",
+          "updated_at",
+          "expires_at",
+          "cleanup_state"
+        ],
+        "type": "object"
+      },
+      "ImportProcessingProgress": {
+        "additionalProperties": false,
+        "properties": {
+          "complete": {
+            "type": "boolean"
+          },
+          "decoded_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "rows": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "decoded_bytes",
+          "rows",
+          "complete"
         ],
         "type": "object"
       },
@@ -2807,230 +3057,55 @@
         ],
         "type": "object"
       },
+      "ImportSourceProgress": {
+        "additionalProperties": false,
+        "properties": {
+          "complete": {
+            "type": "boolean"
+          },
+          "total_encoded_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "uploaded_blocks": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "uploaded_encoded_bytes": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "uploaded_blocks",
+          "uploaded_encoded_bytes",
+          "total_encoded_bytes",
+          "complete"
+        ],
+        "type": "object"
+      },
       "ImportUploadCreateInputBody": {
         "additionalProperties": false,
         "properties": {
-          "files": {
-            "items": {
-              "$ref": "#/components/schemas/ImportUploadFileSpec"
-            },
-            "maxItems": 4096,
-            "minItems": 1,
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "format": {
-            "default": "posthog",
-            "enum": [
-              "native",
-              "posthog",
-              "segment"
-            ],
-            "type": "string"
+          "execution_ttl_seconds": {
+            "description": "External identities must explicitly grant 1–86400 seconds of execution for this immutable job; it may outlive the access token.",
+            "format": "int64",
+            "maximum": 86400,
+            "minimum": 0,
+            "type": "integer"
           },
           "idempotency_key": {
             "maxLength": 200,
             "minLength": 1,
             "type": "string"
+          },
+          "manifest": {
+            "$ref": "#/components/schemas/SourceManifest"
           }
         },
         "required": [
-          "idempotency_key",
-          "files"
-        ],
-        "type": "object"
-      },
-      "ImportUploadFile": {
-        "additionalProperties": false,
-        "properties": {
-          "counts": {
-            "$ref": "#/components/schemas/ImportCounts"
-          },
-          "error": {
-            "type": "string"
-          },
-          "id": {
-            "type": "string"
-          },
-          "kind": {
-            "type": "string"
-          },
-          "offset_bytes": {
-            "format": "int64",
-            "type": "integer"
-          },
-          "path": {
-            "type": "string"
-          },
-          "sha256": {
-            "type": "string"
-          },
-          "size_bytes": {
-            "format": "int64",
-            "type": "integer"
-          },
-          "state": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "path",
-          "kind",
-          "size_bytes",
-          "offset_bytes",
-          "sha256",
-          "state",
-          "counts"
-        ],
-        "type": "object"
-      },
-      "ImportUploadFileSpec": {
-        "additionalProperties": false,
-        "properties": {
-          "kind": {
-            "enum": [
-              "events",
-              "persons"
-            ],
-            "type": "string"
-          },
-          "path": {
-            "maxLength": 1024,
-            "type": "string"
-          },
-          "sha256": {
-            "maxLength": 64,
-            "minLength": 64,
-            "type": "string"
-          },
-          "size_bytes": {
-            "format": "int64",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "path",
-          "kind",
-          "size_bytes",
-          "sha256"
-        ],
-        "type": "object"
-      },
-      "ImportUploadJob": {
-        "additionalProperties": false,
-        "properties": {
-          "completed_at": {
-            "type": "string"
-          },
-          "counts": {
-            "$ref": "#/components/schemas/ImportCounts"
-          },
-          "created_at": {
-            "type": "string"
-          },
-          "delivery": {
-            "$ref": "#/components/schemas/ImportDelivery"
-          },
-          "error": {
-            "type": "string"
-          },
-          "files": {
-            "items": {
-              "$ref": "#/components/schemas/ImportUploadFile"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "format": {
-            "type": "string"
-          },
-          "id": {
-            "type": "string"
-          },
-          "limits": {
-            "$ref": "#/components/schemas/ImportUploadLimits"
-          },
-          "project_id": {
-            "type": "string"
-          },
-          "samples": {
-            "items": {
-              "$ref": "#/components/schemas/ImportRowSample"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "source_id": {
-            "type": "string"
-          },
-          "state": {
-            "type": "string"
-          },
-          "updated_at": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "format",
-          "id",
-          "project_id",
-          "source_id",
-          "state",
-          "counts",
-          "limits",
-          "created_at",
-          "updated_at"
-        ],
-        "type": "object"
-      },
-      "ImportUploadLimits": {
-        "additionalProperties": false,
-        "properties": {
-          "max_active_jobs": {
-            "format": "int64",
-            "type": "integer"
-          },
-          "max_chunk_bytes": {
-            "format": "int64",
-            "type": "integer"
-          },
-          "max_concurrent_requests": {
-            "format": "int64",
-            "type": "integer"
-          },
-          "max_files": {
-            "format": "int64",
-            "type": "integer"
-          },
-          "max_row_bytes": {
-            "format": "int64",
-            "type": "integer"
-          },
-          "max_rows_per_chunk": {
-            "format": "int64",
-            "type": "integer"
-          },
-          "max_samples": {
-            "format": "int64",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "max_chunk_bytes",
-          "max_rows_per_chunk",
-          "max_row_bytes",
-          "max_files",
-          "max_active_jobs",
-          "max_samples",
-          "max_concurrent_requests"
+          "manifest",
+          "idempotency_key"
         ],
         "type": "object"
       },
@@ -3039,7 +3114,7 @@
         "properties": {
           "jobs": {
             "items": {
-              "$ref": "#/components/schemas/ImportUploadJob"
+              "$ref": "#/components/schemas/ImportJob"
             },
             "type": [
               "array",
@@ -4629,6 +4704,107 @@
           "audience",
           "permissions",
           "projects"
+        ],
+        "type": "object"
+      },
+      "SourceBlock": {
+        "additionalProperties": false,
+        "properties": {
+          "decoded_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "decoded_sha256": {
+            "type": "string"
+          },
+          "encoded_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "encoded_sha256": {
+            "type": "string"
+          },
+          "encoding": {
+            "type": "string"
+          },
+          "ordinal": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ordinal",
+          "encoding",
+          "encoded_bytes",
+          "decoded_bytes",
+          "encoded_sha256",
+          "decoded_sha256"
+        ],
+        "type": "object"
+      },
+      "SourceFile": {
+        "additionalProperties": false,
+        "properties": {
+          "block_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "blocks_sha256": {
+            "type": "string"
+          },
+          "decoded_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "encoded_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "kind",
+          "encoded_bytes",
+          "decoded_bytes",
+          "block_count",
+          "blocks_sha256"
+        ],
+        "type": "object"
+      },
+      "SourceManifest": {
+        "additionalProperties": false,
+        "properties": {
+          "codec": {
+            "type": "string"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/SourceFile"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "format": {
+            "type": "string"
+          },
+          "framing_version": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "framing_version",
+          "codec",
+          "format",
+          "files"
         ],
         "type": "object"
       },
@@ -41064,7 +41240,7 @@
             "serviceKey": []
           }
         ],
-        "summary": "List bounded project import progress summaries"
+        "summary": "List source, processing and delivery progress without waiting for analytical writes"
       },
       "post": {
         "operationId": "create-import",
@@ -41093,7 +41269,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ImportUploadJob"
+                  "$ref": "#/components/schemas/ImportJob"
                 }
               }
             },
@@ -41771,7 +41947,7 @@
             "serviceKey": []
           }
         ],
-        "summary": "Create a resumable native, PostHog or Segment JSONL import; persons files precede events"
+        "summary": "Reserve immutable import sources and finite execution authority; no events are accepted"
       }
     },
     "/api/v1/projects/{id}/imports/{import_id}": {
@@ -41800,7 +41976,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ImportUploadJob"
+                  "$ref": "#/components/schemas/ImportJob"
                 }
               }
             },
@@ -42478,7 +42654,7 @@
             "serviceKey": []
           }
         ],
-        "summary": "Cancel future upload acceptance and clear private partial rows; already accepted records remain"
+        "summary": "Cancel at the acceptance boundary; earlier accepted records remain and source cleanup is tracked separately"
       },
       "get": {
         "operationId": "get-import",
@@ -42505,7 +42681,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ImportUploadJob"
+                  "$ref": "#/components/schemas/ImportJob"
                 }
               }
             },
@@ -43183,12 +43359,12 @@
             "serviceKey": []
           }
         ],
-        "summary": "Read authoritative per-file byte offsets, counts and safe row samples"
+        "summary": "Read durable source and processing progress, execution authority and cleanup status"
       }
     },
-    "/api/v1/projects/{id}/imports/{import_id}/complete": {
+    "/api/v1/projects/{id}/imports/{import_id}/authorize": {
       "post": {
-        "operationId": "complete-import",
+        "operationId": "authorize-import",
         "parameters": [
           {
             "in": "path",
@@ -43207,12 +43383,22 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportAuthorizeInputBody"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ImportUploadJob"
+                  "$ref": "#/components/schemas/ImportJob"
                 }
               }
             },
@@ -43890,12 +44076,12 @@
             "serviceKey": []
           }
         ],
-        "summary": "Complete an import after every file completes; downstream delivery remains asynchronous"
+        "summary": "Renew finite execution authority for this exact immutable manifest"
       }
     },
-    "/api/v1/projects/{id}/imports/{import_id}/files/{file_id}": {
-      "put": {
-        "operationId": "upload-import-chunk",
+    "/api/v1/projects/{id}/imports/{import_id}/files/{file_id}/blocks": {
+      "get": {
+        "operationId": "list-import-blocks",
         "parameters": [
           {
             "in": "path",
@@ -43922,8 +44108,746 @@
             }
           },
           {
-            "in": "header",
-            "name": "Upload-Offset",
+            "explode": false,
+            "in": "query",
+            "name": "after",
+            "schema": {
+              "default": -1,
+              "format": "int64",
+              "minimum": -1,
+              "type": "integer"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 100,
+              "format": "int64",
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportBlocksListOutputBody"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Gone"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Request Entity Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "Stable error category when available.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "Query identifier or parameter involved, when safe to return.",
+                      "type": "string"
+                    },
+                    "hint": {
+                      "description": "Safe recovery guidance when available.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "oauth2": [
+              "imports:write",
+              "events:write"
+            ]
+          },
+          {
+            "serviceKey": []
+          }
+        ],
+        "summary": "List a bounded page of registered source block descriptors"
+      }
+    },
+    "/api/v1/projects/{id}/imports/{import_id}/files/{file_id}/blocks/{ordinal}": {
+      "put": {
+        "operationId": "put-import-block",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "import_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "ordinal",
             "required": true,
             "schema": {
               "type": "string"
@@ -43931,7 +44855,39 @@
           },
           {
             "in": "header",
-            "name": "X-Chunk-SHA256",
+            "name": "X-Import-Encoding",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Import-Encoded-Bytes",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Import-Decoded-Bytes",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Import-Encoded-SHA256",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Import-Decoded-SHA256",
             "required": true,
             "schema": {
               "type": "string"
@@ -43955,7 +44911,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ImportUploadJob"
+                  "$ref": "#/components/schemas/ImportBlockOutputBody"
                 }
               }
             },
@@ -44633,12 +45589,12 @@
             "serviceKey": []
           }
         ],
-        "summary": "Upload raw JSONL bytes with exact byte offset and SHA-256; cursor and accepted rows commit atomically"
+        "summary": "Store and verify an immutable binary source block; accepts no events"
       }
     },
-    "/api/v1/projects/{id}/imports/{import_id}/files/{file_id}/complete": {
+    "/api/v1/projects/{id}/imports/{import_id}/submit": {
       "post": {
-        "operationId": "complete-import-file",
+        "operationId": "submit-import",
         "parameters": [
           {
             "in": "path",
@@ -44655,26 +45611,18 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "in": "path",
-            "name": "file_id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
           }
         ],
         "responses": {
-          "200": {
+          "202": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ImportUploadJob"
+                  "$ref": "#/components/schemas/ImportJob"
                 }
               }
             },
-            "description": "OK"
+            "description": "Accepted"
           },
           "400": {
             "content": {
@@ -45348,7 +46296,7 @@
             "serviceKey": []
           }
         ],
-        "summary": "Validate final file SHA-256 and process the final JSONL row"
+        "summary": "Seal verified sources and queue detached background processing"
       }
     },
     "/api/v1/projects/{id}/input-contract": {

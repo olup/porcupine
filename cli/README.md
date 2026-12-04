@@ -1,6 +1,6 @@
 # Porcupine CLI
 
-Use `porcupine` to query an instance, manage projects and upload import chunks from the terminal. It is a standalone HTTP client. Its help works offline.
+Use `porcupine` to query an instance, manage projects and import historical data from the terminal. It is a standalone HTTP client. Its help works offline.
 
 ## Install
 
@@ -52,7 +52,14 @@ porcupine import --project PROJECT_ID --format posthog ./posthog-export/
 porcupine import --project PROJECT_ID --format segment ./events.jsonl.gz
 ```
 
-The credential needs `imports:write` and `events:write` on the destination project. The CLI streams gzip, checks source IDs and dates, manages checksums and chunks, resumes server offsets, and waits for analytical delivery. Rerun the same command to resume, or select a job with `--resume IMPORT_ID`. Use `--no-wait` for durable acceptance only. Progress goes to stderr and the final JSON summary to stdout. [Import guide](../docs/imports.md)
+The credential needs `imports:write` and `events:write` on the destination project. The CLI checks source IDs and dates, streams independently compressed blocks, resumes registered blocks, submits the immutable source, and waits for analytical delivery. Rerun the same command to resume, or select a job with `--resume IMPORT_ID`. Use `--wait uploaded` to return after durable source upload and submission; server processing then continues independently. Uploaded bytes are not accepted events. Progress goes to stderr and the final JSON summary to stdout. [Import guide](../docs/imports.md)
+
+```sh
+porcupine import status IMPORT_ID --project PROJECT_ID
+porcupine import wait IMPORT_ID --project PROJECT_ID --until delivered --timeout 2h
+porcupine import authorize IMPORT_ID --project PROJECT_ID --execution-ttl 24h
+porcupine import cancel IMPORT_ID --project PROJECT_ID
+```
 
 ## Rename or delete a project
 
@@ -68,7 +75,7 @@ To delete a project, sign in with `porcupine login --tenant-admin` for the ownin
 
 Run `porcupine --help` for the catalog or `porcupine query-events --help` for parameters and body fields. Operation names match the HTTP API's OpenAPI operation IDs. JSON results go to stdout. An HTTP failure exits with a nonzero status and prints its status code and the API’s error message to stderr. Unreadable responses fall back to the HTTP status. Operations that issue access keys return secrets on stdout.
 
-Pass JSON inline, use `--body @query.json` to read a file, or use `--body @-` to read from stdin. The binary upload operation streams bytes from a file or stdin. See [resumable imports](../docs/reference/posthog-import.md) for manifests, checksums and chunk offsets.
+Pass JSON inline, use `--body @query.json` to read a file, or use `--body @-` to read from stdin. The binary upload operation streams bytes from a file or stdin. See [resumable imports](../docs/reference/posthog-import.md) for source manifests, block descriptors, submission and progress.
 
 Run `porcupine get-event-profile --id PROJECT_ID --event EVENT_NAME` to inspect activity, recent examples, and sampled property coverage before writing SQL. See [event profiles](../docs/reference/event-discovery.md) for sampling and payload limits.
 

@@ -2,7 +2,6 @@ package porcupine
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"path/filepath"
 	"strings"
@@ -11,16 +10,22 @@ import (
 	"github.com/olup/porcupine/internal/importer"
 )
 
-func createFormatImport(t *testing.T, s *Service, project, token, format, key string, data []byte) importer.ImportUploadJob {
+func createFormatImport(t *testing.T, s *Service, project, token, format, key string, data []byte) ImportJob {
 	t.Helper()
-	body, _ := json.Marshal(map[string]any{"format": format, "idempotency_key": key, "files": []importer.ImportUploadFileSpec{{Path: "events.jsonl", Kind: "events", SizeBytes: int64(len(data)), SHA256: importTestSHA(data)}}})
-	return importTestJob(t, importTestRequest(t, s, "POST", "/api/v1/projects/"+project+"/imports", token, body, nil, 201))
+	manifest, _ := importTestSource(t, format, "events.jsonl", "events", data)
+	return importTestCreate(t, s, project, token, key, manifest)
 }
-func finishFormatImport(t *testing.T, s *Service, project, token string, job importer.ImportUploadJob, data []byte) importer.ImportUploadJob {
+func finishFormatImport(t *testing.T, s *Service, project, token string, job ImportJob, data []byte) ImportJob {
 	t.Helper()
-	importTestPut(t, s, project, job, job.Files[0], token, job.Files[0].OffsetBytes, data, 200)
-	importTestRequest(t, s, "POST", importTestBase(project, job.ID)+"/files/"+job.Files[0].ID+"/complete", token, nil, nil, 200)
-	return importTestJob(t, importTestRequest(t, s, "POST", importTestBase(project, job.ID)+"/complete", token, nil, nil, 200))
+	job = importTestJob(t, importTestRequest(t, s, "GET", importTestBase(project, job.ID), token, nil, nil, 200))
+	if job.State != "uploading" {
+		return importTestWait(t, s, project, token, job)
+	}
+	_, block := importTestSource(t, job.Manifest.Format, "events.jsonl", "events", data)
+	if len(data) > 0 {
+		importTestPut(t, s, project, job, job.Files[0], token, block, data, 200)
+	}
+	return importTestWait(t, s, project, token, importTestSubmit(t, s, project, token, job))
 }
 func historicalJourney(t *testing.T, format string) []byte {
 	t.Helper()
@@ -74,13 +79,15 @@ func TestHistoricalFormatsResumeAndCrossAdapterDedup(t *testing.T) {
 			ingest := sourceKey(t, s, a, "checkout", "events:write")
 			data := historicalJourney(t, format)
 			job := createFormatImport(t, s, a, writer, format, "resumable", data)
-			split := bytes.IndexByte(data, '\n') + 12
-			first := importTestJob(t, importTestPut(t, s, a, job, job.Files[0], writer, 0, data[:split], 200))
-			if first.Counts.Accepted != 1 || first.Format != format {
-				t.Fatal("format or first checkpoint lost", first)
+			_, block := importTestSource(t, format, "events.jsonl", "events", data)
+			importTestPut(t, s, a, job, job.Files[0], writer, block, data, 200)
+			first := importTestJob(t, importTestRequest(t, s, "GET", importTestBase(a, job.ID), writer, nil, nil, 200))
+			if first.Counts.Accepted != 0 || first.Manifest.Format != format || first.Source.UploadedBlocks != 1 {
+				t.Fatal("source upload changed acceptance or lost format", first)
 			}
-			again := importTestJob(t, importTestPut(t, s, a, job, job.Files[0], writer, 0, data[:split], 200))
-			if again.Counts != first.Counts {
+			importTestPut(t, s, a, job, job.Files[0], writer, block, data, 200)
+			again := importTestJob(t, importTestRequest(t, s, "GET", importTestBase(a, job.ID), writer, nil, nil, 200))
+			if again.Counts != first.Counts || again.Source != first.Source {
 				t.Fatal("lost ACK replay changed counts")
 			}
 			importTestRequest(t, s, "GET", importTestBase(b, job.ID), writer, nil, nil, 403)
@@ -92,11 +99,11 @@ func TestHistoricalFormatsResumeAndCrossAdapterDedup(t *testing.T) {
 				t.Fatal(err)
 			}
 			resumed := importTestJob(t, importTestRequest(t, s, "GET", importTestBase(a, job.ID), writer, nil, nil, 200))
-			if resumed.Files[0].OffsetBytes != int64(split) || resumed.Format != format {
-				t.Fatal("restart lost format or offset")
+			if resumed.Source.UploadedBlocks != 1 || resumed.Processing.DecodedBytes != 0 || resumed.Manifest.Format != format {
+				t.Fatal("restart lost source or advanced classification")
 			}
-			completed := finishFormatImport(t, s, a, writer, resumed, data[split:])
-			if completed.Counts.Accepted != 3 || completed.Counts.Invalid != 0 || completed.Delivery.Pending != 3 || completed.Delivery.Ready {
+			completed := finishFormatImport(t, s, a, writer, resumed, data)
+			if completed.Counts.Accepted != 3 || completed.Counts.Invalid != 0 || completed.Delivery.PendingThroughCursor != 3 || completed.Delivery.Ready {
 				t.Fatalf("wrong import result: %+v", completed)
 			}
 			var timestamp, props string
@@ -197,10 +204,11 @@ func TestHistoricalFormatFrozenManifestAndRevocation(t *testing.T) {
 	id, token := key(t, s, []string{"imports:write", "events:write"}, []string{a})
 	data := historicalJourney(t, "native")
 	job := createFormatImport(t, s, a, token, "native", "fixed", data)
-	body, _ := json.Marshal(map[string]any{"format": "segment", "idempotency_key": "fixed", "files": []importer.ImportUploadFileSpec{{Path: "events.jsonl", Kind: "events", SizeBytes: int64(len(data)), SHA256: importTestSHA(data)}}})
+	manifest, block := importTestSource(t, "segment", "events.jsonl", "events", data)
+	body, _ := json.Marshal(map[string]any{"manifest": manifest, "idempotency_key": "fixed"})
 	importTestRequest(t, s, "POST", "/api/v1/projects/"+a+"/imports", token, body, nil, 409)
 	request(t, s, "DELETE", "/api/v1/access-keys/"+id, adminToken, "", 204)
-	importTestPut(t, s, a, job, job.Files[0], token, 0, data, 401)
+	importTestPut(t, s, a, job, job.Files[0], token, block, data, 401)
 	if eventCount(t, s) != 0 {
 		t.Fatal("revoked import key wrote events")
 	}
@@ -213,29 +221,24 @@ func TestImportDeliveryCursorExcludesLaterTraffic(t *testing.T) {
 	data := historicalJourney(t, "native")
 	job := createFormatImport(t, s, a, adminToken, "native", "delivery", data)
 	completed := finishFormatImport(t, s, a, adminToken, job, data)
-	if completed.Delivery == nil || completed.Delivery.Pending != 3 {
+	if completed.Delivery.PendingThroughCursor != 3 {
 		t.Fatal("missing pending prefix")
 	}
 	nativeRequest(t, s, ingest, `{"type":"track","message_id":"later","name":"later"}`, 200)
-	after, err := s.imports.loadImportJob(context.Background(), a, job.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if after.Delivery.Pending != 3 {
+	after := importTestJob(t, importTestRequest(t, s, "GET", importTestBase(a, job.ID), adminToken, nil, nil, 200))
+	if after.Delivery.PendingThroughCursor != 3 {
 		t.Fatal("later live traffic delays historical readiness", after.Delivery)
 	}
-	if _, err = s.db.Exec(`DELETE FROM events WHERE project_id=? AND event!='later'`, a); err != nil {
+	if _, err := s.db.Exec(`DELETE FROM events WHERE project_id=? AND event!='later'`, a); err != nil {
 		t.Fatal(err)
 	}
-	after, err = s.imports.loadImportJob(context.Background(), a, job.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if after.Delivery.Pending != 0 || after.Delivery.Ready {
+	after = importTestJob(t, importTestRequest(t, s, "GET", importTestBase(a, job.ID), adminToken, nil, nil, 200))
+	if after.Delivery.PendingThroughCursor != 0 || after.Delivery.Ready {
 		t.Fatal("unconfigured analytics must not claim queryable", after.Delivery)
 	}
 	for _, format := range []string{"native", "segment"} {
-		raw, _ := json.Marshal(map[string]any{"format": format, "idempotency_key": "persons-" + format, "files": []importer.ImportUploadFileSpec{{Path: "persons.jsonl", Kind: "persons", SHA256: importTestSHA(nil)}}})
+		manifest, _ := importTestSource(t, format, "persons.jsonl", "persons", nil)
+		raw, _ := json.Marshal(map[string]any{"manifest": manifest, "idempotency_key": "persons-" + format})
 		importTestRequest(t, s, "POST", "/api/v1/projects/"+a+"/imports", adminToken, raw, nil, 400)
 	}
 }

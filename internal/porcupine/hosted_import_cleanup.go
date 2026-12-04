@@ -8,6 +8,21 @@ import (
 )
 
 func (s *Service) hostedImportCleanupObjects(ctx context.Context, scope lakeapi.HostedProjectScope) ([]hostedCleanupObject, error) {
+	// Source uploads precede native initialization. Their generation namespaces
+	// are owned by import_source_cleanup, not by a future analytical stream.
+	if scope.StreamID == "" {
+		var hasCheckpoint bool
+		err := s.control.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM import_upload_files f
+JOIN import_uploads u ON u.id=f.job_id WHERE u.project_id=$1
+AND (f.generation<>0 OR f.parser_key<>'' OR f.offset_bytes>0 OR f.rows>0))`, scope.Key.ProjectID).Scan(&hasCheckpoint)
+		if err != nil {
+			return nil, err
+		}
+		if hasCheckpoint {
+			return nil, lakeapi.ErrNativeEvidenceGap
+		}
+		return nil, nil
+	}
 	rows, err := s.control.QueryContext(ctx, `SELECT f.job_id,f.id FROM import_upload_files f
 JOIN import_uploads u ON u.id=f.job_id WHERE u.project_id=$1`, scope.Key.ProjectID)
 	if err != nil {
@@ -24,9 +39,6 @@ JOIN import_uploads u ON u.id=f.job_id WHERE u.project_id=$1`, scope.Key.Project
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return nil, err
-	}
-	if len(files) != 0 && scope.StreamID == "" {
-		return nil, lakeapi.ErrNativeEvidenceGap
 	}
 	var artifacts []hostedCleanupObject
 	for _, file := range files {

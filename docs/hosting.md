@@ -1,6 +1,6 @@
 # Host Porcupine
 
-Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.30.1). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
+Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.31.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
 
 <a id="choose-a-storage-mode"></a>
 
@@ -63,6 +63,19 @@ Review [persistent storage and memory settings](reference/hosting-options.md#per
 ## Upgrade
 
 Follow the steps for your installed version.
+
+### Upgrade from v0.30.1
+
+v0.31.0 replaces the historical import upload API. Install the matching CLI; old clients cannot upload or resume through the previous protocol. The new CLI uploads immutable compressed source blocks, submits the complete manifest, and can exit with `--wait uploaded` while the server processes the job. The default remains `--wait delivered`. Uploaded source bytes are not accepted events. [Import workflow](imports.md)
+
+Standalone startup applies SQLite journal migration 14 and local control migration 15. Hosted startup applies PostgreSQL control migration 34 and native registry migration 13. These steps add durable source ownership, background job progress and restore holds, and raise the retained hosted proof size limit. Existing accepted events and completed import records are preserved. An unfinished old upload becomes `failed` with `reupload_required`; restart it with its original files and the new CLI. Keep the same producer IDs and logical source so previously accepted rows deduplicate.
+
+1. Stop starting imports with the old protocol. Pause producers, drain every worker, and wait for accepted work and native proof publication to settle. Resolve recovery or shutdown errors before continuing.
+2. Stop all v0.30.1 server processes. Keep the old image, CLI, configuration and source files. Take a complete recovery point covering the control and journal databases and analytical storage. [Backup and recovery methods](backup-and-restore.md#choose-a-method)
+3. Check durable import-source storage. Standalone defaults to `import-sources` beside its journal database; include that directory in persistent storage and recovery procedures. Hosted defaults to the analytical S3 bucket with an `import-sources` prefix below its configured prefix. All hosted workers must use the same source store. Use `import_source` to configure a replacement, and run `config check` before startup. [Import-source configuration](reference/configuration.md)
+4. Start v0.31.0 with the existing data and the matching CLI. Do not mix old and new workers. Wait for readiness, verify live ingestion and SQL visibility, then submit a small import into a fresh project and verify its original timestamps after delivery. Resume producers only after these checks pass.
+
+Older binaries refuse the newer schemas. To return to v0.30.1, drain and stop the new deployment, restore the complete pre-upgrade recovery point, and reconcile writes accepted since the upgrade before resuming producers.
 
 ### Upgrade from v0.30.0
 

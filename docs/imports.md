@@ -14,9 +14,17 @@ porcupine import --project PROJECT_ID --format posthog ./posthog-export/
 porcupine import --project PROJECT_ID --format segment ./segment-events.jsonl.gz
 ```
 
-The command validates JSONL structure and required IDs and dates, computes checksums, creates or resumes a job, uploads bounded chunks, and finalizes the files. The server performs format conversion and semantic validation. Progress goes to stderr. The final JSON summary goes to stdout.
+The command validates JSONL structure and required IDs and dates, computes a source manifest, creates or resumes a job, uploads independently compressed blocks, and submits the complete source. The server then processes the job in the background, including format conversion and semantic validation. Progress goes to stderr. The final JSON summary goes to stdout.
 
-The default command waits up to five minutes for analytical delivery. Its final status distinguishes durable acceptance from data already available to SQL. To allow more time, add `--wait-timeout 20m`. To stop after acceptance, add `--no-wait`; a completed upload alone does not confirm queryability.
+The default `--wait delivered` waits for analytical delivery. To return after the complete source is durably uploaded and queued, use `--wait uploaded`:
+
+```sh
+porcupine import --project PROJECT_ID --format posthog --wait uploaded ./posthog-export/
+porcupine import status IMPORT_ID --project PROJECT_ID
+porcupine import wait IMPORT_ID --project PROJECT_ID --until delivered --timeout 2h
+```
+
+After submission, processing continues if the CLI exits or disconnects. A wait timeout does not cancel the job. Uploaded bytes are not accepted events: an uploaded job may still report zero accepted rows. Keep the import ID to inspect progress or wait later.
 
 An agent with local file access can run this command directly. No import script, hand-written manifest, or manually split upload chunks are required.
 
@@ -42,38 +50,61 @@ Put business values in `properties` and capture metadata in `context`. If the so
 
 A directory is scanned recursively for `.jsonl`, `.ndjson`, or `.json` files, optionally followed by `.gz`. Each selected file must contain JSONL, even when its extension is `.json`. Other extensions are skipped. Symbolic links and non-regular input files are rejected. Imports contain at most 4,096 files and each row can occupy at most 1 MiB.
 
-Gzip is decompressed as a stream. Checksums and upload offsets describe the uncompressed bytes. The CLI does not load the whole file into memory or create a second copy of the dataset.
+The CLI reads each input twice: once to calculate the manifest, then to upload. Gzip input is decoded as a stream and reframed into independent gzip blocks of up to 8 MiB decoded bytes. The upload stays compressed. The CLI does not load the whole file into memory or create a second payload copy. These block checksums identify the reframed bytes; they are not the checksum of the original gzip container.
 
 For PostHog exports, use an `events/` folder and a `persons/` folder. The server processes persons files first. Automatic detection also recognizes filenames starting with `persons.` or `persons-`. For differently named files, pass `--kind persons` or `--kind events` explicitly. A native or Segment job accepts only the events kind.
 
-Keep the input files unchanged until the import finishes. Resume verifies the format, file labels, sizes, and checksums against the stored manifest. The server can retain records already accepted before a later file error or final checksum failure.
+Keep the input files unchanged until upload completes. Resume verifies the format, file labels, block sizes, encoding, and checksums against the stored manifest. A submitted manifest is immutable. The server retains accepted records if processing later fails or is cancelled.
 
 ## Resume after interruption
 
-Rerun the same command with the same files and credential. The stable manifest identifies the existing server job. The CLI resumes from its committed byte offsets, including when the last response was lost. It can stream past the acknowledged offset in a gzip file.
+Rerun the same command with the same files and credential. The stable manifest identifies the existing server job. The CLI lists registered blocks and uploads the missing ones, including when a previous response was lost. It may reread and decompress local input to reach a missing block. Use the same CLI codec version for resume; a version that cannot reproduce the original encoding must reject the resume.
 
 You can also select the job explicitly:
 
 ```sh
 porcupine import --project PROJECT_ID --format native --resume IMPORT_ID ./events.jsonl
-porcupine get-import --id PROJECT_ID --import-id IMPORT_ID
+porcupine import status IMPORT_ID --project PROJECT_ID
 ```
 
-Uploading, completing, or cancelling an existing job requires its creator or an instance administrator. A revoked credential cannot resume. If you change credentials, an administrator can resume the original job with `--resume`; a different non-admin creator cannot take over that job.
+Uploading, submitting, or cancelling an existing job requires its creator or an instance administrator. A revoked credential cannot resume. An administrator can take responsibility for an existing job without changing its source or manifest.
 
-Network errors and temporary server pressure trigger bounded retries. Redirects are rejected. If retries are exhausted, the command prints the import ID and exits with an error. Repeating the command preserves already acknowledged progress. Concurrent writers can cause an offset conflict; rerun after the other writer stops.
+Network errors and temporary server pressure trigger bounded retries. Redirects are rejected. If retries are exhausted, the command prints the import ID and exits with an error. Repeating the command preserves registered source blocks and accepted progress. An identical block retry returns its registered descriptor; different content for the same ordinal returns a conflict.
 
-In the development server, each chunk commit is bounded to 30 seconds, or the caller's earlier deadline. A shared worker validates its ingestion policy before the atomic commit. Crossing the policy refresh interval during that commit does not invalidate already processed rows. Every new chunk checks policy again, and a failed commit preserves the previous checkpoint for retry.
+The worker processes bounded batches independently of HTTP upload blocks. It restores its durable cursor after a restart and yields between batches. Source storage, classification, and analytical delivery have separate checkpoints.
+
+A cancelled, expired, or failed job is terminal. To upload the same source as a new job, choose an explicit idempotency key:
+
+```sh
+porcupine import ./export --project PROJECT_ID --format posthog --idempotency-key retry-2026-12-04 --wait uploaded
+```
+
+Rerunning with that key resumes the same replacement job; another key creates another job. `--idempotency-key` accepts 1–200 bytes, must not be blank, and cannot be combined with `--resume`. Without it, the CLI derives the key from the manifest. Stable producer IDs still deduplicate previously accepted events.
+
+## Background authority and cancellation
+
+Native machine keys are suitable for unattended jobs. Each new processing batch checks the key's current permissions, project binding, and revocation. Builtin interactive credentials retain their finite grant checks.
+
+An external human JWT grants an explicit, job-specific execution delegation through `--execution-ttl`, capped at 24 hours. This authority can outlive the submitting access token, but cannot authorize another manifest or continue indefinitely. Expiry or revocation pauses new acceptance; already accepted rows remain. Use a fresh authorized credential to renew the exact job without uploading again:
+
+```sh
+porcupine import authorize IMPORT_ID --project PROJECT_ID --execution-ttl 24h
+porcupine import cancel IMPORT_ID --project PROJECT_ID
+```
+
+A successful cancellation stops subsequent acceptance and retains earlier accepted records. Payload cleanup is tracked separately from job state. Incomplete and paused sources have a visible retention deadline, separate from execution authority expiry. See [deferred work authorization](reference/external-auth.md#native-machine-accounts-and-deferred-work).
 
 ## Check the result
 
 The summary contains accepted and duplicate counts, invalid-row counts, and bounded diagnostic samples with file IDs and line numbers. It does not print event contents. CLI preflight errors identify the filename, line, and missing field.
 
-An invalid row discovered by the server makes the CLI exit with an error after the upload summary. Correct the source and rerun. The changed file creates a new manifest; already accepted events deduplicate when their producer IDs and logical source remain unchanged. Accepted records are not rolled back automatically.
+An invalid row discovered by the server produces a completed-with-rejections result. Waiting for the result makes the CLI exit with an error after the summary. A command that waits only for upload cannot report classifications that have not happened yet. Correct the source and rerun. The changed file creates a new manifest; already accepted events deduplicate when their producer IDs and logical source remain unchanged. Accepted records are not rolled back automatically.
 
 Historical identify messages can contribute explicit identity evidence. Their incremental traits are never replayed onto current profiles. PostHog persons files provide the supported profile snapshot format. Native and Segment do not yet have a separate person snapshot encoding. Inspect ignored and unresolved counts before relying on reconstructed identity.
 
-`delivery.ready: true` means the upload completed, an analytical backend is configured, and all project events through the import's acceptance cursor have been delivered. Earlier pending work can delay this check. Later live traffic does not. Quarantined events produce an explicit failure instead of a false success. This confirms delivery, not that a future SQL call can never encounter a storage outage.
+Status separates `source` upload progress, durable `processing` progress, row `counts`, and `delivery`. Classified rows satisfy `rows = accepted + duplicates + ignored + invalid`; unresolved identity is a subset rather than an extra disjoint category. The current state and wait reason explain pauses for authority, capacity, storage, or delivery.
+
+`delivery.ready: true` means classification is complete and its accepted events are available to analytics. In standalone mode the check covers all project events through the import's frozen acceptance cursor, including earlier pending work. Later live traffic does not extend it. Quarantined events produce an explicit failure instead of a false success. In hosted mode, acceptance is already durable in the analytical store and becomes visible in progress after proof publication. This confirms delivery, not that a future SQL call can never encounter a storage outage.
 
 Imported events retain their original timestamps and are marked as history. They appear in ordinary analytics and on-demand exports. They do not trigger individual or batch webhooks, and automatic receipt-window S3 queries exclude them. Identity, corrections, and the project's normal privacy rules still apply.
 

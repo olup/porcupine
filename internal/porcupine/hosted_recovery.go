@@ -67,6 +67,7 @@ func hostedRecoveryProjects(ctx context.Context, db *sql.DB, after string) ([]st
 	rows, err := db.QueryContext(ctx, `SELECT r.project_id FROM (
 SELECT project_id FROM hosted_recovery_pending WHERE project_id>$1
 UNION SELECT project_id FROM pipeline_effect_reservations WHERE project_id>$1
+UNION SELECT project_id FROM import_uploads WHERE project_id>$1 AND state IN ('queued','processing') AND source_generation<>''
 ) r JOIN projects p ON p.id=r.project_id
 LEFT JOIN hosted_recovery_pending pending ON pending.project_id=r.project_id
 WHERE (pending.retry_at IS NULL OR pending.retry_at<=clock_timestamp())
@@ -88,7 +89,7 @@ AND NOT EXISTS(SELECT 1 FROM tenant_deletions WHERE tenant_id=p.tenant_id) ORDER
 }
 
 func (s *Service) startHostedRecovery(interval time.Duration) {
-	if interval == 0 {
+	if interval <= 0 || interval > 2*time.Second {
 		interval = 2 * time.Second
 	}
 	h := s.hosted
@@ -103,8 +104,9 @@ func (s *Service) startHostedRecovery(interval time.Duration) {
 			work, cancel := h.incarnation.writeContext(ctx)
 			h.flusher.flushReturnedProjectActivities(work)
 			projects, err := hostedRecoveryProjects(work, s.control, after)
-			if err == nil && len(projects) == 0 {
+			if err == nil && len(projects) == 0 && after != "" {
 				after = ""
+				projects, err = hostedRecoveryProjects(work, s.control, after)
 			}
 			for _, project := range projects {
 				after = project
@@ -113,11 +115,17 @@ func (s *Service) startHostedRecovery(interval time.Duration) {
 					slog.Warn("hosted project reconciliation pending", "project_id", project)
 				}
 			}
+			if s.imports != nil {
+				if err := s.imports.cleanupImportSources(work); err != nil && work.Err() == nil {
+					slog.Warn("import source cleanup pending", "store_changed", errors.Is(err, errImportSourceStoreChanged))
+				}
+			}
 			cancel()
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+			case <-s.imports.wakeWork:
 			}
 		}
 	}()
@@ -135,7 +143,8 @@ func (f *hostedLiveFlusher) recoverProject(ctx context.Context, key lakeapi.Proj
 	if err := f.publisher.control.QueryRowContext(ctx, `SELECT p.tenant_id,coalesce(r.generation,0)
 FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p.id=$1
 AND (r.retry_at IS NULL OR r.retry_at<=clock_timestamp())
-AND (r.project_id IS NOT NULL OR EXISTS(SELECT 1 FROM pipeline_effect_reservations WHERE project_id=$1))`, key.ProjectID).Scan(&tenant, &generation); err != nil {
+AND (r.project_id IS NOT NULL OR EXISTS(SELECT 1 FROM pipeline_effect_reservations WHERE project_id=$1)
+OR EXISTS(SELECT 1 FROM import_uploads WHERE project_id=$1 AND state IN ('queued','processing') AND source_generation<>''))`, key.ProjectID).Scan(&tenant, &generation); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -153,6 +162,20 @@ func (f *hostedLiveFlusher) recoverProjectHeld(ctx context.Context, session *lak
 			}
 			return errors.Join(err, deferHostedRecovery(ctx, session, key.ProjectID, generation))
 		}
+		if f.imports != nil {
+			scope, err := f.native.LookupHostedProjectExisting(ctx, key)
+			if err != nil {
+				return err
+			}
+			more, err := f.imports.runHostedImportHeld(ctx, heldImportProject{session: session, scope: scope, fence: session.Fence(scope.StreamID), tenant: tenant})
+			if err != nil {
+				return errors.Join(err, deferHostedRecovery(ctx, session, key.ProjectID, generation))
+			}
+			if more {
+				f.imports.wake()
+				return nil
+			} // Preserve the durable enqueue for the next fair sweep.
+		}
 		// Reservation-only work reads generation zero. A concurrent enqueue
 		// creates or advances a positive generation that stays queued.
 		return session.RunControlTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -163,7 +186,7 @@ func (f *hostedLiveFlusher) recoverProjectHeld(ctx context.Context, session *lak
 }
 
 func (f *hostedLiveFlusher) reconcileRecoveryProject(ctx context.Context, session *lakeapi.ProjectWriteSession, key lakeapi.ProjectWriteKey, tenant string) error {
-	scope, err := f.native.LookupHostedProjectExisting(ctx, key)
+	scope, err := f.importRecoveryScope(ctx, key)
 	if err != nil {
 		return err
 	}
@@ -189,4 +212,24 @@ SELECT id,`+deadline+` FROM projects WHERE id=$1 ON CONFLICT(project_id) DO NOTH
 WHERE project_id=$1 AND generation=$3`, project, seconds, generation)
 		return err
 	})
+}
+
+// A source-only import may be the first analytical write. Existing control
+// evidence never licenses recreating a missing native registry/catalog.
+func (f *hostedLiveFlusher) importRecoveryScope(ctx context.Context, key lakeapi.ProjectWriteKey) (lakeapi.HostedProjectScope, error) {
+	scope, err := f.native.LookupHostedProjectExisting(ctx, key)
+	if !errors.Is(err, sql.ErrNoRows) || f.imports == nil {
+		return scope, err
+	}
+	var sourceOnly bool
+	if queryErr := f.publisher.control.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM import_uploads WHERE project_id=$1 AND source_generation<>'' AND state IN ('queued','processing'))`, key.ProjectID).Scan(&sourceOnly); queryErr != nil {
+		return scope, queryErr
+	}
+	if !sourceOnly {
+		return scope, err
+	}
+	if err := f.verifyNoHostedCatalogEvidence(ctx, key.ProjectID); err != nil {
+		return scope, err
+	}
+	return f.native.InitializeHostedProject(ctx, key)
 }
