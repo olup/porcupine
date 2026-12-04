@@ -3,6 +3,7 @@ package porcupine
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -32,8 +33,11 @@ func TestDuckLakeS3SharedPostgresCompactionActivityUsesOneStatement(t *testing.T
 		t.Fatal(err)
 	}
 	trace := wire.take()
-	if trace.statements != 1 || !strings.Contains(strings.Join(trace.exchanges, "\n"), "register_hosted_direct_activity") {
-		t.Fatalf("activity registration used %d statements: %q", trace.statements, trace.exchanges)
+	registered := slices.ContainsFunc(trace.exchanges, func(exchange hostedPostgresWireExchange) bool {
+		return strings.Contains(exchange.query, "register_hosted_direct_activity")
+	})
+	if trace.statements != 1 || !registered {
+		t.Fatalf("activity registration used %d statements: %v", trace.statements, trace.exchanges)
 	}
 
 	blocker, err := s.control.BeginTx(ctx, nil)

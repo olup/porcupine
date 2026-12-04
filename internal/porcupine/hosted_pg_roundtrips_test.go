@@ -76,12 +76,12 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 	capture(keys[0])
 	cold := wire.take()
 	if len(cold.exchanges) != 1 || cold.statements != 1 {
-		t.Errorf("first capture made %d PostgreSQL exchanges and %d statements, want one of each: %q", len(cold.exchanges), cold.statements, cold.exchanges)
+		t.Errorf("first capture made %d PostgreSQL exchanges and %d statements, want one of each: %v", len(cold.exchanges), cold.statements, cold.exchanges)
 	}
 	capture(keys[0])
 	warm := wire.take()
 	if len(warm.exchanges) != 0 || warm.statements != 0 {
-		t.Errorf("warm capture made %d PostgreSQL exchanges and %d statements: %q", len(warm.exchanges), warm.statements, warm.exchanges)
+		t.Errorf("warm capture made %d PostgreSQL exchanges and %d statements: %v", len(warm.exchanges), warm.statements, warm.exchanges)
 	}
 	t.Logf("capture exchanges: %d cold, %d warm", len(cold.exchanges), len(warm.exchanges))
 
@@ -96,22 +96,31 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 		t.Fatal(err)
 	}
 	flush := wire.take()
-	t.Logf("%d-project drain: %d PostgreSQL exchanges and %d statements", projects, len(flush.exchanges), flush.statements)
-	var train []string
-	for _, query := range flush.exchanges {
+	var train []hostedPostgresWireExchange
+	for _, exchange := range flush.exchanges {
 		switch {
-		case strings.Contains(query, "CALL reserve_hosted_direct_train("):
-			train = append(train, "reserve")
-		case strings.Contains(query, "SELECT commit_hosted_direct_train("):
-			train = append(train, "commit")
+		case strings.HasPrefix(exchange.query, "CALL reserve_hosted_direct_train("):
+			train = append(train, exchange)
+		case strings.HasPrefix(exchange.query, "SELECT commit_hosted_direct_train("):
+			train = append(train, exchange)
 		}
 	}
-	if strings.Join(train, ",") != "reserve,commit" {
-		t.Errorf("warm %d-project train sent %v, want [reserve commit]", projects, train)
+	if len(train) != 2 || !strings.HasPrefix(train[0].query, "CALL reserve_hosted_direct_train(") ||
+		!strings.HasPrefix(train[1].query, "SELECT commit_hosted_direct_train(") || train[1].connection != train[0].connection {
+		t.Fatalf("warm %d-project train must reserve then commit on the same connection: %v", projects, flush.exchanges)
 	}
-	if len(flush.exchanges) != 2 || flush.statements != 2 {
-		t.Errorf("drain made %d PostgreSQL exchanges and %d statements, want two of each: %q",
-			len(flush.exchanges), flush.statements, flush.exchanges)
+	var trainExchanges int
+	for _, exchange := range flush.exchanges {
+		if exchange.connection == train[0].connection {
+			trainExchanges++
+		} else if exchange.query != "-- ping" {
+			t.Errorf("unexpected PostgreSQL exchange outside the train connection: %v", exchange)
+		}
+	}
+	t.Logf("%d-project drain: %d train exchanges (%d across the pool) and %d statements", projects, trainExchanges, len(flush.exchanges), flush.statements)
+	if trainExchanges != 2 || flush.statements != 2 {
+		t.Errorf("drain made %d train exchanges and %d statements, want two of each: %v",
+			trainExchanges, flush.statements, flush.exchanges)
 	}
 	if projects == 2 {
 		at := time.Now().UTC()
@@ -134,9 +143,9 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 			}
 		}
 		mixed := wire.take()
-		for _, query := range mixed.exchanges {
-			if strings.Contains(query, "SAVEPOINT pc_direct_live_member") {
-				t.Errorf("mixed duplicate and fresh flush tried a member savepoint: %q", query)
+		for _, exchange := range mixed.exchanges {
+			if strings.Contains(exchange.query, "SAVEPOINT pc_direct_live_member") {
+				t.Errorf("mixed duplicate and fresh flush tried a member savepoint: %q", exchange.query)
 			}
 		}
 		var duplicateReceipt bool
@@ -169,11 +178,16 @@ type hostedPostgresWire struct {
 }
 
 type hostedPostgresWireTrace struct {
-	exchanges  []string
+	exchanges  []hostedPostgresWireExchange
 	statements int
 }
 
-func (w *hostedPostgresWire) add(query string, message byte) {
+type hostedPostgresWireExchange struct {
+	connection int
+	query      string
+}
+
+func (w *hostedPostgresWire) add(connection int, query string, message byte) {
 	query = strings.TrimSpace(query)
 	// These periodic statements run independently of request and flush work.
 	if strings.HasPrefix(query, "UPDATE hosted_worker_incarnations") ||
@@ -184,7 +198,7 @@ func (w *hostedPostgresWire) add(query string, message byte) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if message != 'E' {
-		w.trace.exchanges = append(w.trace.exchanges, query)
+		w.trace.exchanges = append(w.trace.exchanges, hostedPostgresWireExchange{connection: connection, query: query})
 	}
 	if message != 'S' && query != "-- ping" {
 		w.trace.statements++
@@ -220,12 +234,12 @@ func recordHostedPostgresWire(t *testing.T, dsn string) (string, *hostedPostgres
 		defer close(done)
 		var connections sync.WaitGroup
 		defer connections.Wait()
-		for {
+		for connection := 1; ; connection++ {
 			conn, err := listener.Accept()
 			if err != nil {
 				return
 			}
-			connections.Go(func() { wire.forward(conn, upstream) })
+			connections.Go(func() { wire.forward(connection, conn, upstream) })
 		}
 	}()
 	u.Host = listener.Addr().String()
@@ -235,7 +249,7 @@ func recordHostedPostgresWire(t *testing.T, dsn string) (string, *hostedPostgres
 	return u.String(), wire
 }
 
-func (w *hostedPostgresWire) forward(client net.Conn, upstream string) {
+func (w *hostedPostgresWire) forward(connection int, client net.Conn, upstream string) {
 	defer client.Close()
 	server, err := net.DialTimeout("tcp", upstream, 2*time.Second)
 	if err != nil {
@@ -288,12 +302,12 @@ func (w *hostedPostgresWire) forward(client net.Conn, upstream string) {
 			name, _, _ := strings.Cut(rest, "\x00")
 			pending = prepared[name]
 		case 'E': // Execute starts a command within the extended exchange.
-			w.add(pending, header[0])
+			w.add(connection, pending, header[0])
 		case 'Q': // SimpleQuery carries the SQL directly.
 			query, _, _ := strings.Cut(string(body), "\x00")
-			w.add(query, header[0])
+			w.add(connection, query, header[0])
 		case 'S': // Sync ends an extended-protocol exchange.
-			w.add(pending, header[0])
+			w.add(connection, pending, header[0])
 			pending = ""
 		}
 		if _, err := server.Write(frame); err != nil {
