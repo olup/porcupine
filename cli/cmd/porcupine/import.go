@@ -67,6 +67,7 @@ type importJob struct {
 	ExpiresAt      string                   `json:"expires_at"`
 	Error          string                   `json:"error,omitempty"`
 	WaitReason     string                   `json:"wait_reason,omitempty"`
+	RetryAt        string                   `json:"retry_at,omitempty"`
 	CleanupState   string                   `json:"cleanup_state,omitempty"`
 	Authority      struct {
 		Kind      string     `json:"kind"`
@@ -90,6 +91,7 @@ func importCommand() *cli.Command {
 		&cli.StringFlag{Name: "format", Usage: "native, posthog or segment"},
 		&cli.StringFlag{Name: "kind", Value: "auto", Usage: "auto, events or persons; auto recognizes PostHog persons paths"},
 		&cli.StringFlag{Name: "resume", Usage: "Resume a server import with the exact same source manifest"},
+		&cli.StringFlag{Name: "idempotency-key", Usage: "Override the manifest-derived key; use a different key to start a new import of the same files"},
 		&cli.StringFlag{Name: "wait", Value: "delivered", Usage: "Wait until uploaded or delivered"},
 		&cli.DurationFlag{Name: "wait-timeout", Value: 5 * time.Minute, Usage: "Maximum wait after source submission; timeout does not cancel the job"},
 		&cli.DurationFlag{Name: "execution-ttl", Usage: "Execution authority lifetime (required for external authentication; at most 24h)"},
@@ -150,6 +152,15 @@ func runImport(ctx context.Context, c *cli.Command) error {
 	if err != nil {
 		return err
 	}
+	if c.IsSet("idempotency-key") {
+		if c.String("resume") != "" {
+			return fmt.Errorf("--idempotency-key and --resume are mutually exclusive")
+		}
+		key := c.String("idempotency-key")
+		if strings.TrimSpace(key) == "" || len(key) > 200 {
+			return fmt.Errorf("--idempotency-key must contain 1 to 200 bytes and cannot be blank")
+		}
+	}
 	fmt.Fprintln(c.Root().ErrWriter, "Checking source files and computing deterministic compressed blocks…")
 	files, err := prepareImportPaths(ctx, c.Args().Slice(), format, kind)
 	if err != nil {
@@ -159,6 +170,10 @@ func runImport(ctx context.Context, c *cli.Command) error {
 	digest, err := importManifestDigest(manifest)
 	if err != nil {
 		return err
+	}
+	key := "cli-v1-" + digest
+	if c.IsSet("idempotency-key") {
+		key = c.String("idempotency-key")
 	}
 	parameters := map[string]string{"id": project}
 	var job importJob
@@ -170,7 +185,7 @@ func runImport(ctx context.Context, c *cli.Command) error {
 			Manifest importManifest `json:"manifest"`
 			Key      string         `json:"idempotency_key"`
 			TTL      int64          `json:"execution_ttl_seconds,omitempty"`
-		}{manifest, "cli-v1-" + digest, ttl})
+		}{manifest, key, ttl})
 		err = client.call(ctx, "create-import", parameters, nil, body, &job)
 	}
 	if err != nil {
@@ -287,6 +302,6 @@ func validateImportJob(job importJob, project string, manifest importManifest) e
 	case "uploading", "queued", "processing", "paused", "completed":
 		return nil
 	default:
-		return fmt.Errorf("import %s is %s; inspect import status", job.ID, job.State)
+		return fmt.Errorf("import %s is %s; inspect import status, or start a new job with the same files and a different --idempotency-key KEY (without --resume)", job.ID, job.State)
 	}
 }

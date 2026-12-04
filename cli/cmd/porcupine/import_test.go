@@ -791,3 +791,105 @@ func TestImportWaitTimeoutIncludesInitialStatus(t *testing.T) {
 		t.Fatal("initial status escaped wait deadline", err, diagnostics)
 	}
 }
+
+func TestImportReplacementKeySurvivesLostCreateResponse(t *testing.T) {
+	t.Parallel()
+	filename := filepath.Join(t.TempDir(), "empty.jsonl")
+	writeImportTestFile(t, filename, "")
+	var mu sync.Mutex
+	jobs := map[string]importJob{}
+	var dropped bool
+	replacementCreates := 0
+	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		base := "/api/v1/projects/p/imports"
+		switch {
+		case r.Method == "POST" && r.URL.Path == base:
+			var body struct {
+				Manifest importManifest `json:"manifest"`
+				Key      string         `json:"idempotency_key"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			job, ok := jobs[body.Key]
+			if !ok {
+				job = importJob{ID: "original", Project: "p", State: "cancelled", Manifest: body.Manifest, ManifestSHA256: strings.Repeat("a", 64), Files: []importFileProgress{{importFileSpec: body.Manifest.Files[0], ID: "f"}}, Source: importSourceProgress{Complete: true}}
+				if body.Key == "replacement-2026" {
+					job.ID = "replacement"
+					job.State = "uploading"
+				}
+				jobs[body.Key] = job
+			}
+			if body.Key == "replacement-2026" {
+				replacementCreates++
+				if !dropped {
+					dropped = true
+					connection, _, err := w.(http.Hijacker).Hijack()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					connection.Close()
+					return
+				}
+			}
+			w.WriteHeader(201)
+			json.NewEncoder(w).Encode(job)
+		case r.Method == "GET" && r.URL.Path == base+"/replacement/files/f/blocks":
+			json.NewEncoder(w).Encode(importBlockPage{Blocks: []importBlock{}})
+		case r.Method == "POST" && r.URL.Path == base+"/replacement/submit":
+			job := jobs["replacement-2026"]
+			job.State = "queued"
+			jobs["replacement-2026"] = job
+			w.WriteHeader(202)
+			json.NewEncoder(w).Encode(job)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer host.Close()
+	baseArgs := []string{"import", "--project", "p", "--format", "native", "--wait", "uploaded"}
+	_, diagnostics, err := invokeImportProcess(t, host.URL, append(append([]string{}, baseArgs...), filename)...)
+	if err == nil || !strings.Contains(diagnostics, "different --idempotency-key") {
+		t.Fatal("terminal import has no actionable restart", err, diagnostics)
+	}
+	args := append(append([]string{}, baseArgs...), "--idempotency-key", "replacement-2026", filename)
+	for range 2 {
+		output, diagnostics, err := invokeImportProcess(t, host.URL, args...)
+		if err != nil || !strings.Contains(output, `"id":"replacement"`) {
+			t.Fatal("replacement import failed", err, diagnostics, output)
+		}
+		if strings.Contains(output+diagnostics, "replacement-2026") {
+			t.Fatal("idempotency key was logged")
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(jobs) != 2 || replacementCreates != 3 || !dropped {
+		t.Fatal("replacement retries created extra jobs", len(jobs), replacementCreates, dropped)
+	}
+}
+
+func TestImportIdempotencyKeyValidation(t *testing.T) {
+	t.Parallel()
+	for _, key := range []string{"", " ", strings.Repeat("x", 201), strings.Repeat("é", 101)} {
+		t.Run(strconv.Itoa(len(key)), func(t *testing.T) {
+			t.Parallel()
+			_, diagnostics, err := invokeImportProcess(t, "http://127.0.0.1:1", "import", "--project", "p", "--format", "native", "--idempotency-key", key, "nonexistent.jsonl")
+			if err == nil || !strings.Contains(diagnostics, "1 to 200 bytes") {
+				t.Fatal("invalid idempotency key accepted", err, diagnostics)
+			}
+			if key != "" && strings.TrimSpace(key) != "" && strings.Contains(diagnostics, key) {
+				t.Fatal("invalid key was logged")
+			}
+		})
+	}
+	_, diagnostics, err := invokeImportProcess(t, "http://127.0.0.1:1", "import", "--project", "p", "--format", "native", "--resume", "job", "--idempotency-key", "another", "nonexistent.jsonl")
+	if err == nil || !strings.Contains(diagnostics, "mutually exclusive") {
+		t.Fatal("resume silently ignored custom key", err, diagnostics)
+	}
+}
