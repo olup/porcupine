@@ -3,26 +3,17 @@ package porcupine
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"reflect"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/olup/porcupine/internal/apierr"
 	"github.com/olup/porcupine/internal/auth"
 	"github.com/olup/porcupine/internal/importer"
 	lakeapi "github.com/olup/porcupine/internal/lake"
-	"github.com/olup/porcupine/internal/output"
 )
-
-func newHostedImportManager(rules *eventRules, flusher *hostedLiveFlusher) *importManager {
-	return &importManager{db: flusher.publisher.control, control: flusher.publisher.control, rules: rules, deliveryEnabled: true, hosted: flusher}
-}
 
 type heldImportProject struct {
 	session *lakeapi.ProjectWriteSession
@@ -30,48 +21,16 @@ type heldImportProject struct {
 	fence   lakeapi.ProjectWriteFence
 	tenant  string
 }
-type heldImportProjectKey struct{}
 
-func (m *importManager) withHostedImport(ctx context.Context, project string, fn func(context.Context) (*ImportUploadOutput, error)) (*ImportUploadOutput, error) {
-	ctx, cancel := context.WithTimeout(ctx, importChunkCommitTimeout)
-	defer cancel()
-	if err := importCheckAuthority(ctx, m.control, principal(ctx), project, m.rules.clock()); err != nil {
-		return nil, err
+const hostedImportAdmissionLock int64 = 50938433701251924
+
+func (m *importManager) writeLock(ctx context.Context, tx *sql.Tx) error {
+	if m.hosted == nil {
+		return importWriteLock(ctx, tx)
 	}
-	f := m.hosted
-	key := lakeapi.ProjectWriteKey{SourceID: f.native.Config.SharedSourceID, ProjectID: project}
-	session, err := f.coordinator.Acquire(ctx, key)
-	if err != nil {
-		return nil, hostedImportError(err)
-	}
-	defer session.Release()
-	var result *ImportUploadOutput
-	err = f.runActiveHostedProject(ctx, session, project, func(ctx context.Context) error {
-		p := heldImportProject{session: session}
-		if err := m.db.QueryRowContext(ctx, `SELECT tenant_id FROM projects p WHERE p.id=$1 AND NOT EXISTS(SELECT 1 FROM project_deletions d WHERE d.project_id=p.id) AND NOT EXISTS(SELECT 1 FROM tenant_deletions d WHERE d.tenant_id=p.tenant_id)`, project).Scan(&p.tenant); err != nil {
-			return importLookupError(err)
-		}
-		var err error
-		p.scope, err = f.native.LookupHostedProjectExisting(ctx, key)
-		if err != nil {
-			return err
-		}
-		p.fence = session.Fence(p.scope.StreamID)
-		if err = f.native.AdvanceRecoveryFence(ctx, p.fence); err != nil {
-			return err
-		}
-		if err = f.reconcileHostedWrites(ctx, session, p.scope, p.fence, p.tenant); err != nil {
-			return err
-		}
-		if err := importCheckAuthority(ctx, m.control, principal(ctx), project, m.rules.clock()); err != nil {
-			return err
-		}
-		result, err = fn(context.WithValue(ctx, heldImportProjectKey{}, p))
-		return err
-	})
-	return result, hostedImportError(err)
+	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, hostedImportAdmissionLock)
+	return err
 }
-
 func hostedImportError(err error) error {
 	if err == nil {
 		return nil
@@ -84,130 +43,145 @@ func hostedImportError(err error) error {
 	case errors.As(err, &budget):
 		return tenantIngestionProblem(err)
 	case errors.Is(err, lakeapi.ErrImportChunkConflict):
-		return apierr.New(409, "file progress changed; reload import status")
+		return apierr.New(409, "import progress changed")
 	default:
-		return apierr.New(503, "import storage unavailable; retry the same request")
+		return apierr.New(503, "import storage unavailable")
 	}
-}
-
-const hostedImportAdmissionLock int64 = 50938433701251924
-
-func (m *importManager) writeLock(ctx context.Context, tx *sql.Tx) error {
-	if m.hosted == nil {
-		return importWriteLock(ctx, tx)
-	}
-	// A transaction lock makes the instance-wide active-job cap exact across
-	// workers. File progress and terminal requests use the project session.
-	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, hostedImportAdmissionLock)
-	return hostedImportError(err)
-}
-
-func (m *importManager) importFileColumns() string {
-	if m.hosted == nil {
-		return importFileColumns
-	}
-	// Always return the same read model. PG has no raw bytes/rolling hash columns.
-	return strings.Replace(importFileColumns, "tail,discarding,hash_state", "'\\x'::bytea,false,'\\x'::bytea", 1)
-}
-
-func (m *importManager) clearImportParserSQL() string {
-	if m.hosted == nil {
-		return "tail=X'',hash_state=X'',discarding=0"
-	}
-	return "parser_key='',parser_version='',parser_sha256='',parser_bytes=0"
 }
 
 type hostedImportParser struct {
 	Version                        int
 	Generation, Offset, LineNumber int64
 	Tail                           []byte
-	HashState                      []byte
+	HashState                      []byte // Retained for decoding old committed proofs only.
 	Discarding                     bool
 }
 
-func (m *importManager) openHostedImportParser(ctx context.Context, job string, file *storedImportUploadFile) error {
-	p := ctx.Value(heldImportProjectKey{}).(heldImportProject)
-	checkpoint, err := hostedImportCheckpoint(ctx, m.db, job, *file)
-	if err != nil {
-		return err
-	}
-	file.Checkpoint = checkpoint
+func (m *importManager) openHostedImportParser(ctx context.Context, p heldImportProject, job *storedImportJob) error {
+	checkpoint := job.Progress.Checkpoint
 	if checkpoint.Generation == 0 {
-		file.HashState, err = importer.HashState(sha256.New())
-		return err
+		return nil
 	}
-	raw, err := m.hosted.native.Remote.ReadImmutableImportCheckpoint(ctx, p.scope, job, file.ID, checkpoint.Parser)
+	raw, err := m.hosted.native.Remote.ReadImmutableImportCheckpoint(ctx, p.scope, job.ID, job.Progress.FileID, checkpoint.Parser)
 	if err != nil {
 		return err
 	}
 	var parser hostedImportParser
-	if err := decodeHostedJSON(raw, &parser); err != nil {
+	if err = decodeHostedJSON(raw, &parser); err != nil {
 		return err
 	}
-	if parser.Version != 1 || parser.Generation != checkpoint.Generation || parser.Offset != checkpoint.Offset || parser.LineNumber != checkpoint.LineNumber || len(parser.Tail) > importer.MaxRowBytes || (parser.Discarding && len(parser.Tail) != 0) {
+	if parser.Version != 1 || parser.Generation != checkpoint.Generation || parser.Offset != checkpoint.Offset || parser.LineNumber != checkpoint.LineNumber || len(parser.Tail) > importer.MaxRowBytes || parser.Discarding && len(parser.Tail) != 0 {
 		return errors.New("invalid hosted import parser")
 	}
-	file.Tail, file.HashState, file.Discarding = parser.Tail, parser.HashState, parser.Discarding
-	return nil
-}
-
-func hostedImportCheckpoint(ctx context.Context, q oauthQueryer, job string, file storedImportUploadFile) (lakeapi.ImportFileCheckpoint, error) {
-	checkpoint := lakeapi.ImportFileCheckpoint{Offset: file.OffsetBytes, LineNumber: file.LineNumber, Counts: file.Counts, Completed: file.State == "completed"}
-	err := q.QueryRowContext(ctx, `SELECT generation,parser_key,parser_version,parser_sha256,parser_bytes FROM import_upload_files WHERE job_id=$1 AND id=$2`, job, file.ID).Scan(&checkpoint.Generation, &checkpoint.Parser.Key, &checkpoint.Parser.VersionID, &checkpoint.Parser.SHA256, &checkpoint.Parser.Bytes)
-	if err != nil {
-		return checkpoint, err
-	}
-	rows, err := q.QueryContext(ctx, `SELECT row_number,reason FROM import_upload_samples WHERE job_id=$1 AND file_id=$2 ORDER BY row_number`, job, file.ID)
-	if err != nil {
-		return checkpoint, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		sample := importer.ImportRowSample{FileID: file.ID}
-		if err := rows.Scan(&sample.RowNumber, &sample.Reason); err != nil {
-			return checkpoint, err
+	for i := range job.Files {
+		if job.Files[i].ID == job.Progress.FileID {
+			job.Files[i].ChunkState.Tail = parser.Tail
+			job.Files[i].ChunkState.Discarding = parser.Discarding
+			return nil
 		}
-		checkpoint.Samples = append(checkpoint.Samples, sample)
 	}
-	return checkpoint, rows.Err()
+	return errors.New("import parser file missing")
+}
+func (m *importManager) runHostedImportQuantum(ctx context.Context, project string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, importChunkCommitTimeout)
+	defer cancel()
+	f := m.hosted
+	key := lakeapi.ProjectWriteKey{SourceID: f.native.Config.SharedSourceID, ProjectID: project}
+	session, err := f.coordinator.TryAcquire(ctx, key)
+	if err != nil {
+		return true, err
+	}
+	defer session.Release()
+	more := false
+	err = f.runActiveHostedProject(ctx, session, project, func(ctx context.Context) error {
+		var p heldImportProject
+		p.session = session
+		if err := m.db.QueryRowContext(ctx, `SELECT tenant_id FROM projects WHERE id=$1`, project).Scan(&p.tenant); err != nil {
+			return err
+		}
+		// Source submission can be the first write to an untouched project.
+		var err error
+		p.scope, err = f.importRecoveryScope(ctx, key)
+		if err != nil {
+			return err
+		}
+		p.fence = session.Fence(p.scope.StreamID)
+		if err = f.native.AdvanceRecoveryFence(ctx, p.fence); err != nil {
+			return err
+		}
+		if err = f.reconcileAndSettle(ctx, session, p.scope, p.fence, p.tenant); err != nil {
+			return err
+		}
+		more, err = m.runHostedImportHeld(ctx, p)
+		return err
+	})
+	return more, err
 }
 
-func (m *importManager) commitHostedImportChunk(ctx context.Context, project, jobID string, file storedImportUploadFile, work importChunkWork, actor auth.Principal, complete bool) error {
-	p := ctx.Value(heldImportProjectKey{}).(heldImportProject)
-	key := lakeapi.ImportChunkKey{Scope: p.scope, JobID: jobID, FileID: file.ID, Start: file.OffsetBytes, ExpectedEnd: work.file.OffsetBytes, Phase: "bytes"}
-	inputHash := work.file.LastSHA256
-	parser := hostedImportParser{Version: 1, Generation: file.Checkpoint.Generation + 1, Offset: work.file.OffsetBytes, LineNumber: work.file.LineNumber}
-	if complete {
-		key.Phase = "finalize"
-		sum := sha256.Sum256(nil)
-		inputHash = hex.EncodeToString(sum[:])
-	} else {
-		parser.Tail = work.file.Tail
-		parser.HashState = work.file.HashState
-		parser.Discarding = work.file.Discarding
+// Caller owns the project coordinator and has already reconciled native proofs.
+// This serialization caps analytical import work at one batch per process.
+func (m *importManager) runHostedImportHeld(ctx context.Context, p heldImportProject) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, importChunkCommitTimeout)
+	defer cancel()
+	if err := m.quantum.Lock(ctx); err != nil {
+		return true, err
 	}
-	var manifest string
-	if err := m.db.QueryRowContext(ctx, `SELECT request_hash FROM import_uploads WHERE project_id=$1 AND id=$2`, project, jobID).Scan(&manifest); err != nil {
-		return err
+	defer m.quantum.Unlock()
+	job, found, err := m.nextRunnableJob(ctx, p.scope.Key.ProjectID)
+	if err != nil || !found {
+		return false, err
+	}
+	if err = m.openHostedImportParser(ctx, p, &job); err != nil {
+		return true, err
+	}
+	batch, err := m.buildImportBatch(ctx, job)
+	if err != nil {
+		return m.importQuantumFailure(ctx, job, err, "source")
+	}
+	if err = m.commitHostedBatch(ctx, p, job, batch); err != nil {
+		return m.importQuantumFailure(ctx, job, err, "storage")
+	}
+	return true, nil
+}
+func (m *importManager) commitHostedBatch(ctx context.Context, p heldImportProject, job storedImportJob, batch importer.Batch) error {
+	phase := "bytes"
+	if batch.Final {
+		phase = "final-bytes"
+		if batch.ConsumedBytes == 0 {
+			phase = "finalize"
+		}
+	}
+	key := lakeapi.ImportChunkKey{Scope: p.scope, JobID: job.ID, FileID: job.Progress.FileID, Start: job.Progress.DecodedOffset, ExpectedEnd: job.Progress.DecodedOffset + batch.ConsumedBytes, Phase: phase}
+	parser := hostedImportParser{Version: 1, Generation: job.Progress.Generation + 1, Offset: key.ExpectedEnd, LineNumber: batch.State.LineNumber, Tail: batch.State.Tail, Discarding: batch.State.Discarding}
+	if batch.Final {
+		parser.Tail = nil
+		parser.Discarding = false
 	}
 	raw, err := json.Marshal(parser)
 	if err != nil {
 		return err
 	}
-	ref, err := m.hosted.native.Remote.PutImmutableImportCheckpoint(ctx, p.scope, jobID, file.ID, raw)
+	ref, err := m.hosted.native.Remote.PutImmutableImportCheckpoint(ctx, p.scope, job.ID, key.FileID, raw)
 	if err != nil {
 		return err
 	}
-	delta := importer.ImportCounts{Rows: work.file.Counts.Rows - file.Counts.Rows, Invalid: work.file.Counts.Invalid - file.Counts.Invalid}
-	slices.SortFunc(work.failures, func(a, b importer.RowFailure) int { return cmp.Compare(a.Position, b.Position) })
-	input := lakeapi.ImportChunkInput{Key: key, TenantID: p.tenant, ManifestSHA256: manifest, SourceID: file.SourceID, Format: file.Format, InputSHA256: inputHash, Previous: file.Checkpoint, Parser: ref, LineNumber: work.file.LineNumber, Parsed: delta, Samples: work.samples, Failures: work.failures}
-	for i, row := range work.rows {
-		row.Event.ProjectID = project
-		row.Event.SourceID = file.SourceID
-		input.Candidates = append(input.Candidates, lakeapi.ImportCandidate{Position: work.positions[i], Row: row})
+	delta := importer.ImportCounts{Rows: batch.State.Counts.Rows - job.Progress.Checkpoint.Counts.Rows, Invalid: batch.State.Counts.Invalid - job.Progress.Checkpoint.Counts.Invalid}
+	slices.SortFunc(batch.Failures, func(a, b importer.RowFailure) int { return cmp.Compare(a.Position, b.Position) })
+	input := lakeapi.ImportChunkInput{Key: key, TenantID: p.tenant, ManifestSHA256: job.ManifestSHA256, SourceID: job.SourceID, Format: job.Manifest.Format, InputSHA256: batch.InputSHA256, Previous: job.Progress.Checkpoint, Parser: ref, LineNumber: batch.State.LineNumber, Parsed: delta, Samples: batch.Samples, Failures: batch.Failures}
+	for i, row := range batch.Rows {
+		row.Event.ProjectID = job.ProjectID
+		row.Event.SourceID = job.SourceID
+		input.Candidates = append(input.Candidates, lakeapi.ImportCandidate{Position: batch.Positions[i], Row: row})
 	}
 	_, err = m.hosted.commitImportHeld(ctx, p.session, p.fence, input, func(ctx context.Context) error {
-		if err := importCheckAuthority(ctx, m.control, actor, project, m.rules.clock()); err != nil {
+		current, err := m.loadJob(ctx, job.ProjectID, job.ID)
+		if err != nil {
+			return err
+		}
+		if current.Revision != job.Revision || current.State != "queued" && current.State != "processing" {
+			return apierr.New(409, "import job changed")
+		}
+		if err = m.checkImportExecution(ctx, current); err != nil {
 			return err
 		}
 		if len(input.Candidates) > 0 {
@@ -218,48 +192,75 @@ func (m *importManager) commitHostedImportChunk(ctx context.Context, project, jo
 	return err
 }
 
-func checkpointHostedImport(ctx context.Context, tx *sql.Tx, evidence lakeapi.NativeCommitEvidence) error {
-	o := evidence.Import
-	key := o.Key
-	var manifest, source, format string
-	err := tx.QueryRowContext(ctx, `SELECT request_hash,source_id,format FROM import_uploads WHERE project_id=$1 AND id=$2 AND state='uploading' FOR UPDATE`, key.Scope.Key.ProjectID, key.JobID).Scan(&manifest, &source, &format)
+func (m *importManager) markImportWaiting(ctx context.Context, job storedImportJob, reason string) error {
+	_, err := m.db.ExecContext(ctx, `UPDATE import_uploads SET state='paused',retry_at_ms=0,wait_reason=$1,revision=revision+1,updated_at=$2 WHERE project_id=$3 AND id=$4 AND revision=$5 AND state IN ('queued','processing')`, reason, m.importTime(), job.ProjectID, job.ID, job.Revision)
+	return err
+}
+func (m *importManager) cancelJob(ctx context.Context, project, job string, actor auth.Principal) error {
+	if err := m.checkImportRequestAuthority(ctx, m.control, actor, project); err != nil {
+		return err
+	}
+	current, err := m.loadJob(ctx, project, job)
 	if err != nil {
 		return err
 	}
-	if manifest != o.ManifestSHA256 || source != o.SourceID || format != o.Format {
-		return output.ErrPipelineConflict
-	}
-	var file storedImportUploadFile
-	file.ID = key.FileID
-	err = tx.QueryRowContext(ctx, `SELECT state,size_bytes,offset_bytes,line_number,rows,accepted,duplicates,ignored,unresolved,invalid FROM import_upload_files WHERE job_id=$1 AND id=(SELECT id FROM import_upload_files WHERE job_id=$1 AND state!='completed' ORDER BY ordinal LIMIT 1) AND id=$2`, key.JobID, key.FileID).Scan(&file.State, &file.SizeBytes, &file.OffsetBytes, &file.LineNumber, &file.Counts.Rows, &file.Counts.Accepted, &file.Counts.Duplicates, &file.Counts.Ignored, &file.Counts.Unresolved, &file.Counts.Invalid)
-	if err != nil {
+	if err := m.checkImportJobOwner(ctx, m.control, actor, current.ActorID); err != nil {
 		return err
 	}
-	prior, err := hostedImportCheckpoint(ctx, tx, key.JobID, file)
-	if err != nil {
+	return m.terminalizeImportJob(ctx, project, job, "cancelled", "")
+}
+
+// Cancellation and expiry acquire the same acceptance cut as the worker. A
+// successful return excludes later acceptance, including from stale readers.
+func (m *importManager) terminalizeImportJob(ctx context.Context, project, job, state, reason string) error {
+	finish := func(ctx context.Context) error {
+		_, err := m.db.ExecContext(ctx, `UPDATE import_uploads SET state=$1,error=$2,wait_reason='',retry_at_ms=0,completed_at=$3,updated_at=$3,revision=revision+1,cleanup_state='pending' WHERE project_id=$4 AND id=$5 AND state IN ('uploading','queued','processing','paused')`, state, reason, m.importTime(), project, job)
 		return err
 	}
-	if !reflect.DeepEqual(prior, o.Previous) || file.State != "uploading" || o.Next.Offset > file.SizeBytes || (o.Next.Completed && o.Next.Offset != file.SizeBytes) {
-		return output.ErrPipelineConflict
-	}
-	next := o.Next
-	state := "uploading"
-	if next.Completed {
-		state = "completed"
-		next.Parser = lakeapi.ImmutableObjectRef{}
-	}
-	updated, err := tx.ExecContext(ctx, `UPDATE import_upload_files SET offset_bytes=$1,line_number=$2,generation=$3,state=$4,parser_key=$5,parser_version=$6,parser_sha256=$7,parser_bytes=$8,rows=$9,accepted=$10,duplicates=$11,ignored=$12,unresolved=$13,invalid=$14,last_offset=CASE WHEN $15='bytes' THEN $16 ELSE last_offset END,last_size=CASE WHEN $15='bytes' THEN $17 ELSE last_size END,last_sha256=CASE WHEN $15='bytes' THEN $18 ELSE last_sha256 END WHERE job_id=$19 AND id=$20 AND generation=$21`, next.Offset, next.LineNumber, next.Generation, state, next.Parser.Key, next.Parser.VersionID, next.Parser.SHA256, next.Parser.Bytes, next.Counts.Rows, next.Counts.Accepted, next.Counts.Duplicates, next.Counts.Ignored, next.Counts.Unresolved, next.Counts.Invalid, key.Phase, key.Start, key.ExpectedEnd-key.Start, o.InputSHA256, key.JobID, key.FileID, prior.Generation)
-	if err != nil {
-		return err
-	}
-	if n, err := updated.RowsAffected(); err != nil || n != 1 {
-		return output.ErrPipelineConflict
-	}
-	for _, sample := range o.Samples {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO import_upload_samples(job_id,file_id,row_number,reason) VALUES($1,$2,$3,$4)`, key.JobID, sample.FileID, sample.RowNumber, sample.Reason); err != nil {
+	if m.hosted == nil {
+		if err := m.quantum.Lock(ctx); err != nil {
 			return err
 		}
+		defer m.quantum.Unlock()
+		return finish(ctx)
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE import_uploads SET updated_at=$1 WHERE id=$2`, o.AccountedAt.UTC().Format(time.RFC3339Nano), key.JobID)
+	f := m.hosted
+	key := lakeapi.ProjectWriteKey{SourceID: f.native.Config.SharedSourceID, ProjectID: project}
+	session, err := f.coordinator.Acquire(ctx, key)
+	if err != nil {
+		return err
+	}
+	defer session.Release()
+	return f.runActiveHostedProject(ctx, session, project, func(ctx context.Context) error {
+		scope, err := f.native.LookupHostedProjectExisting(ctx, key)
+		if errors.Is(err, sql.ErrNoRows) {
+			return finish(ctx)
+		}
+		if err != nil {
+			return err
+		}
+		var tenant string
+		if err = m.db.QueryRowContext(ctx, `SELECT tenant_id FROM projects WHERE id=$1`, project).Scan(&tenant); err != nil {
+			return err
+		}
+		fence := session.Fence(scope.StreamID)
+		if err = f.native.AdvanceRecoveryFence(ctx, fence); err != nil {
+			return err
+		}
+		if err = f.reconcileAndSettle(ctx, session, scope, fence, tenant); err != nil {
+			return err
+		}
+		return finish(ctx)
+	})
+}
+
+func (m *importManager) markImportRetry(ctx context.Context, job storedImportJob, reason string) error {
+	_, err := m.db.ExecContext(ctx, `UPDATE import_uploads SET state='queued',wait_reason=$1,retry_at_ms=$2,revision=revision+1,updated_at=$3 WHERE project_id=$4 AND id=$5 AND revision=$6 AND state IN ('queued','processing')`, reason, m.rules.clock().Add(2*time.Second).UnixMilli(), m.importTime(), job.ProjectID, job.ID, job.Revision)
+	return err
+}
+
+// Called only by the runner while it owns the same acceptance cut as terminalizeImportJob.
+func (m *importManager) markImportTerminal(ctx context.Context, job storedImportJob, state, reason string) error {
+	_, err := m.db.ExecContext(ctx, `UPDATE import_uploads SET state=$1,error=$2,wait_reason='',retry_at_ms=0,completed_at=$3,updated_at=$3,revision=revision+1,cleanup_state='pending' WHERE project_id=$4 AND id=$5 AND revision=$6 AND state IN ('queued','processing')`, state, reason, m.importTime(), job.ProjectID, job.ID, job.Revision)
 	return err
 }

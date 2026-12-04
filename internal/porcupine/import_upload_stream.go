@@ -1,227 +1,170 @@
 package porcupine
 
 import (
-	"bytes"
 	"context"
-	"encoding/hex"
+	"database/sql"
 	"errors"
 	"time"
 
 	"github.com/olup/porcupine/internal/acceptance"
 	"github.com/olup/porcupine/internal/apierr"
-	"github.com/olup/porcupine/internal/auth"
 	"github.com/olup/porcupine/internal/importer"
 	ingestfmt "github.com/olup/porcupine/internal/ingest"
 	lakeapi "github.com/olup/porcupine/internal/lake"
 	"github.com/olup/porcupine/internal/usage"
 )
 
-type importChunkWork struct {
-	file      storedImportUploadFile
-	rows      []importer.Row
-	positions []int64
-	samples   []importer.ImportRowSample
-	failures  []importer.RowFailure
-}
-
 const importChunkCommitTimeout = 30 * time.Second
 
-func parseImportUploadChunk(ctx context.Context, file storedImportUploadFile, data []byte, final bool) (importChunkWork, error) {
-	chunk, err := importer.ParseChunk(ctx, importer.ChunkState{FileID: file.ID, Kind: file.Kind, Format: file.Format, LineNumber: file.LineNumber, Tail: file.Tail, Discarding: file.Discarding, Counts: file.Counts}, data, final)
-	if errors.Is(err, importer.ErrChunkRows) {
-		return importChunkWork{}, apierr.New(413, err.Error())
-	}
-	file.LineNumber, file.Tail, file.Discarding, file.Counts = chunk.State.LineNumber, chunk.State.Tail, chunk.State.Discarding, chunk.State.Counts
-	return importChunkWork{file: file, rows: chunk.Rows, positions: chunk.Positions, samples: chunk.Samples, failures: chunk.Failures}, err
-}
-
-func (m *importManager) commitImportChunk(ctx context.Context, project, jobID string, original storedImportUploadFile, work importChunkWork, actor auth.Principal, complete bool) error {
-	if m.hosted != nil {
-		return m.commitHostedImportChunk(ctx, project, jobID, original, work, actor, complete)
-	}
-
-	ctx, cancelCommit := context.WithTimeout(ctx, importChunkCommitTimeout)
-	defer cancelCommit()
-	uuids := make([]string, 0, len(work.rows))
-	for _, row := range work.rows {
-		// Person snapshots also have stable producer UUIDs.
+func (m *importManager) commitJournalBatch(ctx context.Context, job storedImportJob, batch importer.Batch) error {
+	ctx, cancel := context.WithTimeout(ctx, importChunkCommitTimeout)
+	defer cancel()
+	uuids := make([]string, 0, len(batch.Rows))
+	for _, row := range batch.Rows {
 		uuids = append(uuids, row.Event.UUID)
 	}
-	known, release, err := m.rules.receipts.BeginAdmission(ctx, project, uuids)
+	known, release, err := m.rules.receipts.BeginAdmission(ctx, job.ProjectID, uuids)
 	if errors.Is(err, acceptance.ErrReceiptLookup) {
-		return apierr.New(503, "import storage unavailable; retry the same chunk")
+		return apierr.New(503, "import receipt storage unavailable")
 	}
 	if err != nil {
 		return err
 	}
 	defer release()
 	if m.rules.prepareAcceptance != nil {
-		if err := m.rules.prepareAcceptance(ctx, project); err != nil {
-			return apierr.New(503, "ingestion policy unavailable; retry the same chunk")
-		}
-	}
-	tx, err := m.db.BeginTx(ctx, nil)
-	if err != nil {
-		return apierr.New(503, "import storage unavailable")
-	}
-	defer tx.Rollback()
-	if err := m.writeLock(ctx, tx); err != nil {
-		return err
-	}
-	job, err := scanImportJob(tx.QueryRowContext(ctx, `SELECT `+importJobColumns+` FROM import_uploads WHERE project_id=$1 AND id=$2`, project, jobID))
-	if err != nil {
-		return importLookupError(err)
-	}
-	if err := importCheckAuthority(ctx, m.authorityQuery(tx), actor, project, m.rules.clock()); err != nil {
-		return err
-	}
-	if job.ActorID != actor.ID && !actor.Admin() {
-		return apierr.New(403, "only the import creator or an administrator can upload")
-	}
-	if job.State != "uploading" {
-		return apierr.New(409, "import is terminal")
-	}
-	file, err := scanImportFile(tx.QueryRowContext(ctx, `SELECT `+importFileColumns+` FROM import_upload_files WHERE job_id=$1 AND id=$2`, jobID, original.ID))
-	if err != nil {
-		return importLookupError(err)
-	}
-	if job.SourceID != original.SourceID || job.Format != original.Format || file.State != "uploading" || file.OffsetBytes != original.OffsetBytes || !bytes.Equal(file.HashState, original.HashState) {
-		return apierr.New(409, "file progress changed; reload import status")
-	}
-	var next string
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM import_upload_files WHERE job_id=$1 AND state!='completed' ORDER BY ordinal LIMIT 1`, jobID).Scan(&next); err != nil {
-		return apierr.New(503, "import progress unavailable")
-	}
-	if next != file.ID {
-		return apierr.New(409, "upload files in the order returned by import status")
-	}
-	for i, row := range work.rows {
-		if _, err := tx.ExecContext(ctx, `SAVEPOINT import_row`); err != nil {
-			return apierr.New(503, "import storage unavailable")
-		}
-		result, err := m.rules.AcceptHistoricalTx(ctx, tx, project, row, known)
-		if errors.Is(err, importer.ErrRow) {
-			if _, err := tx.ExecContext(ctx, `ROLLBACK TO import_row; RELEASE import_row`); err != nil {
-				return apierr.New(503, "import storage unavailable")
-			}
-			work.file.Counts.Invalid++
-			if len(work.samples) < importer.MaxSamples {
-				work.samples = append(work.samples, importer.ImportRowSample{FileID: file.ID, RowNumber: work.positions[i], Reason: "invalid_row"})
-			}
-			continue
-		}
-		if err != nil {
-			var budget *tenantIngestionError
-			if errors.As(err, &budget) {
-				return tenantIngestionProblem(err)
-			}
-			return apierr.New(503, "import queue or storage unavailable; retry the same chunk")
-		}
-		if _, err := tx.ExecContext(ctx, `RELEASE import_row`); err != nil {
-			return apierr.New(503, "import storage unavailable")
-		}
-		if len(work.samples) < importer.MaxSamples {
-			reason := ""
-			if result.Unresolved > 0 {
-				reason = "unresolved_identity"
-			} else if result.Ignored > 0 {
-				reason = "ignored_row"
-			}
-			if reason != "" {
-				work.samples = append(work.samples, importer.ImportRowSample{FileID: file.ID, RowNumber: work.positions[i], Reason: reason})
-			}
-		}
-		work.file.Counts.Accepted += result.Accepted
-		work.file.Counts.Duplicates += result.Duplicates
-		work.file.Counts.Ignored += result.Ignored
-		work.file.Counts.Unresolved += result.Unresolved
-	}
-	if complete {
-		work.file.State = "completed"
-		work.file.Tail = nil
-		work.file.HashState = []byte{}
-	}
-	if work.file.Tail == nil {
-		work.file.Tail = []byte{}
-	}
-	_, err = tx.ExecContext(ctx, `UPDATE import_upload_files SET offset_bytes=$1,line_number=$2,tail=$3,discarding=$4,hash_state=$5,last_offset=$6,last_size=$7,last_sha256=$8,rows=$9,accepted=$10,duplicates=$11,ignored=$12,unresolved=$13,invalid=$14,state=$15 WHERE id=$16`, work.file.OffsetBytes, work.file.LineNumber, work.file.Tail, work.file.Discarding, work.file.HashState, work.file.LastOffset, work.file.LastSize, work.file.LastSHA256, work.file.Counts.Rows, work.file.Counts.Accepted, work.file.Counts.Duplicates, work.file.Counts.Ignored, work.file.Counts.Unresolved, work.file.Counts.Invalid, work.file.State, file.ID)
-	if err != nil {
-		return apierr.New(503, "import checkpoint unavailable")
-	}
-	for _, sample := range work.samples {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO import_upload_samples(job_id,file_id,row_number,reason) SELECT $1,$2,$3,$4 WHERE (SELECT count(*) FROM import_upload_samples WHERE job_id=$5)<$6 ON CONFLICT(job_id,file_id,row_number) DO NOTHING`, jobID, sample.FileID, sample.RowNumber, sample.Reason, jobID, importer.MaxSamples); err != nil {
-			return apierr.New(503, "import checkpoint unavailable")
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE import_uploads SET updated_at=$1,delivery_cursor=CASE WHEN delivery_cursor<coalesce((SELECT max(id) FROM events WHERE project_id=$2),0) THEN coalesce((SELECT max(id) FROM events WHERE project_id=$2),0) ELSE delivery_cursor END WHERE id=$3`, m.importTime(), project, jobID); err != nil {
-		return apierr.New(503, "import checkpoint unavailable")
-	}
-	if m.rules.usage != nil {
-		if err := m.rules.usage.AddTx(ctx, tx, project, m.rules.clock(), usage.Counters{Import: work.file.Counts.Accepted - original.Counts.Accepted}, 0); err != nil {
-			return apierr.New(503, "import usage checkpoint unavailable")
-		}
-	}
-	if actor.External != nil {
-		if err := importCheckAuthority(ctx, m.authorityQuery(tx), actor, project, m.rules.clock()); err != nil {
+		if err = m.rules.prepareAcceptance(ctx, job.ProjectID); err != nil {
 			return err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return apierr.New(503, "import checkpoint unavailable")
+	// This recheck occurs after parsing and receipt lookup, immediately before
+	// opening the transaction whose commit is the durable acceptance boundary.
+	if err = m.checkImportExecution(ctx, job); err != nil {
+		return err
 	}
-	if work.file.Counts.Accepted > original.Counts.Accepted && m.wakeDelivery != nil {
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = m.writeLock(ctx, tx); err != nil {
+		return err
+	}
+	var revision, generation, offset int64
+	var state string
+	err = tx.QueryRowContext(ctx, `SELECT j.revision,j.state,f.generation,f.offset_bytes FROM import_uploads j JOIN import_upload_files f ON f.job_id=j.id WHERE j.project_id=$1 AND j.id=$2 AND f.id=$3`, job.ProjectID, job.ID, job.Progress.FileID).Scan(&revision, &state, &generation, &offset)
+	if err != nil {
+		return err
+	}
+	if revision != job.Revision || generation != job.Progress.Generation || offset != job.Progress.DecodedOffset || state != "queued" && state != "processing" {
+		return apierr.New(409, "import progress changed")
+	}
+	for i, row := range batch.Rows {
+		if _, err = tx.ExecContext(ctx, `SAVEPOINT import_row`); err != nil {
+			return err
+		}
+		result, rowErr := m.rules.AcceptHistoricalTx(ctx, tx, job.ProjectID, row, known)
+		if errors.Is(rowErr, importer.ErrRow) {
+			if _, err = tx.ExecContext(ctx, `ROLLBACK TO import_row; RELEASE import_row`); err != nil {
+				return err
+			}
+			batch.State.Counts.Invalid++
+			appendImportSample(&batch, batch.Positions[i], "invalid_row")
+			continue
+		}
+		if rowErr != nil {
+			var budget *tenantIngestionError
+			if errors.As(rowErr, &budget) {
+				return tenantIngestionProblem(rowErr)
+			}
+			return rowErr
+		}
+		if _, err = tx.ExecContext(ctx, `RELEASE import_row`); err != nil {
+			return err
+		}
+		counts := &batch.State.Counts
+		counts.Accepted += result.Accepted
+		counts.Duplicates += result.Duplicates
+		counts.Ignored += result.Ignored
+		counts.Unresolved += result.Unresolved
+		if result.Unresolved > 0 {
+			appendImportSample(&batch, batch.Positions[i], "unresolved_identity")
+		} else if result.Ignored > 0 {
+			appendImportSample(&batch, batch.Positions[i], "ignored_row")
+		}
+	}
+	if err = m.commitJournalProgressTx(ctx, tx, job, batch); err != nil {
+		return err
+	}
+	accepted := batch.State.Counts.Accepted - job.Progress.Checkpoint.Counts.Accepted
+	if m.rules.usage != nil {
+		if err = m.rules.usage.AddTx(ctx, tx, job.ProjectID, m.rules.clock(), usage.Counters{Import: accepted}, 0); err != nil {
+			return err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	if accepted > 0 && m.wakeDelivery != nil {
 		m.wakeDelivery()
 	}
 	return nil
 }
 
-func (m *importManager) failImportDigest(ctx context.Context, project, jobID, fileID string, actor auth.Principal) error {
-	tx, err := m.db.BeginTx(ctx, nil)
+func (m *importManager) commitJournalProgressTx(ctx context.Context, tx *sql.Tx, job storedImportJob, batch importer.Batch) error {
+	file, err := importJobFile(job)
 	if err != nil {
-		return apierr.New(503, "import storage unavailable")
-	}
-	defer tx.Rollback()
-	if err := m.writeLock(ctx, tx); err != nil {
 		return err
 	}
-	if err := importCheckAuthority(ctx, m.authorityQuery(tx), actor, project, m.rules.clock()); err != nil {
+	offset := job.Progress.DecodedOffset + batch.ConsumedBytes
+	if offset > file.DecodedBytes || batch.Final && offset != file.DecodedBytes {
+		return errors.New("invalid import checkpoint")
+	}
+	state := "processing"
+	if batch.Final {
+		state = "completed"
+		batch.State.Tail = nil
+		batch.State.Discarding = false
+	}
+	tail := batch.State.Tail
+	if tail == nil {
+		tail = []byte{}
+	}
+	c := batch.State.Counts
+	result, err := tx.ExecContext(ctx, `UPDATE import_upload_files SET offset_bytes=$1,line_number=$2,generation=generation+1,tail=$3,discarding=$4,rows=$5,accepted=$6,duplicates=$7,ignored=$8,unresolved=$9,invalid=$10,state=$11 WHERE job_id=$12 AND id=$13 AND generation=$14 AND offset_bytes=$15`, offset, batch.State.LineNumber, tail, batch.State.Discarding, c.Rows, c.Accepted, c.Duplicates, c.Ignored, c.Unresolved, c.Invalid, state, job.ID, file.ID, job.Progress.Generation, job.Progress.DecodedOffset)
+	if err != nil {
 		return err
 	}
-	job, err := scanImportJob(tx.QueryRowContext(ctx, `SELECT `+importJobColumns+` FROM import_uploads WHERE project_id=$1 AND id=$2`, project, jobID))
-	if err != nil {
-		return importLookupError(err)
+	if n, e := result.RowsAffected(); e != nil || n != 1 {
+		return errors.Join(e, errors.New("import checkpoint changed"))
 	}
-	if job.ActorID != actor.ID && !actor.Admin() {
-		return apierr.New(403, "only the import creator or an administrator can complete it")
-	}
-	if job.State != "uploading" {
-		return apierr.New(409, "import is terminal")
-	}
-	code := "sha256_mismatch_partial_data_retained"
-	if _, err := tx.ExecContext(ctx, `UPDATE import_uploads SET state='failed',error=$1,updated_at=$2,completed_at=$3 WHERE id=$4`, code, m.importTime(), m.importTime(), jobID); err != nil {
-		return apierr.New(503, "import storage unavailable")
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE import_upload_files SET `+m.clearImportParserSQL()+`,error=CASE WHEN id=$1 THEN $2 ELSE error END,state=CASE WHEN id=$3 THEN 'failed' ELSE state END WHERE job_id=$4`, fileID, code, fileID, jobID); err != nil {
-		return apierr.New(503, "import storage unavailable")
-	}
-	if actor.External != nil {
-		if err := importCheckAuthority(ctx, m.authorityQuery(tx), actor, project, m.rules.clock()); err != nil {
+	for _, sample := range batch.Samples {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO import_upload_samples(job_id,file_id,row_number,reason) SELECT $1,$2,$3,$4 WHERE (SELECT count(*) FROM import_upload_samples WHERE job_id=$1)<$5 ON CONFLICT(job_id,file_id,row_number) DO NOTHING`, job.ID, file.ID, sample.RowNumber, sample.Reason, importer.MaxSamples); err != nil {
 			return err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return apierr.New(503, "import storage unavailable")
+	var remaining int
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM import_upload_files WHERE job_id=$1 AND state!='completed'`, job.ID).Scan(&remaining); err != nil {
+		return err
+	}
+	jobState, cleanup, completed := "processing", "none", ""
+	if remaining == 0 {
+		jobState, cleanup, completed = "completed", "pending", m.importTime()
+	}
+	result, err = tx.ExecContext(ctx, `UPDATE import_uploads SET state=$1,cleanup_state=$2,completed_at=$3,wait_reason='',retry_at_ms=0,updated_at=$4,revision=revision+1,delivery_cursor=max(delivery_cursor,coalesce((SELECT max(id) FROM events WHERE project_id=$5),0)) WHERE id=$6 AND revision=$7 AND state IN ('queued','processing')`, jobState, cleanup, completed, m.importTime(), job.ProjectID, job.ID, job.Revision)
+	if err != nil {
+		return err
+	}
+	if n, e := result.RowsAffected(); e != nil || n != 1 {
+		return errors.Join(e, errors.New("import job changed"))
 	}
 	return nil
 }
-
-func importDigestMatches(state []byte, expected string) bool {
-	h, err := importer.RestoreHash(state)
-	return err == nil && hex.EncodeToString(h.Sum(nil)) == expected
+func appendImportSample(batch *importer.Batch, position int64, reason string) {
+	if len(batch.Samples) < importer.MaxSamples {
+		batch.Samples = append(batch.Samples, importer.ImportRowSample{FileID: batch.State.FileID, RowNumber: position, Reason: reason})
+	}
 }
 
-// Resolve source-scoped keys before transaction-local deduplication and acceptance.
-// The raw PostHog namespace is retained only for an unbound import creator.
 func prepareImportUploadSource(project, source string, rows []importer.Row) error {
 	for i := range rows {
 		if rows[i].Ingestion != nil {
@@ -249,27 +192,22 @@ func prepareImportUploadSource(project, source string, rows []importer.Row) erro
 	}
 	return nil
 }
-
-// Invalid source-bound row metadata is a row-level rejection, just like a
-// malformed JSONL record, rather than a permanently unresumable file chunk.
-func prepareImportUploadWork(project, source string, work *importChunkWork) error {
+func prepareImportBatchSource(project, source string, batch *importer.Batch) error {
 	if source == "" || !validSourceID(source) {
 		return errors.New("invalid configured import source")
 	}
-	rows, positions := work.rows, work.positions
-	work.rows = work.rows[:0]
-	work.positions = work.positions[:0]
+	rows, positions := batch.Rows, batch.Positions
+	batch.Rows = rows[:0]
+	batch.Positions = positions[:0]
 	for i := range rows {
 		if err := prepareImportUploadSource(project, source, rows[i:i+1]); err != nil {
-			work.file.Counts.Invalid++
-			work.failures = append(work.failures, importer.RowFailure{Position: positions[i], Reason: "invalid_metadata"})
-			if len(work.samples) < importer.MaxSamples {
-				work.samples = append(work.samples, importer.ImportRowSample{FileID: work.file.ID, RowNumber: positions[i], Reason: "invalid_metadata"})
-			}
+			batch.State.Counts.Invalid++
+			batch.Failures = append(batch.Failures, importer.RowFailure{Position: positions[i], Reason: "invalid_metadata"})
+			appendImportSample(batch, positions[i], "invalid_metadata")
 			continue
 		}
-		work.rows = append(work.rows, rows[i])
-		work.positions = append(work.positions, positions[i])
+		batch.Rows = append(batch.Rows, rows[i])
+		batch.Positions = append(batch.Positions, positions[i])
 	}
 	return nil
 }

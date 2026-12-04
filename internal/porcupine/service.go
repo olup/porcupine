@@ -42,6 +42,7 @@ import (
 )
 
 type Config struct {
+	ImportSource   *ImportSourceConfig
 	Profile        DeploymentProfile
 	DBPath         string
 	ControlDBPath  string
@@ -313,8 +314,9 @@ func open(c Config, buffer acceptance.BufferConfig) (*Service, error) {
 	s.eventRules.receipts = acceptance.NewSQLiteReceipts(db, &s.localAdmission, func() time.Time { return s.clock() }, s.receiptHistory)
 	durable := &durableAcceptance{db: db, rules: s.eventRules, wakeDelivery: s.wakeDelivery}
 	s.acceptance = durable
-	s.imports = &importManager{db: db, control: control, rules: s.eventRules, deliveryEnabled: c.DuckLake != nil, wakeDelivery: s.wakeDelivery}
+	s.imports = &importManager{db: db, control: control, rules: s.eventRules, service: s, deliveryEnabled: c.DuckLake != nil, wakeDelivery: s.wakeDelivery}
 	fail := func(err error) (*Service, error) {
+		_ = s.imports.close()
 		if s.lake != nil {
 			s.lake.Close()
 		}
@@ -332,11 +334,17 @@ func open(c Config, buffer acceptance.BufferConfig) (*Service, error) {
 	if err := migrateSQLite(context.Background(), db, journalSchema); err != nil {
 		return fail(err)
 	}
+	if err := s.initializeImportSource(context.Background(), c); err != nil {
+		return fail(err)
+	}
 	s.eventRules.statements, err = prepareJournalStatements(context.Background(), db)
 	if err != nil {
 		return fail(err)
 	}
 	if err := initializeLocalControl(context.Background(), control, c.BootstrapToken, interactiveConfig, s.externalAuthEnabled()); err != nil {
+		return fail(err)
+	}
+	if err := s.imports.validateImportSourceBindings(context.Background()); err != nil {
 		return fail(err)
 	}
 	s.projectionGuard, err = openProjectionGuard(c.DBPath)
@@ -434,6 +442,7 @@ func open(c Config, buffer acceptance.BufferConfig) (*Service, error) {
 	s.startUsage()
 	s.startQueueSampling()
 	s.startCatalogRefresh()
+	s.imports.start()
 	return s, nil
 }
 
@@ -441,6 +450,7 @@ func (s *Service) Close() error {
 	if s.hosted != nil {
 		return s.closeHosted()
 	}
+	importErr := s.imports.close()
 	if s.eventCatalogRefresh != nil {
 		s.eventCatalogRefresh.Stop()
 		<-s.eventCatalogRefresh.Done()
@@ -473,7 +483,7 @@ func (s *Service) Close() error {
 	if s.control != s.db {
 		controlErr = s.control.Close()
 	}
-	return errors.Join(lakeErr, controlErr, s.eventRules.statements.Close(), s.db.Close(), s.projectionGuard.close())
+	return errors.Join(importErr, lakeErr, controlErr, s.eventRules.statements.Close(), s.db.Close(), s.projectionGuard.close())
 }
 func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 

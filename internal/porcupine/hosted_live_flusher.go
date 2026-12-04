@@ -18,6 +18,7 @@ import (
 const hostedPolicyRefreshInterval = 10 * time.Second
 
 type hostedLiveFlusher struct {
+	imports            *importManager
 	liveDurability     acceptance.Durability
 	native             *lakeapi.DuckLakeStore
 	coordinator        *lakeapi.PostgresProjectCoordinator
@@ -371,10 +372,21 @@ func authorizeHostedLiveCommit(ctx context.Context, tx *sql.Tx, project, tenant 
 
 func (f *hostedLiveFlusher) commitImportHeld(ctx context.Context, session *lakeapi.ProjectWriteSession, fence lakeapi.ProjectWriteFence, input lakeapi.ImportChunkInput, authorize func(context.Context) error) (lakeapi.NativeCommitEvidence, error) {
 	prior, found, err := f.native.FindImportChunk(ctx, fence, input)
-	if err != nil || found {
+	if err != nil {
 		return prior, err
 	}
+	if found {
+		if err := f.publisher.publish(ctx, output.PipelineBinding{}, prior); err != nil {
+			return lakeapi.NativeCommitEvidence{}, err
+		}
+		return prior, f.acknowledgeHostedEffects(ctx, fence, input.Key.Scope, prior.Sequence)
+	}
 	if err = f.publisher.transaction(ctx, func(tx *sql.Tx) error {
+		if f.publisher.ensureCapacity != nil {
+			if err := f.publisher.ensureCapacity(ctx, tx, input.TenantID, input.Key.Scope.Key.ProjectID); err != nil {
+				return err
+			}
+		}
 		if err := f.publisher.effects.PrepareNoOutputStreamTx(ctx, tx, pipelineScope(input.Key.Scope), input.TenantID); err != nil {
 			return err
 		}
@@ -404,8 +416,7 @@ func (f *hostedLiveFlusher) commitImportHeld(ctx context.Context, session *lakea
 	if err = f.publisher.publish(ctx, output.PipelineBinding{}, result); err != nil {
 		return lakeapi.NativeCommitEvidence{}, err
 	}
-	_ = f.native.AcknowledgeNativeEffects(ctx, fence, input.Key.Scope, result.Sequence)
-	return result, nil
+	return result, f.acknowledgeHostedEffects(ctx, fence, input.Key.Scope, result.Sequence)
 }
 
 // reconcileHostedWrites runs on an acquired project session after the caller

@@ -15,8 +15,9 @@ import (
 // FileConfig is the operator configuration. Environment tags are also the
 // allowlist, so a newly supported setting cannot be forgotten by validation.
 type FileConfig struct {
-	Profile    string `json:"profile,omitempty" env:"PORCUPINE_PROFILE"`
-	Acceptance struct {
+	ImportSource ImportSourceFileConfig `json:"import_source"`
+	Profile      string                 `json:"profile,omitempty" env:"PORCUPINE_PROFILE"`
+	Acceptance   struct {
 		Mode             string `json:"mode,omitempty" env:"PORCUPINE_ACCEPTANCE_MODE"`
 		FlushInterval    string `json:"flush_interval,omitempty" env:"PORCUPINE_ACCEPTANCE_FLUSH_INTERVAL"`
 		FlushConcurrency *int   `json:"flush_concurrency,omitempty" env:"PORCUPINE_HOSTED_FLUSH_CONCURRENCY"`
