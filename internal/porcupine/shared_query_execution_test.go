@@ -95,6 +95,10 @@ func TestSharedQueryExecutionRetainsRenewalUntilNativeReturns(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("query did not enter the simulated native call")
 	}
+	permitID, err := hostedTenantPermitID(t.Context(), a.service, tenant)
+	if err != nil {
+		t.Fatalf("blocked native call had no tenant permit: %v", err)
+	}
 	cancel()
 	// Keep the native call blocked past the production permit TTL.
 	select {
@@ -125,7 +129,7 @@ func TestSharedQueryExecutionRetainsRenewalUntilNativeReturns(t *testing.T) {
 	requireMetric(t, metrics, `porcupine_query_unhealthy_projects{profile="hosted"} 1`)
 	requireMetric(t, metrics, `porcupine_query_slots_used{profile="hosted"} 1`)
 	var remaining float64
-	if err := a.service.control.QueryRow(`SELECT extract(epoch FROM expires_at-clock_timestamp()) FROM shared_query_permits WHERE project_id=$1`, project).Scan(&remaining); err != nil || remaining <= 0 {
+	if err := a.service.control.QueryRow(`SELECT extract(epoch FROM expires_at-clock_timestamp()) FROM shared_query_permits WHERE permit_id=$1`, permitID).Scan(&remaining); err != nil || remaining <= 0 {
 		t.Fatal("active native scope lost its renewable permit", remaining, err)
 	}
 	if _, permit, err := b.service.holdSharedQuery(t.Context(), project); err == nil {
@@ -170,7 +174,7 @@ func TestSharedQueryExecutionRetainsRenewalUntilNativeReturns(t *testing.T) {
 		t.Fatal("native return did not clear quarantine", a.service.queries.Status(), err)
 	}
 	var count int
-	if err := a.service.control.QueryRow(`SELECT count(*) FROM shared_query_permits WHERE project_id=$1`, project).Scan(&count); err != nil || count != 0 {
+	if err := a.service.control.QueryRow(`SELECT count(*) FROM shared_query_permits WHERE permit_id=$1`, permitID).Scan(&count); err != nil || count != 0 {
 		t.Fatal("finished native scope retained its permit", count, err)
 	}
 	blocked.engineID.Store(0)

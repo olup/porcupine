@@ -32,6 +32,13 @@ func (s *queryReturnHook) Profile(ctx context.Context, project string, options l
 	return result, errors.Join(err, s.after(ctx))
 }
 
+func hostedTenantPermitID(ctx context.Context, s *Service, tenant string) (string, error) {
+	var id string
+	err := s.control.QueryRowContext(ctx, `SELECT permit_id FROM shared_query_permits
+WHERE worker_id=$1 AND tenant_id=$2 AND project_id IS NULL AND expires_at>clock_timestamp()`, s.shared.workerID, tenant).Scan(&id)
+	return id, err
+}
+
 func TestSharedQueryNativeReturnPrecedesResponseProcessing(t *testing.T) {
 	t.Parallel()
 	for _, operation := range []struct{ name, method, path, body string }{
@@ -51,18 +58,17 @@ func TestSharedQueryNativeReturnPrecedesResponseProcessing(t *testing.T) {
 			}
 			defer locker.Rollback()
 			returned := make(chan struct{})
+			var permitID string
 			hook := &queryReturnHook{HostedReader: a.service.hostedReader}
 			hook.after = func(ctx context.Context) error {
 				defer close(returned)
-				var active bool
-				if err := a.service.control.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM shared_query_permits WHERE project_id=$1)`, project).Scan(&active); err != nil {
+				id, err := hostedTenantPermitID(ctx, a.service, defaultTenantID)
+				if err != nil {
 					return err
 				}
-				if !active {
-					return errors.New("query lacked a permit while in native code")
-				}
+				permitID = id
 				if operation.name == "catalog" {
-					// The handler loads descriptions after the native permit is released.
+					// The handler loads descriptions after the native scope has returned.
 					_, err := locker.ExecContext(ctx, `LOCK TABLE catalog_descriptions IN ACCESS EXCLUSIVE MODE`)
 					return err
 				}
@@ -117,9 +123,8 @@ func TestSharedQueryNativeReturnPrecedesResponseProcessing(t *testing.T) {
 			if state := a.service.queries.Status(); state.Active != 0 || state.Unavailable() || a.service.queries.UsedSlots() != 0 {
 				t.Fatal("response processing retained native execution state", state)
 			}
-			var permits int
-			if err := b.service.control.QueryRowContext(ctx, `SELECT count(*) FROM shared_query_permits WHERE project_id=$1`, project).Scan(&permits); err != nil || permits != 0 {
-				t.Fatal("finished native work retained PostgreSQL capacity", permits, err)
+			if permitID == "" {
+				t.Fatal("query lacked a tenant permit while in native code")
 			}
 			sharedJourneyHTTP(t, a.host.URL, "GET", "/readyz", "", nil, nil, 200)
 			if err := locker.Rollback(); err != nil {
@@ -133,11 +138,26 @@ func TestSharedQueryNativeReturnPrecedesResponseProcessing(t *testing.T) {
 			if response.Code != 200 {
 				t.Fatal("native completion canceled response processing", response.Code, response.Body.String())
 			}
+			waitHostedLeaseCondition(t, "idle query permit retirement", 4*time.Second, func(ctx context.Context) bool {
+				var exists bool
+				if err := b.service.control.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM shared_query_permits WHERE permit_id=$1)`, permitID).Scan(&exists); err != nil {
+					t.Fatal(err)
+				}
+				return !exists
+			})
 
 			// A driver may return a nil error even after its execution was canceled.
 			hook.after = func(ctx context.Context) error {
-				if _, err := a.service.control.ExecContext(ctx, `DELETE FROM shared_query_permits WHERE project_id=$1`, project); err != nil {
+				id, err := hostedTenantPermitID(ctx, a.service, defaultTenantID)
+				if err != nil {
 					return err
+				}
+				result, err := a.service.control.ExecContext(ctx, `DELETE FROM shared_query_permits WHERE permit_id=$1`, id)
+				if err != nil {
+					return err
+				}
+				if rows, err := result.RowsAffected(); err != nil || rows != 1 {
+					return errors.New("could not remove the native execution's permit")
 				}
 				// Simulate native I/O returning a successful result after
 				// the keeper has detected loss of its permit.
