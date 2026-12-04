@@ -43,7 +43,7 @@ For the hosted profile, the status adds `snapshots_expired`, `files_deleted` and
 
 Porcupine keeps a lease for the full lifetime of every query and export. A reader that began before the cleanup horizon delays expiration and file removal for that catalog until its lease ends. Other project catalogs can continue cleanup. An export can therefore retain old files longer than the default grace period.
 
-Cleanup uses native transactional file replacement. It does not take Porcupine's event-projection write mutex. Ingestion still commits to the durable SQLite queue before acknowledging receipt. A native conflict or interrupted pass is reported and retried. On restart, an unfinished cycle becomes eligible for another attempt. Cleanup retains the minimal event tombstones needed to prevent old retries from resurrecting deleted events.
+Cleanup uses native transactional file replacement. It does not take Porcupine's event-projection write mutex. Standalone and hosted durable ingestion acknowledge after the SQLite queue commits. Hosted buffered ingestion acknowledges memory admission. A native conflict or interrupted pass is reported and retried. On restart, an unfinished cycle becomes eligible for another attempt. Cleanup retains the minimal event tombstones needed to prevent old retries from resurrecting deleted events.
 
 ## Inspect progress
 

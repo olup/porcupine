@@ -195,30 +195,31 @@ more than one batch. `porcupine_direct_live_fallbacks_total{reason}` counts
 project batches handed to the DuckDB writer.
 
 `porcupine_ingestion_admission_guard_duration_seconds{outcome}` measures
-the hosted PostgreSQL guard before the live request enters the memory buffer.
-It covers connection checkout, the shared tenant and project lock reads,
-and the deletion and quarantine checks. Outcomes are `acquired`, `fenced`,
-`quarantined`, `timeout`, `cancelled`, and `error`. An `acquired` guard
-still needs to pass the in-memory capacity check.
+the worker-local authority guard before hosted live admission. The guard checks
+the cached authority's generation and deadline. Cached quarantine refusals also
+contribute to this metric. A request can still fail admission after the guard
+returns `acquired`.
+
+`porcupine_flush_train_departures_total{trigger,closure}` counts hosted direct-writer groups. The `trigger` label records why the group started. The `closure` label marks a group split by the byte limit. [Hosted flush settings](shared-deployment.md#choose-the-hosted-live-writer)
 
 The query panels group operations as `sql`, `catalog`, and `profile`.
 Catalog covers event discovery, including recent event listings that read
-DuckLake. Admission includes reserving capacity and recording the durable
-usage start. Backend time stops when the backend returns, even if the
+DuckLake. Admission includes reserving capacity and registering a usage start.
+Standalone commits that start before dispatch. Hosted workers publish starts in
+batches. Backend time stops when the backend returns, even if the
 request context expired earlier. Used worker slots include reservations
-for background work.
+for background work. [Query usage accounting](usage.md#understand-the-numbers)
 
 `porcupine_query_admissions_total` reports concurrency rejections as
 `worker_limited` or `tenant_limited` and execution-deadline errors as `timeout`.
 The backend duration histogram also reports execution timeouts.
 `porcupine_query_shared_permit_duration_seconds{outcome}` measures the shared
-PostgreSQL permit transaction. Its
+PostgreSQL permit transaction when an admission needs one. Its
 `porcupine_query_shared_permit_lock_duration_seconds` counterpart measures
-the tenant and project policy read that takes exclusive row locks. This
-statement can contend with the ingestion admission guard's shared locks.
-Both lock measurements include the database round trips.
+the tenant and project policy read that takes exclusive row locks on the
+project-scoped permit path. Both measurements include database round trips.
 
-For hosted queries, `porcupine_query_phase_duration_seconds{operation,engine,phase}`
+For hosted queries, `porcupine_query_phase_duration_seconds{profile,operation,engine,phase}`
 measures elapsed time for each phase the request reaches. The `total` sample
 equals the sum of its phases. Requests that fail still report the phases they
 reached. Compare phase sums over the same scrape window.
@@ -237,6 +238,8 @@ a request refused before it reaches an engine reports `engine="none"`.
 The SQL endpoint accepts the optional `X-Porcupine-Query-Operation` header
 for labeling. Recognized values are `trends`, `funnel`, `retention`, and
 `visibility`. Other requests to the SQL endpoint report `operation="sql"`.
+
+`porcupine_hosted_query_engines_total{outcome}` counts warm and cold engine leases, evictions, and completed background preparations. Its outcomes are `warm`, `cold`, `evicted`, and `preopened`.
 
 `porcupine_query_watchdog_firings_total{operation}` counts execution scopes
 that reach their watchdog deadline. `porcupine_query_project_recoveries_total`

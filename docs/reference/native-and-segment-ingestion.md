@@ -61,7 +61,7 @@ timestamp, or the receipt time when the timestamp is absent.
 
 ### Receipts and logical sources
 
-Native receipts follow input order. In standalone, `durability: "durable"` confirms the SQLite commit. Each receipt includes `message_id`, the decimal-string `event_id`, the `uuid` used in event management routes, and `duplicate`. In hosted, `durability: "buffered"` confirms admission to memory. Each receipt includes `message_id` and `uuid` only. See the [acknowledgment contract](native-event-contract.md#acknowledgment-metadata).
+Native receipts follow input order. In standalone, `durability: "durable"` confirms the SQLite commit. Each receipt includes `message_id`, the decimal-string `event_id`, the `uuid` used in event management routes, and `duplicate`. Hosted durable mode returns `durability: "durable"` after the worker's SQLite journal commits. Hosted buffered mode returns `durability: "buffered"` after memory admission. Both hosted modes return only `message_id` and `uuid` in each receipt. [Acknowledgment contract](native-event-contract.md#acknowledgment-metadata)
 
 All three live adapters return HTTP 200 on success at the profile's acknowledgment boundary. PostHog's response omits native receipts. A stable message ID lets you retry a whole batch after a lost response. An explicit native message ID can contain up to 1,024 bytes. Omitting it requests a new ID on each submission.
 

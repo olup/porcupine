@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## 0.32.0
+
+- Hosted workers reuse capture authority in memory and group ready projects into flush trains. The durable default remains 30 seconds, with early departures under queue pressure. In the focused PostgreSQL and S3 fixture, warm capture used zero PostgreSQL exchanges. Warm ordinary trains with one or two projects used two exchanges on one connection to reserve work before S3 uploads and publish the catalog, UUID index, checkpoint, and usage afterward. Cold catalogs, recovery, identity work, and live outputs can require extra exchanges. Durable capture still acknowledges the complete SQLite journal commit. [Hosted writer settings](docs/reference/shared-deployment.md#choose-the-hosted-live-writer) · [PR #244](https://github.com/olup/porcupine/pull/244)
+- Hosted queries reuse validated DuckLake metadata at an unchanged catalog head and immutable Parquet files in private worker scratch space. The disk cache defaults to 2,048 MiB per worker. Workers can prepare DuckDB before admission, reuse tenant query permits and separate project activity tickets, and compact older small Parquet files during the daily sweep. The ordered funnel recipe scans events once. [Hosted query caches](docs/reference/shared-deployment.md#hosted-query-caches) · [PR #247](https://github.com/olup/porcupine/pull/247)
+- Hosted capture and interactive query authority use PostgreSQL notifications and version checks. Workers stop new admission if they detect a listener disconnect or the last successful check reaches 33 seconds old. Queued queries recheck authority before dispatch and preserve API and MCP scopes. Hosted query usage is published in batches. A worker crash can lose up to 256 unpublished query counts per worker, plus unobserved execution time. [Hosted query admission](docs/reference/shared-deployment.md#hosted-query-admission) · [Usage accounting](docs/reference/usage.md#understand-the-numbers)
+- Prometheus reports flush train departures, hosted query phase durations, and warm, cold, evicted, and preopened engine counts. [Metrics](docs/reference/observability.md#read-the-dashboard)
+- Hosted startup applies PostgreSQL control migrations 35 through 40 and native registry migration 14. The public SQL contract and standalone schemas are unchanged. Drain and stop the hosted fleet before upgrading. [Upgrade from v0.31.1](docs/hosting.md#upgrade-from-v0311)
+
+### OVH benchmark measurements
+
+Each row is one five-minute scored window after one minute of warm-up. The durable hosted worker ran on an OVH d2-4 VM with two vCPUs and a 2 GiB container limit, with PostgreSQL on a separate VM and Parquet on OVH S3. The generator offered 1,000 events/s across 100 projects. Capture counts durable HTTP acknowledgments by cutoff. PostgreSQL rates cover the whole database over the actual statement snapshot intervals. The mixed workload added two queries per second and three eight-panel dashboard bursts. The measured integration revision `d234932` has the same Git tree as the merged code revision `7bd345f`. [Capture evidence](https://github.com/olup/porcupine/pull/244) · [Mixed workload evidence](https://github.com/olup/porcupine/pull/247)
+
+| Workload and revision | Capture by cutoff | PostgreSQL statements/s | Successful queries | Successful p50 / p95 | Dashboards under 2 s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Silent capture, `5ace119` | 299,899/300,000 (99.966%) | 9.34 | | | |
+| Silent capture, `d234932` | 299,758/300,000 (99.919%) | 11.04 | | | |
+| Mixed, `aa38f65` | 299,899/300,000 (99.966%) | 54.90 | 624/624 | 313 / 2,026 ms | 3/3 |
+| Mixed, `d234932` | 298,920/300,000 (99.640%) | 43.48 | 598/624 | 499 / 2,749 ms | 1/3 |
+
+Both silent windows used a 30-second timer and sent zero queries or visibility probes during measurement. After draining, the project sweep confirmed visibility in 100/100 projects on `5ace119` and in 69/100 on `d234932`. The other 31 probes received HTTP 429 `worker_limited`, leaving visibility undetermined. All three mixed-workload dashboards on `d234932` returned every panel. Its setup left 476 event files versus 251 on `aa38f65`, which limits attribution of the query latency difference.
+
 ## 0.31.1
 
 - Historical PostHog import parsing avoids repeatedly decoding and encoding properties that have already passed validation. Duplicate-key rejection, numeric precision, privacy scrubbing, event and person output, and batch boundaries are preserved. In a local parser-and-batch comparison on one fixed 128 MiB source sample, processing time fell from 10.82 s to 7.24 s and allocated bytes fell by 59.9%; this does not measure end-to-end import throughput.
