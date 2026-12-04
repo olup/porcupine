@@ -154,6 +154,8 @@ func importJobFile(job storedImportJob) (storedImportSourceFile, error) {
 // The standalone runner joins the same activity fence as deletion, then admits
 // the complete batch and cursor in a single bounded SQLite transaction.
 func (m *importManager) runImportQuantum(ctx context.Context, project string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, importChunkCommitTimeout)
+	defer cancel()
 	if m.hosted != nil {
 		return m.runHostedImportQuantum(ctx, project)
 	}
