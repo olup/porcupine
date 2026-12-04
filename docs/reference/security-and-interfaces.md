@@ -13,10 +13,12 @@ in Bearer authorization. The control database stores separate secret and token h
 Creation returns a client secret once. Logs must not contain raw credentials.
 An administrator can also issue a [static service key](service-keys.md) for a single audience. HTTP and MCP share operation policies.
 
-Each request checks token expiry, parent revocation, and current grants. Effective
+Authorization checks token expiry, parent revocation, and project grants. Effective
 authority intersects token scope and issued projects with current permissions
 and projects. A later expansion of parent grants cannot expand an old token.
-Client revocation invalidates subsequent uses of its opaque access tokens. Interactive MCP uses rotating refresh tokens and per-consent grants with either login method.
+Client revocation removes authority from its opaque access tokens. Interactive MCP uses rotating refresh tokens and per-consent grants with either login method.
+
+Hosted capture, SQL, schema, catalog, and event profile requests can reuse worker-local authority. PostgreSQL notifications invalidate cached grants, revocations, and project policy. Workers stop new admission when they detect a listener disconnect or when the last successful version check is 33 seconds old. Queued reads recheck authority before dispatch. API and MCP scopes remain separate, and external tokens for interactive reads are verified on each request. [Hosted query admission](shared-deployment.md#hosted-query-admission)
 
 On a builtin standalone server without OAuth, static access keys authenticate
 HTTP and MCP Bearer requests. Public PostHog ingestion keys authorize capture

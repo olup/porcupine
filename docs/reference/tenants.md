@@ -88,7 +88,7 @@ Use the running server's `/openapi.json` for request and response schemas. Test 
 
 Use `null` for unlimited ingestion and `0` to disallow new events. Zero still permits retries of events already accepted. Porcupine records usage in the same SQLite transaction as durable acceptance; it does not wait for analytical delivery. A quota refusal does not leave a partially charged acceptance transaction. In default standalone mode, this transaction also enforces the tenant's complete allowance exactly.
 
-In [hosted mode](shared-deployment.md#shared-budgets), workers admit live events against cached policy and published usage. Counts can lag while a worker has buffered events or unpublished durable effects, so concurrent workers can exceed an allowance. Authentication revocation uses current authority.
+In [hosted mode](shared-deployment.md#shared-budgets), workers admit live events against cached policy and published usage. Counts can lag while a worker has buffered events or unpublished durable effects, so concurrent workers can exceed an allowance. PostgreSQL notifications invalidate cached capture authority after revocation. A worker stops admission when it detects a listener disconnect or when its last successful version check reaches 33 seconds old. [Hosted ingestion and delivery](shared-deployment.md#live-ingestion-and-delivery)
 
 Periods are UTC calendar months, from midnight on the first day until midnight on the next month's first day. Historical imports consume the allowance of the month when they are accepted, even if their occurrence dates are years earlier. A new month opens a new counter; previous counters remain available. There is no reset command. An operator can raise the allowance when more ingestion is needed.
 

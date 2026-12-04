@@ -65,6 +65,8 @@ In the hosted profile, set `acceptance.flush_interval` or `PORCUPINE_ACCEPTANCE_
 
 The direct writer on each worker groups all ready projects once per flush interval. Groups have a 64 MiB charge limit and a 25-second deadline. If the ready work exceeds 64 MiB, the excess can depart in a separate group without waiting for the next tick. A worker can also flush early when its queue reaches 90% of its event or byte capacity, or a project reaches 75% of its nominal capacity. The oldest eligible project gets first choice, then projects under pressure. Retries honor backoff and retain the original batch ID. Monitor early and capacity-driven departures with `porcupine_flush_train_departures_total`.
 
+A warm group of ordinary live events reserves work before S3 uploads and publishes after the uploads on the same PostgreSQL connection. Cold catalogs, UUID index catch-up, identity work, live outputs, and recovery can require more work. [Grouped direct writes](../design/hosted-architecture.md#grouped-direct-writes)
+
 A direct-writer project can use up to twice its nominal queue limits of 10,000 events and 8 MiB. Borrowing requires the whole worker queue, including the new request and in-flight work, to fit within half of both its event and byte capacity. The worker always enforces the full queue limits.
 
 The direct writer supports the pinned unencrypted DuckLake 1.1 layout. A live flush for an encrypted catalog or another incompatible layout uses DuckDB for that project. The worker logs the project and reason and increments `porcupine_direct_live_fallbacks_total{reason}`. DuckDB serves queries and runs imports, mutations, and history cleanup. Hosted compaction uses Go for compatible Parquet and DuckDB for exceptional files. [Hosted maintenance](ducklake-cleanup.md#hosted-profile)
@@ -72,6 +74,8 @@ The direct writer supports the pinned unencrypted DuckLake 1.1 layout. A live fl
 With the direct writer, `acceptance.live_dedup_window` sets the UUID deduplication window on arrival time. It defaults to `48h`. Use `PORCUPINE_HOSTED_LIVE_DEDUP_WINDOW` to override the file. An event with the same UUID arriving outside the window can be accepted again. A replay of the same sealed journal batch still uses its original committed outcome. If two retained events share a UUID, a correction by UUID can be ambiguous. Use the same writer and window on every hosted worker.
 
 A longer timer can combine more events into each flush and reduce S3 requests and CPU. It also delays query visibility. In durable mode, acknowledged requests are already in the SQLite journal and replay after a process restart. A longer timer keeps more pending rows in the journal and the worker buffer, and a permanently lost volume loses more of them. In buffered mode, it increases the time during which a worker crash can lose accepted events. For that reason, buffered mode keeps the 2-second default. Busy flush slots, provider latency, and retries can extend that time beyond the timer.
+
+In two five-minute OVH runs on `5ace119`, the direct writer used 6.72 S3 PUTs/s at 30 seconds and 20.36 at 10 seconds. PostgreSQL used 0.181 and 0.460 CPU-seconds per second, respectively. Both runs offered 1,000 events/s across 100 projects and sent no queries during measurement. A separate 30-second run with public SQL probes reported 59.73 seconds p95 visibility, with 29 of 30 probes resolved. [Measurement setup and results](https://github.com/olup/porcupine/pull/244)
 
 An earlier OVH test used a 2 vCPU worker with a 2 GiB server container, a 15-second timer, and resident engines at 128 MiB and one thread. In durable mode, 20 small projects and 2 large projects at a combined 640 events/s ran without HTTP 503 responses. The oldest pending event reached 17 seconds and the 99th-percentile query visibility was 22 seconds. In the 52-project test, raising the timer from 10 to 20 seconds reduced CPU per 1,000 events by 22% and raised 99th-percentile query visibility from 75 to 93 seconds.
 
@@ -136,6 +140,8 @@ Hosted workers can reuse Parquet copies from S3 across queries. The cache uses t
 The cache evicts least recently used files to stay within its limit. Files can stay cached when DuckDB closes a project's engine. A worker starts with an empty cache after restart. Allow room for the cache alongside engine spill and other temporary files, and protect the scratch directory as analytical data. A file larger than 32 MiB uses direct S3 range reads. Queries use DuckLake's S3 read path when the cache cannot serve their catalog layout.
 
 The worker can use a Parquet file's size from the validated catalog copy to skip an S3 metadata request before downloading it. The download must match the recorded size before the worker can cache it. Files without a catalog size use an S3 HEAD request.
+
+With the Parquet cache enabled, hosted query engines use one asynchronous read-ahead thread with DuckDB's default memory-governed depth.
 
 ## Drain a worker
 
