@@ -155,6 +155,7 @@ type Buffer struct {
 	droppedRequests, droppedEvents uint64
 	draining                       bool
 	stopped                        bool
+	closeErr                       error
 	notify                         chan struct{}
 	completed                      chan flushCompletion
 	done                           chan struct{}
@@ -179,7 +180,7 @@ func NewBuffer(ctx context.Context, c BufferConfig, writer FlushFunc, lockAdmiss
 
 // NewJournalBuffer takes ownership of db on success. The caller initializes
 // the journal, passes the release for its exclusive writer lock, and closes db on failure.
-func NewJournalBuffer(startup, ctx context.Context, c BufferConfig, writer FlushFunc, lockAdmission func(context.Context, string) (func(), error), keys DailyKeyFunc, db *sql.DB, unlock func()) (*Buffer, error) {
+func NewJournalBuffer(startup, ctx context.Context, c BufferConfig, writer FlushFunc, lockAdmission func(context.Context, string) (func(), error), keys DailyKeyFunc, db *sql.DB, unlock func() error) (*Buffer, error) {
 	return newBuffer(ctx, c, writer, lockAdmission, keys, &journal{db: db, unlock: unlock}, startup)
 }
 
@@ -422,9 +423,9 @@ func (b *Buffer) Drain(ctx context.Context) error {
 		return ctx.Err()
 	case <-b.done:
 		if b.Snapshot().Events != 0 {
-			return errors.New("buffer stopped with uncommitted events")
+			return errors.Join(b.closeErr, errors.New("buffer stopped with uncommitted events"))
 		}
-		return nil
+		return b.closeErr
 	}
 }
 
@@ -487,8 +488,7 @@ func (b *Buffer) sealPending(project string, p *bufferedProject) error {
 func (b *Buffer) run() {
 	defer func() {
 		if b.journal != nil {
-			_ = b.journal.db.Close()
-			b.journal.unlock()
+			b.closeErr = errors.Join(b.journal.db.Close(), b.journal.unlock())
 		}
 		b.mu.Lock()
 		b.stopped = true

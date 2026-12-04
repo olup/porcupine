@@ -193,8 +193,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		h.flusher.liveDurability = acceptance.Durable
 		h.buffer, err = acceptance.NewJournalBuffer(ctx, lifetime, buffer, flushLive, h.flusher.lockLiveAdmission, keys, db, unlock)
 		if err != nil {
-			_ = db.Close()
-			unlock()
+			err = errors.Join(err, db.Close(), unlock())
 		}
 	} else {
 		h.buffer, err = acceptance.NewBuffer(lifetime, buffer, flushLive, h.flusher.lockLiveAdmission, keys)
