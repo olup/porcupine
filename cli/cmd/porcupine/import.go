@@ -2,11 +2,11 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"time"
 	"unicode"
@@ -14,7 +14,6 @@ import (
 	"github.com/urfave/cli/v3"
 )
 
-const importRowLimit = 1 << 20
 const importFileLimit = 4096
 
 type importCounts struct {
@@ -25,69 +24,115 @@ type importCounts struct {
 	Unresolved int64 `json:"unresolved"`
 	Invalid    int64 `json:"invalid"`
 }
-type importFileSpec struct {
-	Path   string `json:"path"`
-	Kind   string `json:"kind"`
-	Size   int64  `json:"size_bytes"`
-	SHA256 string `json:"sha256"`
+type importSourceProgress struct {
+	UploadedBlocks       int64 `json:"uploaded_blocks"`
+	UploadedEncodedBytes int64 `json:"uploaded_encoded_bytes"`
+	TotalEncodedBytes    int64 `json:"total_encoded_bytes"`
+	Complete             bool  `json:"complete"`
+}
+type importProcessingProgress struct {
+	DecodedBytes int64 `json:"decoded_bytes"`
+	Rows         int64 `json:"rows"`
+	Complete     bool  `json:"complete"`
+}
+type importDelivery struct {
+	Enabled     bool  `json:"enabled"`
+	Ready       bool  `json:"ready"`
+	Pending     int64 `json:"pending_through_cursor"`
+	Quarantined int64 `json:"quarantined_through_cursor"`
 }
 type importFileProgress struct {
 	importFileSpec
-	ID     string `json:"id"`
-	Offset int64  `json:"offset_bytes"`
-	State  string `json:"state"`
+	ID         string                   `json:"id"`
+	State      string                   `json:"state"`
+	Source     importSourceProgress     `json:"source"`
+	Processing importProcessingProgress `json:"processing"`
+	Counts     importCounts             `json:"counts"`
 }
 type importJob struct {
-	ID      string               `json:"id"`
-	Project string               `json:"project_id"`
-	Format  string               `json:"format"`
-	State   string               `json:"state"`
-	Counts  importCounts         `json:"counts"`
-	Files   []importFileProgress `json:"files"`
+	ID             string                   `json:"id"`
+	Project        string                   `json:"project_id"`
+	State          string                   `json:"state"`
+	Manifest       importManifest           `json:"manifest"`
+	ManifestSHA256 string                   `json:"manifest_sha256"`
+	Files          []importFileProgress     `json:"files"`
+	Source         importSourceProgress     `json:"source"`
+	Processing     importProcessingProgress `json:"processing"`
+	Counts         importCounts             `json:"counts"`
+	Delivery       *importDelivery          `json:"delivery,omitempty"`
+	SubmittedAt    string                   `json:"submitted_at,omitempty"`
+	CreatedAt      string                   `json:"created_at"`
+	UpdatedAt      string                   `json:"updated_at"`
+	CompletedAt    string                   `json:"completed_at,omitempty"`
+	ExpiresAt      string                   `json:"expires_at"`
+	Error          string                   `json:"error,omitempty"`
+	WaitReason     string                   `json:"wait_reason,omitempty"`
+	CleanupState   string                   `json:"cleanup_state,omitempty"`
+	Authority      struct {
+		Kind      string     `json:"kind"`
+		ExpiresAt *time.Time `json:"expires_at,omitempty"`
+		Revision  int64      `json:"revision"`
+		Revoked   bool       `json:"revoked"`
+	} `json:"authority"`
 	Samples []struct {
 		FileID string `json:"file_id"`
 		Row    int64  `json:"row_number"`
 		Reason string `json:"reason"`
 	} `json:"samples,omitempty"`
-	Limits struct {
-		ChunkBytes int `json:"max_chunk_bytes"`
-		ChunkRows  int `json:"max_rows_per_chunk"`
-	} `json:"limits"`
-	Delivery *struct {
-		Enabled     bool  `json:"enabled"`
-		Pending     int64 `json:"pending"`
-		Quarantined int64 `json:"quarantined"`
-		Ready       bool  `json:"ready"`
-	} `json:"delivery,omitempty"`
-}
-type importLocalFile struct {
-	importFileSpec
-	filename string
 }
 
+func importProjectFlag() cli.Flag {
+	return &cli.StringFlag{Name: "project", Required: true, Usage: "Destination project ID"}
+}
 func importCommand() *cli.Command {
-	return &cli.Command{Name: "import", Usage: "Import historical JSONL files with automatic upload, resume and analytical delivery checks", ArgsUsage: "FILE_OR_DIRECTORY", Flags: []cli.Flag{
-		&cli.StringFlag{Name: "project", Required: true, Usage: "Destination project ID"},
-		&cli.StringFlag{Name: "format", Required: true, Usage: "native, posthog or segment"},
+	return &cli.Command{Name: "import", Usage: "Upload historical sources and wait for server processing and delivery", ArgsUsage: "[FILE_OR_DIRECTORY ...]", Flags: []cli.Flag{
+		&cli.StringFlag{Name: "project", Usage: "Destination project ID"},
+		&cli.StringFlag{Name: "format", Usage: "native, posthog or segment"},
 		&cli.StringFlag{Name: "kind", Value: "auto", Usage: "auto, events or persons; auto recognizes PostHog persons paths"},
-		&cli.StringFlag{Name: "resume", Usage: "Resume a server import ID with the same manifest; otherwise the file manifest selects a stable job"},
-		&cli.BoolFlag{Name: "no-wait", Usage: "Finish after durable acceptance without waiting for analytical delivery"},
-		&cli.DurationFlag{Name: "wait-timeout", Value: 5 * time.Minute, Usage: "Maximum wait for accepted events to become queryable"},
+		&cli.StringFlag{Name: "resume", Usage: "Resume a server import with the exact same source manifest"},
+		&cli.StringFlag{Name: "wait", Value: "delivered", Usage: "Wait until uploaded or delivered"},
+		&cli.DurationFlag{Name: "wait-timeout", Value: 5 * time.Minute, Usage: "Maximum wait after source submission; timeout does not cancel the job"},
+		&cli.DurationFlag{Name: "execution-ttl", Usage: "Execution authority lifetime (required for external authentication; at most 24h)"},
+	}, Commands: []*cli.Command{
+		{Name: "status", Usage: "Read source, processing, acceptance and delivery progress", ArgsUsage: "JOB", Flags: []cli.Flag{importProjectFlag()}, Action: runImportControl},
+		{Name: "wait", Usage: "Wait for an existing import without cancelling it on timeout", ArgsUsage: "JOB", Flags: []cli.Flag{importProjectFlag(), &cli.StringFlag{Name: "until", Value: "delivered", Usage: "uploaded or delivered"}, &cli.DurationFlag{Name: "timeout", Value: 5 * time.Minute}}, Action: runImportControl},
+		{Name: "cancel", Usage: "Cancel new acceptance; retain already accepted events", ArgsUsage: "JOB", Flags: []cli.Flag{importProjectFlag()}, Action: runImportControl},
+		{Name: "authorize", Usage: "Renew execution authority for this exact import manifest", ArgsUsage: "JOB", Flags: []cli.Flag{importProjectFlag(), &cli.DurationFlag{Name: "execution-ttl", Required: true, Usage: "Execution authority lifetime, at most 24h"}}, Action: runImportControl},
 	}, Action: runImport}
 }
 
-func runImport(ctx context.Context, c *cli.Command) error {
-	if c.NArg() != 1 {
-		return fmt.Errorf("provide one JSONL file or directory, see import --help")
-	}
+func newImportClient(c *cli.Command) (importClient, error) {
 	origin, err := parseInstanceOrigin(c.Root().String("url"))
+	if err != nil {
+		return importClient{}, err
+	}
+	if !importPathSegment(c.String("project")) {
+		return importClient{}, fmt.Errorf("--project requires a single path segment")
+	}
+	apiKey, err := configuredAPIKey(c)
+	if err != nil {
+		return importClient{}, err
+	}
+	return importClient{origin: origin, apiKey: apiKey, client: &http.Client{Timeout: 2 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+}
+
+func importTTL(c *cli.Command) (int64, error) {
+	ttl := c.Duration("execution-ttl")
+	if ttl < 0 || ttl > 24*time.Hour || ttl%time.Second != 0 || c.IsSet("execution-ttl") && ttl == 0 {
+		return 0, fmt.Errorf("--execution-ttl must be a whole number of seconds between 1s and 24h")
+	}
+	return int64(ttl / time.Second), nil
+}
+
+func runImport(ctx context.Context, c *cli.Command) error {
+	if c.NArg() == 0 {
+		return fmt.Errorf("provide JSONL files or directories, see import --help")
+	}
+	client, err := newImportClient(c)
 	if err != nil {
 		return err
 	}
 	project, format, kind := c.String("project"), c.String("format"), c.String("kind")
-	if !importPathSegment(project) {
-		return fmt.Errorf("--project requires a single path segment")
-	}
 	if format != "native" && format != "posthog" && format != "segment" {
 		return fmt.Errorf("--format must be native, posthog or segment")
 	}
@@ -97,29 +142,24 @@ func runImport(ctx context.Context, c *cli.Command) error {
 	if kind == "persons" && format != "posthog" {
 		return fmt.Errorf("persons files require --format posthog")
 	}
-	if c.Duration("wait-timeout") <= 0 {
-		return fmt.Errorf("--wait-timeout must be positive")
+	until := c.String("wait")
+	if err = validateImportWait(until, c.Duration("wait-timeout")); err != nil {
+		return err
 	}
-	apiKey, err := configuredAPIKey(c)
+	ttl, err := importTTL(c)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(c.Root().ErrWriter, "Validating files and computing checksums…")
-	files, err := prepareImportFiles(ctx, c.Args().First(), format, kind)
+	fmt.Fprintln(c.Root().ErrWriter, "Checking source files and computing deterministic compressed blocks…")
+	files, err := prepareImportPaths(ctx, c.Args().Slice(), format, kind)
 	if err != nil {
 		return err
 	}
-	specs := make([]importFileSpec, 0, len(files))
-	for _, file := range files {
-		specs = append(specs, file.importFileSpec)
+	manifest := manifestForImportFiles(format, files)
+	digest, err := importManifestDigest(manifest)
+	if err != nil {
+		return err
 	}
-	manifest := struct {
-		Format string           `json:"format"`
-		Files  []importFileSpec `json:"files"`
-	}{format, specs}
-	canonical, _ := json.Marshal(manifest)
-	sum := sha256.Sum256(canonical)
-	client := importClient{origin: origin, apiKey: apiKey, client: &http.Client{Timeout: 2 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	parameters := map[string]string{"id": project}
 	var job importJob
 	if id := c.String("resume"); id != "" {
@@ -127,81 +167,126 @@ func runImport(ctx context.Context, c *cli.Command) error {
 		err = client.call(ctx, "get-import", parameters, nil, nil, &job)
 	} else {
 		body, _ := json.Marshal(struct {
-			Format string           `json:"format"`
-			Files  []importFileSpec `json:"files"`
-			Key    string           `json:"idempotency_key"`
-		}{format, specs, "cli-v1-" + hex.EncodeToString(sum[:])})
+			Manifest importManifest `json:"manifest"`
+			Key      string         `json:"idempotency_key"`
+			TTL      int64          `json:"execution_ttl_seconds,omitempty"`
+		}{manifest, "cli-v1-" + digest, ttl})
 		err = client.call(ctx, "create-import", parameters, nil, body, &job)
 	}
 	if err != nil {
 		return err
 	}
-	if err = validateImportJob(job, project, format, specs); err != nil {
+	if err = validateImportJob(job, project, manifest); err != nil {
 		return err
 	}
 	parameters["import_id"] = job.ID
-	fmt.Fprintf(c.Root().ErrWriter, "Import %s: %d files. Rerun the same command to resume.\n", job.ID, len(job.Files))
-	for _, file := range job.Files {
-		if file.State == "completed" {
-			continue
-		}
-		var local importLocalFile
-		for _, candidate := range files {
-			if candidate.Path == file.Path {
-				local = candidate
-				break
+	fmt.Fprintf(c.Root().ErrWriter, "Import %s: %d files. Resume with --resume %s and the same paths.\n", job.ID, len(files), job.ID)
+	if job.State == "uploading" {
+		for n, file := range job.Files {
+			if err = client.upload(ctx, c.Root().ErrWriter, parameters, files[n], file); err != nil {
+				return fmt.Errorf("import %s upload interrupted; resume with --resume %s and the same paths: %w", job.ID, job.ID, err)
 			}
 		}
-		if err = client.upload(ctx, c, parameters, &job, local, file); err != nil {
-			return fmt.Errorf("import %s paused; rerun the same command or use --resume %s: %w", job.ID, job.ID, err)
+		if err = client.call(ctx, "submit-import", parameters, nil, nil, &job); err != nil {
+			return fmt.Errorf("import %s submission unconfirmed; resume with --resume %s: %w", job.ID, job.ID, err)
 		}
 	}
-	if err = client.call(ctx, "complete-import", parameters, nil, nil, &job); err != nil {
-		return fmt.Errorf("import %s: %w", job.ID, err)
+	err = client.wait(ctx, parameters, &job, until, c.Duration("wait-timeout"))
+	return finishImportOutput(c, job, err)
+}
+
+func runImportControl(ctx context.Context, c *cli.Command) error {
+	if c.NArg() != 1 || !importPathSegment(c.Args().First()) {
+		return fmt.Errorf("provide one import job ID")
 	}
-	if job.State != "completed" {
-		return fmt.Errorf("server did not confirm import completion; inspect get-import for %s", job.ID)
-	}
-	fmt.Fprintf(c.Root().ErrWriter, "Accepted: %d; duplicates: %d; invalid: %d; unresolved identity: %d.\n", job.Counts.Accepted, job.Counts.Duplicates, job.Counts.Invalid, job.Counts.Unresolved)
-	var finishErr error
-	if job.Counts.Invalid > 0 {
-		finishErr = fmt.Errorf("import completed with %d invalid rows; inspect samples, correct the files and rerun", job.Counts.Invalid)
-	} else if !c.Bool("no-wait") {
-		finishErr = client.wait(ctx, c, parameters, &job)
-	}
-	if err = json.NewEncoder(c.Root().Writer).Encode(job); err != nil {
+	client, err := newImportClient(c)
+	if err != nil {
 		return err
+	}
+	parameters := map[string]string{"id": c.String("project"), "import_id": c.Args().First()}
+	op := "get-import"
+	var body []byte
+	switch c.Name {
+	case "cancel":
+		op = "cancel-import"
+	case "authorize":
+		ttl, e := importTTL(c)
+		if e != nil {
+			return e
+		}
+		body, _ = json.Marshal(map[string]int64{"execution_ttl_seconds": ttl})
+		op = "authorize-import"
+	case "wait":
+		if err = validateImportWait(c.String("until"), c.Duration("timeout")); err != nil {
+			return err
+		}
+	}
+	if c.Name == "wait" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.Duration("timeout"))
+		defer cancel()
+	}
+	var job importJob
+	if err = client.call(ctx, op, parameters, nil, body, &job); err != nil {
+		if c.Name == "wait" {
+			return fmt.Errorf("import %s wait stopped; the job was not cancelled: %w", parameters["import_id"], err)
+		}
+		return err
+	}
+	if job.ID != parameters["import_id"] || job.Project != parameters["id"] {
+		return fmt.Errorf("server returned a different import job")
+	}
+	if c.Name == "wait" {
+		err = client.wait(ctx, parameters, &job, c.String("until"), c.Duration("timeout"))
+	}
+	return finishImportOutput(c, job, err)
+}
+
+func finishImportOutput(c *cli.Command, job importJob, finishErr error) error {
+	delivered := job.Delivery != nil && job.Delivery.Ready
+	fmt.Fprintf(c.Root().ErrWriter, "Import %s: state=%s; uploaded=%d/%d encoded bytes (%d blocks); processed=%d rows; accepted=%d; delivered=%t.\n", job.ID, job.State, job.Source.UploadedEncodedBytes, job.Source.TotalEncodedBytes, job.Source.UploadedBlocks, job.Processing.Rows, job.Counts.Accepted, delivered)
+	if err := json.NewEncoder(c.Root().Writer).Encode(job); err != nil {
+		return err
+	}
+	if finishErr == nil && (c.Name == "import" || c.Name == "wait") && job.Processing.Complete && job.Counts.Invalid > 0 {
+		return fmt.Errorf("import %s completed with %d rejected rows; inspect status samples", job.ID, job.Counts.Invalid)
 	}
 	return finishErr
 }
-
+func validateImportWait(until string, timeout time.Duration) error {
+	if until != "uploaded" && until != "delivered" {
+		return fmt.Errorf("wait stage must be uploaded or delivered")
+	}
+	if timeout <= 0 {
+		return fmt.Errorf("wait timeout must be positive")
+	}
+	return nil
+}
 func importPathSegment(value string) bool {
 	return value != "" && value != "." && value != ".." && !strings.ContainsAny(value, "/\\") && !strings.ContainsFunc(value, unicode.IsControl)
 }
-
-func validateImportJob(job importJob, project, format string, files []importFileSpec) error {
-	if !importPathSegment(job.ID) || job.Project != project || job.Format != format || len(job.Files) != len(files) {
-		return fmt.Errorf("server import does not match the project, format and manifest; check the server version and --resume ID")
+func validateImportJob(job importJob, project string, manifest importManifest) error {
+	if job.Manifest.Codec != manifest.Codec {
+		return fmt.Errorf("import codec %q cannot be resumed with this CLI codec %q; use the matching CLI", job.Manifest.Codec, manifest.Codec)
 	}
-	if job.State != "uploading" && job.State != "completed" {
-		return fmt.Errorf("import %s is %s; inspect get-import before creating a new job", job.ID, job.State)
+	digest, err := hex.DecodeString(job.ManifestSHA256)
+	if err != nil || len(digest) != 32 || strings.ToLower(job.ManifestSHA256) != job.ManifestSHA256 {
+		return fmt.Errorf("server returned an invalid source-bound manifest digest")
+	}
+	if !importPathSegment(job.ID) || job.Project != project || !reflect.DeepEqual(job.Manifest, manifest) || len(job.Files) != len(manifest.Files) {
+		return fmt.Errorf("server import does not match the project and source manifest; check --resume ID and source files")
 	}
 	seen := map[string]bool{}
-	for _, remote := range job.Files {
-		matched := false
-		for _, local := range files {
-			if remote.importFileSpec == local {
-				matched = true
-				break
-			}
+	for n, remote := range job.Files {
+		if remote.importFileSpec != manifest.Files[n] || !importPathSegment(remote.ID) || seen[remote.ID] {
+			return fmt.Errorf("server import file manifest differs from local files")
 		}
-		if !matched || seen[remote.Path] || !importPathSegment(remote.ID) || remote.Offset < 0 || remote.Offset > remote.Size || remote.State == "completed" && remote.Offset != remote.Size || remote.State != "uploading" && remote.State != "completed" {
-			return fmt.Errorf("server import manifest or progress differs from local files")
-		}
-		seen[remote.Path] = true
+		seen[remote.ID] = true
 	}
-	if job.Limits.ChunkBytes < 1 || job.Limits.ChunkBytes > 256<<10 || job.Limits.ChunkRows < 1 || job.Limits.ChunkRows > 1000 {
-		return fmt.Errorf("server returned unsupported import limits")
+	switch job.State {
+	case "uploading", "queued", "processing", "paused", "completed":
+		return nil
+	default:
+		return fmt.Errorf("import %s is %s; inspect import status", job.ID, job.State)
 	}
-	return nil
 }
