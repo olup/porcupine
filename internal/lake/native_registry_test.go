@@ -367,10 +367,20 @@ func TestSharedNativeRegistryBoundsBlockedMetadata(t *testing.T) {
 	if err := lock.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	r.timeout = time.Second
-	if record, err := r.lookup(t.Context(), "blocked"); err != nil || record.Ready {
-		t.Fatal("expired metadata update published readiness", record, err)
+	// The client can return from cancellation while PostgreSQL is still
+	// unwinding the update. Take the project row lock before checking readiness
+	// and starting the retry.
+	settled, stopSettling := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stopSettling()
+	var ready bool
+	if err := db.QueryRowContext(settled, `SELECT ready<>0 FROM pc_native_projects
+WHERE source_id=$1 AND project_id=$2 FOR UPDATE`, r.source, "blocked").Scan(&ready); err != nil {
+		t.Fatal("waiting for cancelled updates to release the project row", err)
 	}
+	if ready {
+		t.Fatal("expired metadata update published readiness")
+	}
+	r.timeout = time.Second
 	if err := r.markReady(t.Context(), "blocked"); err != nil {
 		t.Fatal("retrying readiness after the lock was released", err)
 	}

@@ -211,6 +211,16 @@ coalesce(sum(live_events) FILTER (WHERE project_id=$2),0) FROM usage_rollups`, p
 			sharedJourneyNative(t, first.origin, key, history, 200)
 		}
 		wait("DuckDB seed events did not publish", func() bool { return usageIs(1) })
+		// Finish seed recovery before restarting. Otherwise it can hold a project
+		// lock when the direct writer tries to flush both restored lots together.
+		wait("DuckDB seed recovery did not finish", func() bool {
+			var pending bool
+			if err := control.QueryRow(`SELECT EXISTS(
+SELECT 1 FROM hosted_recovery_pending WHERE project_id IN ($1,$2))`, project, other).Scan(&pending); err != nil {
+				t.Fatal(err)
+			}
+			return !pending
+		})
 		first.stopProcess(t, false)
 		first = launch("30s", HostedLiveWriterDuckDB)
 	}
@@ -285,6 +295,7 @@ END $$`); err != nil {
 		}
 	}
 	second := launch("1s", replayWriter)
+	defer second.stopProcess(t, true)
 	wait("recovered lots were not published", func() bool { return usageIs(published) })
 	if switchWriter {
 		catalogTransaction := func(project string) string {

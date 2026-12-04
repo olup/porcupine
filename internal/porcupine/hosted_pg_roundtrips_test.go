@@ -54,9 +54,7 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 		warmUUIDs[i] = hostedCleanupWrite(t, service, projectIDs[i], "warm direct writer")
 	}
 	// Observe the version that includes project creation before the cold lookup.
-	if err := service.hosted.capture.refresh(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	waitHostedCaptureRefresh(t, service)
 
 	capture := func(key string) {
 		t.Helper()

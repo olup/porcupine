@@ -34,12 +34,10 @@ func DSN(t *testing.T) string {
 	if err != nil {
 		t.Fatal("cannot open the configured PostgreSQL fixture")
 	}
+	// Each fixture uses an admin connection only during CREATE and DROP.
+	admin.SetMaxIdleConns(0)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := admin.PingContext(ctx); err != nil {
-		admin.Close()
-		t.Fatal("configured PostgreSQL fixture is unavailable")
-	}
 	var suffix [12]byte
 	if _, err := rand.Read(suffix[:]); err != nil {
 		admin.Close()
