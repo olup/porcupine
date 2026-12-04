@@ -198,6 +198,7 @@ func (s *Service) analyticsQuery(ctx context.Context, input *AnalyticsQueryInput
 	if reader == nil {
 		return nil, apierr.New(503, "analytics storage is not configured")
 	}
+	s.queries.WarmHostedEngine(ctx, reader, input.ID)
 	result, bounds, err := s.queries.SQL(ctx, reader, input.ID, input.Body.SQL, input.Body.Parameters, timeRange)
 	if err != nil {
 		return nil, err

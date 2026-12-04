@@ -76,6 +76,7 @@ type projectOpening struct {
 	done             chan struct{}
 	err              error
 	queryInvalidated bool
+	warming          bool
 }
 
 func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
@@ -361,11 +362,11 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 		}
 		return p, release, nil
 	}
-	if err := s.reserveHostedEngineLocked(nil, false); err != nil {
+	if err := s.reserveHostedEngineLocked(nil, s.Config.Hosted); err != nil {
 		return nil, nil, err
 	}
 	if len(s.Projects)+len(s.opening) >= s.Config.MaxOpenProjects {
-		oldest := s.oldestIdleProjectLocked(nil, false)
+		oldest := s.oldestIdleProjectLocked(nil, s.Config.Hosted)
 		if oldest == "" {
 			if s.Config.Hosted {
 				return nil, nil, ErrHostedEngineMemory

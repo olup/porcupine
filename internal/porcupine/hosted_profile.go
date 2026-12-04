@@ -374,6 +374,7 @@ func (s *Service) awaitHostedNativeReturn(grace time.Duration) error {
 		}
 		active := s.queries.Status().Active
 		retiring := s.queries.RetiringEngines()
+		warming := s.queries.WarmingEngine()
 		refreshing := false
 		if catalog != nil {
 			select {
@@ -382,7 +383,7 @@ func (s *Service) awaitHostedNativeReturn(grace time.Duration) error {
 				refreshing = true
 			}
 		}
-		if !running && !refreshing && active == 0 && retiring == 0 {
+		if !running && !refreshing && active == 0 && retiring == 0 && !warming {
 			return nil
 		}
 		select {
@@ -399,6 +400,9 @@ func (s *Service) awaitHostedNativeReturn(grace time.Duration) error {
 			}
 			if retiring != 0 {
 				err = errors.Join(err, fmt.Errorf("hosted analytics engine retirement is still active (%d engines)", retiring))
+			}
+			if warming {
+				err = errors.Join(err, errors.New("hosted analytics engine warmup is still running"))
 			}
 			return err
 		case <-poll.C:

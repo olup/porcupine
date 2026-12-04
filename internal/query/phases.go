@@ -42,6 +42,7 @@ const (
 	phaseEngineReservation
 	phaseEngineOpenWait
 	phaseEngineOpen
+	phaseEngineAttach
 	phaseEnginePublish
 	phaseCatalogCacheHit
 	phaseCatalogCacheWait
@@ -80,6 +81,7 @@ var queryPhaseNames = [queryPhaseCount]string{
 	phaseEngineReservation:      "engine_reservation",
 	phaseEngineOpenWait:         "engine_open_wait",
 	phaseEngineOpen:             "engine_open",
+	phaseEngineAttach:           "engine_attach",
 	phaseEnginePublish:          "engine_publish",
 	phaseCatalogCacheHit:        "catalog_cache_hit",
 	phaseCatalogCacheWait:       "catalog_cache_wait",
@@ -184,7 +186,7 @@ func (p *phaseTiming) transition(phase QueryPhase, at time.Time) {
 	p.closePhase(at)
 	p.phase, p.changed = phase, at
 	switch phase {
-	case phaseEngineReservation, phaseCatalogCacheHit, phaseCatalogCacheRefresh:
+	case phaseEngineReservation, phaseEngineAttach, phaseCatalogCacheHit, phaseCatalogCacheRefresh:
 		p.engine = max(p.engine, phaseEngineWarm)
 	case phaseEngineOpenWait:
 		p.engine = max(p.engine, phaseEngineWait)

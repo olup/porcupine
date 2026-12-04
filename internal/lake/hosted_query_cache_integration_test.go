@@ -264,6 +264,8 @@ FROM meta.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1`)).Scan(&id, &next
 	if phases := read(sibling.Key.ProjectID, siblingEvents...); phases["catalog_cache_hit"] != siblingEngine {
 		t.Fatalf("selected project removal disturbed sibling engine %d: %v", siblingEngine, phases)
 	}
+	evict(sibling.Key.ProjectID)
+	testHostedQueryWarmJoin(t, ctx, reader, sibling.Key.ProjectID, limits, len(siblingEvents))
 	const updateFingerprint = `UPDATE pc_native_sources SET fingerprint=$1 WHERE source_id=$2`
 	fingerprint := store.registry.(*postgresNativeRegistry).fingerprint
 	if _, err := writer.SharedCatalog.ExecContext(ctx, updateFingerprint, "changed fixture fingerprint", config.SharedSourceID); err != nil {
@@ -275,6 +277,80 @@ FROM meta.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1`)).Scan(&id, &next
 		}
 	}()
 	requireDenied(sibling.Key.ProjectID, "changed source fingerprint")
+}
+
+func testHostedQueryWarmJoin(t *testing.T, ctx context.Context, reader *HostedReader, project string, limits QueryExecutionLimits, rows int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	warmStarted := make(chan uint64, 1)
+	allowOpen := make(chan struct{})
+	warmDone := make(chan struct{})
+	go func() {
+		defer close(warmDone)
+		started := false
+		warming := WithHostedQueryTrace(ctx, func(phase string, id uint64) {
+			if phase == "engine_open" && !started {
+				started = true
+				warmStarted <- id
+				select {
+				case <-allowOpen:
+				case <-ctx.Done():
+				}
+			}
+		})
+		reader.WarmQueryEngine(warming, project)
+	}()
+	defer func() {
+		cancel()
+		<-warmDone
+	}()
+	var warmedID uint64
+	select {
+	case warmedID = <-warmStarted:
+	case <-warmDone:
+		t.Fatal("warmup completed without opening an engine")
+	case <-ctx.Done():
+		t.Fatal("warmup did not start")
+	}
+	waiting := make(chan struct{})
+	queryDone := make(chan struct{})
+	var result AnalyticsResult
+	var err error
+	phases := make(map[string]uint64)
+	go func() {
+		defer close(queryDone)
+		traced := WithHostedQueryTrace(ctx, func(phase string, id uint64) {
+			if _, visited := phases[phase]; !visited && phase == "engine_open_wait" {
+				close(waiting)
+			}
+			phases[phase] = id
+		})
+		result, err = reader.Query(traced, project, `SELECT project_id FROM events`, nil, limits)
+	}()
+	defer func() {
+		cancel()
+		<-queryDone
+	}()
+	select {
+	case <-waiting:
+	case <-queryDone:
+		t.Fatalf("panel completed without waiting for the open: %v", phases)
+	case <-ctx.Done():
+		t.Fatal("panel did not join the background open")
+	}
+	close(allowOpen)
+	<-queryDone
+	if err != nil || len(result.Data) != rows || phases["native_execute"] != warmedID || phases["engine_open"] != 0 ||
+		phases["engine_attach"] != warmedID || phases["catalog_cache_hit"] != warmedID {
+		t.Fatalf("panel did not reuse warm engine %d: result %+v, error %v, phases %v", warmedID, result, err, phases)
+	}
+	for _, row := range result.Data {
+		var got string
+		if err := json.Unmarshal(row["project_id"], &got); err != nil || got != project {
+			t.Fatalf("warm engine returned project %q, want %q, error %v", got, project, err)
+		}
+	}
 }
 
 type hostedQueryCacheHTTPClient func(*http.Request) (*http.Response, error)

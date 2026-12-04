@@ -189,7 +189,10 @@ func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, head hostedQ
 			if err := waitHostedQueryEngine(ctx, pending.done); err != nil {
 				return nil, nil, err
 			}
-			if pending.err != nil && !errors.Is(pending.err, context.Canceled) && !errors.Is(pending.err, context.DeadlineExceeded) {
+			if pending.queryInvalidated {
+				return nil, nil, errHostedQueryCacheUnavailable
+			}
+			if pending.err != nil && !pending.warming && !errors.Is(pending.err, context.Canceled) && !errors.Is(pending.err, context.DeadlineExceeded) {
 				return nil, nil, pending.err
 			}
 			continue
@@ -253,7 +256,7 @@ func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, head hostedQ
 		pending := &projectOpening{done: make(chan struct{})}
 		s.opening[key] = pending
 		var image *hostedQueryImage
-		if p == nil {
+		if p == nil || p.query.catalog == nil {
 			image = s.queryImages.take(head.scope.Key.ProjectID)
 		}
 		delete(s.Projects, key)
@@ -262,20 +265,11 @@ func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, head hostedQ
 		previous := p
 		p, err := s.refreshHostedQueryEngine(ctx, p, head, image)
 		_ = s.Mu.Lock(context.Background())
-		if err == nil && pending.queryInvalidated {
-			s.Mu.Unlock()
-			_ = p.close()
-			_ = s.Mu.Lock(context.Background())
-			err = errHostedQueryCacheUnavailable
-		}
-		delete(s.opening, key)
-		pending.err = err
-		close(pending.done)
+		err = s.completeHostedQueryOpenLocked(key, pending, p, err)
 		if err != nil {
 			s.Mu.Unlock()
 			return nil, nil, err
 		}
-		s.Projects[key] = p
 		release := s.addProjectLease(p)
 		s.Mu.Unlock()
 		HostedQueryPhase(ctx, "engine_publish", p.engineID)
@@ -288,6 +282,26 @@ func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, head hostedQ
 	}
 }
 
+// The store lock is held on entry and return. Keep the reservation until a
+// concurrent invalidation has finished closing the discarded engine.
+func (s *DuckLakeStore) completeHostedQueryOpenLocked(key string, pending *projectOpening, p *ProjectLake, err error) error {
+	if pending.queryInvalidated {
+		err = errHostedQueryCacheUnavailable
+	}
+	if p != nil && err != nil {
+		s.Mu.Unlock()
+		_ = p.close()
+		_ = s.Mu.Lock(context.Background())
+	}
+	delete(s.opening, key)
+	pending.err = err
+	if err == nil {
+		s.Projects[key] = p
+	}
+	close(pending.done)
+	return err
+}
+
 func waitHostedQueryEngine(ctx context.Context, done <-chan struct{}) error {
 	select {
 	case <-ctx.Done():
@@ -297,7 +311,7 @@ func waitHostedQueryEngine(ctx context.Context, done <-chan struct{}) error {
 }
 
 func (s *DuckLakeStore) refreshHostedQueryEngine(ctx context.Context, p *ProjectLake, head hostedQueryHead, image *hostedQueryImage) (*ProjectLake, error) {
-	if p != nil {
+	if p != nil && p.query.catalog != nil {
 		previous := p.query.head
 		// DuckLake caches table statistics by the next file ID. A whole-file
 		// delete can change those statistics without advancing that ID.
@@ -316,12 +330,25 @@ func (s *DuckLakeStore) refreshHostedQueryEngine(ctx context.Context, p *Project
 			return p, nil
 		}
 		_ = p.close()
+		p = nil
 	}
 	if image != nil && image.head != head {
 		image.remove()
 		image = nil
 	}
-	p, err := s.openHostedQueryEngine(ctx, head, image)
+	var err error
+	if p == nil {
+		p, err = s.prepareHostedQueryEngine(ctx, head.scope.Key.ProjectID)
+		if err != nil {
+			image.remove()
+		}
+	}
+	if err == nil {
+		err = s.attachHostedQueryEngine(ctx, p, head, image)
+		if err != nil {
+			_ = p.close()
+		}
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -331,22 +358,13 @@ func (s *DuckLakeStore) refreshHostedQueryEngine(ctx context.Context, p *Project
 	return p, nil
 }
 
-func (s *DuckLakeStore) openHostedQueryEngine(ctx context.Context, head hostedQueryHead, image *hostedQueryImage) (*ProjectLake, error) {
-	project := head.scope.Key.ProjectID
-	reuse := image != nil
-	if image == nil {
-		image = s.queryImages.allocate()
-	}
+func (s *DuckLakeStore) prepareHostedQueryEngine(ctx context.Context, project string) (*ProjectLake, error) {
 	p := &ProjectLake{
 		directory: filepath.Join(s.ProjectDirectory(project), "query"), projectID: project,
 		shared: true, sharedStore: s, engineID: hostedQueryEngineIDs.Add(1),
-		leases: make(map[*projectLease]struct{}), lastUsed: time.Now(), query: &hostedQueryEngine{head: head, image: image},
+		leases: make(map[*projectLease]struct{}), lastUsed: time.Now(), query: &hostedQueryEngine{},
 	}
 	HostedQueryPhase(ctx, "engine_open", p.engineID)
-	if err := os.MkdirAll(p.directory, 0700); err != nil {
-		image.remove()
-		return nil, err
-	}
 	extensions := []string{"ducklake", "httpfs"}
 	// Give cache-backed reads one I/O thread for Parquet read-ahead.
 	asyncThreads := 1
@@ -357,17 +375,39 @@ func (s *DuckLakeStore) openHostedQueryEngine(ctx context.Context, head hostedQu
 	dsn := fmt.Sprintf("?async_threads=%d&threads=%d&memory_limit=%dMiB", asyncThreads, s.Config.Threads, s.Config.MemoryLimitMB)
 	db, err := openDuckDB(ctx, dsn, extensions...)
 	if err != nil {
-		image.remove()
 		return nil, err
 	}
 	p.DB = db
 	db.SetMaxOpenConns(4)
-	fail := func(err error) (*ProjectLake, error) {
-		_ = p.close()
-		return nil, err
+	for _, statement := range []string{
+		"LOAD ducklake",
+		"SET allow_persistent_secrets=false",
+		"SET TimeZone='UTC'",
+	} {
+		if _, err := db.ExecContext(ctx, statement); err != nil {
+			_ = p.close()
+			return nil, err
+		}
 	}
-	if _, err := db.ExecContext(ctx, "LOAD ducklake; SET allow_persistent_secrets=false"); err != nil {
-		return fail(err)
+	if s.queryParquet != nil {
+		if _, err := db.ExecContext(ctx, "LOAD httpfs"); err != nil {
+			_ = p.close()
+			return nil, err
+		}
+	}
+	return p, nil
+}
+
+func (s *DuckLakeStore) attachHostedQueryEngine(ctx context.Context, p *ProjectLake, head hostedQueryHead, image *hostedQueryImage) error {
+	project, db := p.projectID, p.DB
+	reuse := image != nil
+	if image == nil {
+		image = s.queryImages.allocate()
+	}
+	p.query.image = image
+	HostedQueryPhase(ctx, "engine_attach", p.engineID)
+	if err := os.MkdirAll(p.directory, 0700); err != nil {
+		return err
 	}
 	dataPath := s.Remote.projectPath(project)
 	allowedPaths := "[]"
@@ -375,36 +415,35 @@ func (s *DuckLakeStore) openHostedQueryEngine(ctx context.Context, head hostedQu
 	if s.queryParquet == nil {
 		caFile, err := s.Remote.Configure(ctx, db, project)
 		if err != nil {
-			return fail(err)
+			return err
 		}
 		if caFile != "" {
 			allowedPaths = "[" + LakeLiteral(caFile) + "]"
 		}
 	} else {
 		var bearer string
+		var err error
 		dataPath, bearer, p.query.revoke, publishSizes, err = s.queryParquet.register(head.scope)
 		if err != nil {
-			return fail(err)
+			return err
 		}
 		for _, sql := range []string{
-			"LOAD httpfs",
 			"SET GLOBAL http_proxy=''",
 			"SET GLOBAL http_retries=0",
 			fmt.Sprintf("SET GLOBAL http_timeout=%d", s.Remote.Config.RequestTimeoutSeconds),
 			"CREATE SECRET pc_query_parquet (TYPE http, SCOPE " + LakeLiteral(dataPath) + ", BEARER_TOKEN " + LakeLiteral(bearer) + ")",
 		} {
 			if _, err := db.ExecContext(ctx, sql); err != nil {
-				return fail(err)
+				return err
 			}
 		}
 	}
 	for _, sql := range []string{
-		"SET TimeZone='UTC'",
 		"SET temp_directory=" + LakeLiteral(filepath.Join(p.directory, "temp")),
 		"SET max_temp_directory_size='256MiB'",
 	} {
 		if _, err := db.ExecContext(ctx, sql); err != nil {
-			return fail(err)
+			return err
 		}
 	}
 	if reuse {
@@ -412,17 +451,17 @@ func (s *DuckLakeStore) openHostedQueryEngine(ctx context.Context, head hostedQu
 	} else {
 		HostedQueryPhase(ctx, "catalog_cache_fill", p.engineID)
 	}
-	p.query.catalog, err = newHostedQueryCatalog(ctx, db, s, head, dataPath, publishSizes, image)
+	catalog, err := newHostedQueryCatalog(ctx, db, s, head, dataPath, publishSizes, image)
 	if err != nil {
-		return fail(err)
+		return err
 	}
-	HostedQueryPhase(ctx, "engine_open", p.engineID)
+	HostedQueryPhase(ctx, "engine_attach", p.engineID)
 	if _, err := lakeCatalogVersion(ctx, db, false); err != nil {
-		return fail(err)
+		return err
 	}
 	var identity string
 	if err := db.QueryRowContext(ctx, "SELECT id FROM lake.catalog_identity").Scan(&identity); err != nil || identity != head.scope.CatalogID {
-		return fail(errors.New("DuckLake project catalog identity changed"))
+		return errors.New("DuckLake project catalog identity changed")
 	}
 	for _, sql := range []string{
 		duckLakeEventsView,
@@ -435,8 +474,9 @@ func (s *DuckLakeStore) openHostedQueryEngine(ctx context.Context, head hostedQu
 		"SET lock_configuration=true",
 	} {
 		if _, err := db.ExecContext(ctx, sql); err != nil {
-			return fail(err)
+			return err
 		}
 	}
-	return p, nil
+	p.query.catalog, p.query.head = catalog, head
+	return nil
 }

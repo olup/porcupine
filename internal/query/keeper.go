@@ -60,6 +60,7 @@ type keeper struct {
 	unhealthy map[string]*queryQuarantine
 	draining  bool
 	retiring  int
+	warming   context.CancelFunc
 	running   bool
 	wake      chan struct{}
 	drain     chan struct{}
@@ -364,6 +365,7 @@ func (r *Runtime) Drain() {
 		close(m.drain)
 	}
 	m.draining = true
+	warming := m.warming
 	cancels := make([]context.CancelFunc, 0, len(m.active))
 	for _, e := range m.active {
 		if e.returned {
@@ -380,5 +382,8 @@ func (r *Runtime) Drain() {
 	}
 	for _, cancel := range cancels {
 		cancel()
+	}
+	if warming != nil {
+		warming()
 	}
 }

@@ -16,20 +16,25 @@ var ErrHostedEngineMemory = apierr.Detailed(429, "worker_limited", "analytics qu
 
 // Caller holds s.Mu. Active engines and opens reserve their full DuckDB
 // budget. Idle engines retain their last reported memory plus native overhead.
-func (s *DuckLakeStore) reserveHostedEngineLocked(existing *ProjectLake, interactive bool) error {
-	if s.memoryBudget.EngineBytes() == 0 {
-		return nil
-	}
-	active := (int64(s.Config.MemoryLimitMB) << 20) + hostedEngineOverhead
-	used := (int64(len(s.opening)+s.privateEngines) + 1) * active
+func (s *DuckLakeStore) hostedEngineReservationLocked(existing *ProjectLake) (used, active int64) {
+	active = (int64(s.Config.MemoryLimitMB) << 20) + hostedEngineOverhead
+	used = (int64(len(s.opening)+s.privateEngines) + 1) * active
 	for _, p := range s.Projects {
 		if p != existing {
 			used += hostedEngineCharge(p, active)
 		}
 	}
+	return used, active
+}
+
+func (s *DuckLakeStore) reserveHostedEngineLocked(existing *ProjectLake, preferRecentQueries bool) error {
+	if s.memoryBudget.EngineBytes() == 0 {
+		return nil
+	}
+	used, active := s.hostedEngineReservationLocked(existing)
 	pressure := s.memoryBudget.UnderPressure()
 	for used > s.memoryBudget.EngineBytes() || pressure {
-		id := s.oldestIdleProjectLocked(existing, interactive && !pressure)
+		id := s.oldestIdleProjectLocked(existing, preferRecentQueries && !pressure)
 		if id == "" {
 			return ErrHostedEngineMemory
 		}
@@ -47,7 +52,7 @@ func (s *DuckLakeStore) reserveHostedEngineLocked(existing *ProjectLake, interac
 
 func (s *DuckLakeStore) leaseResidentProjectLocked(p *ProjectLake) (func(), error) {
 	if len(p.leases) == 0 {
-		if err := s.reserveHostedEngineLocked(p, p.query != nil); err != nil {
+		if err := s.reserveHostedEngineLocked(p, true); err != nil {
 			return nil, err
 		}
 	}
@@ -89,7 +94,7 @@ func hostedEngineCharge(p *ProjectLake, active int64) int64 {
 	return p.idleMemoryBytes + hostedEngineOverhead
 }
 
-func (s *DuckLakeStore) oldestIdleProjectLocked(exclude *ProjectLake, interactive bool) string {
+func (s *DuckLakeStore) oldestIdleProjectLocked(exclude *ProjectLake, preferRecentQueries bool) string {
 	var oldest, replaceableQuery string
 	recent := time.Now().Add(-30 * time.Second)
 	for id, p := range s.Projects {
@@ -99,13 +104,13 @@ func (s *DuckLakeStore) oldestIdleProjectLocked(exclude *ProjectLake, interactiv
 		if oldest == "" || p.lastUsed.Before(s.Projects[oldest].lastUsed) {
 			oldest = id
 		}
-		if interactive && p.query != nil && (p.leasesStarted <= 1 || p.lastUsed.Before(recent)) &&
+		if preferRecentQueries && p.query != nil && (p.leasesStarted <= 1 || p.lastUsed.Before(recent)) &&
 			(replaceableQuery == "" || p.lastUsed.Before(s.Projects[replaceableQuery].lastUsed)) {
 			replaceableQuery = id
 		}
 	}
 	// Prefer a one-off or stale query engine only when LRU already chose a
-	// query engine. Query reservations leave the writer eviction order intact.
+	// query engine. The writer eviction order stays the same.
 	if replaceableQuery != "" && s.Projects[oldest].query != nil {
 		return replaceableQuery
 	}
@@ -140,9 +145,10 @@ const (
 	hostedEngineWarm hostedEngineOutcome = iota
 	hostedEngineCold
 	hostedEngineEvicted
+	hostedEnginePreopened
 )
 
-var hostedEngineOutcomes = [...]string{"warm", "cold", "evicted"}
+var hostedEngineOutcomes = [...]string{"warm", "cold", "evicted", "preopened"}
 
 type hostedEngineMetrics struct {
 	registry *observability.Registry

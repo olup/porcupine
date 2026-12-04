@@ -28,6 +28,9 @@ func (s *Service) eventCatalog(ctx context.Context, input *lakeapi.EventCatalogI
 	if reader == nil {
 		return nil, apierr.New(503, "analytics storage is not configured")
 	}
+	if options.Event != "" {
+		s.queries.WarmHostedEngine(ctx, reader, options.ID)
+	}
 	out := &EventCatalogOutput{}
 	bounds, err := s.queries.Catalog(ctx, options.ID, func(ctx context.Context) error {
 		if refresh := s.eventCatalogRefresh; refresh != nil && options.Event == "" {

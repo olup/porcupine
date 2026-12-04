@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/olup/porcupine/internal/workermemory"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -19,7 +20,7 @@ func TestHostedQueryEngineEvictionPrefersOneTimeQueries(t *testing.T) {
 		t.Fatalf("query eviction chose %q, want one-time query engine", got)
 	}
 	if got := store.oldestIdleProjectLocked(nil, false); got != "hot" {
-		t.Fatalf("writer eviction chose %q, want oldest engine", got)
+		t.Fatalf("pressure eviction chose %q, want oldest engine", got)
 	}
 	writer.lastUsed = now.Add(-4 * time.Second)
 	if got := store.oldestIdleProjectLocked(nil, true); got != "writer" {
@@ -119,5 +120,49 @@ func TestDirectParquetStagingReservesBufferCapacity(t *testing.T) {
 	bounded := directParquetBuffer{limit: 100}
 	if _, err := encodeDirectParquet(t.Context(), columns, rows, &bounded); DirectLiveFallbackReason(err) != directFallbackFileSize {
 		t.Fatalf("encoding with oversized footer = %v", err)
+	}
+}
+
+func TestHostedQueryEngineWarmupRespectsSpareCapacity(t *testing.T) {
+	t.Parallel()
+	store := &DuckLakeStore{
+		Config:       DuckLakeConfig{Hosted: true, MemoryLimitMB: 64, MaxOpenProjects: 2},
+		memoryBudget: workermemory.Detect(),
+		Projects:     map[string]*ProjectLake{},
+		opening:      map[string]*projectOpening{},
+	}
+	requested := hostedQueryEngineKey("requested")
+	if !store.hasWarmEngineRoomLocked(requested) {
+		t.Fatal("empty hosted pool refused to warm an engine")
+	}
+
+	store.Projects[requested] = &ProjectLake{}
+	if store.hasWarmEngineRoomLocked(requested) {
+		t.Fatal("warmup raced a resident query engine")
+	}
+	delete(store.Projects, requested)
+	store.opening[requested] = &projectOpening{}
+	if store.hasWarmEngineRoomLocked(requested) {
+		t.Fatal("warmup raced an opening query engine")
+	}
+	delete(store.opening, requested)
+
+	store.Projects["writer"] = &ProjectLake{}
+	store.Projects[hostedQueryEngineKey("sibling")] = &ProjectLake{}
+	if store.hasWarmEngineRoomLocked(requested) {
+		t.Fatal("warmup exceeded the resident engine limit")
+	}
+	delete(store.Projects, "writer")
+	store.privateEngines = int(store.memoryBudget.EngineBytes() / (64<<20 + hostedEngineOverhead))
+	if store.hasWarmEngineRoomLocked(requested) {
+		t.Fatal("warmup exceeded the memory budget")
+	}
+	if len(store.Projects) != 1 || store.Projects[hostedQueryEngineKey("sibling")] == nil {
+		t.Fatal("warmup evicted a resident engine")
+	}
+	store.privateEngines = 0
+	store.closed = true
+	if store.hasWarmEngineRoomLocked(requested) {
+		t.Fatal("warmup admitted work after close")
 	}
 }
