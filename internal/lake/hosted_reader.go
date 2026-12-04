@@ -63,7 +63,7 @@ func (r *HostedReader) lease(ctx context.Context, project string) (*ProjectLake,
 		return nil, nil, err
 	}
 	HostedQueryPhase(ctx, "engine_lease", 0)
-	p, release, err := r.store.leaseHostedProjectExisting(ctx, project)
+	p, release, err := r.store.leaseHostedProjectExistingMode(ctx, project, leaseExistingQueryProject)
 	if err != nil {
 		return nil, nil, err
 	}

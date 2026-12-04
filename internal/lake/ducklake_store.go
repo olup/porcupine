@@ -284,10 +284,19 @@ func (s *DuckLakeStore) LeaseProject(ctx context.Context, project string) (*Proj
 // Caller holds s.mu on entry and return. Cold initialization reserves its
 // engine slot, then releases the mutex during credential/file/network work.
 func (s *DuckLakeStore) leaseProjectLocked(ctx context.Context, project string) (*ProjectLake, func(), error) {
-	return s.leaseProjectModeLocked(ctx, project, false)
+	return s.leaseProjectModeLocked(ctx, project, leaseAnyProject)
 }
 
-func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project string, existingOnly bool) (*ProjectLake, func(), error) {
+type projectLeaseMode uint8
+
+const (
+	leaseAnyProject projectLeaseMode = iota
+	leaseExistingProject
+	leaseExistingQueryProject
+)
+
+func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project string, mode projectLeaseMode) (*ProjectLake, func(), error) {
+	existingOnly := mode != leaseAnyProject
 	if _, err := s.sourceIDLocked(ctx); err != nil {
 		return nil, nil, err
 	}
@@ -325,7 +334,7 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 		if pending.err != nil {
 			return nil, nil, pending.err
 		}
-		return s.leaseProjectModeLocked(ctx, project, existingOnly)
+		return s.leaseProjectModeLocked(ctx, project, mode)
 	}
 	if p := s.Projects[project]; p != nil {
 		HostedQueryPhase(ctx, "engine_reservation", p.engineID)
@@ -339,7 +348,7 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 		if err != nil {
 			return nil, nil, err
 		}
-		if existingOnly {
+		if mode == leaseExistingQueryProject {
 			s.observeHostedEngine(hostedEngineWarm)
 		}
 		return p, release, nil
@@ -380,7 +389,7 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 		return nil, nil, err
 	}
 	s.Projects[project] = p
-	if existingOnly {
+	if mode == leaseExistingQueryProject {
 		s.observeHostedEngine(hostedEngineCold)
 	}
 	return p, s.addProjectLease(p), nil
