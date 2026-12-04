@@ -27,6 +27,15 @@ var journalSchemaV1 string
 //go:embed journal_project_queue_v10.sql
 var journalProjectQueueSchemaV10 string
 
+//go:embed journal_import_sources_v14.sql
+var journalImportSourcesV14 string
+
+//go:embed shared_import_sources_v34.sql
+var sharedImportSourcesV34 string
+
+//go:embed local_import_source_holds_v15.sql
+var localImportSourceHoldsV15 string
+
 //go:embed local_control_schema.sql
 var localControlSchemaV1 string
 
@@ -79,6 +88,8 @@ CREATE INDEX mutation_audit_deletion_members ON mutation_audit(deletion_id,seq) 
 	tenantExceptionUsageSchema + tenantExceptionBudgetSchema,
 	// 13: group standalone SQL property corrections in the mutation journal.
 	journalEventCorrectionSchema,
+	// 14: detached immutable sources and durable import execution metadata.
+	journalImportSourcesV14,
 }, adopt: func(ctx context.Context, tx *sql.Tx) (bool, error) {
 	return sqliteMetadataHas(ctx, tx, "journal_layout", "separate-control-v1")
 }}
@@ -141,7 +152,7 @@ WHERE kind='client_ingestion' AND revoked_at IS NULL;`
 // 12: durable error issues and fingerprint mappings.
 // 13: monthly exception usage.
 // 14: per-project feature flag definitions.
-var localControlSchema = schemaStore{name: "control", steps: []string{controlSchema + localControlSchemaV1, tenantDeletionSchema, managedArtifactOwnershipSchema, restoredArtifactHoldSchema, externalAuthSQLiteTriggers, usage.ControlSchema, catalogDescriptionSchema, credentialOwnerSchema, clientIngestionKeySchema, catalog.ControlSchema, sourceMapSchema, errorIssueSchema, tenantExceptionControlSchema, featureflags.Schema}, adopt: func(ctx context.Context, tx *sql.Tx) (bool, error) {
+var localControlSchema = schemaStore{name: "control", steps: []string{controlSchema + localControlSchemaV1, tenantDeletionSchema, managedArtifactOwnershipSchema, restoredArtifactHoldSchema, externalAuthSQLiteTriggers, usage.ControlSchema, catalogDescriptionSchema, credentialOwnerSchema, clientIngestionKeySchema, catalog.ControlSchema, sourceMapSchema, errorIssueSchema, tenantExceptionControlSchema, featureflags.Schema, localImportSourceHoldsV15}, adopt: func(ctx context.Context, tx *sql.Tx) (bool, error) {
 	return sqliteMetadataHas(ctx, tx, "local_control_source_id", "")
 }}
 
@@ -218,6 +229,8 @@ FOR EACH ROW WHEN (OLD.generation IS DISTINCT FROM NEW.generation) EXECUTE FUNCT
 	tenantExceptionControlSchema,
 	hostedEventCorrectionSchema,
 	featureflags.Schema,
+	// 34: detached immutable sources and durable import execution metadata.
+	sharedImportSourcesV34,
 }
 
 // sqliteMetadataHas reports whether metadata holds key, and value when one is given.
