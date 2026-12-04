@@ -45,24 +45,20 @@ func (r *directLiveCatchupReservation) release() {
 	}
 }
 
-func (c *directCatalog) directLiveSelections(ctx context.Context, batch LiveCommitBatch, now time.Time, window time.Duration, catchup *directLiveCatchupReservation) ([]int, []LiveCommitInput, bool, error) {
+func (c *directCatalog) directLiveSelections(ctx context.Context, batch LiveCommitBatch, now time.Time, window time.Duration, cached directLiveUUIDWindow, catchup *directLiveCatchupReservation) ([]int, []LiveCommitInput, bool, error) {
 	earliest := now
 	for _, input := range batch.Inputs {
 		if !input.AdmittedAt.IsZero() && input.AdmittedAt.Before(earliest) {
 			earliest = input.AdmittedAt
 		}
 	}
-	c.stats.AttemptedPGStatements++
-	watermark, known, err := loadDirectLiveUUIDs(ctx, c.tx, batch.Scope, batch.Inputs)
-	if err != nil {
-		return nil, nil, false, err
-	}
-	if watermark > c.snapshot.id {
+	if cached.snapshot > c.snapshot.id {
 		return nil, nil, false, ErrNativeEvidenceGap
 	}
 	var recent map[string]time.Time
-	if watermark < c.snapshot.id {
-		recent, err = c.recentNativeHeads(ctx, watermark, earliest.Add(-window), catchup)
+	if cached.snapshot < c.snapshot.id {
+		var err error
+		recent, err = c.recentNativeHeads(ctx, cached.snapshot, earliest.Add(-window), catchup)
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -75,7 +71,7 @@ func (c *directCatalog) directLiveSelections(ctx context.Context, batch LiveComm
 		if arrival.IsZero() {
 			arrival = now
 		}
-		admitted, indexed := known[uuid]
+		admitted, indexed := cached.known[uuid]
 		if at, found := recent[uuid]; found && (!indexed || at.After(admitted)) {
 			admitted, indexed = at, true
 		}
@@ -93,7 +89,7 @@ func (c *directCatalog) directLiveSelections(ctx context.Context, batch LiveComm
 	}
 	// The project write fence and pinned catalog snapshot protect this absence
 	// through commit. Selected inputs also contain each UUID at most once.
-	return positions, seed, len(known) == 0 && len(seed) == 0, nil
+	return positions, seed, len(cached.known) == 0 && len(seed) == 0, nil
 }
 
 func (c *directCatalog) recentNativeHeads(ctx context.Context, after int64, cutoff time.Time, catchup *directLiveCatchupReservation) (map[string]time.Time, error) {

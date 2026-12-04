@@ -186,6 +186,7 @@ func (s *Service) deleteHostedProject(ctx context.Context, project string) error
 	if err := s.beginControlProjectDeletion(ctx, project); err != nil {
 		return err
 	}
+	s.invalidateHostedCapture()
 	var completed bool
 	if err := s.control.QueryRowContext(ctx, `SELECT completed FROM project_deletions WHERE project_id=$1`, project).Scan(&completed); err != nil {
 		return apierr.New(503, "project deletion status unavailable")

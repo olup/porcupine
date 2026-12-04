@@ -297,19 +297,6 @@ func (b *Buffer) Accept(ctx context.Context, batch Batch, peer Peer, withReceipt
 			}
 		}
 	}
-	if b.lockAdmission != nil {
-		release, err := b.lockAdmission(ctx, batch.ProjectID)
-		if err != nil {
-			switch {
-			case errors.Is(err, ErrProjectFenced):
-				return nil, apierr.New(404, "project not found")
-			case errors.Is(err, ErrProjectQuarantined):
-				return nil, ErrProjectQuarantined
-			}
-			return nil, &Failure{Message: "project admission unavailable", Retry: true}
-		}
-		defer release()
-	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -329,6 +316,19 @@ func (b *Buffer) Accept(ctx context.Context, batch Batch, peer Peer, withReceipt
 		if withReceipts {
 			receipts[i] = BufferedReceipt{MessageID: input.Event.MessageID, UUID: input.Event.UUID}
 		}
+	}
+	if b.lockAdmission != nil {
+		release, err := b.lockAdmission(ctx, batch.ProjectID)
+		if err != nil {
+			switch {
+			case errors.Is(err, ErrProjectFenced):
+				return nil, apierr.New(404, "project not found")
+			case errors.Is(err, ErrProjectQuarantined):
+				return nil, ErrProjectQuarantined
+			}
+			return nil, &Failure{Message: "project admission unavailable", Retry: true}
+		}
+		defer release()
 	}
 	if b.journal != nil {
 		if err := b.journal.append(ctx, batch.ProjectID, owned); err != nil {

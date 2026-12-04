@@ -1,6 +1,7 @@
 package lake
 
 import (
+	"context"
 	"database/sql"
 	"testing"
 	"time"
@@ -52,40 +53,42 @@ func TestSharedNativeDirectLiveUUIDWindow(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	store := &DuckLakeStore{}
 	var aID int64
 	withTx(func(tx *sql.Tx) {
-		id, err := writeDirectLiveUUIDSnapshot(ctx, tx, a, 17, window)
+		prepared := directPreparedLive{
+			member: DirectLiveMember{Batch: LiveCommitBatch{Scope: a, ID: "batch"}}, now: now, window: window,
+			effective: []LiveCommitInput{binary, boundary, expired}, uuidInsertOnly: true,
+		}
+		id, err := store.writeDirectLiveIndex(ctx, tx, &prepared, 17, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		aID = id
-		if err := writeDirectLiveUUIDs(ctx, tx, id, []LiveCommitInput{binary, boundary, expired}, now, window, true, nil); err != nil {
+		prepared.effective, prepared.uuidInsertOnly = []LiveCommitInput{older}, false
+		if _, err := store.writeDirectLiveIndex(ctx, tx, &prepared, 17, 0); err != nil {
 			t.Fatal(err)
 		}
-		if err := writeDirectLiveUUIDs(ctx, tx, id, []LiveCommitInput{older}, now, window, false, nil); err != nil {
+		prepared.effective, prepared.duplicateFingerprint = nil, "fingerprint"
+		if _, err := store.writeDirectLiveIndex(ctx, tx, &prepared, 17, 0); err != nil {
 			t.Fatal(err)
 		}
-		otherID, err := writeDirectLiveUUIDSnapshot(ctx, tx, b, 18, window)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := writeDirectLiveUUIDs(ctx, tx, otherID, []LiveCommitInput{otherProject}, now, window, true, nil); err != nil {
-			t.Fatal(err)
-		}
-		if err := writeDirectDuplicateReceipt(ctx, tx, a, "batch", "fingerprint"); err != nil {
+		prepared.member.Batch.Scope = b
+		prepared.effective, prepared.duplicateFingerprint, prepared.uuidInsertOnly = []LiveCommitInput{otherProject}, "", true
+		if _, err := store.writeDirectLiveIndex(ctx, tx, &prepared, 18, 0); err != nil {
 			t.Fatal(err)
 		}
 	})
 	withTx(func(tx *sql.Tx) {
 		inputs := []LiveCommitInput{binary, boundary, expired}
-		snapshot, known, err := loadDirectLiveUUIDs(ctx, tx, a, inputs)
+		snapshot, known, err := loadDirectLiveUUIDsForTest(ctx, tx, a, inputs)
 		if err != nil || snapshot != 17 || len(known) != 2 || !known[binary.Event.UUID].Equal(binary.AdmittedAt) || !known[boundary.Event.UUID].Equal(boundary.AdmittedAt) {
 			t.Fatal("index lost the watermark, binary UUID, or exact window boundary", snapshot, known, err)
 		}
-		if snapshot, known, err := loadDirectLiveUUIDs(ctx, tx, b, inputs); err != nil || snapshot != 18 || len(known) != 1 || !known[binary.Event.UUID].Equal(otherProject.AdmittedAt) {
+		if snapshot, known, err := loadDirectLiveUUIDsForTest(ctx, tx, b, inputs); err != nil || snapshot != 18 || len(known) != 1 || !known[binary.Event.UUID].Equal(otherProject.AdmittedAt) {
 			t.Fatal("index crossed projects sharing the same stream ID", snapshot, known, err)
 		}
-		if snapshot, known, err := loadDirectLiveUUIDs(ctx, tx, otherStream, inputs); err != nil || snapshot != -1 || len(known) != 0 {
+		if snapshot, known, err := loadDirectLiveUUIDsForTest(ctx, tx, otherStream, inputs); err != nil || snapshot != -1 || len(known) != 0 {
 			t.Fatal("index crossed streams in the same project", snapshot, known, err)
 		}
 		if fingerprint, found, err := readDirectDuplicateReceipt(ctx, tx, b, "batch"); err != nil || found || fingerprint != "" {
@@ -100,7 +103,7 @@ func TestSharedNativeDirectLiveUUIDWindow(t *testing.T) {
 			newInput(binary.Event.UUID, retryAt.Add(2*time.Nanosecond)),
 		}}
 		catalog := directCatalog{tx: tx, snapshot: directSnapshot{id: 17}, stats: &DirectLiveCycleStats{}}
-		positions, _, insertOnly, err := catalog.directLiveSelections(ctx, batch, retryAt, window, nil)
+		positions, _, insertOnly, err := catalog.directLiveSelections(ctx, batch, retryAt, window, directLiveUUIDWindow{snapshot: snapshot, known: known}, nil)
 		if err != nil || len(positions) != 1 || positions[0] != 1 || insertOnly {
 			t.Fatal("wrong selection at the exact expiry boundary", positions, insertOnly, err)
 		}
@@ -110,7 +113,7 @@ func TestSharedNativeDirectLiveUUIDWindow(t *testing.T) {
 		if more, err := pruneDirectLiveUUIDs(ctx, tx, aID, now, 1); err != nil || !more {
 			t.Fatal("pruning did not report reaching its bound", more, err)
 		}
-		if _, known, err := loadDirectLiveUUIDs(ctx, tx, a, []LiveCommitInput{binary, boundary}); err != nil || len(known) != 1 || !known[binary.Event.UUID].Equal(binary.AdmittedAt) {
+		if _, known, err := loadDirectLiveUUIDsForTest(ctx, tx, a, []LiveCommitInput{binary, boundary}); err != nil || len(known) != 1 || !known[binary.Event.UUID].Equal(binary.AdmittedAt) {
 			t.Fatal("bounded pruning removed more than the oldest row", known, err)
 		}
 	})
@@ -118,10 +121,10 @@ func TestSharedNativeDirectLiveUUIDWindow(t *testing.T) {
 		t.Fatal("pruning did not finish one bounded batch", more, err)
 	}
 	withTx(func(tx *sql.Tx) {
-		if _, known, err := loadDirectLiveUUIDs(ctx, tx, a, []LiveCommitInput{binary, boundary}); err != nil || len(known) != 0 {
+		if _, known, err := loadDirectLiveUUIDsForTest(ctx, tx, a, []LiveCommitInput{binary, boundary}); err != nil || len(known) != 0 {
 			t.Fatal("expired row remained in the compact index", known, err)
 		}
-		if _, known, err := loadDirectLiveUUIDs(ctx, tx, b, []LiveCommitInput{binary}); err != nil || !known[binary.Event.UUID].Equal(otherProject.AdmittedAt) {
+		if _, known, err := loadDirectLiveUUIDsForTest(ctx, tx, b, []LiveCommitInput{binary}); err != nil || !known[binary.Event.UUID].Equal(otherProject.AdmittedAt) {
 			t.Fatal("pruning crossed projects", known, err)
 		}
 		if fingerprint, found, err := readDirectDuplicateReceipt(ctx, tx, a, "batch"); err != nil || !found || fingerprint != "fingerprint" {
@@ -165,7 +168,7 @@ INSERT INTO pc_native_direct_live_duplicates VALUES('source','one','stream','bat
 	inputs := []LiveCommitInput{{Event: event.Event{UUID: uuid}}}
 	for i, project := range []string{"one", "two"} {
 		scope := HostedProjectScope{Key: ProjectWriteKey{SourceID: "source", ProjectID: project}, StreamID: "stream"}
-		snapshot, known, err := loadDirectLiveUUIDs(ctx, tx, scope, inputs)
+		snapshot, known, err := loadDirectLiveUUIDsForTest(ctx, tx, scope, inputs)
 		want := time.Date(2026, 12, 2, 14+i, 0, 0, 0, time.UTC)
 		if err != nil || snapshot != 17+int64(i) || len(known) != 1 || !known[uuid].Equal(want) {
 			t.Fatalf("migrated project %s: snapshot=%d, UUIDs=%v, err=%v", project, snapshot, known, err)
@@ -175,4 +178,16 @@ INSERT INTO pc_native_direct_live_duplicates VALUES('source','one','stream','bat
 			t.Fatalf("migrated project %s receipt: fingerprint=%q, found=%v, err=%v", project, fingerprint, found, err)
 		}
 	}
+}
+
+func loadDirectLiveUUIDsForTest(ctx context.Context, tx *sql.Tx, scope HostedProjectScope, inputs []LiveCommitInput) (int64, map[string]time.Time, error) {
+	var snapshot sql.NullInt64
+	var matches []byte
+	if err := tx.QueryRowContext(ctx, `SELECT w.snapshot_id,w.matches FROM (SELECT 1) AS requested
+LEFT JOIN LATERAL (`+directLiveUUIDWindowSQL+`) w ON true`, scope.Key.SourceID, scope.Key.ProjectID,
+		scope.StreamID, directLiveInputUUIDs(inputs)).Scan(&snapshot, &matches); err != nil {
+		return 0, nil, err
+	}
+	window, err := decodeDirectLiveUUIDWindow(snapshot, matches)
+	return window.snapshot, window.known, err
 }

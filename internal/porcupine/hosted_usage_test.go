@@ -2,7 +2,6 @@ package porcupine
 
 import (
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -170,42 +169,30 @@ func TestSharedHostedTenantUsageIsTheEnforcedCounter(t *testing.T) {
 		t.Fatalf("get-tenant-usage after three hosted acceptances: %v", reported)
 	}
 	for _, node := range []*sharedJourneyNode{a, b} {
-		policy := &node.service.hosted.flusher.policy
-		policy.mu.Lock()
-		policy.refreshed = time.Time{}
-		policy.mu.Unlock()
-		var denied *tenantIngestionError
-		if err := policy.admit(ctx, tenant, 0); !errors.As(err, &denied) || denied.code != "ingestion_budget_exceeded" {
-			t.Fatalf("enforcement admitted past the reported budget: %v", err)
+		cache := node.service.hosted.capture
+		cache.mu.Lock()
+		cache.usageAt = time.Time{}
+		cache.mu.Unlock()
+		if err := cache.refresh(ctx); err != nil {
+			t.Fatal(err)
 		}
-		policy.mu.Lock()
-		used := policy.tenants[tenant].used
-		policy.mu.Unlock()
-		if strconv.FormatInt(used, 10) != reported["accepted_events"] {
-			t.Fatalf("enforcement counted %d, get-tenant-usage reported %v", used, reported["accepted_events"])
+		cache.mu.RLock()
+		counts := cache.usage[tenant]
+		cache.mu.RUnlock()
+		if strconv.FormatInt(counts[0], 10) != reported["accepted_events"] || strconv.FormatInt(counts[1], 10) != reported["accepted_exceptions"] {
+			t.Fatalf("capture counted %v, get-tenant-usage reported %v", counts, reported)
 		}
-		if err := policy.admit(ctx, defaultTenantID, 0); err != nil {
-			t.Fatal("another tenant's budget was charged", err)
-		}
+		sharedJourneyNative(t, node.host.URL, ingest, `{"type":"track","message_id":"over-budget","actor_id":"u","name":"message"}`, http.StatusTooManyRequests)
 	}
-	sharedJourneyNative(t, a.host.URL, ingest, `{"type":"track","message_id":"over-budget","actor_id":"u","name":"message"}`, http.StatusTooManyRequests)
 
 	budget(4)
 	reported = sharedJourneyHTTP(t, a.host.URL, http.MethodGet, "/api/v1/tenants/"+tenant+"/usage", adminToken, nil, nil, http.StatusOK)
 	if reported["accepted_events"] != "3" || reported["exception_ingestion_allowed"] != false || reported["remaining_events"] != "1" || reported["ingestion_allowed"] != true {
 		t.Fatalf("raising the budget changed consumption: %v", reported)
 	}
-	policy := &b.service.hosted.flusher.policy
-	policy.mu.Lock()
-	policy.refreshed = time.Time{}
-	policy.mu.Unlock()
-	if err := policy.admit(ctx, tenant, 0); err != nil {
-		t.Fatal("enforcement rejected an allowance get-tenant-usage reports", err)
-	}
-	var denied *tenantIngestionError
-	if err := policy.admit(ctx, tenant, 1); !errors.As(err, &denied) || denied.code != exceptionBudgetExceeded {
-		t.Fatalf("exception enforcement admitted past the reported budget: %v", err)
-	}
+	waitHostedCaptureRefresh(t, a.service)
+	sharedJourneyNative(t, a.host.URL, ingest, `{"type":"track","message_id":"within-raised-budget","actor_id":"u","name":"message"}`, http.StatusOK)
+
 }
 
 func TestSharedHostedQueryUsageRecoversOnlyAbandonedExecutions(t *testing.T) {

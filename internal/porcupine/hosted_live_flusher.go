@@ -64,34 +64,6 @@ func newHostedLiveFlusher(control *sql.DB, native *lakeapi.DuckLakeStore, coordi
 	}, nil
 }
 
-func (f *hostedLiveFlusher) lockLiveAdmission(ctx context.Context, project string) (_ func(), resultErr error) {
-	started := time.Now()
-	work, cancel := context.WithTimeout(ctx, hostedActivityControlTimeout)
-	stop := f.incarnation.cancelOnLoss(cancel)
-	defer func() {
-		f.metrics.observeHostedAdmissionGuard(work.Err(), resultErr, time.Since(started))
-		if resultErr != nil {
-			stop()
-		}
-	}()
-	tx, err := f.publisher.control.BeginTx(work, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		return nil, err
-	}
-	if _, err = lockActiveHostedProject(work, tx, project); err == nil {
-		var quarantined bool
-		err = tx.QueryRowContext(work, `SELECT EXISTS(SELECT 1 FROM hosted_recovery_pending WHERE project_id=$1 AND quarantine_code IS NOT NULL)`, project).Scan(&quarantined)
-		if err == nil && quarantined {
-			err = acceptance.ErrProjectQuarantined
-		}
-	}
-	if err != nil {
-		_ = tx.Rollback()
-		return nil, err
-	}
-	return func() { _ = tx.Rollback(); stop() }, nil
-}
-
 // FlushLive processes batches admitted by the buffered ingestion path.
 func (f *hostedLiveFlusher) FlushLive(ctx context.Context, b acceptance.FlushBatch) error {
 	if b.ID == "" || b.ProjectID == "" || len(b.Events) == 0 {
@@ -174,17 +146,21 @@ func (f *hostedLiveFlusher) FlushLive(ctx context.Context, b acceptance.FlushBat
 }
 
 func (f *hostedLiveFlusher) loadLiveBatch(ctx context.Context, scope lakeapi.HostedProjectScope, b acceptance.FlushBatch) (lakeapi.LiveCommitBatch, bool, error) {
-	batch := lakeapi.LiveCommitBatch{ID: b.ID, Scope: scope}
+	var tenant string
 	var quarantined bool
 	if err := f.publisher.control.QueryRowContext(ctx, `SELECT p.tenant_id,r.quarantine_code IS NOT NULL
-FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p.id=$1`, b.ProjectID).Scan(&batch.TenantID, &quarantined); err != nil {
+FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p.id=$1`, b.ProjectID).Scan(&tenant, &quarantined); err != nil {
 		return lakeapi.LiveCommitBatch{}, false, err
 	}
-	batch.Inputs = make([]lakeapi.LiveCommitInput, 0, len(b.Events))
+	return hostedLiveCommitBatch(scope, b, tenant), quarantined, nil
+}
+
+func hostedLiveCommitBatch(scope lakeapi.HostedProjectScope, b acceptance.FlushBatch, tenant string) lakeapi.LiveCommitBatch {
+	batch := lakeapi.LiveCommitBatch{ID: b.ID, Scope: scope, TenantID: tenant, Inputs: make([]lakeapi.LiveCommitInput, 0, len(b.Events))}
 	for _, input := range b.Events {
 		batch.Inputs = append(batch.Inputs, lakeapi.LiveCommitInput{Event: input.Input.Event, Identity: input.Input.Identity, AdmittedAt: input.AdmittedAt})
 	}
-	return batch, quarantined, nil
+	return batch
 }
 
 func (f *hostedLiveFlusher) finishLiveFlush(ctx context.Context, session *lakeapi.ProjectWriteSession, project string, quarantined bool, err error) error {
@@ -230,15 +206,16 @@ func (f *hostedLiveFlusher) needsLiveRecovery(ctx context.Context, scope lakeapi
 }
 
 type preparedHostedLiveCommit struct {
-	flusher       *hostedLiveFlusher
-	session       *lakeapi.ProjectWriteSession
-	fence         lakeapi.ProjectWriteFence
-	batch         lakeapi.LiveCommitBatch
-	canSplit      bool
-	checkpoint    lakeapi.NativeEffectCheckpoint
-	reservation   lakeapi.EventIDReservation
-	stager        *reservingHostedStager
-	outsideNative time.Duration
+	flusher           *hostedLiveFlusher
+	session           *lakeapi.ProjectWriteSession
+	fence             lakeapi.ProjectWriteFence
+	batch             lakeapi.LiveCommitBatch
+	canSplit          bool
+	checkpoint        lakeapi.NativeEffectCheckpoint
+	reservation       lakeapi.EventIDReservation
+	stager            *reservingHostedStager
+	outsideNative     time.Duration
+	publishWithNative bool
 }
 
 func (f *hostedLiveFlusher) prepareLiveCommit(ctx context.Context, session *lakeapi.ProjectWriteSession, fence lakeapi.ProjectWriteFence, batch lakeapi.LiveCommitBatch, canSplit bool) (*preparedHostedLiveCommit, error) {
@@ -264,6 +241,11 @@ func (p *preparedHostedLiveCommit) observeOutsideNative(phase string, elapsed ti
 func (p *preparedHostedLiveCommit) StageLiveEffects(ctx context.Context, selected lakeapi.SelectedLiveEffects) (lakeapi.StagedLiveEffects, error) {
 	started := time.Now()
 	defer func() { p.observeOutsideNative("effects_stage", time.Since(started)) }()
+	if p.publishWithNative {
+		// There are no effect objects to stage. The same PostgreSQL transaction
+		// will commit the native proof, advance the checkpoint, and meter usage.
+		return lakeapi.StagedLiveEffects{PlanID: output.EmptyLivePlanID(selected.TenantID, pipelineScope(selected.Scope))}, nil
+	}
 	if p.stager == nil {
 		publisher := p.flusher.publisher
 		plan, routing, err := publisher.plan(ctx, p.batch.TenantID, p.batch.Scope)
@@ -312,13 +294,15 @@ func (p *preparedHostedLiveCommit) finish(ctx context.Context, result lakeapi.Li
 	case lakeapi.CommittedLiveBatch:
 		f, batch, stager := p.flusher, p.batch, p.stager
 		if v.Fresh {
-			if stager == nil {
+			if stager == nil && !p.publishWithNative {
 				return output.ErrPipelineConflict
 			}
 			var refused uint64
-			for pipeline, count := range stager.refused {
-				slog.WarnContext(ctx, "hosted webhook output refused", "project_id", batch.Scope.Key.ProjectID, "batch_id", batch.ID, "pipeline_id", pipeline, "reason", stager.refusedReason, "references", count)
-				refused += count
+			if stager != nil {
+				for pipeline, count := range stager.refused {
+					slog.WarnContext(ctx, "hosted webhook output refused", "project_id", batch.Scope.Key.ProjectID, "batch_id", batch.ID, "pipeline_id", pipeline, "reason", stager.refusedReason, "references", count)
+					refused += count
+				}
 			}
 			if f.metrics != nil {
 				durability := f.liveDurability
@@ -331,7 +315,7 @@ func (p *preparedHostedLiveCommit) finish(ctx context.Context, result lakeapi.Li
 				}
 			}
 		}
-		if v.Evidence.Sequence <= p.checkpoint.Sequence {
+		if v.Evidence.Sequence <= p.checkpoint.Sequence || p.publishWithNative && v.Fresh {
 			return nil
 		}
 		if stager == nil || stager.binding == (output.PipelineBinding{}) {

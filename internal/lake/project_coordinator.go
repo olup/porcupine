@@ -186,6 +186,25 @@ func (s *ProjectWriteSession) RunNative(ctx context.Context, call func(context.C
 	if call == nil {
 		return ErrProjectWriteFenceStale
 	}
+	return s.run(ctx, func(ctx context.Context) error {
+		s.operations.Lock()
+		if err := ctx.Err(); err != nil {
+			s.operations.Unlock()
+			return err
+		}
+		bounded, finish := context.WithTimeout(ctx, s.owner.config.ProbeTimeout)
+		err := s.checkPhysicalSession(bounded)
+		finish()
+		s.operations.Unlock()
+		if err != nil {
+			s.cancel(ErrProjectWriteSessionLost)
+			return err
+		}
+		return call(ctx)
+	})
+}
+
+func (s *ProjectWriteSession) run(ctx context.Context, call func(context.Context) error) error {
 	s.callsMu.Lock()
 	if s.closing || s.ctx.Err() != nil || ctx.Err() != nil {
 		s.callsMu.Unlock()
@@ -200,19 +219,6 @@ func (s *ProjectWriteSession) RunNative(ctx context.Context, call func(context.C
 	nativeCtx, cancel := context.WithCancelCause(ctx)
 	stop := context.AfterFunc(s.ctx, func() { cancel(ErrProjectWriteSessionLost) })
 	defer func() { stop(); cancel(context.Canceled) }()
-	s.operations.Lock()
-	if err := nativeCtx.Err(); err != nil {
-		s.operations.Unlock()
-		return err
-	}
-	bounded, finish := context.WithTimeout(nativeCtx, s.owner.config.ProbeTimeout)
-	err := s.checkPhysicalSession(bounded)
-	finish()
-	s.operations.Unlock()
-	if err != nil {
-		s.cancel(ErrProjectWriteSessionLost)
-		return err
-	}
 	return call(nativeCtx)
 }
 

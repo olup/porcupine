@@ -41,9 +41,19 @@ func (j journal) append(ctx context.Context, project string, owned []BufferedEve
 	if err != nil {
 		return err
 	}
-	_, err = j.db.ExecContext(ctx, `INSERT INTO requests(project_id, admitted_at, payload) VALUES (?, ?, ?)`,
-		project, owned[0].AdmittedAt.UnixNano(), payload)
-	return err
+	// Keep cancellation of the insert separate from committing it. An
+	// interrupted autocommit statement can report cancellation after writing
+	// the row, leaving the durable queue ahead of the buffer's request order.
+	tx, err := j.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO requests(project_id, admitted_at, payload) VALUES (?, ?, ?)`,
+		project, owned[0].AdmittedAt.UnixNano(), payload); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (j journal) load(ctx context.Context, b *Buffer) error {

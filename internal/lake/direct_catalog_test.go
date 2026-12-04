@@ -58,6 +58,9 @@ func TestDuckLakeS3SharedPostgresDirectCatalogBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if stats.AttemptedPGStatements != 2 {
+		t.Fatalf("catalog layout used %d statements, want 2", stats.AttemptedPGStatements)
+	}
 	firstID := c.snapshot.nextFileID
 	commit := func(files []directFile, deletes []directDelete, statements int64) int64 {
 		t.Helper()
@@ -99,19 +102,19 @@ func TestDuckLakeS3SharedPostgresDirectCatalogBatch(t *testing.T) {
 	minimum, maximum := "13", "23"
 	b.stats[0] = directColumnStats{size: 50, nulls: 1, min: &minimum, max: &maximum}
 	a.id, b.id, d.id, e.id = firstID, firstID+2, firstID+3, firstID+4
-	seed := commit([]directFile{a, head, b, d, e}, nil, 4)
+	seed := commit([]directFile{a, head, b, d, e}, nil, 2)
 	deletion := func(target directFile, path string, begin int64, rows int64, replaces ...directFile) directDelete {
 		return directDelete{target: target, file: directFile{path: path, begin: begin, rows: rows, size: 100, footer: 25, groups: 1}, replaces: replaces}
 	}
 	old := commit(nil, []directDelete{
 		deletion(a, "old-a", seed+1, 1), deletion(b, "old-b", seed+1, 1), deletion(d, "old-d", seed+1, 1),
-	}, 4)
+	}, 3)
 	oldA := directFile{id: firstID + 5, uri: "s3://bucket/project/old-a"}
 	oldB := directFile{id: firstID + 6, uri: "s3://bucket/project/old-b"}
 	latest := commit([]directFile{file(events, "new-1", 8, "2026", "5"), file(events, "new-2", 9, "2026", "6")}, []directDelete{
 		deletion(a, "new-a", old, 2, oldA), deletion(b, "new-b", old, 3, oldB),
 		{target: d, wholeFile: true}, deletion(e, "new-e", old+1, 1),
-	}, 5)
+	}, 3)
 	stale, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -185,8 +188,8 @@ func TestDuckLakeS3SharedPostgresDirectCatalogSavepoint(t *testing.T) {
  (SELECT count(*) FROM meta.ducklake_table_column_stats))`))
 	}
 	beforeRejected := state()
-	// This constraint fails the file registration after the member has claimed
-	// a snapshot and written its table column stats.
+	// This constraint fails file registration after the member claims a snapshot
+	// and stages its proof.
 	if _, err := db.ExecContext(ctx, catalog.sql(fmt.Sprintf(`ALTER TABLE meta.ducklake_data_file ADD CONSTRAINT fixture_reject_file
  CHECK (begin_snapshot <= %d)`, snapshot(scopes[0])))); err != nil {
 		t.Fatal(err)

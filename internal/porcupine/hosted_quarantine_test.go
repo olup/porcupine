@@ -66,7 +66,7 @@ func TestHostedIngestionQuarantineHTTP(t *testing.T) {
 		healthyFlushed <- struct{}{}
 		return nil
 	})
-	s.hosted = &hostedRuntime{buffer: b, flusher: &hostedLiveFlusher{policy: hostedIngestionPolicy{db: s.control}}}
+	s.hosted = &hostedRuntime{buffer: b, capture: fixtureHostedCaptureCache(t, s, brokenKey, healthyKey)}
 	s.acceptance = b
 	t.Cleanup(func() { s.hosted = nil })
 
@@ -192,10 +192,32 @@ func TestDuckLakeS3SharedPostgresHostedQuarantineEvidenceGap(t *testing.T) {
 	repair()
 	waitHostedQuarantineState(t, a, func(s acceptance.BufferSnapshot) bool { return s.Events == 0 && len(s.QuarantinedProjects) == 0 })
 	assertHostedQuarantineRows(t, b, project, reader, "retained", "seed")
+	waitHostedCaptureRefresh(t, b.service)
 	capture(b, "after-repair", 200)
 	waitHostedQuarantineState(t, b, func(s acceptance.BufferSnapshot) bool { return s.Events == 0 })
 	assertHostedQuarantineRows(t, b, project, reader, "after-repair", "retained", "seed")
 	t.Logf("during quarantine %d events retained, %d dropped, and the second worker denied admission. All three accepted events are queryable after repair", state.Events, state.DroppedEvents)
+}
+
+// Wait for the worker's own poll after a shared recovery transition.
+func waitHostedCaptureRefresh(t *testing.T, s *Service) {
+	t.Helper()
+	var want int64
+	if err := s.control.QueryRowContext(t.Context(), `SELECT version FROM hosted_capture_version WHERE id=1`).Scan(&want); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(hostedCaptureFreshness)
+	for time.Now().Before(deadline) {
+		cache := s.hosted.capture
+		cache.mu.RLock()
+		current := cache.version
+		cache.mu.RUnlock()
+		if current >= want {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("worker did not observe the capture version %d", want)
 }
 
 func waitHostedQuarantineState(t *testing.T, n *sharedJourneyNode, predicate func(acceptance.BufferSnapshot) bool) acceptance.BufferSnapshot {

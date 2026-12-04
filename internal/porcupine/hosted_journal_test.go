@@ -211,7 +211,10 @@ coalesce(sum(live_events) FILTER (WHERE project_id=$2),0) FROM usage_rollups`, p
 		first = launch("30s", HostedLiveWriterDuckDB)
 	}
 
-	input := `{"type":"track","message_id":"replay","name":"journal event","actor_id":"test","timestamp":"2020-01-01T12:00:00Z"}`
+	input := `[
+		{"type":"track","message_id":"replay","name":"journal event","actor_id":"test","timestamp":"2020-01-01T12:00:00Z"},
+		{"type":"track","message_id":"replay-sibling","name":"journal sibling","actor_id":"test","timestamp":"2020-01-01T12:00:00Z"}
+	]`
 	schema := sharedJourneyHTTP(t, first.origin, "GET", "/ingest/v1/schema", "", nil, nil, 200)
 	description := schema["x-porcupine-acknowledgment"].(map[string]any)
 	if description["durability"] != "durable" || len(description["receipt_fields"].([]any)) != 2 {
@@ -219,19 +222,20 @@ coalesce(sum(live_events) FILTER (WHERE project_id=$2),0) FROM usage_rollups`, p
 	}
 	for _, key := range []string{ingest, ingest, otherIngest} {
 		ack := sharedJourneyNative(t, first.origin, key, input, 200)
-		if ack["durability"] != "durable" || ack["received"] != float64(1) || ack["duplicates"] != nil ||
-			len(ack["receipts"].([]any)[0].(map[string]any)) != 2 {
+		receipts := ack["receipts"].([]any)
+		if ack["durability"] != "durable" || ack["received"] != float64(2) || ack["duplicates"] != nil || len(receipts) != 2 ||
+			len(receipts[0].(map[string]any)) != 2 || len(receipts[1].(map[string]any)) != 2 {
 			t.Fatal("hosted acknowledgment was not journaled", ack)
 		}
 	}
-	pending, published := 3, 1
-	wantNames := []string{"journal event"}
+	pending, published := 3, 2
+	wantNames := []string{"journal event", "journal sibling"}
 	if switchWriter {
 		for _, key := range []string{ingest, otherIngest} {
 			sharedJourneyNative(t, first.origin, key, history, 200)
 		}
-		pending, published = 5, 2
-		wantNames = []string{"baseline event", "journal event"}
+		pending, published = 5, 3
+		wantNames = append([]string{"baseline event"}, wantNames...)
 	}
 	first.stopProcess(t, true)
 
@@ -240,9 +244,9 @@ coalesce(sum(live_events) FILTER (WHERE project_id=$2),0) FROM usage_rollups`, p
 		t.Fatal(err)
 	}
 	defer db.Close()
-	var rows int
-	if err := db.QueryRow("SELECT count(*) FROM requests WHERE batch_id IS NULL").Scan(&rows); err != nil || rows != pending {
-		t.Fatalf("after SIGKILL before native flush, pending rows = %d: %v", rows, err)
+	var rows, completeBatches int
+	if err := db.QueryRow(`SELECT count(*),sum(json_array_length(CAST(payload AS TEXT))=2) FROM requests WHERE batch_id IS NULL`).Scan(&rows, &completeBatches); err != nil || rows != pending || completeBatches != 3 {
+		t.Fatalf("after SIGKILL before native flush, pending rows = %d, complete two-event batches = %d: %v", rows, completeBatches, err)
 	}
 	// Hold the journal at the exact boundary after publication.
 	if _, err := db.Exec(`CREATE TRIGGER hold_ack BEFORE DELETE ON requests BEGIN SELECT RAISE(FAIL, 'test crash boundary'); END`); err != nil {

@@ -338,6 +338,61 @@ func nativeUsageReports(e lakeapi.NativeCommitEvidence) ([]usage.SourceTotals, e
 	}
 	return reports, nil
 }
+
+func (p *hostedEffectPublisher) publishWithNativeLiveTx(ctx context.Context, tx *sql.Tx, publishing map[string]*preparedHostedLiveCommit, evidence []lakeapi.NativeCommitEvidence) error {
+	if len(publishing) == 0 {
+		return nil
+	}
+	checkpoints := make([]output.DirectLiveCheckpoint, 0, len(evidence))
+	reports := make([]usage.SourceTotals, 0, len(evidence))
+	tenants, periods := make([]string, 0, len(evidence)), make([]string, 0, len(evidence))
+	counts, exceptions := make([]int64, 0, len(evidence)), make([]int64, 0, len(evidence))
+	for _, e := range evidence {
+		prepared := publishing[e.Scope.Key.ProjectID]
+		if prepared == nil {
+			continue
+		}
+		scope := pipelineScope(e.Scope)
+		if e.Kind != lakeapi.NativeCommitLive || e.Scope != prepared.batch.Scope || e.TenantID != prepared.batch.TenantID ||
+			e.OperationID != prepared.batch.ID || e.FenceEpoch != prepared.fence.Epoch ||
+			e.Effects != (lakeapi.StagedLiveEffects{PlanID: output.EmptyLivePlanID(e.TenantID, scope)}) {
+			return errHostedEvidenceBinding
+		}
+		usageReports, err := nativeUsageReports(e)
+		if err != nil {
+			return err
+		}
+		reports = append(reports, usageReports...)
+		checkpoints = append(checkpoints, output.DirectLiveCheckpoint{
+			Scope: scope, Tenant: e.TenantID, PreviousSequence: prepared.checkpoint.Sequence, PreviousProof: prepared.checkpoint.Fingerprint,
+			Sequence: e.Sequence, Proof: e.ProofFingerprint,
+		})
+		period, _ := tenantMonth(e.AccountedAt)
+		tenants, periods = append(tenants, e.TenantID), append(periods, period.Format(time.RFC3339))
+		counts, exceptions = append(counts, e.AcceptedLive), append(exceptions, e.AcceptedExceptions)
+	}
+	if len(checkpoints) == 0 {
+		return nil
+	}
+	if err := p.effects.AdvanceDirectLiveCheckpointsTx(ctx, tx, checkpoints); err != nil {
+		return err
+	}
+	if err := p.usage.PublishSourceTotalsTx(ctx, tx, reports); err != nil {
+		return err
+	}
+	// Groups can include multiple projects of the same tenant. Aggregate and
+	// acquire monthly ledger rows in a consistent order across group commits.
+	_, err := tx.ExecContext(ctx, `
+INSERT INTO tenant_usage(tenant_id,period_start,accepted_events,accepted_exceptions)
+SELECT tenant,period,sum(events)::bigint,sum(exceptions)::bigint
+FROM unnest($1::text[],$2::text[],$3::bigint[],$4::bigint[]) AS i(tenant,period,events,exceptions)
+GROUP BY tenant,period ORDER BY tenant,period
+ON CONFLICT(tenant_id,period_start) DO UPDATE SET
+ accepted_events=tenant_usage.accepted_events+excluded.accepted_events,
+ accepted_exceptions=tenant_usage.accepted_exceptions+excluded.accepted_exceptions`, tenants, periods, counts, exceptions)
+	return err
+}
+
 func (p *hostedEffectPublisher) publish(ctx context.Context, b output.PipelineBinding, e lakeapi.NativeCommitEvidence) error {
 	return p.publishEvidence(ctx, b, e, nil, false, lakeapi.ImmutableObjectRef{})
 }

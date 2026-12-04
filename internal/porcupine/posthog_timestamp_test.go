@@ -213,7 +213,7 @@ func TestPostHogClockCorrectionAgreesAcrossAcceptanceProfiles(t *testing.T) {
 		flush <- batch.Events[0].Input.Event
 		return nil
 	})
-	s.hosted = &hostedRuntime{buffer: buffer, flusher: &hostedLiveFlusher{policy: hostedIngestionPolicy{db: s.control}}}
+	s.hosted = &hostedRuntime{buffer: buffer, capture: fixtureHostedCaptureCache(t, s, key)}
 	s.acceptance = buffer
 	t.Cleanup(func() { s.hosted = nil })
 

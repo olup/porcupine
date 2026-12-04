@@ -25,9 +25,12 @@ const (
 
 var errDirectLiveMemberTimeout = fmt.Errorf("direct live member phase: %w", context.DeadlineExceeded)
 
+// ErrDirectLivePublication records a publication error before the grouped transaction could commit.
+var ErrDirectLivePublication = errors.New("direct live publication failed before commit")
+
 // DirectLiveMember binds one staged batch to a member of its write group.
-// Authorize runs inside that member's savepoint. Stager and Observe may run
-// concurrently with those of other members.
+// Authorize runs inside that member's savepoint when the group has no
+// authorization hook. Stager and Observe may run concurrently across members.
 type DirectLiveMember struct {
 	Session     *ProjectWriteSession
 	Batch       LiveCommitBatch
@@ -38,6 +41,19 @@ type DirectLiveMember struct {
 	Observe     LiveCommitObserver
 	Authorize   func(context.Context, *sql.Tx) error
 	Context     context.Context
+}
+
+type DirectLiveAuthorization struct {
+	Scope    HostedProjectScope
+	TenantID string
+}
+
+// DirectLiveGroupHooks run on the transaction holding the project locks.
+// Authorize returns an error per request and can fail the group separately.
+// Publish receives only successful, fresh commits before the transaction commits.
+type DirectLiveGroupHooks struct {
+	Authorize func(context.Context, *sql.Tx, []DirectLiveAuthorization) ([]error, error)
+	Publish   func(context.Context, *sql.Tx, []NativeCommitEvidence) error
 }
 
 type DirectLiveOutcome struct {
@@ -82,7 +98,12 @@ type directPreparedLive struct {
 // catalog metadata. The transaction runs on the PostgreSQL backend holding all
 // member project locks. Savepoints isolate member failures. Only a successful
 // outer commit returns fresh evidence. Results preserve the input order.
-func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *ProjectWriteGroup, members []DirectLiveMember) ([]DirectLiveOutcome, DirectLiveCycleStats) {
+func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *ProjectWriteGroup, members []DirectLiveMember,
+	hooks ...DirectLiveGroupHooks) ([]DirectLiveOutcome, DirectLiveCycleStats) {
+	var groupHooks DirectLiveGroupHooks
+	if len(hooks) > 0 {
+		groupHooks = hooks[0]
+	}
 	ctx, cancel := context.WithTimeout(ctx, directLiveCycleTimeout)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
@@ -131,7 +152,7 @@ func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *Projec
 	var catchupBytes atomic.Int64
 	stats.PrepareDuration = runDirectLivePhase(prepared, DirectLivePrepareWorkers, workDeadline, "prepare", func(ctx context.Context, p *directPreparedLive) {
 		catchup := directLiveCatchupReservation{total: &catchupBytes}
-		p.outcome.Result, p.outcome.Err = s.prepareDirectLive(ctx, p, &catchup)
+		p.outcome.Result, p.outcome.Err = s.prepareDirectLive(ctx, p, &catchup, groupHooks.Authorize != nil)
 		if p.outcome.Err != nil {
 			p.outcome.FallbackReason = DirectLiveFallbackReason(p.outcome.Err)
 			p.effective = nil
@@ -159,7 +180,7 @@ func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *Projec
 	}
 
 	started := time.Now()
-	s.commitPreparedDirectLive(ctx, group, prepared, &stats)
+	s.commitPreparedDirectLive(ctx, group, prepared, &stats, groupHooks)
 	stats.CommitDuration = time.Since(started)
 	for _, p := range prepared {
 		stats.AttemptedPGStatements += p.stats.AttemptedPGStatements
@@ -236,7 +257,7 @@ func directLivePhaseError(ctx context.Context, err error) error {
 	return err
 }
 
-func (s *DuckLakeStore) prepareDirectLive(ctx context.Context, p *directPreparedLive, catchup *directLiveCatchupReservation) (LiveCommitResult, error) {
+func (s *DuckLakeStore) prepareDirectLive(ctx context.Context, p *directPreparedLive, catchup *directLiveCatchupReservation, groupAuthorize bool) (LiveCommitResult, error) {
 	member, fence := p.member, p.fence
 	batch := member.Batch
 	if !member.Reservation.matches(fence, batch.ID, len(batch.Inputs)) {
@@ -246,7 +267,7 @@ func (s *DuckLakeStore) prepareDirectLive(ctx context.Context, p *directPrepared
 	if err != nil {
 		return nil, err
 	}
-	if member.Stager == nil || member.Authorize == nil {
+	if member.Stager == nil || member.Authorize == nil && !groupAuthorize {
 		return nil, errors.New("direct live commit requires effects staging and a control guard")
 	}
 	if err := s.checkDirectLiveCatalog(batch.Scope.Key); err != nil {
@@ -257,51 +278,29 @@ func (s *DuckLakeStore) prepareDirectLive(ctx context.Context, p *directPrepared
 		return nil, err
 	}
 	defer tx.Rollback()
-	started := time.Now()
+	p.now = s.liveCommitTime()
 	p.stats.AttemptedPGStatements++
-	stream, err := readHostedStream(ctx, tx, batch.Scope.Key)
+	bookkeeping, err := readDirectLiveBookkeeping(ctx, tx, batch, member.Checkpoint, p.now, member.Observe)
 	if err != nil {
 		return nil, err
 	}
-	if stream.Scope != batch.Scope {
-		return nil, ErrProjectWriteFenceStale
-	}
-	if member.Checkpoint.Sequence > 0 {
-		p.stats.AttemptedPGStatements++
-	}
-	err = verifyHostedPredecessor(ctx, tx, stream, member.Checkpoint)
-	member.Observe.since(LiveCommitPredecessor, started)
-	if err != nil {
-		return nil, err
-	}
-	started = time.Now()
-	p.stats.AttemptedPGStatements++
-	prior, found, err := readHostedProof(ctx, tx, batch.Scope, batch.ID)
-	member.Observe.since(LiveCommitProofLookup, started)
-	if err != nil {
-		return nil, err
-	}
-	if found {
+	stream := bookkeeping.stream
+	if prior := bookkeeping.prior; prior.Sequence > 0 {
 		if prior.Kind != NativeCommitLive || prior.InputFingerprint != fingerprint || prior.TenantID != batch.TenantID {
-			return nil, errors.New("native batch identity was reused with different validated input")
+			return nil, errLiveBatchIdentityChanged
 		}
 		if prior.Sequence > stream.High {
 			return nil, ErrNativeEvidenceGap
 		}
 		return CommittedLiveBatch{Evidence: prior}, nil
 	}
-	p.stats.AttemptedPGStatements++
-	duplicateFingerprint, found, err := readDirectDuplicateReceipt(ctx, tx, batch.Scope, batch.ID)
-	if err != nil {
-		return nil, err
-	}
-	if found {
-		if duplicateFingerprint != fingerprint {
-			return nil, errors.New("native batch identity was reused with different validated input")
+	if duplicate := bookkeeping.duplicate; duplicate.Valid {
+		if duplicate.String != fingerprint {
+			return nil, errLiveBatchIdentityChanged
 		}
 		return DuplicateLiveBatch{}, nil
 	}
-	started = time.Now()
+	started := time.Now()
 	err = stream.authorize(fence, batch.TenantID, true)
 	member.Observe.since(LiveCommitFence, started)
 	if err != nil {
@@ -312,7 +311,6 @@ func (s *DuckLakeStore) prepareDirectLive(ctx context.Context, p *directPrepared
 	if err != nil {
 		return nil, err
 	}
-	p.now = s.liveCommitTime()
 	p.window = member.DedupWindow
 	if p.window == 0 {
 		p.window = defaultDirectLiveDedupWindow
@@ -321,7 +319,7 @@ func (s *DuckLakeStore) prepareDirectLive(ctx context.Context, p *directPrepared
 		return nil, errors.New("direct live deduplication window must be positive")
 	}
 	started = time.Now()
-	positions, seed, insertOnly, err := c.directLiveSelections(ctx, batch, p.now, p.window, catchup)
+	positions, seed, insertOnly, err := c.directLiveSelections(ctx, batch, p.now, p.window, bookkeeping.window, catchup)
 	member.Observe.since(LiveCommitHeads, started)
 	if err != nil {
 		return nil, err
@@ -367,8 +365,7 @@ func (s *DuckLakeStore) prepareDirectLive(ctx context.Context, p *directPrepared
 	sequence := member.Checkpoint.Sequence + 1
 	accountedAt := p.now
 	started = time.Now()
-	p.stats.AttemptedPGStatements++
-	totals, err := readHostedTotals(ctx, tx, batch.Scope, sequence, accountedAt, int64(len(selected)), 0)
+	totals, err := addHostedTotals(bookkeeping.total, int64(len(selected)), 0)
 	member.Observe.since(LiveCommitTotals, started)
 	if err != nil {
 		return nil, err
@@ -424,7 +421,8 @@ func (s *DuckLakeStore) stageDirectLiveProof(ctx context.Context, p *directPrepa
 	return err
 }
 
-func (s *DuckLakeStore) commitPreparedDirectLive(ctx context.Context, group *ProjectWriteGroup, prepared []*directPreparedLive, stats *DirectLiveCycleStats) {
+func (s *DuckLakeStore) commitPreparedDirectLive(ctx context.Context, group *ProjectWriteGroup, prepared []*directPreparedLive, stats *DirectLiveCycleStats,
+	hooks DirectLiveGroupHooks) {
 	ready := make([]*directPreparedLive, 0, len(prepared))
 	for _, p := range prepared {
 		if p.outcome.Err == nil && p.outcome.Result == nil {
@@ -438,24 +436,63 @@ func (s *DuckLakeStore) commitPreparedDirectLive(ctx context.Context, group *Pro
 	defer cancel()
 
 	started := time.Now()
-	err := group.RunControlTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	stats.AttemptedPGStatements++
+	err := group.runControlTx(ctx, "", func(ctx context.Context, tx *sql.Tx, held map[int64]bool) error {
+		if hooks.Authorize != nil {
+			members := make([]*directPreparedLive, 0, len(ready))
+			requests := make([]DirectLiveAuthorization, 0, len(ready))
+			for _, p := range ready {
+				if err := context.Cause(p.ctx); err != nil {
+					p.outcome.Err = err
+					continue
+				}
+				if !group.ownsFence(p.fence, held) {
+					p.outcome.Err = ErrProjectWriteFenceStale
+					continue
+				}
+				members = append(members, p)
+				batch := p.member.Batch
+				requests = append(requests, DirectLiveAuthorization{Scope: batch.Scope, TenantID: batch.TenantID})
+			}
+			if len(requests) > 0 {
+				errs, err := hooks.Authorize(ctx, tx, requests)
+				if err != nil {
+					return err
+				}
+				if len(errs) != len(requests) {
+					return errors.New("group live authorization returned a different number of results")
+				}
+				for i, p := range members {
+					p.outcome.Err = errs[i]
+				}
+			}
+		}
+		single := len(ready) == 1
 		exec := func(statement string) error {
 			stats.AttemptedPGStatements++
 			_, err := tx.ExecContext(ctx, statement)
 			return err
 		}
-		if err := exec(`SET LOCAL lock_timeout='250ms'`); err != nil {
-			return err
-		}
 		for _, p := range ready {
+			if p.outcome.Err != nil {
+				continue
+			}
 			if err := context.Cause(p.ctx); err != nil {
 				p.outcome.Err = err
 				continue
 			}
-			if err := exec("SAVEPOINT pc_direct_live_member"); err != nil {
-				return err
+			if !single {
+				if err := exec("SAVEPOINT pc_direct_live_member"); err != nil {
+					return err
+				}
 			}
-			p.outcome.Err = directLivePhaseError(ctx, s.writePreparedDirectLive(ctx, group, tx, p))
+			p.outcome.Err = directLivePhaseError(ctx, s.writePreparedDirectLive(ctx, group, tx, held, p, hooks.Authorize == nil))
+			if single {
+				if p.outcome.Err != nil {
+					return p.outcome.Err
+				}
+				continue
+			}
 			if p.outcome.Err != nil {
 				if err := exec("ROLLBACK TO SAVEPOINT pc_direct_live_member"); err != nil {
 					return fmt.Errorf("rollback direct live member: %w", err)
@@ -463,6 +500,19 @@ func (s *DuckLakeStore) commitPreparedDirectLive(ctx context.Context, group *Pro
 			}
 			if err := exec("RELEASE SAVEPOINT pc_direct_live_member"); err != nil {
 				return err
+			}
+		}
+		if hooks.Publish != nil {
+			evidence := make([]NativeCommitEvidence, 0, len(ready))
+			for _, p := range ready {
+				if p.outcome.Err == nil && p.duplicateFingerprint == "" {
+					evidence = append(evidence, p.evidence)
+				}
+			}
+			if len(evidence) > 0 {
+				if err := hooks.Publish(ctx, tx, evidence); err != nil {
+					return errors.Join(ErrDirectLivePublication, err)
+				}
 			}
 		}
 		return nil
@@ -490,13 +540,14 @@ func (s *DuckLakeStore) commitPreparedDirectLive(ctx context.Context, group *Pro
 	}
 }
 
-func (s *DuckLakeStore) writePreparedDirectLive(ctx context.Context, group *ProjectWriteGroup, tx *sql.Tx, p *directPreparedLive) error {
-	p.stats.AttemptedPGStatements++
-	if err := group.OwnsFence(ctx, tx, p.fence); err != nil {
-		return err
+func (s *DuckLakeStore) writePreparedDirectLive(ctx context.Context, group *ProjectWriteGroup, tx *sql.Tx, held map[int64]bool, p *directPreparedLive, authorizeMember bool) error {
+	if !group.ownsFence(p.fence, held) {
+		return ErrProjectWriteFenceStale
 	}
-	if err := p.member.Authorize(ctx, tx); err != nil {
-		return err
+	if authorizeMember {
+		if err := p.member.Authorize(ctx, tx); err != nil {
+			return err
+		}
 	}
 	if err := context.Cause(p.ctx); err != nil {
 		return err
@@ -511,22 +562,15 @@ func (s *DuckLakeStore) writePreparedDirectLive(ctx context.Context, group *Proj
 			latest.nextCatalogID != pinned.nextCatalogID || latest.nextFileID != pinned.nextFileID || !latest.time.Equal(pinned.time) {
 			return errDirectSnapshotConflict
 		}
-		scope := p.member.Batch.Scope
 		p.stats.AttemptedPGStatements++
 		if err := lockHostedStreamGeneration(ctx, tx, p.stream); err != nil {
 			return err
 		}
-		if err := s.writeDirectLiveIndex(ctx, tx, p, p.catalog.snapshot.id); err != nil {
-			return err
-		}
-		p.stats.AttemptedPGStatements++
-		return writeDirectDuplicateReceipt(ctx, tx, scope, p.member.Batch.ID, p.duplicateFingerprint)
+		_, err = s.writeDirectLiveIndex(ctx, tx, p, p.catalog.snapshot.id, 0)
+		return err
 	}
 	p.catalog.bookkeepingChange = p.bookkeepingChange
 	if err := p.catalog.commitSnapshot(ctx, p.files, p.deletes); err != nil {
-		return err
-	}
-	if err := s.writeDirectLiveIndex(ctx, tx, p, p.catalog.snapshot.id+1); err != nil {
 		return err
 	}
 	count := len(p.files)
@@ -535,19 +579,6 @@ func (s *DuckLakeStore) writePreparedDirectLive(ctx context.Context, group *Proj
 			count++
 		}
 	}
-	p.stats.AttemptedPGStatements++
-	return s.finishDirectUploadIntent(ctx, tx, p.evidence.Scope, p.fence, p.attemptID, count)
-}
-
-func (s *DuckLakeStore) writeDirectLiveIndex(ctx context.Context, tx *sql.Tx, p *directPreparedLive, snapshot int64) error {
-	scope := p.member.Batch.Scope
-	p.stats.AttemptedPGStatements++
-	scopeID, err := writeDirectLiveUUIDSnapshot(ctx, tx, scope, snapshot, p.window)
-	if err != nil {
-		return err
-	}
-	if len(p.effective) > 0 {
-		return writeDirectLiveUUIDs(ctx, tx, scopeID, p.effective, p.now, p.window, p.uuidInsertOnly, &p.stats)
-	}
-	return nil
+	_, err := s.writeDirectLiveIndex(ctx, tx, p, p.catalog.snapshot.id+1, count)
+	return err
 }

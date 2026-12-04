@@ -1,0 +1,231 @@
+package porcupine
+
+import (
+	"bufio"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"net"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/olup/porcupine/internal/acceptance"
+	eventapi "github.com/olup/porcupine/internal/event"
+)
+
+func TestDuckLakeS3SharedPostgresHostedRoundTrips(t *testing.T) {
+	t.Parallel()
+	skipInShort(t)
+	fixture := nativeS3Fixture(t)
+	dsn, wire := recordHostedPostgresWire(t, sharedPostgresDSN(t))
+	config := hostedJourneyConfig(t, dsn, fixture)
+	config.AcceptanceMode = AcceptanceModeDurable
+	config.HostedLiveWriter = HostedLiveWriterDirect
+	config.DBPath = filepath.Join(t.TempDir(), "acceptance.db")
+	buffer := acceptance.DefaultBufferConfig()
+	buffer.FlushInterval = time.Hour
+	service, host, _ := hostedCleanupWorkerWithBuffer(t, config, buffer)
+	service.pipelines.Stop()
+	service.exports.Stop()
+	service.stopUsage()
+	service.eventCatalogRefresh.Stop()
+	<-service.eventCatalogRefresh.Done()
+	project, key := sharedJourneyProject(t, host.URL, defaultTenantID, "wire count")
+	hostedCleanupWrite(t, service, project, "warm direct writer")
+	// Observe the version that includes project creation before the cold lookup.
+	if err := service.hosted.capture.refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	capture := func() {
+		t.Helper()
+		payload, err := json.Marshal(map[string]any{
+			"api_key": key, "event": "postgres wire count", "uuid": eventapi.NewID(),
+			"properties": map[string]any{"distinct_id": "actor"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ack := sharedJourneyHTTP(t, host.URL, "POST", "/capture/", "", payload, nil, 200)
+		if ack["durability"] != "durable" || ack["received"] != float64(1) {
+			t.Fatalf("expected one durably accepted event, got %v", ack)
+		}
+	}
+	wire.take()
+	capture()
+	cold := wire.take()
+	if len(cold.exchanges) != 1 || cold.statements != 1 {
+		t.Errorf("first capture made %d PostgreSQL exchanges and %d statements, want one of each: %q", len(cold.exchanges), cold.statements, cold.exchanges)
+	}
+	capture()
+	warm := wire.take()
+	if len(warm.exchanges) != 0 || warm.statements != 0 {
+		t.Errorf("warm capture made %d PostgreSQL exchanges and %d statements: %q", len(warm.exchanges), warm.statements, warm.exchanges)
+	}
+	t.Logf("capture exchanges: %d cold, %d warm", len(cold.exchanges), len(warm.exchanges))
+
+	if err := service.hosted.buffer.Drain(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	flush := wire.take()
+	t.Logf("one-project drain: %d PostgreSQL exchanges and %d statements", len(flush.exchanges), flush.statements)
+	// This flush used 96 exchanges and 95 statements at 6928465. It now
+	// uses 30 and 27. A different pooled connection can prepare more statements.
+	const flushExchangeBudget = 35
+	const flushStatementBudget = 28
+	if len(flush.exchanges) == 0 || len(flush.exchanges) > flushExchangeBudget || flush.statements > flushStatementBudget {
+		t.Errorf("drain made %d PostgreSQL exchanges and %d statements, want at most %d and %d: %q",
+			len(flush.exchanges), flush.statements, flushExchangeBudget, flushStatementBudget, flush.exchanges)
+	}
+	var published int
+	if err := service.control.QueryRowContext(t.Context(), `SELECT coalesce(sum(live_events),0) FROM usage_rollups WHERE project_id=$1`, project).Scan(&published); err != nil || published != 3 {
+		t.Fatalf("usage after warmup and drain = %d, want 3 events: %v", published, err)
+	}
+}
+
+// Count frontend boundaries that request a server response. PostgreSQL's
+// extended protocol can execute several commands before one Sync. A separate
+// Parse/Describe/Sync takes an exchange even though it executes no statement.
+// SimpleQuery also covers a COPY stream. Its data frames carry no extra Sync.
+// Every SimpleQuery in the measured paths contains one command.
+type hostedPostgresWire struct {
+	mu    sync.Mutex
+	trace hostedPostgresWireTrace
+}
+
+type hostedPostgresWireTrace struct {
+	exchanges  []string
+	statements int
+}
+
+func (w *hostedPostgresWire) add(query string, message byte) {
+	query = strings.TrimSpace(query)
+	// These periodic statements run independently of request and flush work.
+	if strings.HasPrefix(query, "UPDATE hosted_worker_incarnations") ||
+		strings.Contains(query, "FROM hosted_capture_version v WHERE id=1") {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if message != 'E' {
+		w.trace.exchanges = append(w.trace.exchanges, query)
+	}
+	if message != 'S' {
+		w.trace.statements++
+	}
+}
+
+func (w *hostedPostgresWire) take() hostedPostgresWireTrace {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	trace := w.trace
+	w.trace = hostedPostgresWireTrace{}
+	return trace
+}
+
+func recordHostedPostgresWire(t *testing.T, dsn string) (string, *hostedPostgresWire) {
+	t.Helper()
+	u, err := url.Parse(dsn)
+	if err != nil || !net.ParseIP(u.Hostname()).IsLoopback() || u.Port() == "" {
+		t.Fatal("wire recording requires an isolated loopback PostgreSQL fixture")
+	}
+	upstream := u.Host
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		_ = listener.Close()
+		<-done
+	})
+	wire := &hostedPostgresWire{}
+	go func() {
+		defer close(done)
+		var connections sync.WaitGroup
+		defer connections.Wait()
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			connections.Go(func() { wire.forward(conn, upstream) })
+		}
+	}()
+	u.Host = listener.Addr().String()
+	q := u.Query()
+	q.Set("sslmode", "disable")
+	u.RawQuery = q.Encode()
+	return u.String(), wire
+}
+
+func (w *hostedPostgresWire) forward(client net.Conn, upstream string) {
+	defer client.Close()
+	server, err := net.DialTimeout("tcp", upstream, 2*time.Second)
+	if err != nil {
+		return
+	}
+	defer server.Close()
+	go func() {
+		defer client.Close()
+		_, _ = io.Copy(client, server)
+	}()
+	reader := bufio.NewReader(client)
+	var startup [4]byte
+	if _, err := io.ReadFull(reader, startup[:]); err != nil {
+		return
+	}
+	if _, err := server.Write(startup[:]); err != nil {
+		return
+	}
+	if _, err := io.CopyN(server, reader, int64(binary.BigEndian.Uint32(startup[:]))-4); err != nil {
+		return
+	}
+	prepared := map[string]string{}
+	var pending string
+	var header [5]byte
+	var frame []byte
+	for {
+		if _, err := io.ReadFull(reader, header[:]); err != nil {
+			return
+		}
+		size := int(binary.BigEndian.Uint32(header[1:])) - 4
+		if size < 0 || size > 64<<20 {
+			return
+		}
+		if cap(frame) < len(header)+size {
+			frame = make([]byte, len(header)+size)
+		}
+		frame = frame[:len(header)+size]
+		copy(frame, header[:])
+		body := frame[len(header):]
+		if _, err := io.ReadFull(reader, body); err != nil {
+			return
+		}
+		switch header[0] {
+		case 'P': // Parse names a prepared statement.
+			name, rest, _ := strings.Cut(string(body), "\x00")
+			pending, _, _ = strings.Cut(rest, "\x00")
+			prepared[name] = pending
+		case 'B': // Bind names the portal first and the statement second.
+			_, rest, _ := strings.Cut(string(body), "\x00")
+			name, _, _ := strings.Cut(rest, "\x00")
+			pending = prepared[name]
+		case 'E': // Execute starts a command within the extended exchange.
+			w.add(pending, header[0])
+		case 'Q': // SimpleQuery carries the SQL directly.
+			query, _, _ := strings.Cut(string(body), "\x00")
+			w.add(query, header[0])
+		case 'S': // Sync ends an extended-protocol exchange.
+			w.add(pending, header[0])
+			pending = ""
+		}
+		if _, err := server.Write(frame); err != nil {
+			return
+		}
+	}
+}
