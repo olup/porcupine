@@ -41,12 +41,17 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 	if store.queryParquet == nil {
 		t.Fatal("hosted reader did not start its Parquet cache")
 	}
-	var objectGets atomic.Int64
+	var objectGets, objectHeads atomic.Int64
 	s3Options := store.Remote.client.Options()
 	upstream := s3Options.HTTPClient
 	s3Options.HTTPClient = hostedQueryCacheHTTPClient(func(request *http.Request) (*http.Response, error) {
-		if request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, ".parquet") {
-			objectGets.Add(1)
+		if strings.HasSuffix(request.URL.Path, ".parquet") {
+			switch request.Method {
+			case http.MethodGet:
+				objectGets.Add(1)
+			case http.MethodHead:
+				objectHeads.Add(1)
+			}
 		}
 		return upstream.Do(request)
 	})
@@ -147,6 +152,9 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 	}
 	if objectGets.Load() <= beforeRewrite {
 		t.Fatal("query did not fetch the replacement Parquet after compaction")
+	}
+	if heads := objectHeads.Load(); heads != 0 {
+		t.Fatalf("cached engines issued %d S3 HEAD requests for catalog Parquet files", heads)
 	}
 
 	readCount := func(want string) {

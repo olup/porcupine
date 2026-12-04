@@ -332,6 +332,7 @@ func (s *DuckLakeStore) openHostedQueryEngine(ctx context.Context, head hostedQu
 	}
 	dataPath := s.Remote.projectPath(project)
 	allowedPaths := "[]"
+	var publishSizes func(map[string]int64)
 	if s.queryParquet == nil {
 		caFile, err := s.Remote.Configure(ctx, db, project)
 		if err != nil {
@@ -342,7 +343,7 @@ func (s *DuckLakeStore) openHostedQueryEngine(ctx context.Context, head hostedQu
 		}
 	} else {
 		var bearer string
-		dataPath, bearer, p.query.revoke, err = s.queryParquet.register(head.scope)
+		dataPath, bearer, p.query.revoke, publishSizes, err = s.queryParquet.register(head.scope)
 		if err != nil {
 			return fail(err)
 		}
@@ -370,7 +371,7 @@ func (s *DuckLakeStore) openHostedQueryEngine(ctx context.Context, head hostedQu
 		}
 	}
 	HostedQueryPhase(ctx, "catalog_cache_fill", p.engineID)
-	p.query.catalog, err = newHostedQueryCatalog(ctx, db, s, head, dataPath)
+	p.query.catalog, err = newHostedQueryCatalog(ctx, db, s, head, dataPath, publishSizes)
 	if err != nil {
 		return fail(err)
 	}

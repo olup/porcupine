@@ -129,6 +129,8 @@ Hosted workers can reuse Parquet copies from S3 across queries. The cache uses t
 
 The cache evicts least recently used files to stay within its limit. Files can stay cached when DuckDB closes a project's engine. A worker starts with an empty cache after restart. Allow room for the cache alongside engine spill and other temporary files, and protect the scratch directory as analytical data. A file larger than 32 MiB uses direct S3 range reads. Queries use DuckLake's S3 read path when the cache cannot serve their catalog layout.
 
+The worker can use a Parquet file's size from the validated catalog copy to skip an S3 metadata request before downloading it. The download must match the recorded size before the worker can cache it. Files without a catalog size use an S3 HEAD request.
+
 ## Drain a worker
 
 Remove the worker from the ingress before planned shutdown. Allow ten seconds for HTTP shutdown, 30 seconds for the buffer drain, and time for cleanup. The worker waits up to five more seconds for canceled analytics and maintenance after draining. In-flight flushes and other jobs can extend shutdown. Inspect the worker's shutdown result. If the drain fails in durable mode, restart with the same journal. In buffered mode, use stable producer IDs to retry interrupted writes and verify which acknowledged events reached DuckLake.

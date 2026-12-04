@@ -103,7 +103,7 @@ func TestSharedHostedQueryCatalogRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Rename(directory+"-hidden", directory) })
-	catalog, err := newHostedQueryCatalog(ctx, reader, store, old, directory)
+	catalog, err := newHostedQueryCatalog(ctx, reader, store, old, directory, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

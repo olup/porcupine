@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ const hostedQueryMetadataCatalog = "query_metadata"
 const hostedQueryDuckLakeExtension = "417a9117f5"
 const hostedQueryMaxMetadataBytes = 16 << 20
 const hostedQueryMaxMetadataRows = 250_000
+const hostedQueryMaxFileSizeHintBytes = 1 << 20
 
 var errHostedQueryCatalog = errors.New("unsupported hosted query catalog")
 
@@ -79,12 +81,13 @@ const hostedQueryFileExists = `EXISTS (
 )`
 
 type hostedQueryCatalog struct {
-	postgres  *sql.DB
-	head      hostedQueryHead
-	basePath  string
-	dataPath  string
-	encrypted bool
-	clone     hostedQueryCatalogClone
+	postgres     *sql.DB
+	head         hostedQueryHead
+	basePath     string
+	dataPath     string
+	encrypted    bool
+	clone        hostedQueryCatalogClone
+	publishSizes func(map[string]int64)
 }
 
 type hostedQueryCatalogClone struct {
@@ -105,7 +108,7 @@ func (b *hostedQueryMetadataBudget) add(values [][]byte) bool {
 	return b.bytes <= hostedQueryMaxMetadataBytes && b.rows <= hostedQueryMaxMetadataRows
 }
 
-func newHostedQueryCatalog(ctx context.Context, db *sql.DB, store *DuckLakeStore, head hostedQueryHead, dataPath string) (*hostedQueryCatalog, error) {
+func newHostedQueryCatalog(ctx context.Context, db *sql.DB, store *DuckLakeStore, head hostedQueryHead, dataPath string, publishSizes func(map[string]int64)) (*hostedQueryCatalog, error) {
 	scope := head.scope
 	if store.SharedCatalog == nil || store.Remote == nil || scope.Key.SourceID != store.Config.SharedSourceID || scope.Key.ProjectID == "" ||
 		scope.CatalogID != SharedNativeCatalogID(scope.Key.SourceID, scope.Key.ProjectID) || scope.StreamID == "" {
@@ -116,7 +119,7 @@ func newHostedQueryCatalog(ctx context.Context, db *sql.DB, store *DuckLakeStore
 		dataPath = basePath
 	}
 	c := &hostedQueryCatalog{postgres: store.SharedCatalog, basePath: basePath, dataPath: dataPath,
-		encrypted: store.Config.Encrypted}
+		encrypted: store.Config.Encrypted, publishSizes: publishSizes}
 	var extension string
 	err := db.QueryRowContext(ctx, `SELECT extension_version FROM duckdb_extensions() WHERE extension_name='ducklake' AND loaded`).Scan(&extension)
 	if err != nil || extension != hostedQueryDuckLakeExtension {
@@ -184,7 +187,63 @@ func (c *hostedQueryCatalog) copy(ctx context.Context, db *sql.DB, head hostedQu
 		return err
 	}
 	c.head, c.clone = head, clone
+	if c.publishSizes != nil {
+		// An unsupported file layout can continue to use S3 HEAD.
+		sizes, _ := hostedQueryParquetSizes(ctx, local, head.snapshot)
+		c.publishSizes(sizes)
+	}
 	return nil
+}
+
+func hostedQueryParquetSizes(ctx context.Context, local *sql.Conn, snapshot int64) (map[string]int64, error) {
+	rows, err := local.QueryContext(ctx, `
+WITH files AS (
+ SELECT table_id,begin_snapshot,path,file_size_bytes
+ FROM query_metadata.main.ducklake_data_file WHERE end_snapshot IS NULL AND path_is_relative
+ UNION ALL
+ SELECT table_id,begin_snapshot,path,file_size_bytes
+ FROM query_metadata.main.ducklake_delete_file WHERE end_snapshot IS NULL AND path_is_relative
+), paths AS (
+ SELECT (CASE WHEN s.path='' THEN '' ELSE rtrim(s.path, '/') || '/' END) ||
+        (CASE WHEN t.path='' THEN '' ELSE rtrim(t.path, '/') || '/' END) ||
+        f.path AS relative_path, f.file_size_bytes
+ FROM files f
+ JOIN query_metadata.main.ducklake_table t USING(table_id)
+ JOIN query_metadata.main.ducklake_schema s USING(schema_id)
+ WHERE f.begin_snapshot <= $1
+   AND t.begin_snapshot <= $1 AND (t.end_snapshot IS NULL OR t.end_snapshot > $1)
+   AND s.begin_snapshot <= $1 AND (s.end_snapshot IS NULL OR s.end_snapshot > $1)
+   AND t.path_is_relative AND s.path_is_relative AND s.parent_schema_id IS NULL
+   AND length(s.path)+length(t.path)+length(f.path) <= 1024
+)
+SELECT relative_path, min(file_size_bytes)
+FROM paths
+GROUP BY relative_path
+HAVING count(file_size_bytes)=count(*) AND min(file_size_bytes)>0 AND min(file_size_bytes)=max(file_size_bytes)`, snapshot)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	sizes := make(map[string]int64)
+	budget := hostedQueryMaxFileSizeHintBytes
+	for rows.Next() {
+		var relative string
+		var size int64
+		if err := rows.Scan(&relative, &size); err != nil {
+			return nil, err
+		}
+		if len(relative) <= 1024 && safeHostedDeletionSuffix(relative) && path.Ext(relative) == ".parquet" {
+			budget -= len(relative) + 32 // Estimate the string header, value, and map overhead.
+			if budget < 0 {
+				return nil, errHostedQueryCatalog
+			}
+			sizes[relative] = size
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return sizes, nil
 }
 
 func (c *hostedQueryCatalog) copyTables(ctx context.Context, remote pgx.Tx, local *sql.Conn, localTx *sql.Tx, head hostedQueryHead, refresh bool, clone *hostedQueryCatalogClone) error {

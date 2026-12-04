@@ -93,7 +93,7 @@ func hostedQueryParquetFixture(t *testing.T, root string, maxBytes int64) (*host
 func registerHostedQueryParquet(t *testing.T, cache *hostedQueryParquetCache, project string) (string, string, func()) {
 	t.Helper()
 	source := cache.remote.sourceID
-	url, bearer, release, err := cache.register(HostedProjectScope{
+	url, bearer, release, _, err := cache.register(HostedProjectScope{
 		Key: ProjectWriteKey{SourceID: source, ProjectID: project}, CatalogID: SharedNativeCatalogID(source, project),
 		StreamID: "7e60570a-f9db-4fc6-9aa4-68fa80ddef40",
 	})
@@ -184,6 +184,107 @@ func TestHostedQueryParquetCacheRoutesAndRanges(t *testing.T) {
 	if fixture.total() != calls || fixture.count(http.MethodGet, keyA, "") != 1 || fixture.count(http.MethodGet, keyB, "") != 1 ||
 		fixture.count(http.MethodHead, keyA, "") != 2 || cache.downloadBytes.Load() != 21 {
 		t.Fatalf("unexpected S3 traffic: %+v", fixture.requests)
+	}
+}
+
+func TestHostedQueryParquetCatalogSizes(t *testing.T) {
+	t.Parallel()
+	cache, fixture := hostedQueryParquetFixture(t, t.TempDir(), 8<<20)
+	source, project := cache.remote.sourceID, "catalog-test"
+	dataPath, bearer, release, publishSizes, err := cache.register(HostedProjectScope{
+		Key: ProjectWriteKey{SourceID: source, ProjectID: project}, CatalogID: SharedNativeCatalogID(source, project),
+		StreamID: "7e60570a-f9db-4fc6-9aa4-68fa80ddef40",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(release)
+	db, err := openDuckDB(t.Context(), "?async_threads=0", "ducklake", "httpfs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	exec := func(statement string) {
+		t.Helper()
+		if _, err := conn.ExecContext(t.Context(), statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir() + string(os.PathSeparator)
+	metadataPath := filepath.Join(t.TempDir(), "catalog.db")
+	exec("LOAD ducklake; LOAD httpfs; SET threads=1")
+	attach := "ATTACH " + LakeLiteral("ducklake:"+metadataPath) + " AS lake (DATA_INLINING_ROW_LIMIT 0"
+	exec(attach + ", DATA_PATH " + LakeLiteral(dir) + ")")
+	exec("CREATE TABLE lake.events (id BIGINT)")
+	exec("INSERT INTO lake.events VALUES (1), (2), (3)")
+	exec("DELETE FROM lake.events WHERE id=2")
+	exec("DETACH lake; ATTACH " + LakeLiteral(metadataPath) + " AS query_metadata")
+	var snapshot int64
+	if err := conn.QueryRowContext(t.Context(), "SELECT max(snapshot_id) FROM query_metadata.main.ducklake_snapshot").Scan(&snapshot); err != nil {
+		t.Fatal(err)
+	}
+	sizes, err := hostedQueryParquetSizes(t.Context(), conn, snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := cache.remote.ProjectPrefix(project)
+	err = filepath.WalkDir(dir, func(name string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		relative, err := filepath.Rel(dir, name)
+		if err != nil {
+			return err
+		}
+		content, err := os.ReadFile(name)
+		if err != nil {
+			return err
+		}
+		if sizes[relative] != int64(len(content)) {
+			t.Errorf("catalog size of %q = %d, want %d", relative, sizes[relative], len(content))
+		}
+		fixture.mu.Lock()
+		fixture.objects[prefix+relative] = string(content)
+		fixture.mu.Unlock()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sizes) != 2 {
+		t.Fatalf("catalog sizes = %v, want the data and delete Parquet", sizes)
+	}
+	publishSizes(sizes)
+
+	exec("DETACH query_metadata; SET GLOBAL http_proxy=''; SET GLOBAL http_retries=0")
+	exec("CREATE SECRET query_parquet (TYPE http, SCOPE " + LakeLiteral(dataPath) + ", BEARER_TOKEN " + LakeLiteral(bearer) + ")")
+	exec(attach + ", DATA_PATH " + LakeLiteral(dataPath) + ", OVERRIDE_DATA_PATH true, CREATE_IF_NOT_EXISTS false)")
+	var sum int64
+	if err := conn.QueryRowContext(t.Context(), "SELECT sum(id) FROM lake.events").Scan(&sum); err != nil || sum != 4 {
+		t.Fatalf("read data and delete Parquet through proxy, sum = %d, error = %v", sum, err)
+	}
+	for relative := range sizes {
+		if heads := fixture.count(http.MethodHead, prefix+relative, ""); heads != 0 {
+			t.Errorf("%s took %d upstream HEADs, want zero", relative, heads)
+		}
+		if gets := fixture.count(http.MethodGet, prefix+relative, ""); gets != 1 {
+			t.Errorf("%s took %d full upstream GETs, want one", relative, gets)
+		}
+	}
+	const invalid = "main/events/mismatched.parquet"
+	fixture.mu.Lock()
+	fixture.objects[prefix+invalid] = "short"
+	fixture.mu.Unlock()
+	publishSizes(map[string]int64{invalid: 8})
+	before := cache.downloadBytes.Load()
+	checkHostedParquetResponse(t, hostedParquetRequest(http.MethodGet, dataPath+invalid, bearer, ""), http.StatusBadGateway, "")
+	if cache.downloadBytes.Load() != before || fixture.count(http.MethodHead, prefix+invalid, "") != 0 {
+		t.Fatal("mismatched object was downloaded or fell back to an upstream HEAD")
 	}
 }
 

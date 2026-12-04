@@ -57,6 +57,7 @@ type hostedQueryParquetRoute struct {
 	prefix string
 	stream string
 	bearer string
+	sizes  map[string]int64
 }
 
 type hostedQueryParquetKey struct {
@@ -108,23 +109,32 @@ func newHostedQueryParquetCache(root string, remote *DuckLakeObjectStore, maxByt
 	return c, nil
 }
 
-func (c *hostedQueryParquetCache) register(scope HostedProjectScope) (dataPath string, bearer string, release func(), err error) {
+func (c *hostedQueryParquetCache) register(scope HostedProjectScope) (dataPath string, bearer string, release func(), publishSizes func(map[string]int64), err error) {
 	if scope.Key.SourceID != c.remote.sourceID || scope.Key.ProjectID == "" || scope.StreamID == "" ||
 		scope.CatalogID != SharedNativeCatalogID(scope.Key.SourceID, scope.Key.ProjectID) {
-		return "", "", nil, ErrProjectWriteFenceStale
+		return "", "", nil, nil, ErrProjectWriteFenceStale
 	}
 	id, bearer := rand.Text(), rand.Text()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
-		return "", "", nil, net.ErrClosed
+		return "", "", nil, nil, net.ErrClosed
 	}
 	c.routes[id] = hostedQueryParquetRoute{prefix: c.remote.ProjectPrefix(scope.Key.ProjectID), stream: scope.StreamID, bearer: bearer}
-	return "http://" + c.address + "/" + id + "/", bearer, func() {
+	release = func() {
 		c.mu.Lock()
 		delete(c.routes, id)
 		c.mu.Unlock()
-	}, nil
+	}
+	publishSizes = func(sizes map[string]int64) {
+		c.mu.Lock()
+		if route, ok := c.routes[id]; ok {
+			route.sizes = sizes
+			c.routes[id] = route
+		}
+		c.mu.Unlock()
+	}
+	return "http://" + c.address + "/" + id + "/", bearer, release, publishSizes, nil
 }
 
 func (c *hostedQueryParquetCache) Close() error {
@@ -167,6 +177,7 @@ func (c *hostedQueryParquetCache) serveHTTP(w http.ResponseWriter, r *http.Reque
 	defer c.requests.Done()
 
 	key := hostedQueryParquetKey{object: route.prefix + relative, stream: route.stream}
+	size := route.sizes[relative]
 	if value := r.Header.Get("Range"); value != "" && (!strings.HasPrefix(value, "bytes=") || strings.Contains(value, ",")) {
 		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 		return
@@ -177,34 +188,35 @@ func (c *hostedQueryParquetCache) serveHTTP(w http.ResponseWriter, r *http.Reque
 	defer cancel()
 	r = r.WithContext(ctx)
 	if r.Method == http.MethodHead {
-		c.serveHead(w, r, key)
+		c.serveHead(w, r, key, size)
 		return
 	}
-	c.serveGet(w, r, key)
+	c.serveGet(w, r, key, size)
 }
 
-func (c *hostedQueryParquetCache) serveHead(w http.ResponseWriter, r *http.Request, key hostedQueryParquetKey) {
+func (c *hostedQueryParquetCache) serveHead(w http.ResponseWriter, r *http.Request, key hostedQueryParquetKey, size int64) {
 	c.mu.Lock()
 	elem := c.files[key]
 	if elem != nil {
-		size := elem.Value.(*hostedQueryParquetFile).size
+		if size <= 0 {
+			size = elem.Value.(*hostedQueryParquetFile).size
+		}
 		c.lru.MoveToFront(elem)
-		c.mu.Unlock()
-		http.ServeContent(w, r, "", time.Time{}, io.NewSectionReader(nil, 0, size))
-		return
 	}
 	c.mu.Unlock()
-
-	head, status := c.head(r.Context(), key.object)
-	if status != 0 {
-		w.WriteHeader(status)
-		return
+	if size <= 0 {
+		head, status := c.head(r.Context(), key.object)
+		if status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+		size = *head.ContentLength
 	}
 	// With the content type set and a HEAD request ServeContent only seeks.
-	http.ServeContent(w, r, "", time.Time{}, io.NewSectionReader(nil, 0, *head.ContentLength))
+	http.ServeContent(w, r, "", time.Time{}, io.NewSectionReader(nil, 0, size))
 }
 
-func (c *hostedQueryParquetCache) serveGet(w http.ResponseWriter, r *http.Request, key hostedQueryParquetKey) {
+func (c *hostedQueryParquetCache) serveGet(w http.ResponseWriter, r *http.Request, key hostedQueryParquetKey, size int64) {
 	c.mu.Lock()
 	elem := c.files[key]
 	download := c.downloads[key]
@@ -216,7 +228,7 @@ func (c *hostedQueryParquetCache) serveGet(w http.ResponseWriter, r *http.Reques
 		// disconnects. Keep the request deadline and worker shutdown signal.
 		deadline, _ := r.Context().Deadline()
 		ctx, cancel := context.WithDeadline(c.ctx, deadline)
-		download.status = c.download(ctx, key)
+		download.status = c.download(ctx, key, size)
 		cancel()
 		c.mu.Lock()
 		delete(c.downloads, key)
@@ -235,6 +247,11 @@ func (c *hostedQueryParquetCache) serveGet(w http.ResponseWriter, r *http.Reques
 	}
 	if elem != nil {
 		file := elem.Value.(*hostedQueryParquetFile)
+		if size > 0 && file.size != size {
+			c.mu.Unlock()
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
 		f, err := os.Open(file.path)
 		if err == nil {
 			file.readers++
@@ -258,12 +275,15 @@ func (c *hostedQueryParquetCache) serveGet(w http.ResponseWriter, r *http.Reques
 	c.serveRemoteRange(w, r, key.object)
 }
 
-func (c *hostedQueryParquetCache) download(ctx context.Context, key hostedQueryParquetKey) int {
-	head, status := c.head(ctx, key.object)
-	if status != 0 {
-		return status
+func (c *hostedQueryParquetCache) download(ctx context.Context, key hostedQueryParquetKey, size int64) int {
+	input := &s3.GetObjectInput{Bucket: aws.String(c.remote.Config.Bucket), Key: aws.String(key.object)}
+	if size <= 0 {
+		head, status := c.head(ctx, key.object)
+		if status != 0 {
+			return status
+		}
+		size, input.IfMatch = *head.ContentLength, head.ETag
 	}
-	size := *head.ContentLength
 	if size == 0 || size > hostedQueryParquetObjectLimit || !c.reserve(size) {
 		return 0
 	}
@@ -288,9 +308,7 @@ func (c *hostedQueryParquetCache) download(ctx context.Context, key hostedQueryP
 			}
 		}
 	}()
-	obj, err := c.remote.client.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(c.remote.Config.Bucket), Key: aws.String(key.object), IfMatch: head.ETag,
-	})
+	obj, err := c.remote.client.GetObject(ctx, input)
 	if err != nil {
 		return hostedQueryObjectStatus(err)
 	}
