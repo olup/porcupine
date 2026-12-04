@@ -82,6 +82,47 @@ func TestHostedFlushIntervalConfiguration(t *testing.T) {
 	}
 }
 
+func TestHostedTrainConfiguration(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name, mode, settings, invalid string
+	}{
+		{name: "adaptive with larger limit", mode: "durable", settings: `"adaptive_flush":true,"train_max_projects":64`},
+		{name: "fixed with larger limit", mode: "buffered", settings: `"train_max_projects":64`},
+		{name: "fixed conflict", mode: "durable", settings: `"adaptive_flush":true,"flush_interval":"10s"`, invalid: "adaptive_flush"},
+		{name: "buffered conflict", mode: "buffered", settings: `"adaptive_flush":true`, invalid: "adaptive_flush"},
+		{name: "duckdb conflict", mode: "durable", settings: `"adaptive_flush":true,"live_writer":"duckdb"`, invalid: "adaptive_flush"},
+		{name: "limit too high", mode: "durable", settings: `"train_max_projects":65`, invalid: "train_max_projects"},
+		{name: "limit too small", mode: "durable", settings: `"train_max_projects":0`, invalid: "train_max_projects"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			raw := strings.Replace(hostedConfigurationJSON, `"mode":"buffered"`, `"mode":"`+test.mode+`",`+test.settings, 1)
+			if test.mode == "durable" {
+				raw = `{"storage":{"journal":"worker.sqlite"},` + raw[1:]
+			}
+			settings, err := readSettings(strings.NewReader(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, config, err := settings.serviceConfig()
+			if err == nil {
+				err = porcupine.ValidateConfig(config)
+			}
+			if test.invalid != "" {
+				if err == nil || !strings.Contains(strings.ToLower(err.Error()), test.invalid) {
+					t.Fatalf("configuration error %v does not identify %s", err, test.invalid)
+				}
+				return
+			}
+			if err != nil || config.HostedTrainMaxProjects != 64 || config.HostedAdaptiveFlush != (test.mode == "durable") {
+				t.Fatalf("train settings did not reach service config: adaptive=%v max_projects=%d err=%v",
+					config.HostedAdaptiveFlush, config.HostedTrainMaxProjects, err)
+			}
+		})
+	}
+}
+
 func TestHostedFlushConcurrencyConfiguration(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {

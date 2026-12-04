@@ -75,7 +75,7 @@ func (f *hostedLiveFlusher) loadColdDirectLiveState(ctx context.Context, member 
 		return err
 	}
 	if recovery {
-		return lakeapi.ErrNativeEffectsPending
+		return errors.Join(acceptance.ErrFlushDeferred, lakeapi.ErrNativeEffectsPending)
 	}
 	member.checkpoint.Sequence, member.checkpoint.Fingerprint, err = f.publisher.checkpoint(ctx, scope, member.tenant)
 	return err
@@ -157,7 +157,9 @@ func (f *hostedLiveFlusher) scanDirectActivities(rows *sql.Rows, members []hoste
 			case checkpointTenant != member.tenant:
 				results[member.index] = output.ErrPipelineConflict
 			case recovery:
-				results[member.index] = lakeapi.ErrNativeEffectsPending
+				// Effects staged by a timed-out upload can need reconciliation
+				// before this sealed batch can board again.
+				results[member.index] = errors.Join(acceptance.ErrFlushDeferred, lakeapi.ErrNativeEffectsPending)
 			}
 		}
 	}

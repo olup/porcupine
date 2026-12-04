@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,9 +17,11 @@ import (
 )
 
 const (
-	hostedCapturePollInterval = time.Second
-	hostedCaptureFreshness    = 3 * time.Second
-	hostedCaptureUsageAge     = hostedPolicyRefreshInterval + hostedCaptureFreshness
+	hostedCaptureCheckTimeout = time.Second
+	hostedCaptureWatchdog     = 30 * time.Second
+	hostedCaptureCheckGrace   = 3 * time.Second
+	hostedCaptureFreshness    = hostedCaptureWatchdog + hostedCaptureCheckGrace
+	hostedCaptureUsageAge     = hostedPolicyRefreshInterval + hostedCaptureCheckGrace
 	hostedCaptureCacheEntries = 4096
 )
 
@@ -46,6 +49,7 @@ type hostedCaptureCache struct {
 	db      *sql.DB
 	metrics *operationalMetrics
 	clock   func() time.Time
+	dsn     string
 
 	mu            sync.RWMutex
 	version       int64
@@ -109,29 +113,100 @@ func (c *hostedCaptureCache) refresh(ctx context.Context) error {
 	return nil
 }
 
-// Called after a local control commit, before reporting it to the caller.
-func (s *Service) invalidateHostedCapture() {
-	if s.hosted == nil || s.hosted.capture == nil {
-		return
-	}
-	c := s.hosted.capture
+func (c *hostedCaptureCache) invalidate(disconnected bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.generation++
 	clear(c.entries)
+	if disconnected {
+		c.checked = time.Time{}
+	}
+}
+
+// Called after a local control commit, before reporting it to the caller.
+func (s *Service) invalidateHostedCapture() {
+	if s.hosted != nil && s.hosted.capture != nil {
+		s.hosted.capture.invalidate(false)
+	}
 }
 
 func (c *hostedCaptureCache) run(ctx context.Context) {
-	tick := time.NewTicker(hostedCapturePollInterval)
-	defer tick.Stop()
-	for {
+	for ctx.Err() == nil {
+		c.watch(ctx)
+		c.invalidate(true)
+		retry := time.NewTimer(3 * time.Second)
 		select {
 		case <-ctx.Done():
+			retry.Stop()
 			return
-		case <-tick.C:
-			work, cancel := context.WithTimeout(ctx, hostedCapturePollInterval)
-			_ = c.refresh(work)
-			cancel()
+		case <-retry.C:
+		}
+	}
+}
+
+func (c *hostedCaptureCache) watch(ctx context.Context) {
+	connect, cancel := context.WithTimeout(ctx, hostedCaptureCheckTimeout)
+	conn, err := pgx.Connect(connect, c.dsn)
+	if err == nil {
+		_, err = conn.Exec(connect, `LISTEN hosted_capture_changed`)
+	}
+	cancel()
+	if conn != nil {
+		defer func() {
+			closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hostedCaptureCheckTimeout)
+			defer cancel()
+			_ = conn.Close(closeCtx)
+		}()
+	}
+	if err != nil {
+		return
+	}
+	// Subscribe before reading the durable version so changes during startup
+	// or reconnection cannot slip between a snapshot and the subscription.
+	for {
+		work, cancel := context.WithTimeout(ctx, hostedCaptureCheckTimeout)
+		err := c.refresh(work)
+		cancel()
+		if err != nil {
+			return
+		}
+		interval := hostedCaptureWatchdog
+		c.mu.RLock()
+		if len(c.usage) != 0 {
+			interval = hostedPolicyRefreshInterval
+		}
+		c.mu.RUnlock()
+		if !c.waitForChange(ctx, conn, interval) {
+			return
+		}
+	}
+}
+
+// Reports whether this subscription can continue and needs a fresh snapshot.
+func (c *hostedCaptureCache) waitForChange(ctx context.Context, conn *pgx.Conn, interval time.Duration) bool {
+	wait, cancel := context.WithTimeout(ctx, interval)
+	defer cancel()
+	for {
+		notification, err := conn.WaitForNotification(wait)
+		if err != nil {
+			return errors.Is(err, context.DeadlineExceeded) && !conn.IsClosed() && ctx.Err() == nil
+		}
+		if notification.Payload == "cookieless" {
+			return true
+		}
+		version, err := strconv.ParseInt(notification.Payload, 10, 64)
+		if err != nil {
+			continue
+		}
+		c.mu.Lock()
+		changed := version > c.version
+		if changed {
+			c.generation++
+			clear(c.entries)
+		}
+		c.mu.Unlock()
+		if changed {
+			return true
 		}
 	}
 }

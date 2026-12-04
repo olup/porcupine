@@ -5,6 +5,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/olup/porcupine/internal/lake"
 )
 
 type DeploymentProfile string
@@ -29,6 +31,9 @@ func validateDeploymentProfile(c Config) error {
 	case "", ProfileStandalone:
 		if c.HostedFlushInterval != 0 {
 			return errors.New("acceptance.flush_interval requires the hosted profile")
+		}
+		if c.HostedAdaptiveFlush || c.HostedTrainMaxProjects != 0 {
+			return errors.New("acceptance.adaptive_flush and acceptance.train_max_projects require the hosted profile")
 		}
 		if c.HostedFlushConcurrency != 0 {
 			return errors.New("acceptance.flush_concurrency requires the hosted profile")
@@ -63,6 +68,15 @@ func validateDeploymentProfile(c Config) error {
 		}
 		if c.HostedFlushInterval != 0 && (c.HostedFlushInterval < time.Second || c.HostedFlushInterval > 30*time.Second) {
 			return errors.New("acceptance.flush_interval must be between 1s and 30s")
+		}
+		if c.HostedAdaptiveFlush && (c.AcceptanceMode != AcceptanceModeDurable || c.HostedLiveWriter == HostedLiveWriterDuckDB || c.HostedFlushInterval != 0) {
+			return errors.New("acceptance.adaptive_flush requires hosted durable mode, the direct writer, and no fixed flush_interval")
+		}
+		if c.HostedTrainMaxProjects < 0 || c.HostedTrainMaxProjects > lake.DirectLiveMaxGroupedProjects {
+			return errors.New("acceptance.train_max_projects must be an integer between 1 and 64")
+		}
+		if c.HostedTrainMaxProjects != 0 && c.HostedLiveWriter == HostedLiveWriterDuckDB {
+			return errors.New("acceptance.train_max_projects requires the direct writer")
 		}
 		if c.HostedFlushConcurrency < 0 || c.HostedFlushConcurrency > 16 {
 			return errors.New("acceptance.flush_concurrency must be an integer between 1 and 16")

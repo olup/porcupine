@@ -19,10 +19,15 @@ func TestGroupedFlushBoundsAndOrder(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c := testBufferConfig()
 				c.MaxFlushes = 1
+				c.TraceFlushes = true
 				var calls [][]string
+				var departures []FlushDeparture
+				var notifications int
 				c.FlushGroup = &FlushGroupConfig{
 					MaxProjects: 4, MaxBytes: c.MaxBytes, MaxDuration: time.Second,
+					OnDeparture: func() { notifications++ },
 					Writer: func(ctx context.Context, batches []FlushBatch) []error {
+						departures = append(departures, *LiveFlushBoarding(ctx).Departure)
 						deadline, ok := ctx.Deadline()
 						if !ok || time.Until(deadline) != time.Second {
 							t.Error("group did not receive its configured deadline")
@@ -41,8 +46,13 @@ func TestGroupedFlushBoundsAndOrder(t *testing.T) {
 					c.FlushGroup.MaxBytes = 2*bufferedInputBytes(testBufferBatch("a", 1).Events[0]) + 64
 				}
 				b := newTestBuffer(t, c, unexpectedSingleFlush(t))
+				charges := make(map[string]int64)
 				for _, project := range []string{"z", "b", "c", "a", "y"} {
-					acceptGroupedTestBatch(t, b, project, 1)
+					batch := testBufferBatch(project, 1)
+					charges[project] = bufferedInputBytes(batch.Events[0])
+					if _, err := b.Accept(t.Context(), batch, Peer{}, false); err != nil {
+						t.Fatal(err)
+					}
 					time.Sleep(time.Nanosecond)
 				}
 				if err := b.Drain(t.Context()); err != nil {
@@ -51,6 +61,29 @@ func TestGroupedFlushBoundsAndOrder(t *testing.T) {
 				want := [][]string{{"b", "z"}, {"a", "c"}, {"y"}}
 				if !slices.EqualFunc(calls, want, slices.Equal[[]string]) {
 					t.Fatalf("group calls %v, want %v", calls, want)
+				}
+				closure := "bytes"
+				if limit == "projects" {
+					closure = "project_count"
+				}
+				if notifications != 0 || len(departures) != len(want) {
+					t.Fatalf("got %d maintenance notifications and %d traces for %d drain departures", notifications, len(departures), len(want))
+				}
+				for i, projects := range want {
+					count := len(projects)
+					var bytes int64
+					for _, project := range projects {
+						bytes += charges[project]
+					}
+					wantClosure := closure
+					if i == 2 {
+						wantClosure = "time"
+					}
+					want := FlushDeparture{Trigger: groupDrain, Closure: wantClosure, Interval: c.FlushInterval,
+						Events: count, Bytes: bytes, LeftBehind: 5 - i*2 - count}
+					if departures[i] != want {
+						t.Fatalf("departure %d got %+v, want %+v", i, departures[i], want)
+					}
 				}
 			})
 		})
@@ -66,9 +99,12 @@ func TestGroupedFlushThresholdsBoardWaitingProjects(t *testing.T) {
 				type call struct {
 					batches []FlushBatch
 					finish  chan struct{}
+					trigger string
 				}
 				calls := make(chan call, 2)
 				c := testBufferConfig()
+				c.TraceFlushes = true
+				var notifications int
 				c.MaxFlushes = 2
 				c.FlushInterval = time.Minute
 				if limit == "events" {
@@ -78,9 +114,10 @@ func TestGroupedFlushThresholdsBoardWaitingProjects(t *testing.T) {
 				}
 				c.FlushGroup = &FlushGroupConfig{
 					MaxProjects: 4, MaxBytes: c.MaxBytes, MaxDuration: time.Second,
+					OnDeparture: func() { notifications++ },
 					Writer: func(ctx context.Context, batches []FlushBatch) []error {
 						finish := make(chan struct{})
-						calls <- call{batches, finish}
+						calls <- call{batches, finish, LiveFlushBoarding(ctx).Departure.Trigger}
 						results := make([]error, len(batches))
 						select {
 						case <-finish:
@@ -106,7 +143,7 @@ func TestGroupedFlushThresholdsBoardWaitingProjects(t *testing.T) {
 					t.Fatalf("age trigger started %d cycles", len(calls))
 				}
 				group := <-calls
-				if len(group.batches) != 2 {
+				if len(group.batches) != 2 || group.trigger != groupTimer {
 					t.Fatalf("age trigger grouped %d projects", len(group.batches))
 				}
 				time.Sleep(time.Millisecond)
@@ -122,7 +159,7 @@ func TestGroupedFlushThresholdsBoardWaitingProjects(t *testing.T) {
 					t.Fatalf("pressure triggered %d groups after the first group finished", len(calls))
 				}
 				next := <-calls
-				if len(next.batches) != 2 || next.batches[0].ProjectID != "a" || len(next.batches[0].Events) != 1 ||
+				if next.trigger != groupPressure || len(next.batches) != 2 || next.batches[0].ProjectID != "a" || len(next.batches[0].Events) != 1 ||
 					next.batches[0].ID == group.batches[0].ID || next.batches[1].ProjectID != "c" || len(next.batches[1].Events) != 2 {
 					t.Fatalf("pressure departure did not board the waiting projects: %v", next.batches)
 				}
@@ -130,8 +167,81 @@ func TestGroupedFlushThresholdsBoardWaitingProjects(t *testing.T) {
 				if err := b.Drain(t.Context()); err != nil {
 					t.Fatal(err)
 				}
+				if notifications != 2 {
+					t.Fatalf("got %d maintenance notifications for two departures", notifications)
+				}
 			})
 		})
+	}
+}
+
+func TestAdaptiveGroupedFlushReschedulesTimerAfterSlowCycle(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c := testBufferConfig()
+		c.FlushInterval = 30 * time.Second
+		c.TraceFlushes = true
+		departures := make(chan FlushDeparture, 2)
+		c.FlushGroup = &FlushGroupConfig{
+			Adaptive: true, MaxProjects: 4, MaxBytes: c.MaxBytes, MaxDuration: 10 * time.Second,
+			Writer: func(ctx context.Context, batches []FlushBatch) []error {
+				departures <- *LiveFlushBoarding(ctx).Departure
+				time.Sleep(4 * time.Second)
+				return make([]error, len(batches))
+			},
+		}
+		b := newTestBuffer(t, c, unexpectedSingleFlush(t))
+		acceptGroupedTestBatch(t, b, "a", 1)
+		time.Sleep(10*time.Second - time.Nanosecond)
+		if len(departures) != 0 {
+			t.Fatal("adaptive timer departed too early")
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if len(departures) != 1 {
+			t.Fatal("first adaptive train did not depart at 10 seconds")
+		}
+		if got := <-departures; got.Trigger != groupTimer || got.Interval != 10*time.Second {
+			t.Fatalf("unexpected first departure %+v", got)
+		}
+		time.Sleep(time.Nanosecond)
+		acceptGroupedTestBatch(t, b, "b", 1)
+		time.Sleep(15*time.Second - 2*time.Nanosecond)
+		if len(departures) != 0 {
+			t.Fatal("slow cycle did not extend the next departure")
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if len(departures) != 1 {
+			t.Fatal("second adaptive train did not depart after 15 seconds")
+		}
+		if got := <-departures; got.Trigger != groupTimer || got.Interval != 15*time.Second {
+			t.Fatalf("unexpected second departure %+v", got)
+		}
+		if err := b.Drain(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestAdaptiveGroupedFlushShortensOnPressure(t *testing.T) {
+	t.Parallel()
+	config := BufferConfig{FlushInterval: 30 * time.Second, FlushGroup: &FlushGroupConfig{Adaptive: true}}
+	now := time.Now()
+	s := newGroupedSchedule(now, config)
+	s.departedAt, s.activeTrigger = now, groupTimer
+	for range 10 {
+		s.observe(config, 4*time.Second)
+	}
+	if s.interval != 30*time.Second || !s.nextTick.Equal(now.Add(s.interval)) {
+		t.Fatalf("slow timer cycles exceeded the maximum: %+v", s)
+	}
+	s.activeTrigger = groupPressure
+	for range 10 {
+		s.observe(config, 4*time.Second)
+	}
+	if s.interval != 10*time.Second || !s.nextTick.Equal(now.Add(s.interval)) {
+		t.Fatalf("pressure did not shorten the timer to the minimum: %+v", s)
 	}
 }
 
@@ -478,6 +588,22 @@ func TestGroupedFlushJournalRestoresFailedMember(t *testing.T) {
 
 func TestGroupedFlushDeferredMemberKeepsJournalAdmission(t *testing.T) {
 	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"coordinator busy", ErrFlushDeferred},
+		{"upload timeout", errors.Join(ErrFlushUploadTimeout, context.DeadlineExceeded)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			checkDeferredMemberKeepsJournalAdmission(t, tc.err)
+		})
+	}
+}
+
+func checkDeferredMemberKeepsJournalAdmission(t *testing.T, flushErr error) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "worker.sqlite")
 	open := func() *sql.DB {
 		t.Helper()
@@ -501,7 +627,7 @@ func TestGroupedFlushDeferredMemberKeepsJournalAdmission(t *testing.T) {
 		MaxProjects: 4, MaxBytes: c.MaxBytes, MaxDuration: time.Second,
 		Writer: func(_ context.Context, batches []FlushBatch) []error {
 			attempted <- batches[0]
-			return []error{ErrFlushDeferred}
+			return []error{flushErr}
 		},
 	}
 	start := func(ctx context.Context, db *sql.DB) *Buffer {

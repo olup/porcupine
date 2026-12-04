@@ -143,12 +143,9 @@ func (s *Store) RecordStorageSample(ctx context.Context, v StorageSample) error 
 	return tx.Commit()
 }
 func (s *Store) RecordStorageSampleTx(ctx context.Context, tx *sql.Tx, v StorageSample) error {
-	if !validID(v.TenantID) || !validID(v.ProjectID) || !validDay(v.Day) || v.Bytes < 0 {
-		return errors.New("invalid usage storage sample")
-	}
-	at, err := time.Parse(time.RFC3339Nano, v.ObservedAt)
-	if err != nil || Day(at) != v.Day {
-		return errors.New("invalid usage storage sample time")
+	observed, err := storageSampleTime(v)
+	if err != nil {
+		return err
 	}
 	if s.Postgres {
 		// A statement-level EXISTS alone can see a row from before deletion,
@@ -165,7 +162,47 @@ func (s *Store) RecordStorageSampleTx(ctx context.Context, tx *sql.Tx, v Storage
 	}
 	// Recheck the control anchor when publishing the sample: a native read may
 	// finish before deletion while its delayed publication arrives afterwards.
-	_, err = tx.ExecContext(ctx, `INSERT INTO usage_storage_samples(tenant_id,project_id,day_start,observed_at,bytes) SELECT $1,$2,$3,$4,$5 WHERE EXISTS(SELECT 1 FROM projects WHERE id=$2 AND tenant_id=$1) ON CONFLICT(tenant_id,project_id,day_start) DO UPDATE SET observed_at=excluded.observed_at,bytes=excluded.bytes WHERE usage_storage_samples.observed_at<excluded.observed_at OR (usage_storage_samples.observed_at=excluded.observed_at AND excluded.bytes=0)`, v.TenantID, v.ProjectID, v.Day, Stamp(at), v.Bytes)
+	_, err = tx.ExecContext(ctx, `INSERT INTO usage_storage_samples(tenant_id,project_id,day_start,observed_at,bytes)
+SELECT $1,$2,$3,$4,$5 WHERE EXISTS(SELECT 1 FROM projects WHERE id=$2 AND tenant_id=$1)`+storageSampleUpsert, v.TenantID, v.ProjectID, v.Day, observed, v.Bytes)
+	return err
+}
+
+const storageSampleUpsert = ` ON CONFLICT(tenant_id,project_id,day_start) DO UPDATE SET observed_at=excluded.observed_at,bytes=excluded.bytes
+WHERE usage_storage_samples.observed_at<excluded.observed_at OR (usage_storage_samples.observed_at=excluded.observed_at AND excluded.bytes=0)`
+
+func storageSampleTime(v StorageSample) (string, error) {
+	if !validID(v.TenantID) || !validID(v.ProjectID) || !validDay(v.Day) || v.Bytes < 0 {
+		return "", errors.New("invalid usage storage sample")
+	}
+	at, err := time.Parse(time.RFC3339Nano, v.ObservedAt)
+	if err != nil || Day(at) != v.Day {
+		return "", errors.New("invalid usage storage sample time")
+	}
+	return Stamp(at), nil
+}
+
+// RecordHostedStorageSamples publishes a measured page with the same project
+// locks and freshness rule as an individual sample.
+func (s *Store) RecordHostedStorageSamples(ctx context.Context, samples []StorageSample) error {
+	if len(samples) == 0 {
+		return nil
+	}
+	tenants, projects := make([]string, len(samples)), make([]string, len(samples))
+	days, times := make([]string, len(samples)), make([]string, len(samples))
+	counts := make([]int64, len(samples))
+	for i, sample := range samples {
+		observed, err := storageSampleTime(sample)
+		if err != nil {
+			return err
+		}
+		tenants[i], projects[i], days[i], times[i], counts[i] = sample.TenantID, sample.ProjectID, sample.Day, observed, sample.Bytes
+	}
+	_, err := s.DB.ExecContext(ctx, `WITH active AS MATERIALIZED (
+ SELECT v.* FROM unnest($1::text[],$2::text[],$3::text[],$4::text[],$5::bigint[]) AS v(tenant_id,project_id,day_start,observed_at,bytes)
+ JOIN projects p ON p.id=v.project_id AND p.tenant_id=v.tenant_id ORDER BY p.id FOR KEY SHARE OF p
+)
+INSERT INTO usage_storage_samples(tenant_id,project_id,day_start,observed_at,bytes) SELECT * FROM active`+storageSampleUpsert,
+		tenants, projects, days, times, counts)
 	return err
 }
 func (s *Store) Prune(ctx context.Context) error {

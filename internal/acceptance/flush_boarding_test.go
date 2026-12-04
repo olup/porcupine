@@ -8,12 +8,12 @@ func TestFlushBoardingSnapshotsChargedWork(t *testing.T) {
 	project := &bufferedProject{pending: make([]BufferedEvent, 1), pendingBytes: 150, ready: []*FlushBatch{&batch}}
 	b := Buffer{projects: map[string]*bufferedProject{"hot": project}, events: 4, bytes: 1000}
 	ctx := t.Context()
-	if got := b.traceFlushBoarding(ctx, []FlushBatch{batch}); got != ctx || LiveFlushBoarding(got) != nil {
+	if got := b.traceFlushBoarding(ctx, []FlushBatch{batch}, nil); got != ctx || LiveFlushBoarding(got) != nil {
 		t.Fatal("disabled flush tracing changed the context")
 	}
 	b.config.TraceFlushes = true
 	b.mu.Lock()
-	boarding := LiveFlushBoarding(b.traceFlushBoarding(ctx, []FlushBatch{batch}))
+	boarding := LiveFlushBoarding(b.traceFlushBoarding(ctx, []FlushBatch{batch}, nil))
 	b.mu.Unlock()
 	project.pending = nil
 	project.pendingBytes = 0

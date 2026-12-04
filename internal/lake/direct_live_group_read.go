@@ -8,9 +8,9 @@ import (
 )
 
 const (
-	directLiveGroupedReadMaxProjects = 16
-	directLiveGroupedReadMaxInputs   = 16_384
-	directLiveGroupedReadTimeout     = 250 * time.Millisecond
+	DirectLiveMaxGroupedProjects   = 64
+	directLiveGroupedReadMaxInputs = 16_384
+	directLiveGroupedReadTimeout   = 250 * time.Millisecond
 )
 
 type directLiveBookkeepingPrefetch struct {
@@ -24,7 +24,7 @@ type directLiveBookkeepingPrefetch struct {
 // so an unavailable or legacy catalog cannot fail another project's read.
 func (s *DuckLakeStore) prefetchDirectLiveBookkeeping(ctx context.Context, prepared []*directPreparedLive, deadline time.Time,
 	groupAuthorize bool, stats *DirectLiveCycleStats) {
-	if len(prepared) < 2 || len(prepared) > directLiveGroupedReadMaxProjects {
+	if len(prepared) < 2 || len(prepared) > DirectLiveMaxGroupedProjects {
 		return
 	}
 	var members []*directPreparedLive

@@ -173,6 +173,7 @@ func (w *hostedPostgresWire) add(query string, message byte) {
 	query = strings.TrimSpace(query)
 	// These periodic statements run independently of request and flush work.
 	if strings.HasPrefix(query, "UPDATE hosted_worker_incarnations") ||
+		query == "LISTEN hosted_capture_changed" ||
 		strings.Contains(query, "FROM hosted_capture_version v WHERE id=1") {
 		return
 	}

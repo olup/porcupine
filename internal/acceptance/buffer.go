@@ -37,6 +37,10 @@ var ErrBatchTooLarge = errors.New("hosted live batch exceeds output limits")
 // outcome before trying smaller batches.
 var ErrNativeFlushTimeout = errors.New("hosted live native write timed out")
 
+// ErrFlushUploadTimeout means an immutable Parquet PUT timed out before the
+// batch could commit. Retry the sealed batch after backoff with admission open.
+var ErrFlushUploadTimeout = errors.New("hosted live Parquet upload timed out")
+
 // ErrSplitLiveBatch confirms that a successor fence and native history ruled
 // out any commit for the original batch.
 var ErrSplitLiveBatch = errors.New("hosted live batch can be split after recovery")
@@ -124,11 +128,12 @@ type bufferedProject struct {
 	pendingBytes     int64
 	pendingCommands  int
 	oldest           time.Time
-	boardedAt        time.Time
+	boardedGroup     uint64
 	ready            []*FlushBatch
 	running          bool
 	retryDelay       time.Duration
 	retryAt          time.Time
+	retryUpload      bool
 	admissionBlocked bool
 	quarantine       string
 }
@@ -504,9 +509,9 @@ func (b *Buffer) run() {
 	}()
 	// Leave room for new requests while a batch commits, including when a request crosses the trigger.
 	flushEvents := min(b.config.FlushEvents, max(1, b.config.ProjectMaxEvents/3))
-	var groupCutoff, nextGroupTick time.Time
+	var groups groupedSchedule
 	if b.config.FlushGroup != nil {
-		nextGroupTick = b.config.Clock().Add(b.config.FlushInterval)
+		groups = newGroupedSchedule(b.config.Clock(), b.config)
 	}
 	for {
 		b.mu.Lock()
@@ -520,16 +525,9 @@ func (b *Buffer) run() {
 			if b.config.FlushGroup == nil {
 				b.scheduleSingles(now, flushEvents, &wait)
 			} else {
-				if !now.Before(nextGroupTick) && b.groupRunning == 0 && b.running < b.config.MaxFlushes {
-					groupCutoff = now
-					nextGroupTick = now.Add(b.config.FlushInterval)
-				}
-				if b.scheduleGrouped(now, groupCutoff, flushEvents, &wait) {
-					groupCutoff = now
-					nextGroupTick = now.Add(b.config.FlushInterval)
-				}
-				if now.Before(nextGroupTick) {
-					wait = min(wait, nextGroupTick.Sub(now))
+				b.scheduleGrouped(now, &groups, flushEvents, &wait)
+				if now.Before(groups.nextTick) {
+					wait = min(wait, groups.nextTick.Sub(now))
 				}
 			}
 			stopping = b.ctx.Err() != nil
@@ -552,6 +550,9 @@ func (b *Buffer) run() {
 			timer.Stop()
 		case completion := <-b.completed:
 			timer.Stop()
+			if completion.grouped && b.groupRunning == 1 {
+				groups.observe(b.config, completion.elapsed)
+			}
 			b.complete(completion)
 		case <-timer.C:
 		}
@@ -610,7 +611,7 @@ func (b *Buffer) startSingle(p *bufferedProject) {
 	batch := *p.ready[0]
 	p.running = true
 	b.running++
-	ctx := b.traceFlushBoarding(b.ctx, []FlushBatch{batch})
+	ctx := b.traceFlushBoarding(b.ctx, []FlushBatch{batch}, nil)
 	go func() {
 		started := time.Now()
 		err := b.writer(ctx, batch)
@@ -626,6 +627,7 @@ func (b *Buffer) complete(result flushCompletion) {
 		return
 	}
 	p.running = false
+	p.retryUpload = false
 	b.running--
 	if result.grouped {
 		b.groupRunning--
@@ -697,7 +699,8 @@ func (b *Buffer) complete(result flushCompletion) {
 		p.quarantine = ""
 		observe("ok")
 	default:
-		if !errors.Is(result.err, ErrFlushDeferred) {
+		p.retryUpload = projectCode == "" && errors.Is(result.err, ErrFlushUploadTimeout)
+		if !p.retryUpload && !errors.Is(result.err, ErrFlushDeferred) {
 			p.admissionBlocked = true
 		}
 		if errors.Is(result.err, ErrNativeFlushTimeout) && p.ready[0].CanSplit() {

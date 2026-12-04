@@ -63,6 +63,10 @@ func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Tim
 	members := make([]int, 0, len(claims))
 	var groupBytes int64
 	var groupFiles int
+	var inventories map[int]hostedCompactionInventory
+	if !s.Config.Encrypted {
+		inventories = registry.prefetchHostedCompaction(ctx, claims, now)
+	}
 	for i, claim := range claims {
 		if claim.catalogID != SharedNativeCatalogID(registry.source, claim.ProjectID) {
 			results[i].err = errors.New("shared analytical catalog identity changed")
@@ -74,7 +78,12 @@ func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Tim
 			continue
 		}
 		if !s.Config.Encrypted {
-			unit, raw, err := registry.planHostedCompaction(ctx, claim.catalogID, now, sweep)
+			inventory, prefetched := inventories[i]
+			unit, raw := inventory.unit, inventory.raw
+			var err error
+			if !prefetched {
+				unit, raw, err = registry.planHostedCompaction(ctx, claim.catalogID, now, sweep)
+			}
 			if err != nil {
 				if errors.Is(err, ErrDirectLiveUnsupported) {
 					native[i] = true

@@ -246,6 +246,10 @@ func (f *hostedLiveFlusher) flushDirectLive(ctx context.Context, batches []accep
 		}
 		if fallbacks[index] == "" && (len(batches) == 1 || !errors.Is(results[index], lakeapi.ErrDirectLivePublication)) {
 			results[index] = f.finishLiveFlush(ctx, member.session, member.activity.project, member.quarantined, results[index])
+			if activityErr == nil && ctx.Err() == nil && member.session.Context().Err() == nil &&
+				errors.Is(results[index], lakeapi.ErrDirectLiveUploadTimeout) {
+				results[index] = errors.Join(acceptance.ErrFlushUploadTimeout, results[index])
+			}
 		}
 	}
 }

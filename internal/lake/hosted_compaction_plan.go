@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,6 +25,7 @@ const (
 	hostedCompactionHeadsRows     = 300_000
 	hostedCompactionSweep         = 24 * time.Hour
 	hostedCompactionSweepAge      = time.Hour
+	hostedCompactionPrefetchTime  = 250 * time.Millisecond
 )
 
 type hostedCompactionPlan struct {
@@ -43,6 +45,38 @@ type hostedCompactionRawSchedule struct {
 	singleton time.Time
 }
 
+type hostedCompactionInventory struct {
+	unit         hostedCompactionUnit
+	raw          hostedCompactionRawSchedule
+	fileIDs      []byte
+	pair, single sql.NullTime
+}
+
+func (i *hostedCompactionInventory) fields() []any {
+	return []any{&i.unit.table, &i.unit.tier, &i.fileIDs, &i.unit.bytes, &i.pair, &i.single}
+}
+
+func (i *hostedCompactionInventory) decode() error {
+	if i.pair.Valid {
+		i.raw.pair = i.pair.Time.Add(hostedCompactionTierOneAge)
+	}
+	if i.single.Valid {
+		i.raw.singleton = i.single.Time.Add(hostedCompactionTierOneAge)
+	}
+	if len(i.fileIDs) > 0 {
+		return json.Unmarshal(i.fileIDs, &i.unit.fileIDs)
+	}
+	return nil
+}
+
+func hostedCompactionPlanArgs(at time.Time, sweep any) []any {
+	return []any{
+		hostedCompactionInputBytes, hostedCompactionUnitBytes, hostedCompactionEventsRows, hostedCompactionHeadsRows,
+		hostedCompactionTierOneFiles, at.Add(-hostedCompactionTierOneAge), hostedCompactionTierTwoFiles,
+		sweep, at.Add(-hostedCompactionSweepAge),
+	}
+}
+
 // The planner reads catalog metadata only. It orders the groups by their
 // oldest input, so a busy month cannot keep an older eligible group waiting.
 // Tier-2 outputs are final. Native compaction outputs can join tier 2 when
@@ -51,26 +85,53 @@ func (r *postgresNativeRegistry) planHostedCompaction(ctx context.Context, catal
 	ctx, cancel := r.metadataContext(ctx)
 	defer cancel()
 	schema := `"` + SharedNativeSchema(catalogID) + `"`
-	var fileIDs []byte
-	var pairTime, singletonTime sql.NullTime
-	err = r.db.QueryRowContext(ctx, strings.ReplaceAll(hostedCompactionPlanSQL, "meta.", schema+"."), directCatalogArgs([]any{
-		hostedCompactionInputBytes, hostedCompactionUnitBytes, hostedCompactionEventsRows, hostedCompactionHeadsRows,
-		hostedCompactionTierOneFiles, at.Add(-hostedCompactionTierOneAge), hostedCompactionTierTwoFiles,
-		sweep, at.Add(-hostedCompactionSweepAge),
-	})...).Scan(&unit.table, &unit.tier, &fileIDs, &unit.bytes, &pairTime, &singletonTime)
+	var inventory hostedCompactionInventory
+	err = r.db.QueryRowContext(ctx, strings.ReplaceAll(hostedCompactionPlanSQL, "meta.", schema+"."),
+		directCatalogArgs(hostedCompactionPlanArgs(at, sweep))...).Scan(inventory.fields()...)
 	if err != nil {
 		return unit, raw, hostedCompactionInventoryError(err)
 	}
-	if pairTime.Valid {
-		raw.pair = pairTime.Time.Add(hostedCompactionTierOneAge)
+	err = inventory.decode()
+	return inventory.unit, inventory.raw, err
+}
+
+// Every member reads its own catalog in one snapshot. Keep the individual
+// path for unexpected layouts so one member cannot stop the remaining plans.
+func (r *postgresNativeRegistry) prefetchHostedCompaction(ctx context.Context, claims []hostedGroupedCompactionClaim, at time.Time) map[int]hostedCompactionInventory {
+	queries := make([]string, 0, len(claims))
+	sweeps := make([]bool, len(claims))
+	for i, claim := range claims {
+		if claim.nativePending || claim.catalogID != SharedNativeCatalogID(r.source, claim.ProjectID) {
+			continue
+		}
+		sweeps[i] = !claim.sweep.After(at)
+		schema := `"` + SharedNativeSchema(claim.catalogID) + `".`
+		query := strings.NewReplacer("meta.", schema, "$8", "($8::boolean[])["+strconv.Itoa(i+1)+"]").Replace(hostedCompactionPlanSQL)
+		queries = append(queries, "SELECT "+strconv.Itoa(i)+",plan.* FROM ("+query+") plan")
 	}
-	if singletonTime.Valid {
-		raw.singleton = singletonTime.Time.Add(hostedCompactionTierOneAge)
+	if len(queries) < 2 {
+		return nil
 	}
-	if len(fileIDs) > 0 {
-		err = json.Unmarshal(fileIDs, &unit.fileIDs)
+	ctx, cancel := context.WithTimeout(ctx, hostedCompactionPrefetchTime)
+	defer cancel()
+	rows, err := r.db.QueryContext(ctx, strings.Join(queries, " UNION ALL "), directCatalogArgs(hostedCompactionPlanArgs(at, sweeps))...)
+	if err != nil {
+		return nil
 	}
-	return unit, raw, err
+	defer rows.Close()
+	inventories := make(map[int]hostedCompactionInventory, len(queries))
+	for rows.Next() {
+		var ordinal int
+		var inventory hostedCompactionInventory
+		if err := rows.Scan(append([]any{&ordinal}, inventory.fields()...)...); err != nil || inventory.decode() != nil {
+			return nil
+		}
+		inventories[ordinal] = inventory
+	}
+	if rows.Err() != nil || len(inventories) != len(queries) {
+		return nil
+	}
+	return inventories
 }
 
 // Engine work is reserved for catalog features outside the Go writer contract.

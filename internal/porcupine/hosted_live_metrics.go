@@ -115,6 +115,8 @@ func hostedFlushRetryReason(err error) string {
 		return "native_fence"
 	case errors.Is(err, errHostedIncarnationLost):
 		return "incarnation_lost"
+	case errors.Is(err, acceptance.ErrFlushUploadTimeout):
+		return "upload_timeout"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
 	case errors.Is(err, context.Canceled):

@@ -38,6 +38,28 @@ func hostedUsageRows(t *testing.T, node *sharedJourneyNode, tenant string) map[s
 	return rows
 }
 
+func TestSharedHostedUsageStoragePublishesScopedPage(t *testing.T) {
+	t.Parallel()
+	_, writer, reader := sharedQueryTestFixture(t)
+	store := usage.NewStore(writer.control, true, usage.Config{}, time.Now)
+	at := time.Now().UTC()
+	sample := func(tenant, project string, observed time.Time, bytes int64) usage.StorageSample {
+		return usage.StorageSample{TenantID: tenant, ProjectID: project, Day: usage.Day(at), ObservedAt: usage.Stamp(observed), Bytes: bytes}
+	}
+	if err := store.RecordHostedStorageSamples(t.Context(), []usage.StorageSample{
+		sample("one", "a", at, 10), sample("two", "c", at, 20), sample("two", "b", at, 99),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordHostedStorageSamples(t.Context(), []usage.StorageSample{sample("one", "a", at, 30)}); err != nil {
+		t.Fatal(err)
+	}
+	var count, bytes int64
+	if err := reader.control.QueryRowContext(t.Context(), `SELECT count(*),sum(bytes) FROM usage_storage_samples`).Scan(&count, &bytes); err != nil || count != 2 || bytes != 30 {
+		t.Fatalf("published samples = %d, bytes = %d, err = %v", count, bytes, err)
+	}
+}
+
 func TestSharedHostedUsageStorageSamplesCurrentParquet(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)

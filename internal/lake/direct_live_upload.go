@@ -10,6 +10,11 @@ import (
 
 const directGroupUploadWorkers = 64
 
+// ErrDirectLiveUploadTimeout means an in-flight Parquet PUT timed out and
+// the member was excluded from the catalog transaction. Its upload ledger
+// still owns the objects until reconciliation.
+var ErrDirectLiveUploadTimeout = errors.New("direct live Parquet upload timed out before catalog commit")
+
 type directGroupUpload struct {
 	ctx         context.Context
 	catalog     *directCatalog
@@ -20,12 +25,14 @@ type directGroupUpload struct {
 	cancelPUT   context.CancelFunc
 	recordError func(error)
 	err         error
+	putTimedOut bool
 	timing      *DirectLiveMemberTiming
 	putTimings  []directGroupPUTTiming
 }
 
 type directGroupPUTResult struct {
 	attempted bool
+	timedOut  bool
 	err       error
 }
 
@@ -59,6 +66,9 @@ func (s *DuckLakeStore) uploadDirectLiveGroup(ctx context.Context, prepared []*d
 		p.attemptID = upload.intent.AttemptID
 		upload.timing = p.member.Timing
 		upload.recordError = func(err error) {
+			if upload.putTimedOut && p.ctx.Err() == nil {
+				err = errors.Join(ErrDirectLiveUploadTimeout, err)
+			}
 			p.outcome.Err = err
 			if errors.Is(err, context.DeadlineExceeded) {
 				p.timeout = "upload"
@@ -195,7 +205,7 @@ func (s *DuckLakeStore) runDirectGroupPUTs(uploads []*directGroupUpload) {
 				if upload.putTimings != nil {
 					upload.putTimings[i].started = time.Now()
 				}
-				result.attempted, result.err = upload.put(i)
+				*result = upload.put(i)
 				if upload.putTimings != nil {
 					upload.putTimings[i].ended = time.Now()
 				}
@@ -216,21 +226,27 @@ func (s *DuckLakeStore) runDirectGroupPUTs(uploads []*directGroupUpload) {
 	workers.Wait()
 }
 
-func (u *directGroupUpload) put(i int) (bool, error) {
+func (u *directGroupUpload) put(i int) directGroupPUTResult {
 	if err := context.Cause(u.putCtx); err != nil {
-		return false, err
+		return directGroupPUTResult{err: err}
 	}
 	timeout := time.Duration(u.catalog.remote.Config.RequestTimeoutSeconds) * time.Second
 	ctx, cancel := context.WithTimeout(u.putCtx, timeout)
 	defer cancel()
 	if err := u.catalog.upload(ctx, u.files[i], u.intent.Keys[i]); err != nil {
-		return true, directLivePhaseError(ctx, err)
+		err = directLivePhaseError(ctx, err)
+		return directGroupPUTResult{
+			attempted: true,
+			timedOut:  errors.Is(err, context.DeadlineExceeded) && u.ctx.Err() == nil,
+			err:       err,
+		}
 	}
-	return true, nil
+	return directGroupPUTResult{attempted: true}
 }
 
 func (u *directGroupUpload) recordPUTs(stats *DirectLiveCycleStats) {
 	var err error
+	var timedOut, otherFailure bool
 	var first, last time.Time
 	for i, result := range u.results {
 		if result.attempted {
@@ -249,13 +265,19 @@ func (u *directGroupUpload) recordPUTs(stats *DirectLiveCycleStats) {
 		switch {
 		case !result.attempted:
 			u.intent.Pending = append(u.intent.Pending, u.intent.Keys[i])
+			otherFailure = otherFailure || !errors.Is(result.err, context.DeadlineExceeded)
 		case result.err == nil:
 			u.intent.Uploaded = append(u.intent.Uploaded, u.intent.Keys[i])
+		case result.timedOut:
+			timedOut = true
+		default:
+			otherFailure = true
 		}
 		if err == nil || errors.Is(result.err, context.DeadlineExceeded) {
 			err = result.err
 		}
 	}
+	u.putTimedOut = timedOut && !otherFailure
 	if u.timing != nil && !first.IsZero() {
 		u.timing.Upload = last.Sub(first)
 	}
