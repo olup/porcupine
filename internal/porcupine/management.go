@@ -17,6 +17,7 @@ import (
 	"github.com/olup/porcupine/internal/apierr"
 	"github.com/olup/porcupine/internal/auth"
 	eventapi "github.com/olup/porcupine/internal/event"
+	"github.com/olup/porcupine/internal/query"
 )
 
 type Project struct {
@@ -115,6 +116,26 @@ type actorContextKey struct{}
 
 func principal(ctx context.Context) auth.Principal {
 	return ctx.Value(actorContextKey{}).(auth.Principal)
+}
+
+const queryOperationHeader = "X-Porcupine-Query-Operation"
+
+func queryPhaseOperationFromHeader(values []string) query.PhaseOperation {
+	if len(values) != 1 {
+		return query.PhaseSQL
+	}
+	switch values[0] {
+	case "trends":
+		return query.PhaseTrends
+	case "funnel":
+		return query.PhaseFunnel
+	case "retention":
+		return query.PhaseRetention
+	case "visibility":
+		return query.PhaseVisibility
+	default:
+		return query.PhaseSQL
+	}
 }
 
 func (s *Service) registerManagement(m *http.ServeMux) huma.API {
@@ -287,6 +308,15 @@ func (s *Service) registerManagement(m *http.ServeMux) huma.API {
 	huma.Register(api, op("list-project-events", "GET", "/api/v1/projects/{id}/events", "Inspect recent events in the configured storage profile; use query-events for analytical history", auth.OperationAccess{Permission: "events:read", ProjectParameter: "id"}, 200), s.managementListEvents)
 	huma.Register(api, op("get-event-schema", "GET", "/api/v1/projects/{id}/schema", "Discover the project SQL schema, query limits and delivery status", auth.OperationAccess{Permission: "events:read", ProjectParameter: "id"}, 200), s.analyticsSchema)
 	queryOperation := op("query-events", "POST", "/api/v1/projects/{id}/query", "Execute agent-written read-only SQL against this project's events in the discovered dialect", auth.OperationAccess{Permission: "events:read", ProjectParameter: "id"}, 200)
+	if s.hosted != nil {
+		queryOperation.Middlewares = huma.Middlewares{func(ctx huma.Context, next func(huma.Context)) {
+			req, _ := humago.Unwrap(ctx)
+			if operation := queryPhaseOperationFromHeader(req.Header.Values(queryOperationHeader)); operation != query.PhaseSQL {
+				ctx = huma.WithContext(ctx, query.WithPhaseOperation(ctx.Context(), operation))
+			}
+			next(ctx)
+		}}
+	}
 	queryOperation.Description = `Agents write the SQL. First discover the table, allowed functions and limits with get-event-schema, then inspect observed names and properties with get-event-catalog. Porcupine uses DuckDB SQL, $name bound parameters and fresh reads.
 
 DuckDB example counting conversations by day and a custom client property:

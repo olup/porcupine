@@ -81,8 +81,8 @@ func queryProjectWithSnapshot(ctx context.Context, lease analyticalProjectLease,
 		_ = conn.Close()
 	}()
 	read := conn.QueryContext
+	var snapshot InteractiveSnapshot
 	if probe != nil {
-		var snapshot InteractiveSnapshot
 		if statement.Shareable() {
 			HostedQueryPhase(ctx, "pin_native_snapshot", p.engineID)
 			if tx, pinned := pinInteractiveSnapshot(ctx, conn, probe.scope); tx != nil {
@@ -198,6 +198,9 @@ func queryProjectWithSnapshot(ctx context.Context, lease analyticalProjectLease,
 	}
 	result.Rows = uint64(len(result.Data))
 	result.Statistics.Elapsed = time.Since(start).Seconds()
+	if probe != nil && snapshot.Valid() {
+		probe.canonicalSQLDigest = interactiveCanonicalSQLDigest(canonical)
+	}
 	return result, nil
 }
 

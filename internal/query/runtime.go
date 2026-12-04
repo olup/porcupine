@@ -54,9 +54,22 @@ type ResponseBounds struct {
 // context may be canceled much earlier when an operation ignores interruption.
 func (r *Runtime) run(ctx context.Context, project string, operation operation, read func(context.Context, InteractiveQueryConfig) error) (bounds ResponseBounds, resultErr error) {
 	started := time.Now()
+	report := r.metrics.Registry != nil
+	var phases *phaseTiming
+	if r.hosted != nil && report {
+		phases = activeQueryPhases(ctx)
+		if phases == nil {
+			phases = r.startQueryPhases(ctx, defaultPhaseOperations[operation], phaseAdmission, started)
+			ctx = context.WithValue(ctx, activePhasesKey{}, phases)
+		} else {
+			phases.transition(phaseAdmission, started)
+		}
+		defer func() { phases.finish(&r.metrics, time.Now()) }()
+	}
 	native, limits, release, err := r.admit(ctx, project, operation)
 	var execution *usage.Execution
 	if err == nil && r.recorder != nil {
+		phases.enter(phaseUsageAdmission)
 		execution, err = r.recorder.StartExecution(native, release.tenant, project, operation.name())
 		if err != nil {
 			err = apierr.New(503, "usage admission unavailable; query was not executed")
@@ -65,9 +78,13 @@ func (r *Runtime) run(ctx context.Context, project string, operation operation, 
 			}
 		}
 	}
-	report := r.metrics.Registry != nil
 	if report {
 		r.metrics.admission(ctx.Err(), err, operation, time.Since(started))
+		if phases != nil && phases.refusal != "" {
+			r.metrics.Add("porcupine_query_admission_refusals_total", 1,
+				observability.Label{Name: "operation", Value: phaseOperationNames[phases.operation]},
+				observability.Label{Name: "reason", Value: phases.refusal})
+		}
 	}
 	if err != nil {
 		return ResponseBounds{}, err
@@ -77,6 +94,7 @@ func (r *Runtime) run(ctx context.Context, project string, operation operation, 
 	}
 	returned := false
 	defer func() {
+		phases.enter(phaseRelease)
 		if release.returned != nil {
 			release.returned()
 		}
@@ -126,7 +144,7 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 	}
 	started := time.Now()
 	if r.hosted != nil {
-		if err := r.capacity.refuseIfHostedPressured(); err != nil {
+		if err := r.capacity.refuseIfHostedPressured(ctx); err != nil {
 			return nil, InteractiveQueryConfig{}, reservation{}, err
 		}
 	}
@@ -149,7 +167,9 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 	}
 	var releaseSlot func()
 	var admissionDeadline time.Time
+	var phases *phaseTiming
 	if r.hosted != nil {
+		phases = activeQueryPhases(ctx)
 		// Queue before acquiring the shared permit and project activity blocker.
 		admissionDeadline = hostedAdmissionDeadline(ctx, started, limits.timeout())
 		releaseSlot, err = r.capacity.acquireHosted(ctx, project, admissionDeadline)
@@ -164,6 +184,7 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 	}
 	var permit *permit
 	if r.worker != "" {
+		phases.enter(phaseSharedPermit)
 		permitContext := ctx
 		if r.hosted != nil {
 			var stopPermit context.CancelFunc
@@ -174,7 +195,7 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 		if err != nil {
 			releaseSlot()
 			if r.hosted != nil && errors.Is(permitContext.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-				err = r.capacity.refuseHosted(refuseDeadline, time.Second)
+				err = r.capacity.refuseHosted(ctx, refuseDeadline, time.Second)
 			}
 			return nil, InteractiveQueryConfig{}, reservation{}, err
 		}
@@ -188,6 +209,7 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 		returned = sync.OnceValue(func() error { return r.keeper.returned(native, permit) })
 	}
 	finish := sync.OnceValue(func() error {
+		phases.enter(phaseRelease)
 		if permit == nil {
 			stopped := native.Err()
 			cancel()
@@ -216,6 +238,7 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 			return nil, InteractiveQueryConfig{}, reservation{}, err
 		}
 		return lake.WithHostedQueryTrace(native, func(phase string, engineID uint64) {
+			phases.trace(phase, engineID)
 			r.keeper.phase(permit, phase, engineID)
 		}), limits, reservation{tenant: tenant, returned: returned, finish: finish}, nil
 	}

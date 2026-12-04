@@ -8,6 +8,7 @@ import (
 
 	"github.com/olup/porcupine/internal/apierr"
 	lakeapi "github.com/olup/porcupine/internal/lake"
+	"github.com/olup/porcupine/internal/query"
 )
 
 func queryInput(projectID, sql string) *AnalyticsQueryInput {
@@ -21,6 +22,33 @@ func queryStatus(err error) int {
 	}
 	return 0
 }
+
+func TestQueryPhaseOperationFromHeader(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		values []string
+		want   query.PhaseOperation
+	}{
+		{[]string{"trends"}, query.PhaseTrends},
+		{[]string{"funnel"}, query.PhaseFunnel},
+		{[]string{"retention"}, query.PhaseRetention},
+		{[]string{"visibility"}, query.PhaseVisibility},
+		{nil, query.PhaseSQL},
+		{[]string{""}, query.PhaseSQL},
+		{[]string{"Trends"}, query.PhaseSQL},
+		{[]string{" trends "}, query.PhaseSQL},
+		{[]string{"trends,funnel"}, query.PhaseSQL},
+		{[]string{"trends", "funnel"}, query.PhaseSQL},
+		{[]string{"trends", "trends"}, query.PhaseSQL},
+		{[]string{"schema"}, query.PhaseSQL},
+		{[]string{strings.Repeat("arbitrary", 1024)}, query.PhaseSQL},
+	} {
+		if got := queryPhaseOperationFromHeader(tc.values); got != tc.want {
+			t.Errorf("unexpected phase operation %d, want %d", got, tc.want)
+		}
+	}
+}
+
 func TestAnalyticsValidationSchemaAndDisabledStorage(t *testing.T) {
 	t.Parallel()
 	s := service(t, 20)

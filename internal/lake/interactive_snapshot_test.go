@@ -1,12 +1,56 @@
 package lake
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/olup/porcupine/internal/nativequery"
 )
+
+func TestInteractiveSnapshotDigest(t *testing.T) {
+	t.Parallel()
+	snapshot := InteractiveSnapshot{catalog: "catalog-a", stream: "stream-a", version: 0}
+	if !snapshot.Valid() || (InteractiveSnapshot{}).Valid() {
+		t.Fatal("snapshot zero must be distinguished from absent proof")
+	}
+	for _, changed := range []InteractiveSnapshot{
+		{catalog: "catalog-b", stream: snapshot.stream, version: snapshot.version},
+		{catalog: snapshot.catalog, stream: "stream-b", version: snapshot.version},
+		{catalog: snapshot.catalog, stream: snapshot.stream, version: 1},
+	} {
+		if changed.Digest() == snapshot.Digest() {
+			t.Errorf("distinct exact snapshot %v matched", changed)
+		}
+	}
+}
+
+func BenchmarkInteractiveSnapshotDigest(b *testing.B) {
+	snapshot := InteractiveSnapshot{catalog: SharedNativeCatalogID("source", "project"), stream: "0194f200-b1d8-7000-a590-153d54f629fe", version: 42}
+	b.ReportAllocs()
+	for b.Loop() {
+		snapshot.Digest()
+	}
+}
+
+func TestInteractiveCanonicalSQLDigest(t *testing.T) {
+	t.Parallel()
+	for _, canonical := range []string{"", "SELECT count(*) FROM events", strings.Repeat("x", 1025)} {
+		if got, want := interactiveCanonicalSQLDigest(canonical), sha256.Sum256([]byte(canonical)); got != want {
+			t.Errorf("canonical SQL digest for %d bytes = %x, want %x", len(canonical), got, want)
+		}
+	}
+}
+
+func BenchmarkInteractiveCanonicalSQLDigest(b *testing.B) {
+	const canonical = "SELECT count(*) FROM events WHERE event = $event"
+	b.ReportAllocs()
+	for b.Loop() {
+		interactiveCanonicalSQLDigest(canonical)
+	}
+}
 
 func TestDuckLakeS3SharedPostgresInteractiveSnapshotPinsRowsAcrossCommit(t *testing.T) {
 	t.Parallel()
@@ -51,9 +95,12 @@ func TestDuckLakeS3SharedPostgresInteractiveSnapshotPinsRowsAcrossCommit(t *test
 	if err != nil || result.Rows != 1 || string(result.Data[0]["total"]) != `"3"` {
 		t.Fatalf("older transaction read the wrong version: %+v %v", result, err)
 	}
-	result, pinned, err := reader.QueryWithInteractiveSnapshot(ctx, key.ProjectID, query, nil, limits)
-	if err != nil || pinned != after || result.Rows != 1 || string(result.Data[0]["total"]) != `"2"` {
-		t.Fatalf("fresh transaction did not see the commit: %+v %+v %v", result, pinned, err)
+	read, err := reader.QueryWithInteractiveSnapshot(ctx, key.ProjectID, query, nil, limits)
+	if err != nil || read.Snapshot != after || read.Result.Rows != 1 || string(read.Result.Data[0]["total"]) != `"2"` {
+		t.Fatalf("fresh transaction did not see the commit: %+v %v", read, err)
+	}
+	if read.CanonicalSQLDigest == ([sha256.Size]byte{}) {
+		t.Fatal("successful pinned query did not produce canonical SQL identity")
 	}
 }
 

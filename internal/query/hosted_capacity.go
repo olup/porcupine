@@ -117,18 +117,20 @@ func (c *capacity) acquireHosted(ctx context.Context, project string, queueDeadl
 	defer c.mu.Unlock()
 
 	if !time.Now().Before(queueDeadline) {
-		return nil, c.refuseHosted(refuseDeadline, time.Second)
+		return nil, c.refuseHosted(ctx, refuseDeadline, time.Second)
 	}
 	if reason, retryAfter := c.hostedPressure(); reason != "" {
-		return nil, c.refuseHosted(reason, retryAfter)
+		return nil, c.refuseHosted(ctx, reason, retryAfter)
 	}
 	if c.waiting.size == 0 && c.hostedSlotReason(project) == "" {
 		return c.reserve(""), nil
 	}
 	group, entry := c.queueHosted(project)
 	if entry == nil {
-		return nil, c.refuseHosted(refuseFairness, time.Second)
+		return nil, c.refuseHosted(ctx, refuseFairness, time.Second)
 	}
+	phases := activeQueryPhases(ctx)
+	phases.enter(phaseAdmissionQueueWait)
 	if c.hosted.metrics != nil {
 		queuedAt := time.Now()
 		c.hosted.metrics.Add("porcupine_query_queued_total", 1)
@@ -153,15 +155,16 @@ func (c *capacity) acquireHosted(ctx context.Context, project string, queueDeadl
 	defer timeout.Stop()
 	poll := time.NewTicker(hostedPressurePoll)
 	defer poll.Stop()
+	defer phases.enter(phaseAdmission)
 	for {
 		if err := ctx.Err(); errors.Is(err, context.Canceled) {
 			return nil, err
 		}
 		if waiter.displaced {
-			return nil, c.refuseHosted(refuseFairness, time.Second)
+			return nil, c.refuseHosted(ctx, refuseFairness, time.Second)
 		}
 		if reason, retryAfter := c.hostedPressure(); reason != "" {
-			return nil, c.refuseHosted(reason, retryAfter)
+			return nil, c.refuseHosted(ctx, reason, retryAfter)
 		}
 		expired := !time.Now().Before(queueDeadline) || ctx.Err() != nil
 		next := c.waiting.projects.Front() == group && queue.waiters.Front() == entry
@@ -171,7 +174,7 @@ func (c *capacity) acquireHosted(ctx context.Context, project string, queueDeadl
 				if reason == "" {
 					reason = refuseDeadline
 				}
-				return nil, c.refuseHosted(reason, time.Second)
+				return nil, c.refuseHosted(ctx, reason, time.Second)
 			}
 			if reason == "" {
 				c.waiting.projects.MoveToBack(group)
@@ -193,11 +196,11 @@ func (c *capacity) acquireHosted(ctx context.Context, project string, queueDeadl
 	}
 }
 
-func (c *capacity) refuseIfHostedPressured() error {
+func (c *capacity) refuseIfHostedPressured(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if reason, retryAfter := c.hostedPressure(); reason != "" {
-		return c.refuseHosted(reason, retryAfter)
+		return c.refuseHosted(ctx, reason, retryAfter)
 	}
 	return nil
 }
@@ -255,7 +258,10 @@ func (c *capacity) hostedSlots() int {
 	return c.max
 }
 
-func (c *capacity) refuseHosted(reason string, retryAfter time.Duration) error {
+func (c *capacity) refuseHosted(ctx context.Context, reason string, retryAfter time.Duration) error {
+	if phases := activeQueryPhases(ctx); phases != nil {
+		phases.refusal = reason
+	}
 	if c.hosted.metrics != nil {
 		c.hosted.metrics.Add("porcupine_query_refused_total", 1, observability.Label{Name: "reason", Value: reason})
 	}

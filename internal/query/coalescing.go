@@ -23,7 +23,7 @@ type CredentialScope [sha256.Size]byte
 
 type snapshotSQLReader interface {
 	CurrentInteractiveSnapshot(context.Context, string) (lake.InteractiveSnapshot, error)
-	QueryWithInteractiveSnapshot(context.Context, string, string, map[string]string, lake.QueryExecutionLimits) (lake.AnalyticsResult, lake.InteractiveSnapshot, error)
+	QueryWithInteractiveSnapshot(context.Context, string, string, map[string]string, lake.QueryExecutionLimits) (lake.InteractiveSnapshotRead, error)
 }
 
 const (
@@ -159,6 +159,7 @@ func (r *Runtime) SQLForCredential(ctx context.Context, reader Reader, scope Cre
 	if ctx.Err() != nil || r.keeper.allow(project) != nil {
 		return r.SQL(ctx, reader, project, raw, params, window)
 	}
+	phases := r.startQueryPhases(ctx, PhaseSQL, phaseCoalescing, time.Now())
 	bindings := maps.Clone(params)
 	windowCopy := window
 	if window != nil {
@@ -167,28 +168,41 @@ func (r *Runtime) SQLForCredential(ctx context.Context, reader Reader, scope Cre
 	}
 	coordinator := &r.hosted.sqlReads
 	read, owner := coordinator.join(ctx, key, r.limits.MaxConcurrent, func(native context.Context, read *coalescedSQL) {
+		if phases != nil {
+			native = context.WithValue(native, activePhasesKey{}, phases)
+		}
+		var canonicalDigest [sha256.Size]byte
 		read.bounds, read.err = r.run(native, project, opSQL, func(native context.Context, limits InteractiveQueryConfig) error {
 			execution := limits.executionLimits()
 			execution.TimeRange = windowCopy
-			result, snapshot, err := snapshots.QueryWithInteractiveSnapshot(native, project, raw, bindings, execution)
-			read.proof = sqlShareProof{snapshot: snapshot, limits: limits}
-			read.result = result
+			result, err := snapshots.QueryWithInteractiveSnapshot(native, project, raw, bindings, execution)
+			read.proof = sqlShareProof{snapshot: result.Snapshot, limits: limits}
+			read.result = result.Result
+			canonicalDigest = result.CanonicalSQLDigest
 			return err
 		})
+		r.observeSnapshotRead(key, canonicalDigest, read.proof.snapshot, read.err)
 	})
 	if read != nil {
-		result, bounds, use, err := r.waitForSQL(ctx, snapshots, key, read, owner)
+		result, bounds, use, err := r.waitForSQL(ctx, snapshots, key, read, owner, phases)
 		coordinator.leave(key, read)
 		if use || err != nil {
+			if !owner && phases != nil {
+				phases.finish(&r.metrics, time.Now())
+			}
 			return result, bounds, err
 		}
+	}
+	if phases != nil {
+		ctx = context.WithValue(ctx, activePhasesKey{}, phases)
 	}
 	return r.SQL(ctx, reader, project, raw, params, window)
 }
 
-func (r *Runtime) waitForSQL(ctx context.Context, snapshots snapshotSQLReader, key sqlReadKey, read *coalescedSQL, owner bool) (lake.AnalyticsResult, ResponseBounds, bool, error) {
+func (r *Runtime) waitForSQL(ctx context.Context, snapshots snapshotSQLReader, key sqlReadKey, read *coalescedSQL, owner bool, phases *phaseTiming) (lake.AnalyticsResult, ResponseBounds, bool, error) {
 	var proof sqlShareProof
 	if !owner {
+		phases.enter(phaseCoalescingProbe)
 		probe, cancel := context.WithTimeout(ctx, min(coalescingProbeTimeout, r.limits.timeout()))
 		_, limits, err := projectPolicy(probe, r.control, key.project)
 		var snapshot lake.InteractiveSnapshot
@@ -201,6 +215,7 @@ func (r *Runtime) waitForSQL(ctx context.Context, snapshots snapshotSQLReader, k
 			return lake.AnalyticsResult{}, ResponseBounds{}, false, nil
 		}
 		proof = sqlShareProof{snapshot: snapshot, limits: r.limits.Effective(limits)}
+		phases.enter(phaseCoalescingWait)
 	}
 	select {
 	case <-read.done:

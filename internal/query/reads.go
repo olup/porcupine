@@ -29,11 +29,13 @@ func (r *Runtime) SQLWithInternalParameter(ctx context.Context, reader Reader, p
 }
 
 func (r *Runtime) EventDeletionSelection(ctx context.Context, reader Reader, project, predicate string, params map[string]string, timeRange *lake.QueryTimeRange, maxMatches int) (lake.AnalyticsResult, error) {
+	ctx = WithPhaseOperation(ctx, PhaseDeleteSelection)
 	result, _, err := r.sql(ctx, reader, project, predicate, params, timeRange, &lake.EventSelectionLimits{MaxMatches: maxMatches}, "")
 	return result, err
 }
 
 func (r *Runtime) EventCorrectionSelection(ctx context.Context, reader Reader, project, predicate, propertiesSQL string, params map[string]string, timeRange *lake.QueryTimeRange, maxMatches int) (lake.AnalyticsResult, error) {
+	ctx = WithPhaseOperation(ctx, PhaseCorrectionSelection)
 	selection := &lake.EventSelectionLimits{MaxMatches: maxMatches, PropertiesSQL: &propertiesSQL}
 	result, _, err := r.sql(ctx, reader, project, predicate, params, timeRange, selection, "")
 	return result, err
@@ -86,6 +88,7 @@ func (r *Runtime) Profile(ctx context.Context, reader Reader, project string, op
 }
 
 func (r *Runtime) ListEvents(ctx context.Context, reader HostedReader, project string, limit int) (events []event.Event, err error) {
+	ctx = WithPhaseOperation(ctx, PhaseEventList)
 	_, err = r.run(ctx, project, opCatalog, func(ctx context.Context, limits InteractiveQueryConfig) error {
 		events, err = reader.ListEvents(ctx, project, min(limit, limits.MaxRows), limits.MaxResultBytes)
 		return err

@@ -10,6 +10,7 @@ import (
 	"github.com/olup/porcupine/internal/apierr"
 	"github.com/olup/porcupine/internal/errtrack"
 	"github.com/olup/porcupine/internal/lake"
+	"github.com/olup/porcupine/internal/query"
 )
 
 type ErrorGroupWindowInput struct {
@@ -107,6 +108,7 @@ func (input ErrorGroupWindowInput) nextOffset(rows int) *int {
 }
 
 func (s *Service) listErrorGroups(ctx context.Context, input *ErrorGroupsInput) (*ErrorGroupsOutput, error) {
+	ctx = query.WithPhaseOperation(ctx, query.PhaseErrorGroups)
 	window, err := input.window(s.clock())
 	if err != nil {
 		return nil, err
@@ -157,6 +159,7 @@ func (s *Service) listErrorGroups(ctx context.Context, input *ErrorGroupsInput) 
 }
 
 func (s *Service) getErrorGroup(ctx context.Context, input *ErrorGroupInput) (*ErrorGroupOutput, error) {
+	ctx = query.WithPhaseOperation(ctx, query.PhaseErrorGroups)
 	if !errorGroupFingerprint.MatchString(input.Fingerprint) {
 		return nil, apierr.New(400, "fingerprint must be 64 lowercase hexadecimal characters")
 	}

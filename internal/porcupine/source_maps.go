@@ -18,6 +18,7 @@ import (
 	"github.com/olup/porcupine/internal/apierr"
 	"github.com/olup/porcupine/internal/auth"
 	"github.com/olup/porcupine/internal/errtrack"
+	"github.com/olup/porcupine/internal/query"
 )
 
 const sourceMapSchema = `CREATE TABLE project_source_maps(
@@ -187,17 +188,18 @@ func (s *Service) getErrorStack(ctx context.Context, input *ErrorStackInput) (*E
 	if reader == nil {
 		return nil, apierr.New(503, "analytics storage is not configured")
 	}
-	query, _, err := s.queries.SQL(ctx, reader, input.ID,
+	ctx = query.WithPhaseOperation(ctx, query.PhaseSourceMap)
+	result, _, err := s.queries.SQL(ctx, reader, input.ID,
 		"SELECT properties FROM events WHERE id = CAST($id AS BIGINT) AND event = '$exception' LIMIT 1",
 		map[string]string{"id": input.EventID}, nil)
 	if err != nil {
 		return nil, err
 	}
-	if len(query.Data) == 0 {
+	if len(result.Data) == 0 {
 		return nil, apierr.New(404, "exception event not found")
 	}
 	var raw string
-	if err := json.Unmarshal(query.Data[0]["properties"], &raw); err != nil {
+	if err := json.Unmarshal(result.Data[0]["properties"], &raw); err != nil {
 		return nil, apierr.New(500, "exception properties unavailable")
 	}
 	var properties map[string]any

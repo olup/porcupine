@@ -115,6 +115,7 @@ func (s *Service) analyticsProject(ctx context.Context, id string) error {
 }
 
 func (s *Service) analyticsSchema(ctx context.Context, input *AnalyticsSchemaInput) (*AnalyticsSchemaOutput, error) {
+	defer s.queries.MeasureMetadataQuery(ctx, query.PhaseSchema)()
 	project := input.ID
 	if err := s.analyticsProject(ctx, project); err != nil {
 		return nil, err

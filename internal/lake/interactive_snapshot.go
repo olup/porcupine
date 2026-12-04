@@ -2,7 +2,9 @@ package lake
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 )
 
 // InteractiveSnapshot identifies the current hosted stream and its exact DuckLake version.
@@ -12,6 +14,35 @@ type InteractiveSnapshot struct {
 }
 
 func (s InteractiveSnapshot) Valid() bool { return s.catalog != "" && s.stream != "" && s.version >= 0 }
+
+// Digest identifies the exact snapshot without retaining catalog or stream IDs.
+func (s InteractiveSnapshot) Digest() [sha256.Size]byte {
+	var buffer [128]byte
+	fields := binary.LittleEndian.AppendUint64(buffer[:0], uint64(len(s.catalog)))
+	fields = binary.LittleEndian.AppendUint64(fields, uint64(s.version))
+	fields = append(fields, s.catalog...)
+	fields = append(fields, s.stream...)
+	return sha256.Sum256(fields)
+}
+
+func interactiveCanonicalSQLDigest(canonical string) [sha256.Size]byte {
+	h := sha256.New()
+	var buffer [256]byte
+	for len(canonical) > 0 {
+		n := copy(buffer[:], canonical)
+		_, _ = h.Write(buffer[:n])
+		canonical = canonical[n:]
+	}
+	var digest [sha256.Size]byte
+	h.Sum(digest[:0])
+	return digest
+}
+
+type InteractiveSnapshotRead struct {
+	Result             AnalyticsResult
+	Snapshot           InteractiveSnapshot
+	CanonicalSQLDigest [sha256.Size]byte
+}
 
 // CurrentInteractiveSnapshot observes the committed catalog version without
 // leasing a project engine. It makes no claim about another connection's pin.
@@ -29,21 +60,18 @@ WHERE p.source_id=$1 AND p.project_id=$2 AND p.catalog_id=$3 AND s.catalog_id=p.
 }
 
 type interactiveSnapshotProbe struct {
-	scope   HostedProjectScope
-	publish func(InteractiveSnapshot)
+	scope              HostedProjectScope
+	publish            func(InteractiveSnapshot)
+	canonicalSQLDigest [sha256.Size]byte
 }
 
 // QueryWithInteractiveSnapshot returns the version pinned by the successful
 // native attempt, including any full-memory retry. A zero value means the
 // result has no snapshot proof suitable for sharing.
-func (r *HostedReader) QueryWithInteractiveSnapshot(ctx context.Context, project, rawSQL string, parameters map[string]string, limits QueryExecutionLimits) (AnalyticsResult, InteractiveSnapshot, error) {
+func (r *HostedReader) QueryWithInteractiveSnapshot(ctx context.Context, project, rawSQL string, parameters map[string]string, limits QueryExecutionLimits) (InteractiveSnapshotRead, error) {
 	ctx, cancel := context.WithTimeout(ctx, limits.Timeout)
 	defer cancel()
-	type readResult struct {
-		result   AnalyticsResult
-		snapshot InteractiveSnapshot
-	}
-	read, err := hostedRead(ctx, r, func(demand hostedEngineDemand) (readResult, error) {
+	return hostedRead(ctx, r, func(demand hostedEngineDemand) (InteractiveSnapshotRead, error) {
 		var snapshot InteractiveSnapshot
 		probe := interactiveSnapshotProbe{publish: func(pinned InteractiveSnapshot) { snapshot = pinned }}
 		lease := func(ctx context.Context, project string) (*ProjectLake, func(), error) {
@@ -53,11 +81,10 @@ func (r *HostedReader) QueryWithInteractiveSnapshot(ctx context.Context, project
 		}
 		result, err := queryProjectWithSnapshot(ctx, lease, project, rawSQL, parameters, limits, &probe)
 		if err != nil {
-			return readResult{}, err
+			return InteractiveSnapshotRead{}, err
 		}
-		return readResult{result: result, snapshot: snapshot}, nil
+		return InteractiveSnapshotRead{Result: result, Snapshot: snapshot, CanonicalSQLDigest: probe.canonicalSQLDigest}, nil
 	})
-	return read.result, read.snapshot, err
 }
 
 func pinInteractiveSnapshot(ctx context.Context, conn *sql.Conn, scope HostedProjectScope) (*sql.Tx, InteractiveSnapshot) {

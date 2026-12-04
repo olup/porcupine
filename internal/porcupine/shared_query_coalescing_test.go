@@ -24,14 +24,14 @@ type hostedCoalescingProbe struct {
 	resume   chan struct{}
 }
 
-func (p *hostedCoalescingProbe) QueryWithInteractiveSnapshot(ctx context.Context, project, raw string, params map[string]string, limits lake.QueryExecutionLimits) (lake.AnalyticsResult, lake.InteractiveSnapshot, error) {
+func (p *hostedCoalescingProbe) QueryWithInteractiveSnapshot(ctx context.Context, project, raw string, params map[string]string, limits lake.QueryExecutionLimits) (lake.InteractiveSnapshotRead, error) {
 	first := p.pinned.Add(1) == 1
-	result, snapshot, err := p.HostedReader.QueryWithInteractiveSnapshot(ctx, project, raw, params, limits)
+	result, err := p.HostedReader.QueryWithInteractiveSnapshot(ctx, project, raw, params, limits)
 	if first {
 		p.entered <- ctx
 		<-p.resume
 	}
-	return result, snapshot, err
+	return result, err
 }
 
 func (p *hostedCoalescingProbe) CurrentInteractiveSnapshot(ctx context.Context, project string) (lake.InteractiveSnapshot, error) {

@@ -26,6 +26,7 @@ type hostedQueries struct {
 	returned      map[string]*permit
 	inFlight      int
 	sqlReads      sqlCoalescer
+	snapshotReads snapshotReadHistory
 }
 
 // UseHostedActivity registers the project lifetime blocker inside the same
@@ -35,6 +36,7 @@ func (r *Runtime) UseHostedActivity(register func(context.Context, *sql.Tx, stri
 		return errors.New("hosted reads require shared query admission, usage and project lifetime authority")
 	}
 	r.hosted = &hostedQueries{register: register, finish: finish, recycleEngine: recycleEngine, returned: make(map[string]*permit)}
+	r.hosted.snapshotReads.bindMetrics(r.metrics.Registry)
 	r.recorder = usage.NewRecorder(r.control, HostedUsageSource, r.clock)
 	return nil
 }

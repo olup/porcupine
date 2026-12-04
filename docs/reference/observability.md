@@ -234,6 +234,72 @@ cold opens, evictions, and full-memory retries. Divide warm leases by warm plus
 cold leases to monitor the warm hit rate. `porcupine_query_coalesced_total`
 counts requests served by an already running read.
 
+### Hosted query phases
+
+`porcupine_query_phase_duration_seconds{operation,phase,engine}` measures
+elapsed wall time on the worker. A phase starts at its mark and ends at the
+next mark or when the query returns. If a query visits a phase more than once,
+the histogram records the combined time as one observation. The `total`
+observation covers the same time as all the other phases combined. For
+interactive SQL, the interval covers query admission and execution through
+permit release. HTTP authentication and response encoding fall outside it.
+Compare each phase's `_sum` with `total` over the same scrape interval.
+Percentiles of individual phases are independent and cannot be added.
+
+The worker labels generic SQL `sql`. On the hosted HTTP SQL endpoint,
+`X-Porcupine-Query-Operation` can label the workload `trends`, `funnel`,
+`retention`, or `visibility`. The worker ignores other header values. The
+label affects metrics only. The other operations are `catalog`, `profile`,
+`recent_events`, `schema`, `source_map`, `error_groups`, `delete_selection`,
+and `correction_selection`. Metric labels never contain credentials, project
+IDs, engine IDs, or SQL.
+
+`engine` is `warm` for a resident lease, `cold` if the query attempts an
+open, and `open_wait` if it waits for another opener without attempting an
+open of its own. `none` covers paths without engine work, including metadata
+reads, early refusals, and followers that receive a coalesced result. One
+engine label applies to all phases of an observation. A retry that opens
+an engine uses `cold`.
+
+| Work | `phase` values |
+| --- | --- |
+| Admission | `admission`, `admission_queue_wait`, `shared_permit`, `usage_admission` |
+| Coalescing | `coalescing`, `coalescing_probe`, `coalescing_wait` |
+| Reader and engine | `read`, `project_scope_lookup`, `engine_lease`, `engine_registry_lookup`, `engine_reservation`, `engine_open_wait`, `engine_open`, `engine_publish` |
+| DuckDB connection and SQL | `prepare_sql`, `native_connection`, `pin_native_snapshot`, `bind_result_columns`, `begin_native_transaction`, `native_execute`, `native_result_read`, `native_rows_close`, `native_commit`, `native_transaction_close`, `native_connection_close` |
+| Release | `engine_release`, `release` |
+| Control metadata and total | `metadata`, `total` |
+
+The 13 operations, 30 phases, and four engine values bound the histogram to
+1,560 label combinations per worker. The worker emits only observed series.
+
+`admission_queue_wait` covers time in the worker's local admission queue.
+`porcupine_query_admission_refusals_total{operation,reason}` attributes
+worker admission refusals to the same operation labels. Its reasons
+are `capture_pressure`, `cpu_pressure`, `memory`, `deadline`, and `fairness`.
+The worker-wide refusal counter also covers memory failures after admission.
+
+`porcupine_query_snapshot_reads_total{snapshot}` counts successful native
+reads that already pin a DuckLake snapshot for SQL coalescing. A worker
+compares each read with the last completed read for the same normalized SQL,
+parameter values, time range, project, and credential scope. `same` means
+the previous snapshot matches, `changed` means it differs, and `first` means
+the worker has no entry. The worker keeps up to 256 entries in its local
+history and evicts the least recently used entry. Entries hold hashes and
+the history starts empty after a restart. Queries without an exact snapshot
+proof and followers that reuse a concurrent read are outside this metric's
+sample.
+
+Native phases include engine acquisition, catalog scope lookup, SQL
+preparation, binding, execution, result reads, and cleanup. Time in
+`native_execute` can include DuckLake catalog requests, S3 reads, and CPU
+work. The worker does not collect native HTTP request or byte totals,
+external-file cache hits, or PostgreSQL round trips per query. DuckDB's Go
+profiling accessor locks the connection and builds a profiling tree.
+`duckdb_external_file_cache()` requires a separate statement and lists cache
+entries. PostgreSQL extension logging takes a lock and can include statement
+text.
+
 ## Collect server logs
 
 Watchdog entries include `project_id`, `operation`, the last recorded `phase`,
