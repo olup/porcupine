@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -169,6 +171,105 @@ func TestGroupedFlushRetriesAtNextTick(t *testing.T) {
 		retry := <-calls
 		if len(retry) != 1 || retry[0].ProjectID != "a" || retry[0].ID != first[0].ID {
 			t.Fatalf("retry changed project or batch ID: %v", retry)
+		}
+		if err := b.Drain(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestGroupedFlushUploadTimeoutRetriesSealedJournalBatch(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "worker.sqlite")
+	synctest.Test(t, func(t *testing.T) {
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(t.Context(), `CREATE TABLE requests (
+			seq INTEGER PRIMARY KEY, project_id TEXT NOT NULL, batch_id TEXT,
+			admitted_at INTEGER NOT NULL, payload BLOB NOT NULL)`); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		c := testBufferConfig()
+		c.FlushInterval = 30 * time.Second
+		c.RetryMin = 10 * time.Millisecond
+		calls := make(chan []FlushBatch, 8)
+		var uploadAttempts, otherAttempts atomic.Int32
+		c.FlushGroup = &FlushGroupConfig{
+			MaxProjects: 4, MaxBytes: c.MaxBytes, MaxDuration: time.Second,
+			Writer: func(_ context.Context, batches []FlushBatch) []error {
+				calls <- slices.Clone(batches)
+				results := make([]error, len(batches))
+				for i, batch := range batches {
+					switch batch.ProjectID {
+					case "upload":
+						if uploadAttempts.Add(1) <= 2 {
+							results[i] = errors.Join(ErrFlushUploadTimeout, context.DeadlineExceeded)
+						}
+					case "other":
+						if otherAttempts.Add(1) == 1 {
+							results[i] = context.DeadlineExceeded
+						}
+					}
+				}
+				return results
+			},
+		}
+		b, err := NewJournalBuffer(t.Context(), t.Context(), c, unexpectedSingleFlush(t), nil, nil, db, func() {})
+		if err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		acceptGroupedTestBatch(t, b, "other", 1)
+		acceptGroupedTestBatch(t, b, "upload", 1)
+		assertBlocked := func(project string) {
+			t.Helper()
+			_, err := b.Accept(t.Context(), testBufferBatch(project, 1), Peer{}, false)
+			var failure *Failure
+			if !errors.As(err, &failure) || !failure.Retry || !failure.Pressure {
+				t.Fatalf("%s admission during failed flush: %v", project, err)
+			}
+		}
+		synctest.Wait()
+		if len(calls) != 0 {
+			t.Fatal("initial batch flushed before the age tick")
+		}
+		time.Sleep(c.FlushInterval)
+		synctest.Wait()
+		if len(calls) != 1 {
+			t.Fatalf("first tick started %d cycles, want 1", len(calls))
+		}
+		first := <-calls
+		if len(first) != 2 || first[0].ProjectID != "other" || first[1].ProjectID != "upload" {
+			t.Fatalf("unexpected first cycle: %v", first)
+		}
+		for _, backoff := range []time.Duration{c.RetryMin, 2 * c.RetryMin} {
+			assertBlocked("upload")
+			time.Sleep(backoff - time.Nanosecond)
+			synctest.Wait()
+			if len(calls) != 0 {
+				t.Fatal("retry started before the backoff elapsed")
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			if len(calls) != 1 {
+				t.Fatalf("backoff elapsed with %d retries, want 1", len(calls))
+			}
+			if retry := <-calls; len(retry) != 1 || !reflect.DeepEqual(retry[0], first[1]) {
+				t.Fatalf("upload retry changed the sealed batch: %v", retry)
+			}
+		}
+		assertBlocked("other")
+		acceptGroupedTestBatch(t, b, "upload", 1)
+		time.Sleep(c.FlushInterval - 3*c.RetryMin)
+		synctest.Wait()
+		if len(calls) != 1 {
+			t.Fatalf("next tick started %d cycles, want 1", len(calls))
+		}
+		if next := <-calls; len(next) != 2 || !reflect.DeepEqual(next[0], first[0]) || next[1].ID == first[1].ID {
+			t.Fatalf("next tick did not retry the ordinary failure and flush the newly admitted batch: %v", next)
 		}
 		if err := b.Drain(t.Context()); err != nil {
 			t.Fatal(err)
