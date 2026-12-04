@@ -212,11 +212,11 @@ for background work.
 `worker_limited` or `tenant_limited` and execution-deadline errors as `timeout`.
 The backend duration histogram also reports execution timeouts.
 `porcupine_query_shared_permit_duration_seconds{outcome}` measures the shared
-PostgreSQL permit transaction. Its
-`porcupine_query_shared_permit_lock_duration_seconds` counterpart measures
-the tenant and project policy read that takes exclusive row locks. This
-statement can contend with the ingestion admission guard's shared locks.
-Both lock measurements include the database round trips.
+PostgreSQL permit grant, including the round trip. The grant locks the tenant
+row against concurrent grants and policy changes. It can contend with the
+ingestion admission guard's shared locks. For the transactional admission
+path, `porcupine_query_shared_permit_lock_duration_seconds` measures the
+separate locking policy read, including its round trip.
 
 For hosted queries, `porcupine_query_phase_duration_seconds{operation,engine,phase}`
 measures elapsed time for each phase the request reaches. The `total` sample

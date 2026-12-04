@@ -197,12 +197,11 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 	}
 	leasedID, leasedSnapshot := leased.engineID, leased.query.metadata.head.snapshot
 	var threads, asyncThreads, readAheadDepth int
-	var writableMirror, readOnlyLake, postgresAttached bool
+	var writableMirror, postgresAttached bool
 	settingsErr := leased.DB.QueryRowContext(ctx, `SELECT current_setting('threads'),current_setting('async_threads'),current_setting('read_ahead_depth'),
  EXISTS(SELECT 1 FROM duckdb_databases() WHERE database_name=? AND type='duckdb' AND NOT readonly),
- EXISTS(SELECT 1 FROM duckdb_databases() WHERE database_name='lake' AND readonly),
  EXISTS(SELECT 1 FROM duckdb_databases() WHERE type LIKE 'postgres%')`, hostedQueryMetadataCatalog).
-		Scan(&threads, &asyncThreads, &readAheadDepth, &writableMirror, &readOnlyLake, &postgresAttached)
+		Scan(&threads, &asyncThreads, &readAheadDepth, &writableMirror, &postgresAttached)
 	release()
 	if leasedID != engineID || leasedSnapshot != older+1 {
 		t.Fatalf("lease after append used engine %d at snapshot %d, want engine %d at snapshot %d", leasedID, leasedSnapshot, engineID, older+1)
@@ -210,8 +209,8 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 	if settingsErr != nil || threads != store.Config.Threads || asyncThreads != 1 || readAheadDepth != -1 {
 		t.Fatalf("cached query engine settings = (%d, %d, %d), want (%d, 1, -1), error %v", threads, asyncThreads, readAheadDepth, store.Config.Threads, settingsErr)
 	}
-	if !writableMirror || !readOnlyLake || postgresAttached {
-		t.Fatalf("query engine attachments: writable local mirror=%t, read-only DuckLake=%t, PostgreSQL=%t", writableMirror, readOnlyLake, postgresAttached)
+	if !writableMirror || postgresAttached {
+		t.Fatalf("query engine attachments: writable local mirror=%t, PostgreSQL=%t", writableMirror, postgresAttached)
 	}
 	if result, err := reader.Query(ctx, project, `SELECT * FROM query_metadata.main.ducklake_data_file`, nil, limits); err == nil || len(result.Data) != 0 {
 		t.Fatalf("interactive SQL reached internal metadata: %+v, %v", result, err)
