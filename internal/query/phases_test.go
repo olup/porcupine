@@ -94,7 +94,10 @@ func TestHostedQueryPhaseQueueCancellationAndRefusal(t *testing.T) {
 					result <- err
 				}()
 				synctest.Wait()
-				if r.capacity.waiting.size != 1 {
+				r.capacity.mu.Lock()
+				queued := r.capacity.waiting.size
+				r.capacity.mu.Unlock()
+				if queued != 1 {
 					t.Fatal("query did not enter the hosted queue")
 				}
 				time.Sleep(tc.wait)
@@ -174,7 +177,10 @@ INSERT INTO pc_native_hosted_streams VALUES ('source', 'project', $1, 'stream', 
 			cancelled <- err
 		}()
 		synctest.Wait()
-		if owner.waiters != 3 || r.hosted.sqlReads.probes != 0 {
+		r.hosted.sqlReads.mu.Lock()
+		waiters, probes := owner.waiters, r.hosted.sqlReads.probes
+		r.hosted.sqlReads.mu.Unlock()
+		if waiters != 3 || probes != 0 {
 			t.Fatal("the two followers did not finish their probes and wait for the owner")
 		}
 		time.Sleep(10 * time.Millisecond)
