@@ -286,6 +286,7 @@ func TestTenantIngestionCountsCanonicalIdentityAndPersonRows(t *testing.T) {
 
 func TestTenantIngestionEveryHistoricalAdapterSharesQuota(t *testing.T) {
 	t.Parallel()
+	skipInShort(t)
 	for _, format := range []string{"native", "posthog", "segment"} {
 		t.Run(format, func(t *testing.T) {
 			s := service(t, 100)

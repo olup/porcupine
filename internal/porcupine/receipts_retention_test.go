@@ -275,6 +275,10 @@ func TestHistoricalImportsDeduplicatePrunedReceiptsAndRetryUnavailableLake(t *te
 				t.Fatal(err)
 			}
 			s.lake = reopened
+			if status.RetryAt == nil {
+				t.Fatal("unavailable analytical store did not publish a retry deadline")
+			}
+			clock.Store(status.RetryAt.UnixMilli())
 			resumed := finishFormatImport(t, s, projectID, writer, blocked, retryData)
 			if resumed.Counts.Duplicates != 3 || resumed.Counts.Accepted != 0 {
 				t.Fatal("retry after lake recovery changed counts", resumed.Counts)

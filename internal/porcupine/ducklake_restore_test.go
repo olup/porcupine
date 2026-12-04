@@ -2,6 +2,7 @@ package porcupine
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -40,13 +41,13 @@ func TestDuckLakeStoppedVolumeRestore(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.CopyFS(backup, os.DirFS(live)); err != nil {
+	if err := copyStoppedVolume(backup, live); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.RemoveAll(live); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.CopyFS(live, os.DirFS(backup)); err != nil {
+	if err := copyStoppedVolume(live, backup); err != nil {
 		t.Fatal(err)
 	}
 	s, err = Open(config)
@@ -84,4 +85,24 @@ func TestDuckLakeStoppedVolumeRestore(t *testing.T) {
 		}
 	}
 	request(t, s, "POST", "/api/v1/projects/"+b+"/query", reader, `{"sql":"SELECT count(*) FROM events"}`, 403)
+}
+
+func copyStoppedVolume(destination, source string) error {
+	if err := os.CopyFS(destination, os.DirFS(source)); err != nil {
+		return err
+	}
+	return filepath.WalkDir(source, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		relative, err := filepath.Rel(source, path)
+		if err != nil {
+			return err
+		}
+		return os.Chmod(filepath.Join(destination, relative), info.Mode().Perm())
+	})
 }
