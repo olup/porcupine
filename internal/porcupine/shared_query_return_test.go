@@ -138,7 +138,9 @@ func TestSharedQueryNativeReturnPrecedesResponseProcessing(t *testing.T) {
 			if response.Code != 200 {
 				t.Fatal("native completion canceled response processing", response.Code, response.Body.String())
 			}
-			waitHostedLeaseCondition(t, "idle query permit retirement", 4*time.Second, func(ctx context.Context) bool {
+			// The four-second idle grace includes the batch delay. Allow time
+			// for the timer to run and PostgreSQL to acknowledge deletion.
+			waitHostedLeaseCondition(t, "idle query permit retirement", 8*time.Second, func(ctx context.Context) bool {
 				var exists bool
 				if err := b.service.control.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM shared_query_permits WHERE permit_id=$1)`, permitID).Scan(&exists); err != nil {
 					t.Fatal(err)
