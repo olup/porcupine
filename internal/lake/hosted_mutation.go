@@ -139,7 +139,6 @@ func (s *DuckLakeStore) CommitHostedMutation(ctx context.Context, fence ProjectW
 	defer p.write.Unlock()
 
 	var result NativeCommitEvidence
-	var attemptedCommit bool
 	err = retryNativeTransaction(ctx, func() error {
 		bookkeeping, state, err := s.beginHostedCommitRead(ctx, scope)
 		if err != nil {
@@ -198,13 +197,11 @@ func (s *DuckLakeStore) CommitHostedMutation(ctx context.Context, fence ProjectW
 		if err := stageHostedDuckDBCommit(ctx, tx, fence, state, result, false); err != nil {
 			return err
 		}
-		attemptedCommit = true
-		return commitHostedDuckDB(tx)
+		finishQueryCommit := s.queryMirror.beginCommit(scope)
+		err = commitHostedDuckDB(tx)
+		finishQueryCommit(nil, false)
+		return err
 	})
-	if attemptedCommit && s.queryMirror != nil {
-		// A failed commit response may still have installed a positional delete.
-		s.invalidateHostedQuery(context.WithoutCancel(ctx), scope.Key.ProjectID)
-	}
 	if err != nil {
 		return NativeCommitEvidence{}, err
 	}
