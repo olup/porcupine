@@ -127,6 +127,7 @@ func TestHostedQueryEngineWarmupRespectsSpareCapacity(t *testing.T) {
 	t.Parallel()
 	store := &DuckLakeStore{
 		Config:       DuckLakeConfig{Hosted: true, MemoryLimitMB: 64, MaxOpenProjects: 2},
+		queryMirror:  &hostedQueryMirror{},
 		memoryBudget: workermemory.Detect(),
 		Projects:     map[string]*ProjectLake{},
 		opening:      map[string]*projectOpening{},

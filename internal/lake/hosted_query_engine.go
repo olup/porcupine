@@ -2,15 +2,11 @@ package lake
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type hostedQueryHead struct {
@@ -21,9 +17,8 @@ type hostedQueryHead struct {
 }
 
 type hostedQueryEngine struct {
-	head        hostedQueryHead
-	catalog     *hostedQueryCatalog
-	image       *hostedQueryImage
+	metadata    *hostedQueryMetadata
+	unpin       func()
 	idle        chan struct{}
 	revoke      func()
 	invalidated bool
@@ -48,7 +43,9 @@ func (p *ProjectLake) close() error {
 		p.query.revoke()
 	}
 	err := p.DB.Close()
-	p.query.image.remove()
+	if p.query.unpin != nil {
+		p.query.unpin()
+	}
 	return err
 }
 
@@ -66,114 +63,103 @@ func hostedQuerySettingsSQL(schema string) string {
 FROM ` + schema + `.ducklake_metadata m)`
 }
 
-func (s *DuckLakeStore) lookupHostedQueryHead(ctx context.Context, project string) (hostedQueryHead, error) {
-	registry, ok := s.registry.(*postgresNativeRegistry)
-	if !ok || project == "" || len(project) > 1000 {
-		return hostedQueryHead{}, ErrHostedProjectNotReady
-	}
-	ctx, cancel := registry.metadataContext(ctx)
-	defer cancel()
-	key := ProjectWriteKey{SourceID: registry.source, ProjectID: project}
-	catalogID := SharedNativeCatalogID(key.SourceID, key.ProjectID)
-	schema := SharedNativeSchema(catalogID)
-	head := hostedQueryHead{scope: HostedProjectScope{Key: key, CatalogID: catalogID}}
-	var stream sql.NullString
-	var ready, deleted, identityReady, open bool
-	var snapshot sql.NullInt64
-	var snapshotTime sql.NullTime
-	var schemaVersion, nextCatalogID, nextFileID sql.NullInt64
-	err := registry.db.QueryRowContext(ctx, `
-SELECT p.ready<>0,p.deleted<>0,h.stream_id,h.state IS NOT DISTINCT FROM 'open',
-       coalesce(h.identity_ready,false),latest.snapshot_id,latest.snapshot_time,
-       latest.schema_version,latest.next_catalog_id,latest.next_file_id,`+hostedQuerySettingsSQL(schema)+`
-FROM pc_native_projects p
-JOIN pc_native_sources n USING(source_id)
-LEFT JOIN pc_native_hosted_streams h USING(source_id,project_id,catalog_id)
-LEFT JOIN LATERAL (
- SELECT snapshot_id,snapshot_time,schema_version,next_catalog_id,next_file_id
- FROM `+schema+`.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1
-) latest ON true
-WHERE p.source_id=$1 AND p.project_id=$2 AND p.catalog_id=$3 AND n.fingerprint=$4 AND n.encrypted=$5`,
-		pgx.QueryExecModeExec, key.SourceID, project, catalogID, registry.fingerprint, s.Config.Encrypted).Scan(
-		&ready, &deleted, &stream, &open, &identityReady, &snapshot, &snapshotTime,
-		&schemaVersion, &nextCatalogID, &nextFileID, &head.settings)
-	if err != nil {
-		var pg *pgconn.PgError
-		if errors.Is(err, sql.ErrNoRows) || errors.As(err, &pg) && pg.Code == "42P01" {
-			return hostedQueryHead{}, ErrHostedProjectNotReady
-		}
-		return hostedQueryHead{}, err
-	}
-	if deleted {
-		return hostedQueryHead{}, errSharedNativeDeleted
-	}
-	if !ready || !identityReady || !stream.Valid || stream.String == "" ||
-		!snapshot.Valid || !snapshotTime.Valid || !schemaVersion.Valid || !nextCatalogID.Valid || !nextFileID.Valid ||
-		snapshot.Int64 < 0 || head.settings == "" {
-		return hostedQueryHead{}, ErrHostedProjectNotReady
-	}
-	if !open {
-		return hostedQueryHead{}, ErrProjectWriteSealed
-	}
-	head.scope.StreamID = stream.String
-	head.snapshot = snapshot.Int64
-	head.witness = directSnapshot{id: snapshot.Int64, time: snapshotTime.Time.UTC(), schemaVersion: schemaVersion.Int64,
-		nextCatalogID: nextCatalogID.Int64, nextFileID: nextFileID.Int64}
-	return head, nil
-}
+var (
+	errHostedQueryCacheUnavailable  = errors.New("hosted query catalog unavailable")
+	errHostedQueryGenerationChanged = errors.New("hosted query catalog generation changed")
+)
 
 func (r *HostedReader) leaseInteractive(ctx context.Context, project string) (*ProjectLake, func(), error) {
-	HostedQueryPhase(ctx, "project_scope_lookup", 0)
-	head, err := r.store.lookupHostedQueryHead(ctx, project)
-	if err != nil {
-		if errors.Is(err, ErrHostedProjectNotReady) || errors.Is(err, ErrProjectWriteSealed) || errors.Is(err, errSharedNativeDeleted) {
-			r.store.invalidateHostedQuery(ctx, project)
+	s := r.store
+	force := forceHostedQueryHead(ctx)
+	for {
+		HostedQueryPhase(ctx, "project_scope_lookup", 0)
+		metadata, unpin, err := s.queryMirror.get(ctx, project, force)
+		if err != nil {
+			pressure := errors.Is(err, errHostedQueryMirrorCapacity)
+			if s.reclaimIdleHostedQueryEngine(ctx, project, pressure) && pressure {
+				continue
+			}
+			return nil, nil, err
 		}
-		if errors.Is(err, ErrHostedProjectNotReady) {
-			// Restored catalogs predating the registry stream still use its
-			// existing discovery and migration path.
-			return r.lease(ctx, project)
+		force = false
+		HostedQueryPhase(ctx, "engine_lease", 0)
+		p, release, err := s.leaseHostedQueryEngine(ctx, metadata, unpin)
+		if errors.Is(err, errHostedQueryGenerationChanged) {
+			continue
 		}
-		return nil, nil, err
+		if err != nil {
+			return nil, nil, err
+		}
+		return p, func() {
+			HostedQueryPhase(ctx, "engine_release", p.engineID)
+			release()
+		}, nil
 	}
-	HostedQueryPhase(ctx, "engine_lease", 0)
-	p, release, err := r.store.leaseHostedQueryEngine(ctx, head)
-	if err != nil {
-		if errors.Is(err, errHostedQueryCacheUnavailable) && ctx.Err() == nil {
-			HostedQueryPhase(ctx, "catalog_cache_fallback", 0)
-			return r.lease(ctx, project)
-		}
-		return nil, nil, err
-	}
-	return p, func() {
-		HostedQueryPhase(ctx, "engine_release", p.engineID)
-		release()
-	}, nil
 }
 
-var errHostedQueryCacheUnavailable = errors.New("hosted query cache unavailable")
+// Idle engines pin their catalog files. Reclaim a pin when the mirror reaches
+// its limit so a catalog load can make progress even without an engine open.
+func (s *DuckLakeStore) reclaimIdleHostedQueryEngine(ctx context.Context, project string, pressure bool) bool {
+	if s.queryMirror == nil || s.Mu.Lock(ctx) != nil {
+		return false
+	}
+	defer s.Mu.Unlock()
+	key := hostedQueryEngineKey(project)
+	if p := s.Projects[key]; p != nil && p.query.metadata != nil &&
+		!s.queryMirror.isCurrent(project, p.query.metadata) {
+		p.query.invalidated = true
+		if len(p.leases) == 0 {
+			_ = s.closeIdleProjectLocked(key)
+			return true
+		}
+	}
+	if !pressure {
+		return false
+	}
+	var oldest *ProjectLake
+	for _, p := range s.Projects {
+		if p.query != nil && p.query.metadata != nil && len(p.leases) == 0 &&
+			(oldest == nil || p.lastUsed.Before(oldest.lastUsed)) {
+			oldest = p
+		}
+	}
+	if oldest == nil {
+		return false
+	}
+	_ = s.closeIdleProjectLocked(oldest.engineKey())
+	return true
+}
 
 func (s *DuckLakeStore) invalidateHostedQuery(ctx context.Context, project string) {
 	if s.Mu.Lock(ctx) != nil {
 		return
 	}
 	defer s.Mu.Unlock()
+	if s.queryMirror != nil {
+		s.queryMirror.invalidate(project)
+	}
 	key := hostedQueryEngineKey(project)
 	if p := s.Projects[key]; p != nil {
 		p.query.invalidated = true
 		if len(p.leases) == 0 {
-			_ = s.closeIdleProjectLocked(key, false)
+			_ = s.closeIdleProjectLocked(key)
 		}
 	}
 	if pending := s.opening[key]; pending != nil {
 		pending.queryInvalidated = true
 	}
-	s.queryImages.take(project).remove()
 }
 
-func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, head hostedQueryHead) (*ProjectLake, func(), error) {
-	key := hostedQueryEngineKey(head.scope.Key.ProjectID)
-	var recheckedAgainst hostedQueryHead
+// The caller passes ownership of the generation pin. A newly attached engine
+// holds that pin until its DuckDB connections have closed.
+func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, metadata *hostedQueryMetadata, unpin func()) (*ProjectLake, func(), error) {
+	defer func() {
+		if unpin != nil {
+			unpin()
+		}
+	}()
+	project := metadata.head.scope.Key.ProjectID
+	key := hostedQueryEngineKey(project)
 	for {
 		HostedQueryPhase(ctx, "engine_registry_lookup", 0)
 		if err := s.Mu.Lock(ctx); err != nil {
@@ -183,48 +169,41 @@ func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, head hostedQ
 			s.Mu.Unlock()
 			return nil, nil, errors.New("DuckLake is closed")
 		}
+		if !s.queryMirror.isCurrent(project, metadata) {
+			s.Mu.Unlock()
+			return nil, nil, errHostedQueryGenerationChanged
+		}
 		if pending := s.opening[key]; pending != nil {
 			s.Mu.Unlock()
 			HostedQueryPhase(ctx, "engine_open_wait", 0)
 			if err := waitHostedQueryEngine(ctx, pending.done); err != nil {
 				return nil, nil, err
 			}
-			if pending.queryInvalidated {
-				return nil, nil, errHostedQueryCacheUnavailable
-			}
-			if pending.err != nil && !pending.warming && !errors.Is(pending.err, context.Canceled) && !errors.Is(pending.err, context.DeadlineExceeded) {
+			if pending.err != nil && !pending.warming &&
+				!errors.Is(pending.err, errHostedQueryGenerationChanged) &&
+				!errors.Is(pending.err, context.Canceled) && !errors.Is(pending.err, context.DeadlineExceeded) {
 				return nil, nil, pending.err
 			}
 			continue
 		}
 
 		p := s.Projects[key]
-		if p != nil && p.query.invalidated {
-			s.Mu.Unlock()
-			return nil, nil, errHostedQueryCacheUnavailable
-		}
-		if p != nil && p.query.head == head {
-			HostedQueryPhase(ctx, "catalog_cache_hit", p.engineID)
-			release, err := s.leaseResidentProjectLocked(p)
-			s.Mu.Unlock()
-			if err != nil {
-				return nil, nil, err
+		if p != nil && !p.query.invalidated && p.query.metadata == metadata {
+			if len(p.leases) == 0 {
+				if err := s.reserveHostedEngineLocked(p, true); err != nil {
+					s.Mu.Unlock()
+					return nil, nil, err
+				}
 			}
+			if !s.queryMirror.isCurrent(project, metadata) {
+				s.Mu.Unlock()
+				return nil, nil, errHostedQueryGenerationChanged
+			}
+			release := s.addProjectLease(p)
+			s.Mu.Unlock()
+			HostedQueryPhase(ctx, "catalog_cache_hit", p.engineID)
 			s.observeHostedEngine(hostedEngineWarm)
 			return p, release, nil
-		}
-		if p != nil && p.query.head.scope == head.scope && p.query.head.snapshot > head.snapshot && p.query.head != recheckedAgainst {
-			// Another reader may have published a newer head while we waited.
-			// Recheck before closing its engine or accepting a restored head.
-			recheckedAgainst = p.query.head
-			s.Mu.Unlock()
-			HostedQueryPhase(ctx, "project_scope_lookup", 0)
-			current, err := s.lookupHostedQueryHead(ctx, head.scope.Key.ProjectID)
-			if err != nil {
-				return nil, nil, err
-			}
-			head = current
-			continue
 		}
 		if p != nil && len(p.leases) != 0 {
 			if p.query.idle == nil {
@@ -248,23 +227,23 @@ func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, head hostedQ
 				s.Mu.Unlock()
 				return nil, nil, ErrHostedEngineMemory
 			}
-			if err := s.closeIdleProjectLocked(oldest, true); err != nil {
+			if err := s.closeIdleProjectLocked(oldest); err != nil {
 				s.Mu.Unlock()
 				return nil, nil, err
 			}
 		}
 		pending := &projectOpening{done: make(chan struct{})}
 		s.opening[key] = pending
-		var image *hostedQueryImage
-		if p == nil || p.query.catalog == nil {
-			image = s.queryImages.take(head.scope.Key.ProjectID)
-		}
 		delete(s.Projects, key)
 		s.Mu.Unlock()
 
 		previous := p
-		p, err := s.refreshHostedQueryEngine(ctx, p, head, image)
+		p, err := s.openHostedQueryEngine(ctx, p, metadata, unpin)
+		unpin = nil
 		_ = s.Mu.Lock(context.Background())
+		if err == nil && !s.queryMirror.isCurrent(project, metadata) {
+			err = errHostedQueryGenerationChanged
+		}
 		err = s.completeHostedQueryOpenLocked(key, pending, p, err)
 		if err != nil {
 			s.Mu.Unlock()
@@ -286,7 +265,7 @@ func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, head hostedQ
 // concurrent invalidation has finished closing the discarded engine.
 func (s *DuckLakeStore) completeHostedQueryOpenLocked(key string, pending *projectOpening, p *ProjectLake, err error) error {
 	if pending.queryInvalidated {
-		err = errHostedQueryCacheUnavailable
+		err = errHostedQueryGenerationChanged
 	}
 	if p != nil && err != nil {
 		s.Mu.Unlock()
@@ -310,46 +289,25 @@ func waitHostedQueryEngine(ctx context.Context, done <-chan struct{}) error {
 	return ctx.Err()
 }
 
-func (s *DuckLakeStore) refreshHostedQueryEngine(ctx context.Context, p *ProjectLake, head hostedQueryHead, image *hostedQueryImage) (*ProjectLake, error) {
-	if p != nil && p.query.catalog != nil {
-		previous := p.query.head
-		// DuckLake caches table statistics by the next file ID. A whole-file
-		// delete can change those statistics without advancing that ID.
-		if previous.scope == head.scope && previous.settings == head.settings && previous.snapshot < head.snapshot &&
-			previous.witness.schemaVersion == head.witness.schemaVersion && previous.witness.nextFileID < head.witness.nextFileID &&
-			previous.witness.time.Before(head.witness.time) {
-			HostedQueryPhase(ctx, "catalog_cache_refresh", p.engineID)
-			if err := p.query.catalog.refresh(ctx, p.DB, head); err != nil {
-				_ = p.close()
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				return nil, errHostedQueryCacheUnavailable
-			}
-			p.query.head = head
-			return p, nil
-		}
+func (s *DuckLakeStore) openHostedQueryEngine(ctx context.Context, p *ProjectLake, metadata *hostedQueryMetadata, unpin func()) (*ProjectLake, error) {
+	if p != nil && (p.query.metadata != nil || p.query.invalidated) {
 		_ = p.close()
 		p = nil
 	}
-	if image != nil && image.head != head {
-		image.remove()
-		image = nil
-	}
-	var err error
 	if p == nil {
-		p, err = s.prepareHostedQueryEngine(ctx, head.scope.Key.ProjectID)
+		var err error
+		p, err = s.prepareHostedQueryEngine(ctx, metadata.head.scope.Key.ProjectID)
 		if err != nil {
-			image.remove()
+			unpin()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, errHostedQueryCacheUnavailable
 		}
 	}
-	if err == nil {
-		err = s.attachHostedQueryEngine(ctx, p, head, image)
-		if err != nil {
-			_ = p.close()
-		}
-	}
-	if err != nil {
+	p.query.metadata, p.query.unpin = metadata, unpin
+	if err := s.attachHostedQueryEngine(ctx, p); err != nil {
+		_ = p.close()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -389,6 +347,12 @@ func (s *DuckLakeStore) prepareHostedQueryEngine(ctx context.Context, project st
 			return nil, err
 		}
 	}
+	var extension string
+	if err := db.QueryRowContext(ctx, `SELECT extension_version FROM duckdb_extensions() WHERE extension_name='ducklake' AND loaded`).Scan(&extension); err != nil ||
+		extension != hostedQueryDuckLakeExtension {
+		_ = p.close()
+		return nil, errHostedQueryCacheUnavailable
+	}
 	if s.queryParquet != nil {
 		if _, err := db.ExecContext(ctx, "LOAD httpfs"); err != nil {
 			_ = p.close()
@@ -398,21 +362,21 @@ func (s *DuckLakeStore) prepareHostedQueryEngine(ctx context.Context, project st
 	return p, nil
 }
 
-func (s *DuckLakeStore) attachHostedQueryEngine(ctx context.Context, p *ProjectLake, head hostedQueryHead, image *hostedQueryImage) error {
-	project, db := p.projectID, p.DB
-	reuse := image != nil
-	if image == nil {
-		image = s.queryImages.allocate()
+func (s *DuckLakeStore) attachHostedQueryEngine(ctx context.Context, p *ProjectLake) error {
+	project, db, metadata := p.projectID, p.DB, p.query.metadata
+	scope := metadata.head.scope
+	dataPath := s.Remote.projectPath(project)
+	if metadata.path == "" || metadata.basePath != dataPath || scope.Key.ProjectID != project ||
+		scope.Key.SourceID != s.Config.SharedSourceID || scope.StreamID == "" ||
+		scope.CatalogID != SharedNativeCatalogID(scope.Key.SourceID, project) {
+		return errHostedQueryCacheUnavailable
 	}
-	p.query.image = image
 	HostedQueryPhase(ctx, "engine_attach", p.engineID)
 	if err := os.MkdirAll(p.directory, 0700); err != nil {
 		return err
 	}
-	dataPath := s.Remote.projectPath(project)
 	allowedPaths := "[]"
-	var publishSizes func(map[string]int64)
-	if s.queryParquet == nil {
+	if s.queryParquet == nil || !metadata.relativePaths {
 		caFile, err := s.Remote.Configure(ctx, db, project)
 		if err != nil {
 			return err
@@ -421,12 +385,12 @@ func (s *DuckLakeStore) attachHostedQueryEngine(ctx context.Context, p *ProjectL
 			allowedPaths = "[" + LakeLiteral(caFile) + "]"
 		}
 	} else {
-		var bearer string
-		var err error
-		dataPath, bearer, p.query.revoke, publishSizes, err = s.queryParquet.register(head.scope)
+		route, bearer, revoke, publishSizes, err := s.queryParquet.register(scope)
 		if err != nil {
 			return err
 		}
+		dataPath, p.query.revoke = route, revoke
+		publishSizes(metadata.sizes)
 		for _, sql := range []string{
 			"SET GLOBAL http_proxy=''",
 			"SET GLOBAL http_retries=0",
@@ -446,22 +410,27 @@ func (s *DuckLakeStore) attachHostedQueryEngine(ctx context.Context, p *ProjectL
 			return err
 		}
 	}
-	if reuse {
-		HostedQueryPhase(ctx, "catalog_cache_hit", p.engineID)
-	} else {
-		HostedQueryPhase(ctx, "catalog_cache_fill", p.engineID)
+	metadataOptions := ""
+	if metadata.key != "" {
+		metadataOptions = ", META_ENCRYPTION_KEY " + LakeLiteral(metadata.key)
 	}
-	catalog, err := newHostedQueryCatalog(ctx, db, s, head, dataPath, publishSizes, image)
-	if err != nil {
-		return err
+	attach := fmt.Sprintf(`ATTACH %s AS lake (READ_ONLY, METADATA_CATALOG '%s', METADATA_SCHEMA 'main',
+ DATA_PATH %s, OVERRIDE_DATA_PATH %t, CREATE_IF_NOT_EXISTS false, AUTOMATIC_MIGRATION false,
+ DUCKLAKE_VERSION '1.1', SNAPSHOT_VERSION %d, DATA_INLINING_ROW_LIMIT 0, ENCRYPTED %t%s)`,
+		LakeLiteral("ducklake:"+metadata.path), hostedQueryMetadataCatalog, LakeLiteral(dataPath), dataPath != metadata.basePath,
+		metadata.head.snapshot, s.Config.Encrypted, metadataOptions)
+	if _, err := db.ExecContext(ctx, attach); err != nil {
+		return errHostedQueryCacheUnavailable
 	}
-	HostedQueryPhase(ctx, "engine_attach", p.engineID)
-	if _, err := lakeCatalogVersion(ctx, db, false); err != nil {
-		return err
-	}
-	var identity string
-	if err := db.QueryRowContext(ctx, "SELECT id FROM lake.catalog_identity").Scan(&identity); err != nil || identity != head.scope.CatalogID {
-		return errors.New("DuckLake project catalog identity changed")
+	if !metadata.engineValidated.Load() {
+		if _, err := lakeCatalogVersion(ctx, db, false); err != nil {
+			return err
+		}
+		var identity string
+		if err := db.QueryRowContext(ctx, "SELECT id FROM lake.catalog_identity").Scan(&identity); err != nil || identity != scope.CatalogID {
+			return errors.New("DuckLake project catalog identity changed")
+		}
+		metadata.engineValidated.Store(true)
 	}
 	for _, sql := range []string{
 		duckLakeEventsView,
@@ -477,6 +446,5 @@ func (s *DuckLakeStore) attachHostedQueryEngine(ctx context.Context, p *ProjectL
 			return err
 		}
 	}
-	p.query.catalog, p.query.head = catalog, head
 	return nil
 }

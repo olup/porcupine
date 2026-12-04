@@ -17,6 +17,7 @@ import (
 	"github.com/olup/porcupine/internal/apierr"
 	"github.com/olup/porcupine/internal/auth"
 	eventapi "github.com/olup/porcupine/internal/event"
+	lakeapi "github.com/olup/porcupine/internal/lake"
 	"github.com/olup/porcupine/internal/query"
 )
 
@@ -193,9 +194,17 @@ func (s *Service) registerManagement(m *http.ServeMux) huma.API {
 	api := humago.New(m, config)
 	api.UseMiddleware(func(ctx huma.Context, next func(huma.Context)) {
 		req, w := humago.Unwrap(ctx)
-		measured := measureQuery && ctx.Operation().OperationID == "query-events"
+		hostedSQL := s.hosted != nil && ctx.Operation().OperationID == "query-events"
+		measured := measureQuery && hostedSQL
+		operation := query.PhaseSQL
+		if hostedSQL {
+			operation = queryPhaseOperationFromHeader(req.Header.Values(queryOperationHeader))
+			if operation == query.PhaseVisibility {
+				ctx = huma.WithContext(ctx, lakeapi.WithFreshHostedCatalog(ctx.Context()))
+			}
+		}
 		if measured {
-			measuredCtx, finish := s.queries.MeasureHostedRequest(ctx.Context(), queryPhaseOperationFromHeader(req.Header.Values(queryOperationHeader)))
+			measuredCtx, finish := s.queries.MeasureHostedRequest(ctx.Context(), operation)
 			defer finish()
 			ctx = huma.WithContext(ctx, measuredCtx)
 		}

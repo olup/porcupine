@@ -46,6 +46,9 @@ func TestVisibilityProbeUsesSeparateWorkersAndBoundMarker(t *testing.T) {
 		marker.Store(ackTestVisibilityEvent(t, w, r))
 	}, func(w http.ResponseWriter, r *http.Request) {
 		checkProbeHTTPRequest(t, r, probeTestQueryPath, probeTestQueryToken)
+		if got := r.Header.Get("X-Porcupine-Query-Operation"); got != "visibility" {
+			t.Errorf("query operation header = %q, want visibility", got)
+		}
 		var query struct {
 			SQL        string            `json:"sql"`
 			Parameters map[string]string `json:"parameters"`

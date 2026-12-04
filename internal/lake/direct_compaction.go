@@ -46,6 +46,7 @@ type preparedHostedCompaction struct {
 	session      *ProjectWriteSession
 	fence        ProjectWriteFence
 	upload       *directGroupUpload
+	queryDelta   hostedQueryDelta
 	finish       func() error
 }
 
@@ -260,7 +261,11 @@ func (s *DuckLakeStore) installHostedCompactionGroup(ctx context.Context, group 
 		}
 		outcomes[i].err = err
 		if err == nil {
-			for _, r := range prepared[i].replacements {
+			p := &prepared[i]
+			if s.queryMirror != nil {
+				s.queryMirror.apply(p.queryDelta)
+			}
+			for _, r := range p.replacements {
 				outcomes[i].stats.FilesProcessed += int64(len(r.inputs))
 				outcomes[i].stats.FilesCreated++
 			}
@@ -280,5 +285,9 @@ func (s *DuckLakeStore) writePreparedHostedCompaction(ctx context.Context, group
 	if stream.Scope != p.scope {
 		return ErrProjectWriteFenceStale
 	}
-	return s.writeDirectCompaction(ctx, tx, p.catalog, stream, p.fence, p.replacements, p.upload.intent.AttemptID)
+	var delta *hostedQueryDelta
+	if s.queryMirror != nil {
+		delta = &p.queryDelta
+	}
+	return s.writeDirectCompaction(ctx, tx, p.catalog, stream, p.fence, p.replacements, p.upload.intent.AttemptID, delta)
 }

@@ -105,6 +105,7 @@ type directPreparedLive struct {
 	window               time.Duration
 	stats                DirectLiveCycleStats
 	outcome              DirectLiveOutcome
+	queryDelta           hostedQueryDelta
 	timeout              string
 }
 
@@ -615,7 +616,14 @@ func (s *DuckLakeStore) commitPreparedDirectLive(ctx context.Context, group *Pro
 		return nil
 	})
 	elapsed := time.Since(started)
-	err = directLivePhaseError(ctx, err)
+	phaseErr := directLivePhaseError(ctx, err)
+	if err == nil && s.queryMirror != nil {
+		for _, p := range ready {
+			if p.outcome.Err == nil && !p.queryDelta.to.time.IsZero() {
+				s.queryMirror.apply(p.queryDelta)
+			}
+		}
+	}
 	for _, p := range ready {
 		if p.member.Timing != nil {
 			p.member.Timing.Commit = elapsed
@@ -624,7 +632,7 @@ func (s *DuckLakeStore) commitPreparedDirectLive(ctx context.Context, group *Pro
 			p.member.Observe(LiveCommitTransaction, elapsed)
 		}
 		if p.outcome.Err == nil {
-			p.outcome.Err = err
+			p.outcome.Err = phaseErr
 		}
 		if p.outcome.Err != nil {
 			if errors.Is(p.outcome.Err, context.DeadlineExceeded) {
@@ -680,7 +688,7 @@ func (s *DuckLakeStore) writePreparedDirectLive(ctx context.Context, group *Proj
 			return err
 		}
 		c.bookkeepingChange = p.bookkeepingChange
-		mutation.stats, err = c.claimLiveSnapshot(ctx, count, changes, p.files, p.deletes)
+		mutation.stats, mutation.committedAt, err = c.claimLiveSnapshot(ctx, count, changes, p.files, p.deletes)
 		if err != nil {
 			return err
 		}
@@ -689,7 +697,21 @@ func (s *DuckLakeStore) writePreparedDirectLive(ctx context.Context, group *Proj
 	if _, err := s.writeDirectLiveMetadata(ctx, tx, p, snapshot.id+1, int(count), &mutation); err != nil {
 		return err
 	}
-	return c.registerDeletes(ctx, snapshot.id+1, snapshot.nextFileID+int64(len(p.files)), p.deletes)
+	var delta *hostedQueryDelta
+	if s.queryMirror != nil {
+		p.captureQueryDelta(mutation, count)
+		delta = &p.queryDelta
+	}
+	return c.registerDeletes(ctx, snapshot.id+1, snapshot.nextFileID+int64(len(p.files)), p.deletes, delta)
+}
+
+func (p *directPreparedLive) captureQueryDelta(mutation directLiveFileMutation, count int64) {
+	snapshot := p.catalog.snapshot
+	snapshot.time = snapshot.time.UTC()
+	p.queryDelta = hostedQueryDelta{
+		scope: p.member.Batch.Scope, from: snapshot, to: snapshot.advance(count, mutation.committedAt),
+		files: mutation.files, columnStats: mutation.stats,
+	}
 }
 
 func prepareDirectLiveFileMutation(p *directPreparedLive) (directLiveFileMutation, int64, error) {

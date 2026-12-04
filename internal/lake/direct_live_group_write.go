@@ -43,6 +43,9 @@ func (s *DuckLakeStore) writeDirectLiveGroupAppends(ctx context.Context, tx *sql
 		if _, err := s.directUploadRegistry(p.member.Batch.Scope, p.fence); err != nil {
 			return nil, err
 		}
+		if s.queryMirror != nil {
+			p.captureQueryDelta(mutation, count)
+		}
 		query := directLiveMutationSQL(p, p.catalog.snapshot.id+1, &mutation)
 		suffix := "_" + strconv.Itoa(len(ctes))
 		offset := len(args)
@@ -59,10 +62,10 @@ func (s *DuckLakeStore) writeDirectLiveGroupAppends(ctx context.Context, tx *sql
 		args = append(args, query.args...)
 	}
 	rowResults := make([]directLiveMutationResult, len(candidates))
-	dest := make([]any, 0, len(candidates)*3)
+	dest := make([]any, 0, len(candidates)*4)
 	for i := range rowResults {
 		r := &rowResults[i]
-		dest = append(dest, &r.scopeID, &r.uploaded, &r.snapshotClaimed)
+		dest = append(dest, &r.scopeID, &r.uploaded, &r.snapshotClaimed, &r.snapshotTime)
 	}
 	stats.AttemptedPGStatements++
 	if err := tx.QueryRowContext(ctx, "WITH "+strings.Join(ctes, ",")+" SELECT "+strings.Join(results, ","),
@@ -76,6 +79,9 @@ func (s *DuckLakeStore) writeDirectLiveGroupAppends(ctx context.Context, tx *sql
 		}
 		if err := context.Cause(p.ctx); err != nil {
 			return nil, err
+		}
+		if s.queryMirror != nil && rowResults[i].snapshotTime.Valid {
+			p.queryDelta.to.time = rowResults[i].snapshotTime.Time.UTC()
 		}
 		batched[p] = true
 	}

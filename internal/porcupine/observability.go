@@ -104,6 +104,11 @@ func (s *Service) metricGauges() []observability.Gauge {
 		events, bytes, oldest = int64(snapshot.Events), snapshot.Bytes, snapshot.Oldest
 		eventCapacity, byteCapacity = snapshot.CapacityEvents, snapshot.CapacityBytes
 		add("flush_inflight", float64(snapshot.Inflight))
+		if s.lake != nil {
+			projects, bytes := s.lake.CatalogMirrorUsage()
+			add("query_catalog_mirror_projects", float64(projects))
+			add("query_catalog_mirror_bytes", float64(bytes))
+		}
 		sampled = true
 	} else if sample := s.metrics.journal.Load(); sample != nil {
 		events, bytes, oldest = sample.events, sample.bytes, sample.oldest

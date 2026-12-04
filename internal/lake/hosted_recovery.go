@@ -143,10 +143,11 @@ RETURNING h.sealed_effect_seq,h.next_effect_seq,h.ack_effect_seq`, scope.Key.Sou
 	if err := auditHostedProofs(ctx, tx, scope, high); err != nil {
 		return HostedProjectSeal{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	err = tx.Commit()
+	s.invalidateHostedQuery(context.WithoutCancel(ctx), fence.Key.ProjectID)
+	if err != nil {
 		return HostedProjectSeal{}, err
 	}
-	s.invalidateHostedQuery(ctx, fence.Key.ProjectID)
 	return result, nil
 }
 

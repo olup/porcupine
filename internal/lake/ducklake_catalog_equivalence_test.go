@@ -170,14 +170,14 @@ func TestDuckLakeS3SharedPostgresHostedCatalogProjectIsolation(t *testing.T) {
 			delta.Rows[0].Event.LatestEventUUID != archive.Event.UUID || delta.Rows[0].LastID <= base.Rows[0].LastID {
 			t.Fatalf("hosted historical import delta: %+v, %v", delta, err)
 		}
-		catalog := assertCatalogMatchesEventsView(t, reader.Catalog, reader.lease, EventCatalogInput{ID: pair.project, Event: pair.own})
+		catalog := assertCatalogMatchesEventsView(t, reader.Catalog, cold.leaseHostedProjectExisting, EventCatalogInput{ID: pair.project, Event: pair.own})
 		if len(catalog.Events) != 1 || catalog.Events[0].Count != "2" || catalog.Events[0].LatestEventUUID != archive.Event.UUID ||
 			len(catalog.Properties) != 1 || catalog.Properties[0].LatestEventUUID != archive.Event.UUID {
 			t.Fatalf("historical import must be latest by durable ID: %+v", catalog)
 		}
 	}
-	assertCatalogIsolated(t, reader.Catalog, reader.lease, "catalog-a", "a-only", "b-only")
-	assertCatalogIsolated(t, reader.Catalog, reader.lease, "catalog-b", "b-only", "a-only")
+	assertCatalogIsolated(t, reader.Catalog, cold.leaseHostedProjectExisting, "catalog-a", "a-only", "b-only")
+	assertCatalogIsolated(t, reader.Catalog, cold.leaseHostedProjectExisting, "catalog-b", "b-only", "a-only")
 }
 
 func assertCatalogIsolated(t *testing.T, catalog func(context.Context, EventCatalogInput) (EventCatalog, error), lease analyticalProjectLease, project, own, other string) {

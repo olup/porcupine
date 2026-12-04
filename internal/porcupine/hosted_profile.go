@@ -29,6 +29,7 @@ type hostedRuntime struct {
 	buffer        *acceptance.Buffer
 	capture       *hostedCaptureCache
 	captureDone   chan struct{}
+	mirrorDone    chan struct{}
 	stopBuffer    context.CancelFunc
 	stopRecovery  context.CancelFunc
 	recoveryDone  chan struct{}
@@ -211,6 +212,11 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		defer close(h.captureDone)
 		h.capture.run(lifetime)
 	}()
+	h.mirrorDone = make(chan struct{})
+	go func() {
+		defer close(h.mirrorDone)
+		h.native.PollCatalogs(lifetime, buffer.FlushInterval)
+	}()
 	keys := (&hostedCookielessKeys{db: control, capture: h.capture}).CookielessKey
 	if c.AcceptanceMode == AcceptanceModeDurable {
 		db, unlock, openErr := openHostedJournal(ctx, c.DBPath, lakeConfig.SharedSourceID)
@@ -376,6 +382,7 @@ func (s *Service) awaitHostedNativeReturn(grace time.Duration) error {
 		retiring := s.queries.RetiringEngines()
 		warming := s.queries.WarmingEngine()
 		refreshing := false
+		mirroring := false
 		if catalog != nil {
 			select {
 			case <-catalog:
@@ -383,7 +390,14 @@ func (s *Service) awaitHostedNativeReturn(grace time.Duration) error {
 				refreshing = true
 			}
 		}
-		if !running && !refreshing && active == 0 && retiring == 0 && !warming {
+		if s.hosted.mirrorDone != nil {
+			select {
+			case <-s.hosted.mirrorDone:
+			default:
+				mirroring = true
+			}
+		}
+		if !running && !refreshing && !mirroring && active == 0 && retiring == 0 && !warming {
 			return nil
 		}
 		select {
@@ -394,6 +408,9 @@ func (s *Service) awaitHostedNativeReturn(grace time.Duration) error {
 			}
 			if refreshing {
 				err = errors.Join(err, errors.New("hosted catalog refresh is still running"))
+			}
+			if mirroring {
+				err = errors.Join(err, errors.New("hosted catalog mirror is still running"))
 			}
 			if active != 0 {
 				err = errors.Join(err, fmt.Errorf("hosted analytics execution is still active (%d calls); permit renewal continues until they return", active))

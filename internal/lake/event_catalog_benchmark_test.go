@@ -45,7 +45,7 @@ func TestDuckLakeS3SharedPostgresEventCatalogPerformance(t *testing.T) {
 				return operation{name, func(reader *HostedReader, _ *ProjectLake, narrow bool) any {
 					input := EventCatalogInput{ID: key.ProjectID, Event: exactEvent}
 					if !narrow {
-						return legacyDuckLakeCatalog(t, reader.lease, input)
+						return legacyDuckLakeCatalog(t, reader.leaseInteractive, input)
 					}
 					result, err := reader.Catalog(t.Context(), input)
 					if err != nil {
@@ -120,7 +120,7 @@ func withCatalogBenchmarkReader(t *testing.T, config DuckLakeConfig, key Project
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, release, err := reader.lease(t.Context(), key.ProjectID)
+	p, release, err := reader.leaseInteractive(t.Context(), key.ProjectID)
 	if err != nil {
 		t.Fatal(err)
 	}
