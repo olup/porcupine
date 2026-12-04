@@ -36,6 +36,7 @@ func TestDuckLakeCLIHistoricalFormatsAndInterruptedResume(t *testing.T) {
 			_, token := key(t, s, []string{"imports:write", "events:write", "events:read"}, []string{projectID})
 			var cut atomic.Bool
 			committed := make(chan struct{})
+			releaseInterrupted := make(chan struct{})
 			if format == "native" {
 				cut.Store(true)
 			}
@@ -43,17 +44,21 @@ func TestDuckLakeCLIHistoricalFormatsAndInterruptedResume(t *testing.T) {
 			host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == "PUT" && cut.CompareAndSwap(true, false) {
 					record := httptest.NewRecorder()
-					handler.ServeHTTP(record, r)
+					handler.ServeHTTP(importInterruptedResponse{ResponseRecorder: record, transport: w}, r)
 					if record.Code != 200 {
 						t.Errorf("first upload failed: %d %s", record.Code, record.Body.String())
 					}
 					close(committed)
-					<-r.Context().Done()
+					select {
+					case <-r.Context().Done():
+					case <-releaseInterrupted:
+					}
 					return
 				}
 				handler.ServeHTTP(w, r)
 			}))
 			defer host.Close()
+			defer close(releaseInterrupted)
 			data := historicalJourney(t, format)
 			expected := "2"
 			if format == "native" {
@@ -205,4 +210,17 @@ func TestDuckLakeCLIHistoricalFormatsAndInterruptedResume(t *testing.T) {
 			}
 		})
 	}
+}
+
+type importInterruptedResponse struct {
+	*httptest.ResponseRecorder
+	transport http.ResponseWriter
+}
+
+func (w importInterruptedResponse) SetReadDeadline(deadline time.Time) error {
+	return http.NewResponseController(w.transport).SetReadDeadline(deadline)
+}
+
+func (w importInterruptedResponse) SetWriteDeadline(deadline time.Time) error {
+	return http.NewResponseController(w.transport).SetWriteDeadline(deadline)
 }
