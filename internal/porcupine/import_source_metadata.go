@@ -440,7 +440,7 @@ func (m *importManager) reserveImportRetryTx(ctx context.Context, tx *sql.Tx, j 
 		name  string
 		limit int64
 	}{{"global", limits.GlobalEncodedBytes}, {"tenant:" + j.TenantID, limits.TenantEncodedBytes}, {"project:" + j.ProjectID, limits.ProjectEncodedBytes}} {
-		result, err := tx.ExecContext(ctx, `UPDATE import_source_capacity SET encoded_bytes=encoded_bytes+$1 WHERE scope=$2 AND encoded_bytes+metadata_bytes<=$3-$1`, bytes, scope.name, scope.limit)
+		result, err := tx.ExecContext(ctx, `UPDATE import_source_capacity SET encoded_bytes=encoded_bytes+$1 WHERE scope=$2 AND encoded_bytes+metadata_bytes<=CAST($3 AS BIGINT)-CAST($1 AS BIGINT)`, bytes, scope.name, scope.limit)
 		if err != nil {
 			return err
 		}

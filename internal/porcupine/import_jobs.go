@@ -246,7 +246,7 @@ func (m *importManager) createJob(ctx context.Context, project string, actor aut
 		if _, err := tx.ExecContext(ctx, `INSERT INTO import_source_capacity(scope,encoded_bytes,decoded_bytes,metadata_bytes,reserved_jobs) VALUES($1,0,0,0,0) ON CONFLICT(scope) DO NOTHING`, scope.name); err != nil {
 			return empty, err
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE import_source_capacity SET encoded_bytes=encoded_bytes+$1,decoded_bytes=decoded_bytes+$2,metadata_bytes=metadata_bytes+$3,reserved_jobs=reserved_jobs+1 WHERE scope=$4 AND encoded_bytes+metadata_bytes<=$5-$1-$3 AND decoded_bytes<=$6-$2`, encoded, decoded, metadata, scope.name, scope.encoded, scope.decoded)
+		result, err := tx.ExecContext(ctx, `UPDATE import_source_capacity SET encoded_bytes=encoded_bytes+$1,decoded_bytes=decoded_bytes+$2,metadata_bytes=metadata_bytes+$3,reserved_jobs=reserved_jobs+1 WHERE scope=$4 AND encoded_bytes+metadata_bytes<=CAST($5 AS BIGINT)-CAST($1 AS BIGINT)-CAST($3 AS BIGINT) AND decoded_bytes<=CAST($6 AS BIGINT)-CAST($2 AS BIGINT)`, encoded, decoded, metadata, scope.name, scope.encoded, scope.decoded)
 		if err != nil {
 			return empty, err
 		}
@@ -301,7 +301,7 @@ func (m *importManager) renewImportAuthority(ctx context.Context, project, id st
 	if err := m.checkImportJobOwner(ctx, m.importAuthorityQuery(), actor, j.Authority.ActorID); err != nil {
 		return j, err
 	}
-	if actor.ID == j.Authority.ActorID && (grant.Issuer != j.Authority.Issuer || grant.IssuerConfigID != j.Authority.IssuerConfigID || grant.TenantID != j.TenantID) {
+	if actor.ID == j.Authority.ActorID && (grant.Issuer != j.Authority.Issuer || grant.TenantID != j.TenantID) {
 		return j, apierr.New(403, "import authority identity changed")
 	}
 	grant.Revision = j.Authority.Revision + 1
