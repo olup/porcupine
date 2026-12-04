@@ -271,7 +271,16 @@ FROM ducklake_settings('lake') settings CROSS JOIN ducklake_current_snapshot('la
 	if guardedSnapshot != afterSnapshot {
 		return errors.New("native maintenance changed its guarded snapshot")
 	}
-	if err := commitHostedDuckDB(tx); err != nil {
+	var finishQueryCommit func(*hostedQueryDelta, bool)
+	if !forceSnapshot {
+		// Only merges and rewrites can change files in the current snapshot.
+		finishQueryCommit = p.sharedStore.queryMirror.beginCommit(state.Scope)
+	}
+	err = commitHostedDuckDB(tx)
+	if finishQueryCommit != nil {
+		finishQueryCommit(nil, false)
+	}
+	if err != nil {
 		return err
 	}
 	*stats = next

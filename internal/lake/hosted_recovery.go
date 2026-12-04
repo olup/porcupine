@@ -143,8 +143,11 @@ RETURNING h.sealed_effect_seq,h.next_effect_seq,h.ack_effect_seq`, scope.Key.Sou
 	if err := auditHostedProofs(ctx, tx, scope, high); err != nil {
 		return HostedProjectSeal{}, err
 	}
+	finishQueryCommit := s.queryMirror.beginCommit(scope)
 	err = tx.Commit()
 	s.invalidateHostedQuery(context.WithoutCancel(ctx), fence.Key.ProjectID)
+	// The eligible catalog was discarded even if the seal response is uncertain.
+	finishQueryCommit(nil, true)
 	if err != nil {
 		return HostedProjectSeal{}, err
 	}
