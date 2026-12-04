@@ -82,6 +82,54 @@ func TestHostedFlushIntervalConfiguration(t *testing.T) {
 	}
 }
 
+func TestHostedAdaptiveFlushConfiguration(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name, profile, mode, writer, override string
+		want                                  bool
+		wantError                             string
+	}{
+		{name: "default direct", profile: "hosted", mode: "durable", want: true},
+		{name: "explicit direct", profile: "hosted", mode: "durable", writer: "direct", override: "1", want: true},
+		{name: "duckdb", profile: "hosted", mode: "durable", writer: "duckdb", wantError: "acceptance.adaptive_flush"},
+		{name: "buffered", profile: "hosted", mode: "buffered", wantError: "acceptance.adaptive_flush"},
+		{name: "standalone", profile: "standalone", mode: "durable", wantError: "acceptance.adaptive_flush"},
+		{name: "invalid boolean", profile: "hosted", mode: "durable", override: "yes", wantError: "PORCUPINE_ACCEPTANCE_ADAPTIVE_FLUSH"},
+		{name: "disabled", profile: "hosted", mode: "buffered", override: "0"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			raw := strings.Replace(hostedConfigurationJSON, `"mode":"buffered"`, `"mode":"buffered","adaptive_flush":true`, 1)
+			settings, err := readSettings(strings.NewReader(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			settings["PORCUPINE_PROFILE"] = test.profile
+			settings["PORCUPINE_ACCEPTANCE_MODE"] = test.mode
+			settings["PORCUPINE_HOSTED_LIVE_WRITER"] = test.writer
+			if test.mode == "durable" {
+				settings["PORCUPINE_DB"] = "/var/lib/porcupine/live.sqlite"
+			}
+			if test.override != "" {
+				settings["PORCUPINE_ACCEPTANCE_ADAPTIVE_FLUSH"] = test.override
+			}
+			_, config, err := settings.serviceConfig()
+			if err == nil {
+				err = porcupine.ValidateConfig(config)
+			}
+			if test.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantError) {
+					t.Fatalf("configuration error = %v, want %q", err, test.wantError)
+				}
+				return
+			}
+			if err != nil || config.HostedAdaptiveFlush != test.want {
+				t.Fatalf("adaptive flush = %v, want %v: %v", config.HostedAdaptiveFlush, test.want, err)
+			}
+		})
+	}
+}
+
 func TestHostedFlushConcurrencyConfiguration(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {

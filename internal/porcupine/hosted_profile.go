@@ -170,7 +170,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		}
 		buffer.FlushGroup = &acceptance.FlushGroupConfig{
 			Writer: h.flusher.FlushLiveGroup, MaxBytes: 64 << 20, MaxDuration: 25 * time.Second,
-			BorrowProjectCapacity: true, OnDeparture: h.wakeMaintenance,
+			AdaptiveCadence: c.HostedAdaptiveFlush, BorrowProjectCapacity: true, OnDeparture: h.wakeMaintenance,
 		}
 		buffer.TraceFlushes = os.Getenv("BENCH_TRACE_LIVE_FLUSHES") == "1"
 	}
