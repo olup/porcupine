@@ -71,10 +71,10 @@ func (s *S3) PutImmutable(ctx context.Context, w Write, body io.Reader) (Ref, er
 	if err != nil || body == nil {
 		return Ref{}, ErrInvalid
 	}
-	r := newVerifiedReader(ctx, body)
+	r := newVerifiedReader(ctx, body, ref.Bytes)
 	digest, _ := hex.DecodeString(ref.SHA256)
 	out, putErr := s.client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(s.bucket), Key: aws.String(s.prefix + ref.Key), Body: r, ContentLength: aws.Int64(ref.Bytes), ContentType: aws.String("application/octet-stream"), IfNoneMatch: aws.String("*"), ChecksumSHA256: aws.String(base64.StdEncoding.EncodeToString(digest)),
+		Bucket: aws.String(s.bucket), Key: aws.String(s.prefix + ref.Key), Body: io.LimitReader(r, ref.Bytes), ContentLength: aws.Int64(ref.Bytes), ContentType: aws.String("application/octet-stream"), IfNoneMatch: aws.String("*"), ChecksumSHA256: aws.String(base64.StdEncoding.EncodeToString(digest)),
 	}, func(o *s3.Options) {
 		// One network attempt: this reader cannot rewind, and intent-based caller
 		// retries must verify bytes even when S3's successful response was lost.
@@ -102,7 +102,7 @@ func (s *S3) existing(ctx context.Context, scope Scope, ref Ref) (Ref, error) {
 		return Ref{}, err
 	}
 	defer out.Body.Close()
-	if err = newVerifiedReader(ctx, out.Body).finish(ref); err != nil {
+	if err = newVerifiedReader(ctx, out.Body, ref.Bytes).finish(ref); err != nil {
 		return Ref{}, ErrConflict
 	}
 	ref.VersionID = aws.ToString(out.VersionId)

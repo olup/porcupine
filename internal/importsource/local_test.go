@@ -151,13 +151,104 @@ func TestLocalHardBodyCap(t *testing.T) {
 	if _, err := s.PutImmutable(context.Background(), w, r); !errors.Is(err, ErrIntegrity) {
 		t.Fatal(err)
 	}
-	if r.n != MaxEncodedBytes+1 {
+	if r.n != w.Bytes+1 {
 		t.Fatalf("read %d bytes", r.n)
 	}
+	assertLocalIntentBytes(t, s, w)
 	w.Bytes = MaxEncodedBytes + 1
 	r.n = 0
 	if _, err := s.PutImmutable(context.Background(), w, r); !errors.Is(err, ErrInvalid) || r.n != 0 {
 		t.Fatalf("oversize declaration read input: %v %d", err, r.n)
+	}
+}
+
+func assertLocalIntentBytes(t *testing.T, s *Local, w Write) {
+	t.Helper()
+	page, err := s.InventoryIntent(context.Background(), w.Scope, w.IntentID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Next != "" || len(page.Artifacts) > 1 {
+		t.Fatalf("one reservation accumulated artifacts: %+v", page)
+	}
+	var total int64
+	for _, a := range page.Artifacts {
+		info, err := os.Stat(filepath.Join(s.root.Name(), a.Ref.Key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += info.Size()
+	}
+	if total > w.Bytes {
+		t.Fatalf("physical source bytes %d exceed reservation %d", total, w.Bytes)
+	}
+}
+
+func TestLocalDeclaredLengthBoundsPhysicalArtifacts(t *testing.T) {
+	t.Parallel()
+	s := localStore(t)
+	w := testWrite([]byte("x"))
+	body := bytes.NewReader(bytes.Repeat([]byte("x"), int(MaxEncodedBytes)))
+	if _, err := s.PutImmutable(context.Background(), w, body); !errors.Is(err, ErrIntegrity) {
+		t.Fatal(err)
+	}
+	if consumed := MaxEncodedBytes - int64(body.Len()); consumed != w.Bytes+1 {
+		t.Fatalf("read %d bytes for declaration %d", consumed, w.Bytes)
+	}
+	assertLocalIntentBytes(t, s, w)
+}
+
+func TestLocalFailedRetriesReuseSingleReservation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	good := []byte("valid bytes")
+	bad := []byte("wrong bytes")
+	for _, published := range []bool{false, true} {
+		t.Run(fmt.Sprintf("published=%t", published), func(t *testing.T) {
+			t.Parallel()
+			s := localStore(t)
+			w := testWrite(good)
+			if published {
+				if _, err := s.PutImmutable(ctx, w, bytes.NewReader(good)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 3 {
+				if _, err := s.PutImmutable(ctx, w, bytes.NewReader(bad)); !errors.Is(err, ErrIntegrity) {
+					t.Fatal(err)
+				}
+				assertLocalIntentBytes(t, s, w)
+			}
+			var wg sync.WaitGroup
+			for range 8 {
+				wg.Go(func() {
+					if _, err := s.PutImmutable(ctx, w, bytes.NewReader(bad)); !errors.Is(err, ErrIntegrity) {
+						t.Errorf("concurrent failure: %v", err)
+					}
+				})
+			}
+			wg.Wait()
+			assertLocalIntentBytes(t, s, w)
+			// Reopen the store as after a process crash. A left-over staging file
+			// must not block a valid retry or cause another physical payload copy.
+			directory := s.root.Name()
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := NewLocal(directory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			ref, err := reopened.PutImmutable(ctx, w, bytes.NewReader(good))
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertLocalIntentBytes(t, reopened, w)
+			if got := readRef(t, reopened, w.Scope, ref); !bytes.Equal(got, good) {
+				t.Fatal("valid retry changed bytes")
+			}
+		})
 	}
 }
 
@@ -214,6 +305,30 @@ func TestLocalFileSyncFailureLeavesTemporary(t *testing.T) {
 	if len(a) != 1 || a[0].Ref.SHA256 != "" {
 		t.Fatalf("unsafe publication: %+v", a)
 	}
+}
+
+func TestLocalCancellationDuringSyncLeavesOnlyOwnedTemporary(t *testing.T) {
+	t.Parallel()
+	s := localStore(t)
+	data := []byte("cancel before publication")
+	w := testWrite(data)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.syncFile = func(f *os.File) error {
+		err := f.Sync()
+		if strings.HasPrefix(f.Name(), "t-") {
+			cancel()
+		}
+		return err
+	}
+	if _, err := s.PutImmutable(ctx, w, bytes.NewReader(data)); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	page, err := s.InventoryIntent(context.Background(), w.Scope, w.IntentID, "")
+	if err != nil || len(page.Artifacts) != 1 || page.Artifacts[0].Ref.SHA256 != "" {
+		t.Fatalf("cancelled write published: %+v %v", page, err)
+	}
+	assertLocalIntentBytes(t, s, w)
 }
 
 func TestLocalRejectsSymlinksAndTraversal(t *testing.T) {

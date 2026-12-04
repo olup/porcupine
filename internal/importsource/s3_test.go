@@ -361,13 +361,43 @@ func TestS3EncodedIntegrityAndHardCap(t *testing.T) {
 	if _, err := s.PutImmutable(ctx, w, r); !errors.Is(err, ErrIntegrity) {
 		t.Fatal(err)
 	}
-	if r.n != MaxEncodedBytes+1 {
+	if r.n != w.Bytes+1 {
 		t.Fatalf("unbounded read: %d", r.n)
 	}
 	// Extra bytes may be discovered after S3 accepted the declared prefix. The
 	// durable intent still discovers that object for cleanup, never registration.
 	if len(allArtifacts(t, s, w.Scope)) != 1 {
 		t.Fatal("successful prefix from invalid upload not owned")
+	}
+}
+
+func TestS3DeclaredLengthBoundsPhysicalArtifacts(t *testing.T) {
+	t.Parallel()
+	s, f := fixtureStore(t)
+	ctx := context.Background()
+	w := testWrite([]byte("x"))
+	body := bytes.NewReader(bytes.Repeat([]byte("x"), int(MaxEncodedBytes)))
+	if _, err := s.PutImmutable(ctx, w, body); !errors.Is(err, ErrIntegrity) {
+		t.Fatal(err)
+	}
+	if consumed := MaxEncodedBytes - int64(body.Len()); consumed != w.Bytes+1 {
+		t.Fatalf("read %d bytes for declaration %d", consumed, w.Bytes)
+	}
+	// S3 may have committed the valid declared prefix before the extra-byte
+	// probe rejects the upload. Invalid retries must neither version nor enlarge it.
+	for range 3 {
+		if _, err := s.PutImmutable(ctx, w, strings.NewReader("y")); !errors.Is(err, ErrIntegrity) {
+			t.Fatal(err)
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var total int64
+	for _, v := range f.versions {
+		total += int64(len(v.data))
+	}
+	if len(f.versions) != 1 || total != w.Bytes {
+		t.Fatalf("physical objects=%d bytes=%d reservation=%d", len(f.versions), total, w.Bytes)
 	}
 }
 

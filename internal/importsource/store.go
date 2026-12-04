@@ -153,8 +153,8 @@ type verifiedReader struct {
 	n   int64
 }
 
-func newVerifiedReader(ctx context.Context, r io.Reader) *verifiedReader {
-	return &verifiedReader{ctx: ctx, r: io.LimitReader(r, MaxEncodedBytes+1), h: sha256.New()}
+func newVerifiedReader(ctx context.Context, r io.Reader, expectedBytes int64) *verifiedReader {
+	return &verifiedReader{ctx: ctx, r: io.LimitReader(r, min(expectedBytes, MaxEncodedBytes)+1), h: sha256.New()}
 }
 func (r *verifiedReader) Read(p []byte) (int, error) {
 	r.mu.Lock()

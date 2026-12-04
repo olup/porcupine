@@ -32,9 +32,14 @@ and one streaming network attempt; the caller owns retries. Existing objects are
 reopened and verified before an exact retry succeeds. Versions returned by S3
 are retained in `Ref` and used for subsequent reads and deletion.
 
-Every write rejects invalid sizes before reading and reads at most 9 MiB + 1
-byte, regardless of the declaration. Streaming hash/length checks cover the
-entire bounded body, including a byte beyond the network `Content-Length`.
+Every write rejects invalid sizes before reading. It persists or transmits at
+most the declared encoded length and reads at most that length plus one byte
+(always at most 9 MiB + 1). The extra probe byte is discarded, never stored.
+Local writes serialize on an intent directory lock and reuse one deterministic
+temporary file after failure or process restart. An existing final object is
+verified along with the retry body without staging another payload. Failed and
+concurrent retries therefore cannot multiply physical bytes for one reservation.
+Streaming hash/length checks include the byte beyond `Content-Length`.
 Neither adapter buffers a whole block in memory. An invalid or interrupted PUT
 can leave bytes behind: retain its durable intent until cleanup has completed.
 After a successful PUT, reopen that exact `Ref` and run the importer’s decoded

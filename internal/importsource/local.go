@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -196,20 +197,47 @@ func (s *Local) PutImmutable(ctx context.Context, w Write, body io.Reader) (Ref,
 		return Ref{}, err
 	}
 	defer dir.Close()
-	var random [16]byte
-	if _, err = rand.Read(random[:]); err != nil {
-		return Ref{}, ErrStorage
+	if err = lockIntent(ctx, dir); err != nil {
+		return Ref{}, err
 	}
-	temp := "t-" + hex.EncodeToString(random[:])
-	fd, err := unix.Openat(int(dir.Fd()), temp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+	name := filepath.Base(ref.Key)
+	r := newVerifiedReader(ctx, body, ref.Bytes)
+	old, openErr := s.openFile(dir, name)
+	if openErr == nil {
+		defer old.Close()
+		if err = r.finish(ref); err != nil {
+			return Ref{}, err
+		}
+		if err = newVerifiedReader(ctx, old, ref.Bytes).finish(ref); err != nil {
+			return Ref{}, ErrConflict
+		}
+		if err = s.syncFile(dir); err != nil {
+			return Ref{}, ErrStorage
+		}
+		return ref, nil
+	}
+	if !errors.Is(openErr, ErrNotFound) {
+		return Ref{}, openErr
+	}
+	// Each intent has one staging file. The directory lock survives neither a
+	// process crash nor Close, so a retry can safely reuse a partial file without
+	// accumulating another payload against the same reservation.
+	temp := "t-" + namespace(w.IntentID)[:32]
+	fd, err := unix.Openat(int(dir.Fd()), temp, unix.O_WRONLY|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0600)
 	if err != nil {
 		return Ref{}, ErrStorage
 	}
 	f := os.NewFile(uintptr(fd), temp)
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return Ref{}, ErrInvalid
+	}
+	if err = f.Truncate(0); err != nil {
+		return Ref{}, ErrStorage
+	}
 	// A failed write intentionally leaves its private temp file discoverable.
-	r := newVerifiedReader(ctx, body)
-	if _, err = io.Copy(f, r); err != nil {
+	if _, err = io.Copy(f, io.LimitReader(r, ref.Bytes)); err != nil {
 		return Ref{}, storageError(ctx)
 	}
 	if err = r.finish(ref); err != nil {
@@ -221,14 +249,16 @@ func (s *Local) PutImmutable(ctx context.Context, w Write, body io.Reader) (Ref,
 	if err = f.Close(); err != nil {
 		return Ref{}, ErrStorage
 	}
-	name := filepath.Base(ref.Key)
+	if err = ctx.Err(); err != nil {
+		return Ref{}, err
+	}
 	err = renameNoReplace(int(dir.Fd()), temp, name)
 	if errors.Is(err, unix.EEXIST) {
 		old, openErr := s.openFile(dir, name)
 		if openErr != nil {
 			return Ref{}, openErr
 		}
-		check := newVerifiedReader(ctx, old)
+		check := newVerifiedReader(ctx, old, ref.Bytes)
 		checkErr := check.finish(ref)
 		_ = old.Close()
 		if checkErr != nil {
@@ -244,6 +274,28 @@ func (s *Local) PutImmutable(ctx context.Context, w Write, body io.Reader) (Ref,
 		return Ref{}, ErrStorage
 	}
 	return ref, nil
+}
+
+func lockIntent(ctx context.Context, dir *os.File) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := unix.Flock(int(dir.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EAGAIN) {
+			return ErrStorage
+		}
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 func (s *Local) openFile(dir *os.File, name string) (*os.File, error) {
