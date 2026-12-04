@@ -288,19 +288,6 @@ func (m *hostedQueryMirror) copyCatalog(ctx context.Context, remote pgx.Tx, prob
 	if incremental {
 		metadata.relativePaths = previous.relativePaths
 	}
-	// The engine's mapping lookup also uses the allocator as its lower
-	// bound. A new mapping below a synthetic watermark requires reattach.
-	if previous != nil && previous.nextFileID > previous.head.witness.nextFileID {
-		query := "SELECT EXISTS(SELECT 1 FROM " + SharedNativeSchema(probe.head.scope.CatalogID) +
-			".ducklake_column_mapping WHERE mapping_id >= $1 AND mapping_id < $2)"
-		var missed bool
-		if err := remote.QueryRow(ctx, query, previous.head.witness.nextFileID, previous.nextFileID).Scan(&missed); err != nil {
-			return nil, err
-		}
-		if missed {
-			return nil, errHostedQueryMirrorRebuild
-		}
-	}
 	err := m.build(ctx, metadata, previous, func(local *sql.Conn, tx *sql.Tx) error {
 		qualified := strings.NewReplacer("meta.", SharedNativeSchema(probe.head.scope.CatalogID)+".")
 		tables := hostedQueryMetadataTables
@@ -317,6 +304,9 @@ WHERE NOT EXISTS(SELECT 1 FROM meta.ducklake_data_file d WHERE d.data_file_id=ol
 WHERE NOT EXISTS(SELECT 1 FROM meta.ducklake_delete_file r WHERE r.delete_file_id=old.id AND r.end_snapshot IS NULL AND `+hostedQueryFileExists+`)`), idLists[1])
 		}
 		for _, table := range tables {
+			if incremental && hostedQueryDeferredMetadata(table.name) {
+				continue
+			}
 			statement := "SELECT r.* FROM meta.ducklake_" + table.name + " r" + table.filter
 			if incremental {
 				if column := hostedQueryMirrorDeltaColumn(table.name); column != "" {
@@ -333,21 +323,23 @@ WHERE NOT EXISTS(SELECT 1 FROM meta.ducklake_delete_file r WHERE r.delete_file_i
 			cancel()
 			_ = results.Close()
 		}()
+		var retiredData, retiredDeletes []int64
 		if incremental {
-			retiredData, err := readHostedQueryMirrorIDs(results)
+			var err error
+			retiredData, err = readHostedQueryMirrorIDs(results)
 			if err != nil {
 				return err
 			}
-			retiredDeletes, err := readHostedQueryMirrorIDs(results)
+			retiredDeletes, err = readHostedQueryMirrorIDs(results)
 			if err != nil {
-				return err
-			}
-			if err := retireHostedQueryMirrorFiles(ctx, tx, retiredData, retiredDeletes); err != nil {
 				return err
 			}
 		}
 		var budget hostedQueryMetadataBudget
 		for _, table := range tables {
+			if incremental && hostedQueryDeferredMetadata(table.name) {
+				continue
+			}
 			rows, err := results.Query()
 			if err != nil {
 				return err
@@ -362,12 +354,132 @@ WHERE NOT EXISTS(SELECT 1 FROM meta.ducklake_delete_file r WHERE r.delete_file_i
 				return fmt.Errorf("copy hosted query metadata %s: %w", table.name, err)
 			}
 		}
-		return results.Close()
+		if err := results.Close(); err != nil {
+			return err
+		}
+		if !incremental {
+			if previous != nil && previous.nextFileID > previous.head.witness.nextFileID {
+				var blocked bool
+				err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM query_metadata.main.ducklake_column_mapping
+WHERE mapping_id >= $1 AND mapping_id < $2)`, previous.head.witness.nextFileID, previous.nextFileID).Scan(&blocked)
+				if err != nil {
+					return err
+				}
+				if blocked {
+					return errHostedQueryMirrorRebuild
+				}
+			}
+			return nil
+		}
+		changedTables, err := hostedQueryTouchedTables(ctx, tx, previous.head.witness.nextFileID, retiredData, retiredDeletes)
+		if err != nil {
+			return err
+		}
+		if err := retireHostedQueryMirrorFiles(ctx, tx, retiredData, retiredDeletes); err != nil {
+			return err
+		}
+		return metadata.copyDeferredMetadata(ctx, remote, local, tx, qualified, previous.nextFileID, changedTables, &budget)
 	})
 	if err != nil {
 		return nil, err
 	}
 	return metadata, nil
+}
+
+func hostedQueryDeferredMetadata(table string) bool {
+	switch table {
+	case "table_stats", "table_column_stats", "column_mapping", "name_mapping":
+		return true
+	default:
+		return false
+	}
+}
+
+func hostedQueryTouchedTables(ctx context.Context, tx *sql.Tx, newFileID int64, retiredData, retiredDeletes []int64) ([]int64, error) {
+	fileFilter := func(name string, retired []int64) string {
+		id := name + "_file_id"
+		filter := id + " >= $1"
+		if len(retired) != 0 {
+			filter += " OR " + id + " IN " + hostedQueryMirrorIDSet(retired)
+		}
+		return "SELECT table_id FROM query_metadata.main.ducklake_" + name + "_file WHERE " + filter
+	}
+	return queryHostedQueryMirrorIDs(ctx, tx, fileFilter("data", retiredData)+" UNION "+fileFilter("delete", retiredDeletes), newFileID)
+}
+
+func (metadata *hostedQueryMetadata) copyDeferredMetadata(ctx context.Context, remote pgx.Tx, local *sql.Conn, tx *sql.Tx, qualified *strings.Replacer, engineFileID int64, changedTables []int64, budget *hostedQueryMetadataBudget) error {
+	mappings, err := queryHostedQueryMirrorIDs(ctx, tx, `SELECT DISTINCT d.mapping_id
+FROM query_metadata.main.ducklake_data_file d
+LEFT JOIN query_metadata.main.ducklake_column_mapping m USING(mapping_id)
+WHERE d.mapping_id IS NOT NULL AND m.mapping_id IS NULL ORDER BY d.mapping_id`)
+	if err != nil {
+		return err
+	}
+	// DuckLake also uses the file allocator as a lower bound for mappings.
+	// An attachment cannot load a newly referenced mapping below that bound.
+	if len(mappings) != 0 && mappings[0] < engineFileID {
+		return errHostedQueryMirrorRebuild
+	}
+	var batch pgx.Batch
+	var names []string
+	if len(changedTables) > 0 {
+		for _, name := range []string{"table_stats", "table_column_stats"} {
+			table := "ducklake_" + name
+			if _, err := tx.ExecContext(ctx, "DELETE FROM query_metadata.main."+table+" WHERE table_id IN "+hostedQueryMirrorIDSet(changedTables)); err != nil {
+				return err
+			}
+			batch.Queue(qualified.Replace("SELECT r.* FROM meta."+table+" r WHERE r.table_id=ANY($1::bigint[])"), changedTables)
+			names = append(names, table)
+		}
+	}
+	if len(mappings) > 0 {
+		for _, name := range []string{"column_mapping", "name_mapping"} {
+			table := "ducklake_" + name
+			batch.Queue(qualified.Replace("SELECT r.* FROM meta."+table+" r WHERE r.mapping_id=ANY($1::bigint[])"), mappings)
+			names = append(names, table)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	batchCtx, cancel := context.WithCancel(ctx)
+	results := remote.SendBatch(batchCtx, &batch)
+	defer func() {
+		cancel()
+		_ = results.Close()
+	}()
+	for _, table := range names {
+		rows, err := results.Query()
+		if err != nil {
+			return err
+		}
+		err = metadata.copyMirrorTable(ctx, local, tx, table, rows, true, budget)
+		if err != nil {
+			cancel()
+		}
+		rows.Close()
+		if err != nil {
+			return fmt.Errorf("copy hosted query metadata %s: %w", table, err)
+		}
+	}
+	return results.Close()
+}
+
+func queryHostedQueryMirrorIDs(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]int64, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 func canUpdateHostedMirrorInPlace(previous *hostedQueryMetadata, probe hostedQueryMirrorProbe) bool {
@@ -394,19 +506,9 @@ func hostedQueryMirrorDeltaColumn(table string) string {
 func hostedQueryMirrorIDs(ctx context.Context, tx *sql.Tx) ([2][]int64, error) {
 	var result [2][]int64
 	for i, table := range []string{"data", "delete"} {
-		rows, err := tx.QueryContext(ctx, "SELECT "+table+"_file_id FROM query_metadata.main.ducklake_"+table+"_file")
+		var err error
+		result[i], err = queryHostedQueryMirrorIDs(ctx, tx, "SELECT "+table+"_file_id FROM query_metadata.main.ducklake_"+table+"_file")
 		if err != nil {
-			return result, err
-		}
-		for rows.Next() {
-			var id int64
-			if err := rows.Scan(&id); err != nil {
-				_ = rows.Close()
-				return result, err
-			}
-			result[i] = append(result[i], id)
-		}
-		if err := rows.Err(); err != nil {
 			return result, err
 		}
 	}

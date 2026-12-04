@@ -168,7 +168,9 @@ func TestSharedHostedQueryCatalogRefresh(t *testing.T) {
 	if _, _, err := mirror.get(ctx, project, true); err == nil {
 		t.Fatal("refresh accepted unsupported metadata")
 	}
-	check(reader, `SELECT sum(id) FROM lake.current_events`, 12)
+	if _, _, err := mirror.get(ctx, project, false); err == nil {
+		t.Fatal("ordinary lease admitted a previously rejected catalog")
+	}
 	if _, err := metadata.ExecContext(ctx, `ALTER TABLE `+schema+`.ducklake_sort_expression DROP COLUMN unsupported_type`); err != nil {
 		t.Fatal(err)
 	}

@@ -83,7 +83,11 @@ func (m *hostedQueryMirror) build(ctx context.Context, metadata, previous *hoste
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() {
+		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
+			err = errors.Join(errHostedQueryMirrorWrite, err, rollbackErr)
+		}
+	}()
 	if err := mutate(local, tx); err != nil {
 		return err
 	}

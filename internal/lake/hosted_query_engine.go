@@ -428,6 +428,9 @@ func (s *DuckLakeStore) attachHostedQueryEngine(ctx context.Context, p *ProjectL
 		}
 		dataPath, p.query.revoke = route, revoke
 		p.query.publishSizes = publishSizes
+		s.queryMirror.mu.Lock()
+		publishSizes(metadata.sizes)
+		s.queryMirror.mu.Unlock()
 		for _, sql := range []string{
 			"SET GLOBAL http_proxy=''",
 			"SET GLOBAL http_retries=0",
