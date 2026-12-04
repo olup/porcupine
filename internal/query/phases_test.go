@@ -50,7 +50,7 @@ func TestHostedQueryPhaseAdmissionRefusals(t *testing.T) {
 		r.hosted = &hostedQueries{}
 		defer r.BeginLiveFlush()()
 
-		queued := make(chan error, 2)
+		queued := make(chan error, 8)
 		for range cap(queued) {
 			go func() {
 				ctx, finish := r.MeasureHostedRequest(t.Context(), PhaseRetention)
@@ -79,9 +79,9 @@ func TestHostedQueryPhaseAdmissionRefusals(t *testing.T) {
 		var output strings.Builder
 		r.metrics.Write(&output, nil)
 		for _, sample := range []string{
-			`porcupine_query_admission_refusals_total{profile="hosted",operation="retention",reason="deadline"} 2`,
+			`porcupine_query_admission_refusals_total{profile="hosted",operation="retention",reason="deadline"} 8`,
 			`porcupine_query_admission_refusals_total{profile="hosted",operation="trends",reason="slot"} 1`,
-			`porcupine_query_phase_duration_seconds_sum{profile="hosted",operation="retention",phase="admission_queue_wait",engine="none"} 2`,
+			`porcupine_query_phase_duration_seconds_sum{profile="hosted",operation="retention",phase="admission_queue_wait",engine="none"} 8`,
 			`porcupine_query_phase_duration_seconds_count{profile="hosted",operation="trends",phase="admission_queue_wait",engine="none"} 1`,
 		} {
 			if !strings.Contains(output.String(), sample+"\n") {

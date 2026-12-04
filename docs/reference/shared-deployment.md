@@ -147,7 +147,7 @@ Hosted live admission checks a short-lived snapshot of policy and usage before b
 
 ## Hosted query admission
 
-Interactive SQL, catalog, and profile calls reserve a worker slot and a tenant slot. PostgreSQL counts granted slots across workers against the effective tenant concurrency limit. A worker can reuse a granted slot for up to five seconds from its original grant, with at most two idle seconds between queries. A slot serves one query at a time and stays reserved while the native call runs. Another worker can receive a capacity refusal while a slot is idle.
+Interactive SQL, catalog, and profile calls reserve a worker slot and a tenant slot. The worker allows up to eight queued reads or twice its slot count, whichever is larger. Each queued read can wait up to two seconds. PostgreSQL counts granted slots across workers against the effective tenant concurrency limit. A worker can reuse a granted slot for up to five seconds from its original grant, with at most two idle seconds between queries. A slot serves one query at a time and stays reserved while the native call runs. Another worker can receive a capacity refusal while a slot is idle.
 
 Each project has its own activity ticket. Creating a ticket checks the project and tenant fences in PostgreSQL. The worker can share a ticket among requests in the same project and worker incarnation for up to 30 seconds, with at most eight idle seconds between queries. Project cleanup waits for outstanding tickets, including queries that have received cancellation but still have a live native call. A query with both a current tenant slot and a current project ticket uses worker-local admission. A cold or expired slot or ticket requires PostgreSQL.
 
