@@ -19,9 +19,10 @@ func TestCPUProbeFindsWorkerAndSharedQuota(t *testing.T) {
 		{
 			name: "shared parent",
 			root: fstest.MapFS{
-				"proc/self/cgroup":                     {Data: []byte("0::/fixture/worker\n")},
-				"sys/fs/cgroup/fixture/cpu.max":        {Data: []byte("200000 100000\n")},
-				"sys/fs/cgroup/fixture/worker/cpu.max": {Data: []byte("max 100000\n")},
+				"proc/self/cgroup":                          {Data: []byte("0::/fixture/worker\n")},
+				"sys/fs/cgroup/fixture/cpu.max":             {Data: []byte("200000 100000\n")},
+				"sys/fs/cgroup/fixture/worker/cpu.max":      {Data: []byte("max 100000\n")},
+				"sys/fs/cgroup/fixture/worker/cgroup.procs": {Data: []byte("27\n")},
 			},
 			cores: 2,
 			files: []string{"sys/fs/cgroup/fixture/worker/cpu.pressure", "sys/fs/cgroup/fixture/cpu.pressure"},
@@ -29,11 +30,21 @@ func TestCPUProbeFindsWorkerAndSharedQuota(t *testing.T) {
 		{
 			name: "private mount with a fractional quota",
 			root: fstest.MapFS{
-				"proc/self/cgroup":      {Data: []byte("0::/fixture/worker\n")},
-				"sys/fs/cgroup/cpu.max": {Data: []byte("150000 100000\n")},
+				"proc/self/cgroup":           {Data: []byte("0::/fixture/worker\n")},
+				"sys/fs/cgroup/cpu.max":      {Data: []byte("150000 100000\n")},
+				"sys/fs/cgroup/cgroup.procs": {Data: []byte("27\n")},
 			},
 			cores: 1,
 			files: []string{"sys/fs/cgroup/cpu.pressure"},
+		},
+		{
+			name: "shared process group uses its quota without PSI",
+			root: fstest.MapFS{
+				"proc/self/cgroup":                          {Data: []byte("0::/fixture/worker\n")},
+				"sys/fs/cgroup/fixture/cpu.max":             {Data: []byte("200000 100000\n")},
+				"sys/fs/cgroup/fixture/worker/cgroup.procs": {Data: []byte("27\n39\n")},
+			},
+			cores: 2,
 		},
 		{
 			name: "legacy hierarchy uses the runtime CPU ceiling",
@@ -45,7 +56,7 @@ func TestCPUProbeFindsWorkerAndSharedQuota(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			p := detectCPUProbe(test.root, 8)
+			p := detectCPUProbe(test.root, 8, 27)
 			var files []string
 			for _, source := range p.counters {
 				files = append(files, source.file)
@@ -60,8 +71,9 @@ func TestCPUProbeFindsWorkerAndSharedQuota(t *testing.T) {
 func TestCPUProbeUsesShortWindowAndRecovers(t *testing.T) {
 	t.Parallel()
 	root := fstest.MapFS{
-		"proc/self/cgroup":              {Data: []byte("0::/fixture/worker\n")},
-		"sys/fs/cgroup/fixture/cpu.max": {Data: []byte("200000 100000\n")},
+		"proc/self/cgroup":                          {Data: []byte("0::/fixture/worker\n")},
+		"sys/fs/cgroup/fixture/cpu.max":             {Data: []byte("200000 100000\n")},
+		"sys/fs/cgroup/fixture/worker/cgroup.procs": {Data: []byte("27\n")},
 	}
 	const worker = "sys/fs/cgroup/fixture/worker/cpu.pressure"
 	const fixture = "sys/fs/cgroup/fixture/cpu.pressure"
@@ -71,7 +83,7 @@ func TestCPUProbeUsesShortWindowAndRecovers(t *testing.T) {
 	}
 	setTotal(worker, 0)
 	setTotal(fixture, 0)
-	p := detectCPUProbe(root, 8)
+	p := detectCPUProbe(root, 8, 27)
 	start := time.Now()
 	check := func(elapsed time.Duration, workerTotal, fixtureTotal uint64, wantPressure, wantAvailable bool) {
 		t.Helper()
@@ -96,10 +108,11 @@ func TestCPUProbeFallsBackAfterFileBecomesUnreadable(t *testing.T) {
 	t.Parallel()
 	const file = "sys/fs/cgroup/cpu.pressure"
 	root := fstest.MapFS{
-		"proc/self/cgroup": {Data: []byte("0::/\n")},
-		file:               {Data: []byte("some avg10=0.00 total=1000\n")},
+		"proc/self/cgroup":           {Data: []byte("0::/\n")},
+		"sys/fs/cgroup/cgroup.procs": {Data: []byte("27\n")},
+		file:                         {Data: []byte("some avg10=0.00 total=1000\n")},
 	}
-	p := detectCPUProbe(root, 2)
+	p := detectCPUProbe(root, 2, 27)
 	start := time.Now()
 	p.sampleAt(start)
 	root[file].Data = []byte("some avg10=0.00 total=broken\nfull total=1000\n")

@@ -83,7 +83,7 @@ Hosted analytical admission sets aside one slot while live flushes are active. I
 
 ## Interactive reads
 
-Hosted workers use short-window CPU pressure from Linux cgroup v2. They pause new reads when the share of time with runnable tasks waiting for CPU reaches 45%, and resume when it drops below 35%. The probe includes visible ancestors with CPU quotas. If pressure data is unavailable, the worker allows up to two reads per effective CPU, within the worker's hard ceiling and live-flush reservation.
+Hosted workers use short-window CPU pressure from a dedicated Linux cgroup v2. They pause new reads when the share of time with runnable tasks waiting for CPU reaches 45%, and resume when it drops below 35%. The probe includes visible ancestors with CPU quotas. When the worker shares its own cgroup with other processes or the pressure data is unavailable, it allows up to two reads per effective CPU, within the worker's hard ceiling and live-flush reservation.
 
 The worker's hard ceiling is the number of query engine reservations that fit in its read budget plus the effective CPU count. At most 64 queries can execute concurrently per worker. Set `query.max_concurrent` or `PORCUPINE_QUERY_MAX_CONCURRENT` to impose a lower ceiling. Existing tenant policies keep their stored limits. A tenant provisioned with a two-query limit still has two shared permits across workers. An operator can update that limit through the [tenant budgets API](tenants.md#interactive-query-limits).
 

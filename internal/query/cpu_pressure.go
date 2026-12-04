@@ -30,17 +30,22 @@ type cpuPressureCounter struct {
 }
 
 func newCPUProbe() *cpuProbe {
-	p := detectCPUProbe(os.DirFS("/"), min(runtime.NumCPU(), runtime.GOMAXPROCS(0)))
+	p := detectCPUProbe(os.DirFS("/"), min(runtime.NumCPU(), runtime.GOMAXPROCS(0)), os.Getpid())
 	p.sample()
 	return p
 }
 
-func detectCPUProbe(root fs.FS, cores int) *cpuProbe {
+func detectCPUProbe(root fs.FS, cores, pid int) *cpuProbe {
 	p := &cpuProbe{root: root, cores: max(1, cores)}
 	worker := unifiedCPUGroup(root)
 	if worker == "" {
 		return p
 	}
+	// An unisolated process can share its cgroup with unrelated CPU work,
+	// including other workers. Use its quota for sizing, but treat the
+	// aggregated pressure as unavailable on that process.
+	processes, err := fs.ReadFile(root, path.Join(worker, "cgroup.procs"))
+	dedicated := err == nil && strings.TrimSpace(string(processes)) == strconv.Itoa(pid)
 	const mount = "sys/fs/cgroup"
 	for group := worker; ; group = path.Dir(group) {
 		quota, bounded := cpuQuotaCores(root, group)
@@ -48,7 +53,7 @@ func detectCPUProbe(root fs.FS, cores int) *cpuProbe {
 			p.cores = min(p.cores, quota)
 		}
 		// A quota on an ancestor may be shared with PostgreSQL and object storage.
-		if group == worker || bounded {
+		if dedicated && (group == worker || bounded) {
 			p.counters = append(p.counters, cpuPressureCounter{file: path.Join(group, "cpu.pressure")})
 		}
 		if group == mount {

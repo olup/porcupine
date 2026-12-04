@@ -29,6 +29,11 @@ func TestDuckLakeS3SharedPostgresDirectLiveEquivalence(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)
 	store, readerStore, requests := directLiveTestStores(t)
+	// Cleanup uses a near-future PostgreSQL recovery floor. Keep the
+	// deduplication index inside its retention window during that cleanup.
+	start := time.Now().UTC()
+	store.liveClock = func() time.Time { return start }
+	readerStore.liveClock = store.liveClock
 	ctx := t.Context()
 	coordinator := directLiveTestCoordinator(t, store.SharedCatalog)
 	run := func(project string, direct bool) HostedProjectScope {
