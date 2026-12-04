@@ -19,6 +19,7 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)
 	ctx, writer, otherWriter, config := sharedNativeStores(t)
+	t.Run("catalog sizes for data and delete Parquet", testHostedQueryParquetCatalogSizes)
 	coordinator := directLiveTestCoordinator(t, writer.SharedCatalog)
 	selected := newCompactionTestProject(t, writer, config.SharedSourceID, "query-cache-selected")
 	sibling := newCompactionTestProject(t, writer, config.SharedSourceID, "query-cache-sibling")

@@ -187,7 +187,7 @@ func TestHostedQueryParquetCacheRoutesAndRanges(t *testing.T) {
 	}
 }
 
-func TestHostedQueryParquetCatalogSizes(t *testing.T) {
+func testHostedQueryParquetCatalogSizes(t *testing.T) {
 	t.Parallel()
 	cache, fixture := hostedQueryParquetFixture(t, t.TempDir(), 8<<20)
 	source, project := cache.remote.sourceID, "catalog-test"
