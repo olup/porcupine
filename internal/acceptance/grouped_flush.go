@@ -47,6 +47,16 @@ func (b *Buffer) scheduleGrouped(now, cutoff time.Time, flushEvents int, wait *t
 			batch := p.ready[0]
 			oldest, size = batch.oldest, batch.bytes
 			immediate = immediate || batch.recoverFirst
+			// A deferred flush leaves admission open, and its sealed batches
+			// still count toward the project's row and byte limits.
+			if !immediate && !p.retryAt.IsZero() && !p.admissionBlocked {
+				events, bytes := len(p.pending), p.pendingBytes
+				for _, ready := range p.ready {
+					events += len(ready.Events)
+					bytes += ready.bytes
+				}
+				immediate = events >= flushEvents || bytes >= b.config.FlushBytes
+			}
 		}
 		if now.Before(p.retryAt) {
 			if b.draining || immediate {

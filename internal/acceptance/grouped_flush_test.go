@@ -176,6 +176,66 @@ func TestGroupedFlushRetriesAtNextTick(t *testing.T) {
 	})
 }
 
+func TestGroupedFlushDeferredRetryUsesProjectPressure(t *testing.T) {
+	t.Parallel()
+	for _, limit := range []string{"events", "bytes"} {
+		t.Run(limit, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				c := testBufferConfig()
+				c.FlushInterval = 30 * time.Second
+				c.RetryMin = 10 * time.Millisecond
+				if limit == "events" {
+					c.ProjectMaxEvents = 9
+				} else {
+					c.FlushBytes = 3 * bufferedInputBytes(testBufferBatch("busy", 1).Events[0])
+				}
+				calls := make(chan FlushBatch, 2)
+				attempt := 0
+				c.FlushGroup = &FlushGroupConfig{
+					MaxProjects: 4, MaxBytes: c.MaxBytes, MaxDuration: time.Second,
+					Writer: func(_ context.Context, batches []FlushBatch) []error {
+						calls <- batches[0]
+						attempt++
+						if attempt == 1 {
+							return []error{ErrFlushDeferred}
+						}
+						return []error{nil}
+					},
+				}
+				b := newTestBuffer(t, c, unexpectedSingleFlush(t))
+				acceptGroupedTestBatch(t, b, "busy", 2)
+				synctest.Wait()
+				if len(calls) != 0 {
+					t.Fatal("initial batch flushed before the age tick")
+				}
+				time.Sleep(c.FlushInterval)
+				synctest.Wait()
+				first := nextFlush(t, calls)
+				time.Sleep(time.Nanosecond)
+				acceptGroupedTestBatch(t, b, "busy", 1)
+				time.Sleep(c.RetryMin - 2*time.Nanosecond)
+				synctest.Wait()
+				if len(calls) != 0 {
+					t.Fatal("pressure bypassed the retry backoff")
+				}
+				time.Sleep(time.Nanosecond)
+				synctest.Wait()
+				if len(calls) != 1 {
+					t.Fatalf("pressure scheduled %d retries when backoff elapsed, want 1", len(calls))
+				}
+				retry := <-calls
+				if retry.ID != first.ID || len(retry.Events) != 2 {
+					t.Fatalf("retry changed the sealed batch: %v", retry)
+				}
+				if err := b.Drain(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
 func TestGroupedFlushJournalRestoresFailedMember(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "worker.sqlite")
