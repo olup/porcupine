@@ -61,7 +61,7 @@ func (s *DuckLakeStore) CatalogMirrorUsage() (projects int, bytes int64) {
 	if s.queryMirror == nil {
 		return 0, 0
 	}
-	return len(s.queryMirror.sizes()), s.queryMirror.used()
+	return s.queryMirror.usage()
 }
 
 func (r *HostedReader) Query(ctx context.Context, project, rawSQL string, parameters map[string]string, limits QueryExecutionLimits) (AnalyticsResult, error) {

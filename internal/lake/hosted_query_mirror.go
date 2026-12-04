@@ -247,13 +247,13 @@ func (m *hostedQueryMirror) sizes() map[string]int64 {
 	return sizes
 }
 
-func (m *hostedQueryMirror) used() int64 {
+func (m *hostedQueryMirror) usage() (int, int64) {
 	if m == nil {
-		return 0
+		return 0, 0
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.usedBytes
+	return len(m.entries), m.usedBytes
 }
 
 func (m *hostedQueryMirror) release(metadata *hostedQueryMetadata) {
@@ -308,11 +308,16 @@ func (m *hostedQueryMirror) publishLocked(metadata *hostedQueryMetadata, verifie
 	for _, entry := range victims {
 		m.removeLocked(entry)
 	}
-	if previous != nil {
-		m.removeLocked(previous)
-	}
 	entry := &hostedQueryMirrorEntry{metadata: metadata, verified: verified}
-	entry.lru = m.lru.PushFront(entry)
+	if previous == nil {
+		entry.lru = m.lru.PushFront(entry)
+	} else {
+		// Publish the new generation at the project's existing access position.
+		entry.lru = previous.lru
+		entry.lru.Value = entry
+		previous.metadata.cached = false
+		m.discardLocked(previous.metadata)
+	}
 	m.entries[project] = entry
 	metadata.cached = true
 	m.usedBytes += metadata.bytes

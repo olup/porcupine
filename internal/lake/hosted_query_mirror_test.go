@@ -41,8 +41,8 @@ func TestHostedQueryMirrorByteBudgetAndPins(t *testing.T) {
 	if _, err := os.Stat(a.path); err != nil {
 		t.Fatalf("the pinned previous generation was removed: %v", err)
 	}
-	if m.used() != 12 || m.sizes()["a"] != 8 {
-		t.Fatalf("mirror total/active bytes = %d/%d", m.used(), m.sizes()["a"])
+	if _, used := m.usage(); used != 12 || m.sizes()["a"] != 8 {
+		t.Fatalf("mirror total/active bytes = %d/%d", used, m.sizes()["a"])
 	}
 	blocked := newImage("a", 9)
 	if m.publishLocked(blocked, now) || !m.isCurrent("a", newA) {
@@ -54,6 +54,12 @@ func TestHostedQueryMirrorByteBudgetAndPins(t *testing.T) {
 	}
 	if !m.publishLocked(blocked, now) {
 		t.Fatal("release did not free the retired generation's bytes")
+	}
+	if !m.publishLocked(newImage("b", 3), now) || !m.publishLocked(newImage("a", 8), now) || !m.publishLocked(newImage("c", 3), now) {
+		t.Fatal("could not exercise LRU eviction after a refresh")
+	}
+	if _, kept := m.sizes()["a"]; kept {
+		t.Fatal("refreshing the cold project kept it ahead of a more recent project")
 	}
 }
 
@@ -90,7 +96,7 @@ func TestHostedQueryMirrorInvalidationDiscardsInflightGeneration(t *testing.T) {
 	}
 	m.invalidate("project")
 	m.finish(t.Context(), job, image, time.Now(), nil)
-	if m.isCurrent("project", image) || m.used() != 0 {
+	if _, used := m.usage(); m.isCurrent("project", image) || used != 0 {
 		t.Fatal("an invalidated in-flight load resurrected its catalog")
 	}
 	if _, err := os.Stat(image.path); !errors.Is(err, os.ErrNotExist) {
