@@ -11,6 +11,9 @@ import (
 	"io"
 )
 
+// ErrBatchCapacity identifies a source row that cannot fit the frozen policy.
+var ErrBatchCapacity = errors.New("single source row exceeds batch policy")
+
 type BatchPolicy struct {
 	Version                                  int
 	MaxDecodedBytes                          int64
@@ -100,7 +103,7 @@ func BuildBatch(ctx context.Context, r io.Reader, file ChunkState, remaining int
 		exceeded := work.State.Counts.Rows-file.Counts.Rows >= int64(policy.MaxRows) || retained+cost > policy.MaxRetainedBytes || needsIdentity && identityRows >= policy.MaxIdentityRows || len(ids)+extraIDs > policy.MaxIdentityIDs
 		if exceeded {
 			if work.State.Counts.Rows == file.Counts.Rows {
-				return false, errors.New("single source row exceeds batch policy")
+				return false, ErrBatchCapacity
 			}
 			return false, nil
 		}
@@ -190,7 +193,7 @@ func BuildBatch(ctx context.Context, r io.Reader, file ChunkState, remaining int
 			work.State.Tail = append(work.State.Tail, segment...)
 			if retained+int64(len(work.State.Tail))+256 > policy.MaxRetainedBytes {
 				if work.State.Counts.Rows == file.Counts.Rows {
-					return finish(), errors.New("single source row exceeds batch policy")
+					return finish(), ErrBatchCapacity
 				}
 				work.State.Tail = startTail
 				work.State.LineNumber = startLine

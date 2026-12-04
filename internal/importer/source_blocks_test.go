@@ -238,3 +238,36 @@ func TestSourceManifestValidationAndBinding(t *testing.T) {
 		t.Fatal("short nonfinal block accepted")
 	}
 }
+
+func TestSourceVerificationDistinguishesCorruptionAndIO(t *testing.T) {
+	t.Parallel()
+	raw := []byte("synthetic\n")
+	encoded := sourceGzip(t, raw)
+	descriptor := sourceDescriptor(raw, encoded, "gzip")
+	failure := errors.New("provider unavailable")
+	for _, prefix := range [][]byte{nil, encoded[:len(encoded)/2], encoded} {
+		reader := io.MultiReader(bytes.NewReader(prefix), sourceFailReader{failure})
+		if err := VerifySourceBlock(context.Background(), reader, descriptor); !errors.Is(err, failure) || errors.Is(err, ErrSourceIntegrity) {
+			t.Fatal("provider error relabeled", err)
+		}
+	}
+	if err := VerifySourceBlock(context.Background(), bytes.NewReader(encoded[:len(encoded)-1]), descriptor); !errors.Is(err, ErrSourceIntegrity) {
+		t.Fatal("truncated member is not permanent corruption", err)
+	}
+	if err := DecodeSourceBlock(context.Background(), bytes.NewReader(encoded), descriptor, sourceFailWriter{failure}); !errors.Is(err, failure) || errors.Is(err, ErrSourceIntegrity) {
+		t.Fatal("destination error relabeled", err)
+	}
+	bad := descriptor
+	bad.DecodedSHA256 = strings.Repeat("0", 64)
+	if err := VerifySourceBlock(context.Background(), bytes.NewReader(encoded), bad); !errors.Is(err, ErrSourceIntegrity) {
+		t.Fatal("digest mismatch is not permanent corruption", err)
+	}
+}
+
+type sourceFailReader struct{ err error }
+
+func (r sourceFailReader) Read([]byte) (int, error) { return 0, r.err }
+
+type sourceFailWriter struct{ err error }
+
+func (w sourceFailWriter) Write([]byte) (int, error) { return 0, w.err }

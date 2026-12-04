@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"unicode/utf8"
@@ -19,6 +20,12 @@ const SourceFramingVersion = 1
 const SourceCodec = "gzip-go1.26.11-best-speed-v1"
 const MaxSourceBlocks int64 = 65536
 const MaxSourceDecodedBytes int64 = 512 << 30
+
+// ErrSourceIntegrity marks permanent descriptor, framing or content corruption.
+// Provider reads, destination writes and cancellation preserve their own errors.
+var ErrSourceIntegrity = errors.New("import source integrity failure")
+
+func sourceIntegrity(reason string) error { return fmt.Errorf("%w: %s", ErrSourceIntegrity, reason) }
 
 type SourceBlock struct {
 	Ordinal       int64  `json:"ordinal"`
@@ -72,16 +79,16 @@ func validSourceHash(s string) bool { return ValidSHA256(s) && s == strings.ToLo
 
 func ValidateSourceBlock(b SourceBlock) error {
 	if b.Ordinal < 0 || b.Ordinal >= MaxSourceBlocks || b.EncodedBytes <= 0 || b.EncodedBytes > MaxEncodedBlockBytes || b.DecodedBytes <= 0 || b.DecodedBytes > SourceBlockBytes || !validSourceHash(b.EncodedSHA256) || !validSourceHash(b.DecodedSHA256) {
-		return errors.New("invalid source block descriptor")
+		return sourceIntegrity("invalid source block descriptor")
 	}
 	switch b.Encoding {
 	case "gzip":
 	case "identity":
 		if b.EncodedBytes != b.DecodedBytes || b.EncodedSHA256 != b.DecodedSHA256 {
-			return errors.New("identity block descriptor differs")
+			return sourceIntegrity("identity block descriptor differs")
 		}
 	default:
-		return errors.New("invalid source block encoding")
+		return sourceIntegrity("invalid source block encoding")
 	}
 	return nil
 }
@@ -157,7 +164,21 @@ func DecodeSourceBlock(ctx context.Context, r io.Reader, b SourceBlock, dst io.W
 		return err
 	}
 	encodedHash, decodedHash := sha256.New(), sha256.New()
-	limited := &io.LimitedReader{R: sourceContextReader{ctx, r}, N: b.EncodedBytes + 1}
+	input := &sourceReadTracker{r: sourceContextReader{ctx, r}}
+	output := &sourceWriteTracker{w: dst}
+	readFailure := func(reason string) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if input.err != nil {
+			return input.err
+		}
+		if output.err != nil {
+			return output.err
+		}
+		return sourceIntegrity(reason)
+	}
+	limited := &io.LimitedReader{R: input, N: b.EncodedBytes + 1}
 	encoded := bufio.NewReader(io.TeeReader(limited, encodedHash))
 	var decoded io.Reader = encoded
 	var gz *gzip.Reader
@@ -165,36 +186,33 @@ func DecodeSourceBlock(ctx context.Context, r io.Reader, b SourceBlock, dst io.W
 		var err error
 		gz, err = gzip.NewReader(encoded)
 		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return errors.New("invalid source gzip header")
+			return readFailure("invalid source gzip header")
 		}
 		defer gz.Close()
 		gz.Multistream(false)
 		decoded = gz
 	}
-	n, err := io.Copy(io.MultiWriter(decodedHash, dst), io.LimitReader(decoded, SourceBlockBytes+1))
+	n, err := io.Copy(io.MultiWriter(decodedHash, output), io.LimitReader(decoded, SourceBlockBytes+1))
 	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return errors.New("invalid source block stream")
+		return readFailure("invalid source block stream")
 	}
 	if n > SourceBlockBytes {
-		return errors.New("source block expansion exceeds limit")
+		return sourceIntegrity("source block expansion exceeds limit")
 	}
 	if n != b.DecodedBytes {
-		return errors.New("source decoded length mismatch")
+		return sourceIntegrity("source decoded length mismatch")
 	}
 	if _, err = encoded.ReadByte(); err != io.EOF {
-		return errors.New("source block has trailing bytes")
+		if err != nil {
+			return readFailure("invalid source block end")
+		}
+		return sourceIntegrity("source block has trailing bytes")
 	}
 	if got := b.EncodedBytes + 1 - limited.N; got != b.EncodedBytes {
-		return errors.New("source encoded length mismatch")
+		return sourceIntegrity("source encoded length mismatch")
 	}
 	if hex.EncodeToString(encodedHash.Sum(nil)) != b.EncodedSHA256 || hex.EncodeToString(decodedHash.Sum(nil)) != b.DecodedSHA256 {
-		return errors.New("source block digest mismatch")
+		return sourceIntegrity("source block digest mismatch")
 	}
 	return ctx.Err()
 }
@@ -224,4 +242,36 @@ func SourceRequestSHA256(sourceID string, m SourceManifest) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// Track underlying I/O errors separately from errors synthesized by gzip. A
+// clean provider EOF inside a member is corruption; a failed provider read is
+// retryable by the owner and must not be relabeled as corrupt source bytes.
+type sourceReadTracker struct {
+	r   io.Reader
+	err error
+}
+
+func (r *sourceReadTracker) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		r.err = err
+	}
+	return n, err
+}
+
+type sourceWriteTracker struct {
+	w   io.Writer
+	err error
+}
+
+func (w *sourceWriteTracker) Write(p []byte) (int, error) {
+	n, err := w.w.Write(p)
+	if err == nil && n < len(p) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		w.err = err
+	}
+	return n, err
 }

@@ -134,7 +134,7 @@ func TestBuildBatchIdentityAndRetainedBudgets(t *testing.T) {
 		t.Fatal("retained budget not enforced")
 	}
 	policy.MaxRetainedBytes--
-	if _, err := BuildBatch(context.Background(), strings.NewReader(batchEvent), ChunkState{Kind: "events", Format: "posthog"}, int64(len(batchEvent)), policy); err == nil {
+	if _, err := BuildBatch(context.Background(), strings.NewReader(batchEvent), ChunkState{Kind: "events", Format: "posthog"}, int64(len(batchEvent)), policy); !errors.Is(err, ErrBatchCapacity) {
 		t.Fatal("unfit row must fail explicitly")
 	}
 }
@@ -146,7 +146,7 @@ func TestBuildBatchCrossFramesAndFormerLimits(t *testing.T) {
 	split := len(line)*1700 + 20
 	reader := io.MultiReader(bytes.NewReader(data[:split]), bytes.NewReader(data[split:]))
 	b, err := BuildBatch(context.Background(), reader, ChunkState{Kind: "events", Format: "posthog"}, int64(len(data)), DefaultBatchPolicy())
-	if err != nil || !b.Final || len(b.Rows) != 4000 || b.ConsumedBytes <= MaxChunkBytes {
+	if err != nil || !b.Final || len(b.Rows) != 4000 || b.ConsumedBytes <= 256<<10 {
 		t.Fatal("former chunk limits still bind", len(b.Rows), b.ConsumedBytes, err)
 	}
 }
@@ -206,7 +206,7 @@ func TestBuildBatchTruncatedDiscardAndBoundedTail(t *testing.T) {
 	policy := DefaultBatchPolicy()
 	policy.MaxDecodedBytes = 10
 	policy.MaxRetainedBytes = 260
-	if _, err := BuildBatch(context.Background(), strings.NewReader(strings.Repeat("x", 20)), ChunkState{}, 20, policy); err == nil {
+	if _, err := BuildBatch(context.Background(), strings.NewReader(strings.Repeat("x", 20)), ChunkState{}, 20, policy); !errors.Is(err, ErrBatchCapacity) {
 		t.Fatal("partial tail exceeds retained budget")
 	}
 }
@@ -215,7 +215,7 @@ func TestBuildBatchMatchesHistoricalParser(t *testing.T) {
 	t.Parallel()
 	for _, suffix := range []string{"", "\n"} {
 		data := []byte(" \n" + batchEvent + "\r\ninvalid\n" + batchIdentify + suffix)
-		old, err := ParseChunk(context.Background(), ChunkState{FileID: "f", Kind: "events", Format: "posthog"}, data, true)
+		old, err := parseHistoricalReference(context.Background(), ChunkState{FileID: "f", Kind: "events", Format: "posthog"}, data, true)
 		if err != nil {
 			t.Fatal(err)
 		}
