@@ -92,10 +92,18 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 	}
 	flush := wire.take()
 	t.Logf("%d-project drain: %d PostgreSQL exchanges and %d statements", projects, len(flush.exchanges), flush.statements)
-	// At 0ea6ed5 one project used 30 exchanges and two used 40. Allow a
-	// cold pooled connection to prepare a statement during the flush.
-	exchangeBudget := 17 + 3*(projects-1)
-	statementBudget := 16 + 2*(projects-1)
+	var preparationExchanges int
+	for _, query := range flush.exchanges {
+		if strings.Contains(query, "WITH bookkeeping(registry_catalog,ready,deleted,catalog_id,stream_id)") {
+			preparationExchanges++
+		}
+	}
+	if preparationExchanges != 1 {
+		t.Errorf("warm preparation made %d PostgreSQL exchanges, want one for %d projects", preparationExchanges, projects)
+	}
+	// Both warmed paths use 15 statements. Allow an independent background
+	// statement and a prepare on a cold pooled connection.
+	const exchangeBudget, statementBudget = 17, 16
 	if len(flush.exchanges) == 0 || len(flush.exchanges) > exchangeBudget || flush.statements > statementBudget {
 		t.Errorf("drain made %d PostgreSQL exchanges and %d statements, want at most %d and %d: %q",
 			len(flush.exchanges), flush.statements, exchangeBudget, statementBudget, flush.exchanges)

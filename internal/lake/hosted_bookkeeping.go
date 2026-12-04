@@ -33,35 +33,44 @@ const hostedStreamColumns = `p.catalog_id,p.ready<>0,p.deleted<>0,
 const hostedStreamTables = `FROM pc_native_projects p LEFT JOIN pc_native_hosted_streams h USING(source_id,project_id)`
 
 func readHostedStream(ctx context.Context, q hostedBookkeepingQuery, key ProjectWriteKey) (hostedStreamState, error) {
-	return scanHostedStream(key, q.QueryRowContext(ctx, `SELECT `+hostedStreamColumns+` `+hostedStreamTables+`
-WHERE p.source_id=$1 AND p.project_id=$2`, key.SourceID, key.ProjectID))
+	var scanned hostedStreamRow
+	if err := q.QueryRowContext(ctx, `SELECT `+hostedStreamColumns+` `+hostedStreamTables+`
+WHERE p.source_id=$1 AND p.project_id=$2`, key.SourceID, key.ProjectID).Scan(scanned.fields()...); err != nil {
+		return hostedStreamState{Scope: HostedProjectScope{Key: key}}, err
+	}
+	return scanned.state(key)
 }
 
-func scanHostedStream(key ProjectWriteKey, row *sql.Row, extra ...any) (hostedStreamState, error) {
-	state := hostedStreamState{Scope: HostedProjectScope{Key: key}}
-	var registryCatalog string
-	var ready, deleted bool
-	var stream, catalog, nonce, status sql.NullString
-	var epoch, generation, high, ack sql.NullInt64
-	var identityReady sql.NullBool
-	fields := []any{&registryCatalog, &ready, &deleted, &catalog, &stream, &epoch, &nonce, &generation, &status, &high, &ack,
-		&state.Sealed, &identityReady, &state.Tenant}
-	err := row.Scan(append(fields, extra...)...)
-	if err != nil {
-		return state, err
-	}
-	if deleted {
+type hostedStreamRow struct {
+	registryCatalog                string
+	ready, deleted                 bool
+	stream, catalog, nonce, status sql.NullString
+	epoch, generation, high, ack   sql.NullInt64
+	sealed                         sql.NullInt64
+	identityReady                  sql.NullBool
+	tenant                         sql.NullString
+}
+
+func (r *hostedStreamRow) fields() []any {
+	return []any{&r.registryCatalog, &r.ready, &r.deleted, &r.catalog, &r.stream,
+		&r.epoch, &r.nonce, &r.generation, &r.status, &r.high, &r.ack, &r.sealed,
+		&r.identityReady, &r.tenant}
+}
+
+func (r hostedStreamRow) state(key ProjectWriteKey) (hostedStreamState, error) {
+	state := hostedStreamState{Scope: HostedProjectScope{Key: key}, Sealed: r.sealed, Tenant: r.tenant}
+	if r.deleted {
 		return state, errSharedNativeDeleted
 	}
-	if !ready || !stream.Valid {
+	if !r.ready || !r.stream.Valid {
 		return state, ErrHostedProjectNotReady
 	}
-	if registryCatalog != SharedNativeCatalogID(key.SourceID, key.ProjectID) || catalog.String != registryCatalog || stream.String == "" {
+	if r.registryCatalog != SharedNativeCatalogID(key.SourceID, key.ProjectID) || r.catalog.String != r.registryCatalog || r.stream.String == "" {
 		return state, ErrProjectWriteFenceStale
 	}
-	state.Scope.CatalogID, state.Scope.StreamID = catalog.String, stream.String
-	state.Epoch, state.Nonce, state.Generation = epoch.Int64, nonce.String, generation.Int64
-	state.State, state.High, state.Ack, state.IdentityReady = status.String, high.Int64, ack.Int64, identityReady.Bool
+	state.Scope.CatalogID, state.Scope.StreamID = r.catalog.String, r.stream.String
+	state.Epoch, state.Nonce, state.Generation = r.epoch.Int64, r.nonce.String, r.generation.Int64
+	state.State, state.High, state.Ack, state.IdentityReady = r.status.String, r.high.Int64, r.ack.Int64, r.identityReady.Bool
 	return state, nil
 }
 

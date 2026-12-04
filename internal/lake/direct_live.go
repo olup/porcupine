@@ -89,6 +89,7 @@ type directPreparedLive struct {
 	ctx                  context.Context
 	member               DirectLiveMember
 	fence                ProjectWriteFence
+	prefetch             *directLiveBookkeepingPrefetch
 	catalog              *directCatalog
 	stream               hostedStreamState
 	bookkeepingChange    string
@@ -164,7 +165,9 @@ func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *Projec
 	})
 
 	var catchupBytes atomic.Int64
-	stats.PrepareDuration = runDirectLivePhase(prepared, DirectLivePrepareWorkers, workDeadline, "prepare", func(ctx context.Context, p *directPreparedLive) {
+	prepareStarted := time.Now()
+	s.prefetchDirectLiveBookkeeping(ctx, prepared, workDeadline, groupHooks.Authorize != nil, &stats)
+	runDirectLivePhase(prepared, DirectLivePrepareWorkers, workDeadline, "prepare", func(ctx context.Context, p *directPreparedLive) {
 		catchup := directLiveCatchupReservation{total: &catchupBytes}
 		p.outcome.Result, p.outcome.Err = s.prepareDirectLive(ctx, p, &catchup, groupHooks.Authorize != nil)
 		if p.outcome.Err != nil {
@@ -174,6 +177,7 @@ func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *Projec
 			catchup.release()
 		}
 	})
+	stats.PrepareDuration = time.Since(prepareStarted)
 	uploads := slices.DeleteFunc(slices.Clone(prepared), func(p *directPreparedLive) bool {
 		return p.outcome.Err != nil || p.outcome.Result != nil || p.duplicateFingerprint != ""
 	})
@@ -235,6 +239,9 @@ func runDirectLivePhase(prepared []*directPreparedLive, limit int, deadline time
 					var started time.Time
 					if p.member.Timing != nil {
 						started = time.Now()
+						if phase == "prepare" && p.prefetch != nil {
+							started = started.Add(-p.prefetch.duration)
+						}
 					}
 					work(ctx, p)
 					if p.member.Timing != nil {
@@ -298,7 +305,11 @@ func (s *DuckLakeStore) prepareDirectLive(ctx context.Context, p *directPrepared
 	if err := s.checkDirectLiveCatalog(batch.Scope.Key); err != nil {
 		return nil, err
 	}
-	p.now = s.liveCommitTime()
+	if p.prefetch == nil {
+		p.now = s.liveCommitTime()
+	} else {
+		p.now = p.prefetch.at
+	}
 	bookkeeping, c, result, err := s.readDirectLivePreparation(ctx, p, fingerprint)
 	if err != nil || result != nil {
 		return result, err
@@ -440,8 +451,15 @@ func (s *DuckLakeStore) readDirectLivePreparation(ctx context.Context, p *direct
 
 func (p *directPreparedLive) readDirectLiveBatch(ctx context.Context, db hostedBookkeepingQuery, fingerprint string, catalog *directCatalog) (directLiveBookkeeping, LiveCommitResult, error) {
 	member, batch := p.member, p.member.Batch
-	p.stats.AttemptedPGStatements++
-	state, err := readDirectLiveBookkeeping(ctx, db, batch, member.Checkpoint, p.now, member.Observe, catalog)
+	var state directLiveBookkeeping
+	var err error
+	if prefetched := p.prefetch; prefetched != nil && catalog != nil {
+		p.prefetch = nil
+		state, err = prefetched.row.bookkeeping(batch.Scope, member.Checkpoint, p.now, member.Observe, prefetched.duration)
+	} else {
+		p.stats.AttemptedPGStatements++
+		state, err = readDirectLiveBookkeeping(ctx, db, batch, member.Checkpoint, p.now, member.Observe, catalog)
+	}
 	if err != nil {
 		return state, nil, err
 	}
