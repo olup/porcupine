@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/olup/porcupine/internal/acceptance"
 	"github.com/olup/porcupine/internal/delivery"
 	lakeapi "github.com/olup/porcupine/internal/lake"
@@ -338,6 +339,135 @@ func nativeUsageReports(e lakeapi.NativeCommitEvidence) ([]usage.SourceTotals, e
 	}
 	return reports, nil
 }
+
+// Projects can share a tenant. Aggregate their deltas and lock ledger rows in
+// a consistent order across group commits.
+const directLiveLedgerUpsert = `
+INSERT INTO tenant_usage(tenant_id,period_start,accepted_events,accepted_exceptions)
+SELECT tenant,period,sum(events)::bigint,sum(exceptions)::bigint
+FROM event_deltas GROUP BY tenant,period ORDER BY tenant,period
+ON CONFLICT(tenant_id,period_start) DO UPDATE SET
+ accepted_events=tenant_usage.accepted_events+excluded.accepted_events,
+ accepted_exceptions=tenant_usage.accepted_exceptions+excluded.accepted_exceptions`
+
+var publishDirectLiveSQL = `WITH advanced AS (` + output.DirectLiveCheckpointUpdateSQL + ` RETURNING 1),
+checkpoint_count AS (SELECT count(*) AS n FROM advanced),
+rollups AS (` + usage.SourceTotalsUpsertSQL(`
+ SELECT source_id,tenant_id,project_id,day_start,revision,live_events,import_events,0,0,0,0,0,0,''
+ FROM json_to_recordset($3::json) AS r(source_id text,tenant_id text,project_id text,day_start text,
+   revision bigint,live_events bigint,import_events bigint)
+ WHERE (SELECT n FROM checkpoint_count)=$2::bigint
+ ORDER BY source_id,tenant_id,project_id,day_start`) + ` RETURNING 1),
+rollup_count AS (SELECT count(*) AS n FROM rollups),
+event_deltas AS (
+ SELECT * FROM unnest($5::text[],$6::text[],$7::bigint[],$8::bigint[]) AS d(tenant,period,events,exceptions)
+ WHERE (SELECT n FROM checkpoint_count)=$2::bigint AND (SELECT n FROM rollup_count)=$4::bigint
+),
+ledger AS (` + directLiveLedgerUpsert + `)
+SELECT checkpoint_count.n AS checkpoint_count,rollup_count.n AS rollup_count
+FROM checkpoint_count CROSS JOIN rollup_count`
+
+func (p *hostedEffectPublisher) directLivePublication(publishing map[string]*preparedHostedLiveCommit, evidence []lakeapi.NativeCommitEvidence) (lakeapi.DirectLivePublication, error) {
+	publication, _, err := p.prepareDirectLivePublication(publishing, evidence)
+	return publication, err
+}
+
+func (p *hostedEffectPublisher) prepareDirectLivePublication(publishing map[string]*preparedHostedLiveCommit, evidence []lakeapi.NativeCommitEvidence) (lakeapi.DirectLivePublication, []usage.SourceTotals, error) {
+	if len(publishing) == 0 {
+		return lakeapi.DirectLivePublication{}, nil, nil
+	}
+	checkpoints := make([]output.DirectLiveCheckpoint, 0, len(evidence))
+	reports := make([]usage.SourceTotals, 0, len(evidence))
+	tenants, periods := make([]string, 0, len(evidence)), make([]string, 0, len(evidence))
+	counts, exceptions := make([]int64, 0, len(evidence)), make([]int64, 0, len(evidence))
+	for _, e := range evidence {
+		prepared := publishing[e.Scope.Key.ProjectID]
+		if prepared == nil {
+			continue
+		}
+		scope := pipelineScope(e.Scope)
+		if e.Kind != lakeapi.NativeCommitLive || e.Scope != prepared.batch.Scope || e.TenantID != prepared.batch.TenantID ||
+			e.OperationID != prepared.batch.ID || e.FenceEpoch != prepared.fence.Epoch ||
+			e.Effects != (lakeapi.StagedLiveEffects{PlanID: output.EmptyLivePlanID(e.TenantID, scope)}) {
+			return lakeapi.DirectLivePublication{}, nil, errHostedEvidenceBinding
+		}
+		usageReports, err := nativeUsageReports(e)
+		if err != nil {
+			return lakeapi.DirectLivePublication{}, nil, err
+		}
+		reports = append(reports, usageReports...)
+		checkpoints = append(checkpoints, output.DirectLiveCheckpoint{
+			Scope: scope, Tenant: e.TenantID, PreviousSequence: prepared.checkpoint.Sequence, PreviousProof: prepared.checkpoint.Fingerprint,
+			Sequence: e.Sequence, Proof: e.ProofFingerprint,
+		})
+		period, _ := tenantMonth(e.AccountedAt)
+		tenants, periods = append(tenants, e.TenantID), append(periods, period.Format(time.RFC3339))
+		counts, exceptions = append(counts, e.AcceptedLive), append(exceptions, e.AcceptedExceptions)
+	}
+	if len(checkpoints) == 0 {
+		return lakeapi.DirectLivePublication{}, nil, nil
+	}
+	checkpointInput, err := output.EncodeDirectLiveCheckpoints(checkpoints)
+	if err != nil {
+		return lakeapi.DirectLivePublication{}, nil, err
+	}
+	retained, err := p.usage.RetainedSourceTotals(reports)
+	if err != nil {
+		return lakeapi.DirectLivePublication{}, nil, err
+	}
+	type eventTotals struct {
+		SourceID     string `json:"source_id"`
+		TenantID     string `json:"tenant_id"`
+		ProjectID    string `json:"project_id"`
+		Day          string `json:"day_start"`
+		Revision     int64  `json:"revision"`
+		LiveEvents   int64  `json:"live_events"`
+		ImportEvents int64  `json:"import_events"`
+	}
+	rollupInput := make([]eventTotals, 0, len(retained))
+	for _, r := range retained {
+		rollupInput = append(rollupInput, eventTotals{r.SourceID, r.TenantID, r.ProjectID, r.Day, r.Revision, r.Counters.Live, r.Counters.Import})
+	}
+	raw, err := json.Marshal(rollupInput)
+	if err != nil {
+		return lakeapi.DirectLivePublication{}, nil, err
+	}
+	return lakeapi.DirectLivePublication{
+		SQL: publishDirectLiveSQL, CheckpointJSON: checkpointInput, CheckpointCount: len(checkpoints),
+		RollupJSON: string(raw), RollupCount: len(rollupInput),
+		Tenants: tenants, Periods: periods, Counts: counts, Exceptions: exceptions,
+	}, reports, nil
+}
+
+func (p *hostedEffectPublisher) publishWithNativeLiveTx(ctx context.Context, tx *sql.Tx, publishing map[string]*preparedHostedLiveCommit, evidence []lakeapi.NativeCommitEvidence) error {
+	publication, reports, err := p.prepareDirectLivePublication(publishing, evidence)
+	if err != nil || publication.CheckpointCount == 0 {
+		return err
+	}
+	var advanced, published int
+	if err := tx.QueryRowContext(ctx, publication.SQL, pgx.QueryExecModeExec,
+		publication.CheckpointJSON, publication.CheckpointCount, publication.RollupJSON, publication.RollupCount,
+		publication.Tenants, publication.Periods, publication.Counts, publication.Exceptions).Scan(&advanced, &published); err != nil {
+		return err
+	}
+	if advanced != publication.CheckpointCount {
+		return output.ErrPipelineConflict
+	}
+	if published == publication.RollupCount {
+		return nil
+	}
+	// An upsert can skip a stale or equal revision. The standard publisher
+	// distinguishes a safe no-op from a conflict in a fresh statement snapshot.
+	// The combined statement left the ledger untouched in this case.
+	if err := p.usage.PublishSourceTotalsTx(ctx, tx, reports); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `WITH event_deltas AS (
+ SELECT * FROM unnest($1::text[],$2::text[],$3::bigint[],$4::bigint[]) AS d(tenant,period,events,exceptions)
+)`+directLiveLedgerUpsert, pgx.QueryExecModeExec, publication.Tenants, publication.Periods, publication.Counts, publication.Exceptions)
+	return err
+}
+
 func (p *hostedEffectPublisher) publish(ctx context.Context, b output.PipelineBinding, e lakeapi.NativeCommitEvidence) error {
 	return p.publishEvidence(ctx, b, e, nil, false, lakeapi.ImmutableObjectRef{})
 }

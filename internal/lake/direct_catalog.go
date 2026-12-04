@@ -68,6 +68,7 @@ type directSnapshot struct {
 }
 
 type directCatalog struct {
+	preparedLiveStats    []byte
 	bookkeepingChange    string
 	tx                   *sql.Tx
 	stats                *DirectLiveCycleStats
@@ -140,7 +141,33 @@ type directDelete struct {
 }
 
 func openDirectCatalog(ctx context.Context, store *DuckLakeStore, scope HostedProjectScope, tx *sql.Tx, stats *DirectLiveCycleStats) (*directCatalog, error) {
-	if tx == nil || store == nil || store.SharedCatalog == nil || store.Remote == nil ||
+	if tx == nil {
+		return nil, fmt.Errorf("%w: requires a scoped unencrypted shared catalog", ErrDirectLiveUnsupported)
+	}
+	c, err := newDirectCatalog(store, scope, stats)
+	if err != nil {
+		return nil, err
+	}
+	c.tx = tx
+	var options directCatalogOptions
+	if err := c.queryRow(ctx, c.sql(directCatalogOptionsSQL)).Scan(options.fields()...); err != nil {
+		return nil, err
+	}
+	if err := options.validate(c.dataPath); err != nil {
+		return nil, err
+	}
+	var layout directCatalogLayout
+	if err := c.queryRow(ctx, c.sql(directCatalogLayoutSQL("$1", "")), c.meta).Scan(layout.fields()...); err != nil {
+		return nil, err
+	}
+	if err := layout.apply(c); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func newDirectCatalog(store *DuckLakeStore, scope HostedProjectScope, stats *DirectLiveCycleStats) (*directCatalog, error) {
+	if store == nil || store.SharedCatalog == nil || store.Remote == nil ||
 		scope.Key.SourceID != store.Config.SharedSourceID || scope.Key.ProjectID == "" ||
 		scope.CatalogID != SharedNativeCatalogID(scope.Key.SourceID, scope.Key.ProjectID) {
 		return nil, fmt.Errorf("%w: requires a scoped unencrypted shared catalog", ErrDirectLiveUnsupported)
@@ -148,67 +175,50 @@ func openDirectCatalog(ctx context.Context, store *DuckLakeStore, scope HostedPr
 	if store.Config.Encrypted {
 		return nil, directUnsupported(directFallbackEncrypted, "encrypted analytics storage")
 	}
-	c := &directCatalog{
-		tx: tx, stats: stats, remote: store.Remote,
+	return &directCatalog{
+		stats: stats, remote: store.Remote,
 		bufferBudget: store.directBuffers, stageLimit: store.memoryBudget.FlushBytes() / 2,
 		meta: SharedNativeSchema(scope.CatalogID), dataPath: store.Remote.projectPath(scope.Key.ProjectID),
 		tables: make(map[string]*directTable),
-	}
-	var version, dataPath, encrypted, inlining sql.NullString
-	var unsupported bool
-	if err := c.queryRow(ctx, c.sql(`
-SELECT (SELECT value FROM meta.ducklake_metadata WHERE scope IS NULL AND key='version'),
-       (SELECT value FROM meta.ducklake_metadata WHERE scope IS NULL AND key='data_path'),
-       (SELECT value FROM meta.ducklake_metadata WHERE scope IS NULL AND key='encrypted'),
-       (SELECT value FROM meta.ducklake_metadata WHERE scope IS NULL AND key='data_inlining_row_limit'),
+	}, nil
+}
+
+const directCatalogOptionsSQL = `
+SELECT (SELECT value FROM meta.ducklake_metadata WHERE scope IS NULL AND key='version') AS version,
+       (SELECT value FROM meta.ducklake_metadata WHERE scope IS NULL AND key='data_path') AS data_path,
+       (SELECT value FROM meta.ducklake_metadata WHERE scope IS NULL AND key='encrypted') AS encrypted,
+       (SELECT value FROM meta.ducklake_metadata WHERE scope IS NULL AND key='data_inlining_row_limit') AS inlining,
        EXISTS(SELECT 1 FROM meta.ducklake_metadata
               WHERE (key='data_inlining_row_limit' AND value<>'0')
                  OR (key='parquet_compression' AND lower(value)<>'snappy')
                  OR (key='require_commit_message' AND lower(value)<>'false')
                  OR (key='write_deletion_vectors' AND lower(value)<>'false')
                  OR (key='hive_file_pattern' AND lower(value)<>'true')
-                 OR key='skip_stats_columns')`)).
-		Scan(&version, &dataPath, &encrypted, &inlining, &unsupported); err != nil {
-		return nil, err
+                 OR key='skip_stats_columns') AS unsupported`
+
+type directCatalogOptions struct {
+	version, dataPath, encrypted, inlining sql.NullString
+	unsupported                            sql.NullBool
+}
+
+func (o *directCatalogOptions) fields() []any {
+	return []any{&o.version, &o.dataPath, &o.encrypted, &o.inlining, &o.unsupported}
+}
+
+func (o directCatalogOptions) validate(dataPath string) error {
+	if o.version.String != "1.1" {
+		return directUnsupported(directFallbackVersion, "requires DuckLake catalog format 1.1")
 	}
-	if version.String != "1.1" {
-		return nil, directUnsupported(directFallbackVersion, "requires DuckLake catalog format 1.1")
+	if o.encrypted.String == "true" {
+		return directUnsupported(directFallbackEncrypted, "encrypted DuckLake catalog")
 	}
-	if encrypted.String == "true" {
-		return nil, directUnsupported(directFallbackEncrypted, "encrypted DuckLake catalog")
+	if o.dataPath.String != dataPath {
+		return directUnsupported(directFallbackLayout, "DuckLake data path differs from the scoped project")
 	}
-	if dataPath.String != c.dataPath {
-		return nil, directUnsupported(directFallbackLayout, "DuckLake data path differs from the scoped project")
+	if o.encrypted.String != "false" || o.inlining.String != "0" || o.unsupported.Bool {
+		return directUnsupported(directFallbackOptions, "DuckLake options differ from the verified writer contract")
 	}
-	if encrypted.String != "false" || inlining.String != "0" || unsupported {
-		return nil, directUnsupported(directFallbackOptions, "DuckLake options differ from the verified writer contract")
-	}
-	snapshot, err := c.latest(ctx)
-	if err != nil {
-		return nil, err
-	}
-	c.snapshot = snapshot
-	if err := c.loadTables(ctx); err != nil {
-		return nil, err
-	}
-	if err := c.validateTables(); err != nil {
-		return nil, err
-	}
-	if err := c.loadPartitions(ctx); err != nil {
-		return nil, err
-	}
-	if err := c.queryRow(ctx, c.sql(`
-SELECT EXISTS(SELECT 1 FROM meta.ducklake_inlined_data_tables)
-    OR EXISTS(SELECT 1 FROM information_schema.tables
-              WHERE table_schema=$1 AND starts_with(table_name,'ducklake_inlined_delete_'))`), c.meta).Scan(&unsupported); err != nil {
-		return nil, err
-	}
-	if unsupported {
-		return nil, directUnsupported(directFallbackOptions, "requires a catalog without inlined data or deletes")
-	}
-	// The hosted registry binds the catalog identity validated at cutover.
-	// PostgreSQL supplies all remaining layout checks for ordinary batches.
-	return c, nil
+	return nil
 }
 
 func (c *directCatalog) sql(query string) string {
@@ -247,60 +257,146 @@ func (c *directCatalog) latest(ctx context.Context) (directSnapshot, error) {
 	err := c.queryRow(ctx, c.sql(`
 SELECT snapshot_id,schema_version,next_catalog_id,next_file_id,snapshot_time
 FROM meta.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1`)).Scan(&s.id, &s.schemaVersion, &s.nextCatalogID, &s.nextFileID, &s.time)
-	if err == nil && (s.id < 0 || s.schemaVersion < 0 || s.nextCatalogID < 1 || s.nextFileID < 0) {
-		err = errors.New("direct live writer encountered an invalid DuckLake snapshot")
+	if err != nil {
+		return s, err
 	}
-	return s, err
+	return s, s.validate()
 }
 
-func (c *directCatalog) loadTables(ctx context.Context) error {
-	rows, err := c.query(ctx, c.sql(`
-SELECT t.table_id,t.table_name,s.path,s.path_is_relative,t.path,t.path_is_relative,
-       col.column_id,col.column_name,col.column_type,col.nulls_allowed,col.parent_column,s.parent_schema_id,
-       col.begin_snapshot,col.initial_default IS NULL
-FROM meta.ducklake_table t
-JOIN meta.ducklake_schema s ON s.schema_id=t.schema_id AND s.begin_snapshot <= $1 AND (s.end_snapshot IS NULL OR s.end_snapshot>$1)
-JOIN meta.ducklake_column col ON col.table_id=t.table_id AND col.begin_snapshot <= $1 AND (col.end_snapshot IS NULL OR col.end_snapshot>$1)
-WHERE t.begin_snapshot <= $1 AND (t.end_snapshot IS NULL OR t.end_snapshot>$1) AND s.schema_name='main'
-  AND t.table_name IN ('heads','current_events','project_write_guard','hosted_write_guard','native_usage_totals',
-                       'native_commit_proofs','schema_version','identity_links','identity_profiles','import_person_state','catalog_identity')
-ORDER BY t.table_id,col.column_order`), c.snapshot.id)
-	if err != nil {
+func (s directSnapshot) validate() error {
+	if s.id < 0 || s.schemaVersion < 0 || s.nextCatalogID < 1 || s.nextFileID < 0 {
+		return errors.New("direct writer encountered an invalid DuckLake snapshot")
+	}
+	return nil
+}
+
+type directLayoutColumn struct {
+	TableID            int64   `json:"table_id"`
+	TableName          string  `json:"table_name"`
+	SchemaPath         *string `json:"schema_path"`
+	SchemaRelative     *bool   `json:"schema_relative"`
+	TablePath          *string `json:"table_path"`
+	TableRelative      *bool   `json:"table_relative"`
+	ColumnID           int32   `json:"column_id"`
+	ColumnName         string  `json:"column_name"`
+	ColumnType         string  `json:"column_type"`
+	NullsAllowed       *bool   `json:"nulls_allowed"`
+	Nested             bool    `json:"nested"`
+	BeginSnapshot      *int64  `json:"begin_snapshot"`
+	InitialDefaultNull bool    `json:"initial_default_null"`
+}
+
+type directLayoutPartition struct {
+	TableID   int64  `json:"table_id"`
+	ID        int64  `json:"partition_id"`
+	Index     *int   `json:"partition_key_index"`
+	Column    string `json:"column_name"`
+	Transform string `json:"transform"`
+}
+
+func directCatalogLayoutSQL(schemaArg, extraFields string) string {
+	return directSnapshotHeadSQL + `, layout_columns AS (
+ SELECT t.table_id,t.table_name,s.path AS schema_path,s.path_is_relative AS schema_relative,
+        t.path AS table_path,t.path_is_relative AS table_relative,col.column_id,col.column_name,col.column_type,
+        col.nulls_allowed,col.parent_column IS NOT NULL OR s.parent_schema_id IS NOT NULL AS nested,
+        col.begin_snapshot,col.initial_default IS NULL AS initial_default_null,col.column_order
+ FROM latest l
+ JOIN meta.ducklake_table t ON t.begin_snapshot<=l.snapshot_id AND (t.end_snapshot IS NULL OR t.end_snapshot>l.snapshot_id)
+ JOIN meta.ducklake_schema s ON s.schema_id=t.schema_id AND s.begin_snapshot<=l.snapshot_id AND (s.end_snapshot IS NULL OR s.end_snapshot>l.snapshot_id)
+ JOIN meta.ducklake_column col ON col.table_id=t.table_id AND col.begin_snapshot<=l.snapshot_id AND (col.end_snapshot IS NULL OR col.end_snapshot>l.snapshot_id)
+ WHERE s.schema_name='main'
+ AND t.table_name IN ('heads','current_events','project_write_guard','hosted_write_guard','native_usage_totals',
+                      'native_commit_proofs','schema_version','identity_links','identity_profiles','import_person_state','catalog_identity')
+), layout_partitions AS (
+ SELECT p.table_id,p.partition_id,k.partition_key_index,col.column_name,k.transform
+ FROM latest l
+ JOIN meta.ducklake_partition_info p ON p.begin_snapshot<=l.snapshot_id AND (p.end_snapshot IS NULL OR p.end_snapshot>l.snapshot_id)
+ JOIN meta.ducklake_partition_column k USING(partition_id,table_id)
+ JOIN meta.ducklake_column col ON col.table_id=p.table_id AND col.column_id=k.column_id
+   AND col.begin_snapshot<=l.snapshot_id AND (col.end_snapshot IS NULL OR col.end_snapshot>l.snapshot_id)
+)
+SELECT snapshot_id,schema_version,next_catalog_id,next_file_id,snapshot_time,
+       (SELECT coalesce(json_agg(c ORDER BY c.table_id,c.column_order),'[]') FROM layout_columns c),
+       (SELECT coalesce(json_agg(p ORDER BY p.table_id,p.partition_key_index),'[]') FROM layout_partitions p),
+       EXISTS(SELECT 1 FROM meta.ducklake_inlined_data_tables)
+         OR EXISTS(SELECT 1 FROM information_schema.tables
+                   WHERE table_schema=` + schemaArg + ` AND starts_with(table_name,'ducklake_inlined_delete_'))` +
+		extraFields + `
+FROM latest`
+}
+
+type directCatalogLayout struct {
+	id, schemaVersion, nextCatalogID, nextFileID sql.NullInt64
+	time                                         sql.NullTime
+	columns, partitions                          []byte
+	inlined                                      sql.NullBool
+}
+
+func (l *directCatalogLayout) fields() []any {
+	return []any{&l.id, &l.schemaVersion, &l.nextCatalogID, &l.nextFileID, &l.time, &l.columns, &l.partitions, &l.inlined}
+}
+
+func (l directCatalogLayout) apply(c *directCatalog) error {
+	if !l.id.Valid {
+		return sql.ErrNoRows
+	}
+	if !l.schemaVersion.Valid || !l.nextCatalogID.Valid || !l.nextFileID.Valid || !l.time.Valid {
+		return errors.New("direct writer encountered an incomplete DuckLake snapshot")
+	}
+	c.snapshot = directSnapshot{id: l.id.Int64, schemaVersion: l.schemaVersion.Int64,
+		nextCatalogID: l.nextCatalogID.Int64, nextFileID: l.nextFileID.Int64, time: l.time.Time}
+	if err := c.snapshot.validate(); err != nil {
 		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var tableID int64
-		var tableName, schemaPath, tablePath string
-		var schemaRelative, tableRelative bool
-		var column directColumn
-		var parent, parentSchema sql.NullInt64
-		if err := rows.Scan(&tableID, &tableName, &schemaPath, &schemaRelative, &tablePath, &tableRelative,
-			&column.id, &column.name, &column.kind, &column.nullable, &parent, &parentSchema,
-			&column.begin, &column.initialDefaultNull); err != nil {
-			return err
-		}
-		if parent.Valid || parentSchema.Valid {
-			return fmt.Errorf("%w: nested field %s.%s", ErrDirectLiveUnsupported, tableName, column.name)
-		}
-		t := c.tables[tableName]
-		if t == nil {
-			schemaURI, err := c.objectURI(c.dataPath, schemaPath, schemaRelative)
-			if err != nil {
-				return err
-			}
-			tableURI, err := c.objectURI(schemaURI, tablePath, tableRelative)
-			if err != nil {
-				return err
-			}
-			t = &directTable{id: tableID, name: tableName, path: tableURI}
-			c.tables[tableName] = t
-		} else if t.id != tableID {
-			return fmt.Errorf("%w: duplicate DuckLake table %s", ErrDirectLiveUnsupported, tableName)
-		}
-		t.columns = append(t.columns, column)
+	if err := c.loadTables(l.columns); err != nil {
+		return err
 	}
-	return rows.Err()
+	if err := c.validateTables(); err != nil {
+		return err
+	}
+	if err := c.loadPartitions(l.partitions); err != nil {
+		return err
+	}
+	if l.inlined.Bool {
+		return directUnsupported(directFallbackOptions, "requires a catalog without inlined data or deletes")
+	}
+	return nil
+}
+
+func (c *directCatalog) loadTables(raw []byte) error {
+	var columns []directLayoutColumn
+	if err := json.Unmarshal(raw, &columns); err != nil {
+		return err
+	}
+	for _, col := range columns {
+		if col.Nested {
+			return fmt.Errorf("%w: nested field %s.%s", ErrDirectLiveUnsupported, col.TableName, col.ColumnName)
+		}
+		if col.SchemaPath == nil || col.SchemaRelative == nil || col.TablePath == nil || col.TableRelative == nil ||
+			col.NullsAllowed == nil || col.BeginSnapshot == nil {
+			return fmt.Errorf("%w: incomplete DuckLake column %s.%s", ErrDirectLiveUnsupported, col.TableName, col.ColumnName)
+		}
+		table := c.tables[col.TableName]
+		if table == nil {
+			schemaURI, err := c.objectURI(c.dataPath, *col.SchemaPath, *col.SchemaRelative)
+			if err != nil {
+				return err
+			}
+			tableURI, err := c.objectURI(schemaURI, *col.TablePath, *col.TableRelative)
+			if err != nil {
+				return err
+			}
+			table = &directTable{id: col.TableID, name: col.TableName, path: tableURI}
+			c.tables[col.TableName] = table
+		} else if table.id != col.TableID {
+			return fmt.Errorf("%w: duplicate DuckLake table %s", ErrDirectLiveUnsupported, col.TableName)
+		}
+		table.columns = append(table.columns, directColumn{
+			id: col.ColumnID, name: col.ColumnName, kind: col.ColumnType, nullable: *col.NullsAllowed,
+			begin: *col.BeginSnapshot, initialDefaultNull: col.InitialDefaultNull,
+		})
+	}
+	return nil
 }
 
 func (c *directCatalog) validateTables() error {
@@ -342,47 +438,26 @@ func (c *directCatalog) validateTables() error {
 	return nil
 }
 
-func (c *directCatalog) loadPartitions(ctx context.Context) error {
-	if c.tables["current_events"] == nil {
-		return fmt.Errorf("%w: DuckLake current_events is unavailable", ErrDirectLiveUnsupported)
-	}
-	rows, err := c.query(ctx, c.sql(`
-SELECT p.table_id,p.partition_id,k.partition_key_index,col.column_name,k.transform
-FROM meta.ducklake_partition_info p
-JOIN meta.ducklake_partition_column k USING(partition_id,table_id)
-JOIN meta.ducklake_column col USING(table_id,column_id)
-WHERE p.begin_snapshot <= $1 AND (p.end_snapshot IS NULL OR p.end_snapshot>$1)
-  AND col.begin_snapshot <= $1 AND (col.end_snapshot IS NULL OR col.end_snapshot>$1)
-ORDER BY p.table_id,k.partition_key_index`), c.snapshot.id)
-	if err != nil {
+func (c *directCatalog) loadPartitions(raw []byte) error {
+	var partitions []directLayoutPartition
+	if err := json.Unmarshal(raw, &partitions); err != nil {
 		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var tableID int64
-		var p directPartition
-		var name, transform string
-		if err := rows.Scan(&tableID, &p.id, &p.index, &name, &transform); err != nil {
-			return err
-		}
-		events := c.tables["current_events"]
-		if tableID != events.id || name != "event_time" {
+	events := c.tables["current_events"]
+	for _, part := range partitions {
+		if part.TableID != events.id || part.Column != "event_time" || part.Index == nil {
 			return fmt.Errorf("%w: unrecognized partition columns", ErrDirectLiveUnsupported)
 		}
-		p.valid = true
+		p := directPartition{id: part.ID, index: *part.Index, valid: true}
 		switch {
-		case transform == "year" && p.index == 0 && !events.year.valid:
+		case part.Transform == "year" && p.index == 0 && !events.year.valid:
 			events.year = p
-		case transform == "month" && p.index == 1 && !events.month.valid:
+		case part.Transform == "month" && p.index == 1 && !events.month.valid:
 			events.month = p
 		default:
 			return fmt.Errorf("%w: unrecognized current_events partition transform", ErrDirectLiveUnsupported)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	events := c.tables["current_events"]
 	if !events.year.valid || !events.month.valid || events.year.id != events.month.id {
 		return fmt.Errorf("%w: requires year and month partitions on current_events", ErrDirectLiveUnsupported)
 	}
@@ -405,10 +480,25 @@ func (c *directCatalog) objectURI(base, entry string, relative bool) (string, er
 }
 
 func (c *directCatalog) commitSnapshot(ctx context.Context, files []directFile, deletes []directDelete) error {
-	if len(files)+len(deletes) == 0 {
-		return errors.New("direct live writer requires a nonempty snapshot")
+	fileCount, changes, err := directSnapshotChanges(files, deletes)
+	if err != nil {
+		return err
 	}
 	snapshot := c.snapshot
+	globalStats, err := c.claimLiveSnapshot(ctx, fileCount, changes, files, deletes)
+	if err != nil {
+		return err
+	}
+	if err := c.registerFiles(ctx, snapshot.id+1, snapshot.nextFileID, globalStats, files, deletes); err != nil {
+		return err
+	}
+	return c.registerDeletes(ctx, snapshot.id+1, snapshot.nextFileID+int64(len(files)), deletes)
+}
+
+func directSnapshotChanges(files []directFile, deletes []directDelete) (int64, string, error) {
+	if len(files)+len(deletes) == 0 {
+		return 0, "", errors.New("direct live writer requires a nonempty snapshot")
+	}
 	fileCount := int64(len(files))
 	inserted, removed := map[int64]bool{}, map[int64]bool{}
 	for _, f := range files {
@@ -421,23 +511,12 @@ func (c *directCatalog) commitSnapshot(ctx context.Context, files []directFile, 
 		}
 	}
 	changes := append(directChanges("inserted_into_table:", inserted), directChanges("deleted_from_table:", removed)...)
-	if err := c.claimSnapshot(ctx, fileCount, `, claimed AS (`+directSnapshotInsertSQL+`
-)
-INSERT INTO meta.ducklake_snapshot_changes(snapshot_id,changes_made,author,commit_extra_info)
-SELECT snapshot_id,$7,CASE WHEN $8<>'' THEN 'porcupine-bookkeeping-v1' END,nullif($8,'') FROM claimed`,
-		strings.Join(changes, ","), c.bookkeepingChange); err != nil {
-		return err
-	}
-	if err := c.writeGlobalStats(ctx, files, deletes); err != nil {
-		return err
-	}
-	if err := c.registerFiles(ctx, snapshot.id+1, snapshot.nextFileID, files, deletes); err != nil {
-		return err
-	}
-	return c.registerDeletes(ctx, snapshot.id+1, snapshot.nextFileID+int64(len(files)), deletes)
+	return fileCount, strings.Join(changes, ","), nil
 }
 
-const directSnapshotHeadSQL = `WITH latest AS (
+const directSnapshotHeadSQL = "WITH " + directSnapshotHeadCTE
+
+const directSnapshotHeadCTE = `latest AS (
  SELECT snapshot_id,snapshot_time,schema_version,next_catalog_id,next_file_id
  FROM meta.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1
 )`
@@ -448,21 +527,33 @@ const directSnapshotInsertSQL = `
  WHERE snapshot_id=$1 AND schema_version=$2 AND next_catalog_id=$3 AND next_file_id=$4 AND snapshot_time=$5
  RETURNING snapshot_id`
 
-func (c *directCatalog) claimSnapshot(ctx context.Context, fileCount int64, insert string, extra ...any) error {
+func (c *directCatalog) snapshotClaimArgs(fileCount int64, extra []any) ([]any, error) {
 	snapshot := c.snapshot
 	if snapshot.id == math.MaxInt64 || snapshot.nextFileID > math.MaxInt64-fileCount {
-		return errors.New("direct writer exhausted DuckLake snapshot or file IDs")
+		return nil, errors.New("direct writer exhausted DuckLake snapshot or file IDs")
 	}
-	// DuckLake claims the same primary key. This also serializes writers that
-	// prepared against the same snapshot on a different backend.
-	args := []any{snapshot.id, snapshot.schemaVersion, snapshot.nextCatalogID, snapshot.nextFileID, snapshot.time, snapshot.nextFileID + fileCount}
-	result, err := c.exec(ctx, c.sql(directSnapshotHeadSQL+insert), append(args, extra...)...)
+	return append([]any{snapshot.id, snapshot.schemaVersion, snapshot.nextCatalogID, snapshot.nextFileID,
+		snapshot.time, snapshot.nextFileID + fileCount}, extra...), nil
+}
+
+func directSnapshotWriteError(err error) error {
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) && (pg.Code == "40001" || (pg.Code == "23505" && pg.ConstraintName == "ducklake_snapshot_pkey")) {
+		return errDirectSnapshotConflict
+	}
+	return err
+}
+
+func (c *directCatalog) claimSnapshot(ctx context.Context, fileCount int64, insert string, extra ...any) error {
+	args, err := c.snapshotClaimArgs(fileCount, extra)
 	if err != nil {
-		var pg *pgconn.PgError
-		if errors.As(err, &pg) && (pg.Code == "40001" || (pg.Code == "23505" && pg.ConstraintName == "ducklake_snapshot_pkey")) {
-			return errDirectSnapshotConflict
-		}
 		return err
+	}
+	// DuckLake claims the same primary key. This serializes writers that
+	// prepared against the same snapshot on a different backend.
+	result, err := c.exec(ctx, c.sql(directSnapshotHeadSQL+insert), args...)
+	if err != nil {
+		return directSnapshotWriteError(err)
 	}
 	if affected, err := result.RowsAffected(); err != nil || affected != 1 {
 		return errors.Join(errDirectSnapshotConflict, err)
@@ -538,12 +629,14 @@ const directFileMetadataColumns = `data_file_id bigint,table_id bigint,path text
    record_count bigint,file_size_bytes bigint,footer_size bigint,row_group_count bigint,partition_id bigint,
    partitions text[],column_stats jsonb`
 
-const directWriteFileStatsSQL = `, partitioned AS (
+const directFilePartitionCTE = `, partitioned AS (
  INSERT INTO meta.ducklake_file_partition_value(data_file_id,table_id,partition_key_index,partition_value)
  SELECT r.data_file_id,r.table_id,ordinality-1,partition.value
  FROM registered r JOIN files f USING(data_file_id,table_id)
  CROSS JOIN unnest(f.partitions) WITH ORDINALITY AS partition(value,ordinality)
-)
+)`
+
+const directWriteFileStatsSQL = `
 INSERT INTO meta.ducklake_file_column_stats(data_file_id,table_id,column_id,column_size_bytes,value_count,
      null_count,min_value,max_value,min_is_exact,max_is_exact)
 SELECT r.data_file_id,r.table_id,stat.column_id,stat.column_size_bytes,stat.value_count,stat.null_count,
@@ -553,7 +646,17 @@ FROM registered r JOIN files f USING(data_file_id,table_id)
 CROSS JOIN jsonb_to_recordset(f.column_stats) AS stat(column_id bigint,column_size_bytes bigint,
   value_count bigint,null_count bigint,min_value text,max_value text)`
 
-func (c *directCatalog) registerFiles(ctx context.Context, snapshot, firstID int64, files []directFile, deletes []directDelete) error {
+func (c *directCatalog) registerFiles(ctx context.Context, snapshot, firstID int64, globalStats string, files []directFile, deletes []directDelete) error {
+	encodedFiles, encodedRetired, err := directFileChanges(firstID, files, deletes)
+	if err != nil {
+		return err
+	}
+	_, err = c.exec(ctx, c.sql("WITH "+directRegisterFileCTEs("$1", "$2", "$3", "$4")+directFilePartitionCTE+directWriteFileStatsSQL),
+		snapshot, encodedFiles, encodedRetired, globalStats)
+	return err
+}
+
+func directFileChanges(firstID int64, files []directFile, deletes []directDelete) (string, string, error) {
 	type retiredFile struct {
 		TableID int64 `json:"table_id"`
 		Rows    int64 `json:"record_count"`
@@ -565,21 +668,33 @@ func (c *directCatalog) registerFiles(ctx context.Context, snapshot, firstID int
 			retired = append(retired, retiredFile{d.target.table.id, d.target.rows, d.target.size})
 		}
 	}
-	if len(files)+len(retired) == 0 {
-		return nil
-	}
 	encodedFiles, err := encodeDirectFiles(firstID, files)
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	encodedRetired, err := json.Marshal(retired)
 	if err != nil {
-		return err
+		return "", "", err
 	}
+	return string(encodedFiles), string(encodedRetired), nil
+}
+
+func directRegisterFileCTEs(snapshot, files, retired, stats string) string {
 	// Allocate each table's row IDs in the same order as the staged file IDs.
-	_, err = c.exec(ctx, c.sql(`
-WITH files AS (
- SELECT * FROM jsonb_to_recordset($2::jsonb) AS f(`+directFileMetadataColumns+`)
+	return `stats AS (
+ SELECT * FROM jsonb_to_recordset(` + stats + `::jsonb) AS stat(table_id bigint,column_id bigint,contains_null boolean,
+   min_value varchar,max_value varchar,min_is_exact boolean,max_is_exact boolean)
+), updated AS (
+ UPDATE meta.ducklake_table_column_stats s SET contains_null=stats.contains_null, contains_nan=NULL,
+   min_value=stats.min_value,max_value=stats.max_value,extra_stats=NULL,
+   min_is_exact=stats.min_is_exact,max_is_exact=stats.max_is_exact
+ FROM stats WHERE s.table_id=stats.table_id AND s.column_id=stats.column_id RETURNING s.table_id,s.column_id
+), inserted AS (
+ INSERT INTO meta.ducklake_table_column_stats(table_id,column_id,contains_null,min_value,max_value,min_is_exact,max_is_exact)
+ SELECT table_id,column_id,contains_null,min_value,max_value,min_is_exact,max_is_exact FROM stats
+ WHERE NOT EXISTS (SELECT 1 FROM updated WHERE updated.table_id=stats.table_id AND updated.column_id=stats.column_id)
+), files AS (
+ SELECT * FROM jsonb_to_recordset(` + files + `::jsonb) AS f(` + directFileMetadataColumns + `)
 ), deltas AS (
  SELECT table_id,sum(added_rows)::bigint AS added_rows,sum(added_bytes)::bigint AS added_bytes,
    sum(removed_rows)::bigint AS removed_rows,sum(removed_bytes)::bigint AS removed_bytes
@@ -587,7 +702,7 @@ WITH files AS (
    SELECT table_id,record_count AS added_rows,file_size_bytes AS added_bytes,0 AS removed_rows,0 AS removed_bytes FROM files
    UNION ALL
    SELECT table_id,0,0,record_count,file_size_bytes
-   FROM jsonb_to_recordset($3::jsonb) AS r(table_id bigint,record_count bigint,file_size_bytes bigint)
+   FROM jsonb_to_recordset(` + retired + `::jsonb) AS r(table_id bigint,record_count bigint,file_size_bytes bigint)
  ) AS changes GROUP BY table_id
 ), grown AS (
  UPDATE meta.ducklake_table_stats t SET record_count=t.record_count+d.added_rows-d.removed_rows,
@@ -601,13 +716,12 @@ WITH files AS (
 ), registered AS (
  INSERT INTO meta.ducklake_data_file(data_file_id,table_id,begin_snapshot,path,path_is_relative,file_format,
    record_count,file_size_bytes,footer_size,row_id_start,partition_id,row_group_count)
- SELECT f.data_file_id,f.table_id,$1,f.path,true,'parquet',f.record_count,f.file_size_bytes,f.footer_size,
+ SELECT f.data_file_id,f.table_id,` + snapshot + `,f.path,true,'parquet',f.record_count,f.file_size_bytes,f.footer_size,
    start_row+COALESCE(sum(f.record_count) OVER (PARTITION BY f.table_id ORDER BY f.data_file_id
      ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0),f.partition_id,f.row_group_count
  FROM files f JOIN (SELECT * FROM grown UNION ALL SELECT * FROM initialized) AS row_range USING(table_id)
  RETURNING data_file_id,table_id
-)`+directWriteFileStatsSQL), snapshot, string(encodedFiles), string(encodedRetired))
-	return err
+)`
 }
 
 type directGlobalColumnStats struct {
@@ -620,7 +734,110 @@ type directGlobalColumnStats struct {
 	MaxExact     *bool   `json:"max_is_exact"`
 }
 
-func (c *directCatalog) writeGlobalStats(ctx context.Context, files []directFile, deletes []directDelete) error {
+func (c *directCatalog) claimLiveSnapshot(ctx context.Context, fileCount int64, changes string, files []directFile, deletes []directDelete) (string, error) {
+	ids := make([]int64, 0, len(files)+len(deletes))
+	for _, f := range files {
+		ids = append(ids, f.table.id)
+	}
+	for _, d := range deletes {
+		ids = append(ids, d.target.table.id)
+	}
+	args, err := c.snapshotClaimArgs(fileCount, []any{changes, c.bookkeepingChange, ids})
+	if err != nil {
+		return "", err
+	}
+	// The snapshot primary key also serializes DuckLake writers. Read the
+	// stats used to compute new bounds in the same statement as the claim.
+	rows, err := c.query(ctx, c.sql(directSnapshotHeadSQL+`, claimed AS (`+directSnapshotInsertSQL+`
+), changed AS (
+ INSERT INTO meta.ducklake_snapshot_changes(snapshot_id,changes_made,author,commit_extra_info)
+ SELECT snapshot_id,$7,CASE WHEN $8<>'' THEN 'porcupine-bookkeeping-v1' END,nullif($8,'') FROM claimed
+ RETURNING snapshot_id
+)
+SELECT t.table_id,t.record_count,s.column_id,s.contains_null,s.min_value,s.max_value,s.min_is_exact,s.max_is_exact
+FROM changed
+LEFT JOIN meta.ducklake_table_stats t ON t.table_id=ANY($9::bigint[])
+LEFT JOIN meta.ducklake_table_column_stats s USING(table_id)`), args...)
+	if err != nil {
+		return "", directSnapshotWriteError(err)
+	}
+	defer rows.Close()
+	stats := newDirectGlobalStats()
+	claimed := false
+	for rows.Next() {
+		claimed = true
+		var stat directGlobalColumnStats
+		var tableID, count sql.NullInt64
+		var columnID sql.NullInt32
+		if err := rows.Scan(&tableID, &count, &columnID, &stat.ContainsNull, &stat.Min, &stat.Max, &stat.MinExact, &stat.MaxExact); err != nil {
+			return "", err
+		}
+		if err := stats.add(tableID, count, columnID, stat); err != nil {
+			return "", err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", directSnapshotWriteError(err)
+	}
+	if !claimed {
+		return "", errDirectSnapshotConflict
+	}
+	return stats.merge(files, deletes)
+}
+
+func mergePreparedDirectLiveStats(raw []byte, files []directFile) (string, error) {
+	var rows []struct {
+		directGlobalColumnStats
+		ColumnID    *int32 `json:"column_id"`
+		RecordCount *int64 `json:"record_count"`
+	}
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		return "", err
+	}
+	stats := newDirectGlobalStats()
+	for _, row := range rows {
+		count := sql.NullInt64{}
+		if row.RecordCount != nil {
+			count = sql.NullInt64{Int64: *row.RecordCount, Valid: true}
+		}
+		column := sql.NullInt32{}
+		if row.ColumnID != nil {
+			column = sql.NullInt32{Int32: *row.ColumnID, Valid: true}
+		}
+		if err := stats.add(sql.NullInt64{Int64: row.TableID, Valid: true}, count, column, row.directGlobalColumnStats); err != nil {
+			return "", err
+		}
+	}
+	return stats.merge(files, nil)
+}
+
+type directGlobalStats struct {
+	counts  map[int64]sql.NullInt64
+	columns map[[2]int64]directGlobalColumnStats
+}
+
+func newDirectGlobalStats() directGlobalStats {
+	return directGlobalStats{counts: make(map[int64]sql.NullInt64), columns: make(map[[2]int64]directGlobalColumnStats)}
+}
+
+func (s directGlobalStats) add(tableID, count sql.NullInt64, columnID sql.NullInt32, stat directGlobalColumnStats) error {
+	if !tableID.Valid {
+		return nil
+	}
+	stat.TableID = tableID.Int64
+	s.counts[stat.TableID] = count
+	if columnID.Valid {
+		stat.ColumnID = columnID.Int32
+		key := [2]int64{stat.TableID, int64(stat.ColumnID)}
+		if _, duplicate := s.columns[key]; duplicate {
+			return errors.New("duplicate DuckLake table column statistics")
+		}
+		s.columns[key] = stat
+	}
+	return nil
+}
+
+func (s directGlobalStats) merge(files []directFile, deletes []directDelete) (string, error) {
 	tables := make(map[int64]*directTable)
 	for _, f := range files {
 		tables[f.table.id] = f.table
@@ -636,55 +853,20 @@ func (c *directCatalog) writeGlobalStats(ctx context.Context, files []directFile
 		}
 		removed[id] = r
 	}
-	ids := make([]int64, 0, len(tables))
-	for id := range tables {
-		ids = append(ids, id)
-	}
-	rows, err := c.query(ctx, c.sql(`
-SELECT t.table_id,t.record_count,s.column_id,s.contains_null,s.min_value,s.max_value,s.min_is_exact,s.max_is_exact
-FROM meta.ducklake_table_stats t
-LEFT JOIN meta.ducklake_table_column_stats s USING(table_id)
-WHERE t.table_id=ANY($1::bigint[])`), ids)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	counts := make(map[int64]sql.NullInt64, len(ids))
-	columns := make(map[[2]int64]directGlobalColumnStats)
-	for rows.Next() {
-		var stat directGlobalColumnStats
-		var count sql.NullInt64
-		var columnID sql.NullInt32
-		if err := rows.Scan(&stat.TableID, &count, &columnID, &stat.ContainsNull, &stat.Min, &stat.Max, &stat.MinExact, &stat.MaxExact); err != nil {
-			return err
-		}
-		counts[stat.TableID] = count
-		if columnID.Valid {
-			stat.ColumnID = columnID.Int32
-			key := [2]int64{stat.TableID, int64(stat.ColumnID)}
-			if _, duplicate := columns[key]; duplicate {
-				return errors.New("duplicate DuckLake table column statistics")
-			}
-			columns[key] = stat
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	byTable := make(map[int64][]directFile, len(ids))
+	byTable := make(map[int64][]directFile, len(tables))
 	for _, f := range files {
 		byTable[f.table.id] = append(byTable[f.table.id], f)
 	}
-	merged := make([]directGlobalColumnStats, 0, len(columns))
+	merged := make([]directGlobalColumnStats, 0, len(s.columns))
 	for id, table := range tables {
-		count, exists := counts[id]
+		count, exists := s.counts[id]
 		retired, hasDeletes := removed[id]
 		if count.Valid && count.Int64 < retired.rows || !exists && hasDeletes {
-			return errors.New("DuckLake table count is smaller than the retired file rows")
+			return "", errors.New("DuckLake table count is smaller than the retired file rows")
 		}
 		empty := !exists || count.Valid && count.Int64 == retired.rows
 		for i, col := range table.columns {
-			stat := columns[[2]int64{id, int64(col.id)}]
+			stat := s.columns[[2]int64{id, int64(col.id)}]
 			stat.TableID, stat.ColumnID = id, col.id
 			if empty || hasDeletes {
 				// A deleted value may have supplied either bound. Keep bounds unknown
@@ -711,23 +893,7 @@ WHERE t.table_id=ANY($1::bigint[])`), ids)
 		}
 	}
 	encoded, err := json.Marshal(merged)
-	if err != nil {
-		return err
-	}
-	_, err = c.exec(ctx, c.sql(`
-WITH stats AS (
- SELECT * FROM jsonb_to_recordset($1::jsonb) AS stat(table_id bigint,column_id bigint,contains_null boolean,
-   min_value varchar,max_value varchar,min_is_exact boolean,max_is_exact boolean)
-), updated AS (
- UPDATE meta.ducklake_table_column_stats s SET contains_null=stats.contains_null, contains_nan=NULL,
-   min_value=stats.min_value,max_value=stats.max_value,extra_stats=NULL,
-   min_is_exact=stats.min_is_exact,max_is_exact=stats.max_is_exact
- FROM stats WHERE s.table_id=stats.table_id AND s.column_id=stats.column_id RETURNING s.table_id,s.column_id
-)
-INSERT INTO meta.ducklake_table_column_stats(table_id,column_id,contains_null,min_value,max_value,min_is_exact,max_is_exact)
-SELECT table_id,column_id,contains_null,min_value,max_value,min_is_exact,max_is_exact FROM stats
-WHERE NOT EXISTS (SELECT 1 FROM updated WHERE updated.table_id=stats.table_id AND updated.column_id=stats.column_id)`), string(encoded))
-	return err
+	return string(encoded), err
 }
 
 func mergeDirectBound(kind string, old *string, exact *bool, added *string, adopt, minimum bool) (*string, *bool) {

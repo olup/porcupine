@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,7 +13,7 @@ import (
 )
 
 const (
-	hostedCompactionGroupProjects = 8
+	hostedCompactionGroupProjects = 16
 	hostedCompactionGroupBytes    = 64 << 20
 	hostedCompactionGroupFiles    = 256
 	hostedCompactionUnitBytes     = 32 << 20
@@ -24,6 +25,7 @@ const (
 	hostedCompactionHeadsRows     = 300_000
 	hostedCompactionSweep         = 24 * time.Hour
 	hostedCompactionSweepAge      = time.Hour
+	hostedCompactionPrefetchTime  = 250 * time.Millisecond
 )
 
 type hostedCompactionPlan struct {
@@ -43,58 +45,116 @@ type hostedCompactionRawSchedule struct {
 	singleton time.Time
 }
 
+type hostedCompactionInventory struct {
+	unit         hostedCompactionUnit
+	raw          hostedCompactionRawSchedule
+	fileIDs      []byte
+	pair, single sql.NullTime
+	native       sql.NullBool
+}
+
+func (i *hostedCompactionInventory) fields() []any {
+	return []any{&i.unit.table, &i.unit.tier, &i.fileIDs, &i.unit.bytes, &i.pair, &i.single}
+}
+
+func (i *hostedCompactionInventory) decode() error {
+	if i.pair.Valid {
+		i.raw.pair = i.pair.Time.Add(hostedCompactionTierOneAge)
+	}
+	if i.single.Valid {
+		i.raw.singleton = i.single.Time.Add(hostedCompactionTierOneAge)
+	}
+	if len(i.fileIDs) > 0 {
+		return json.Unmarshal(i.fileIDs, &i.unit.fileIDs)
+	}
+	return nil
+}
+
+func hostedCompactionPlanArgs(at time.Time, sweep any) []any {
+	return []any{
+		hostedCompactionInputBytes, hostedCompactionUnitBytes, hostedCompactionEventsRows, hostedCompactionHeadsRows,
+		hostedCompactionTierOneFiles, at.Add(-hostedCompactionTierOneAge), hostedCompactionTierTwoFiles,
+		sweep, at.Add(-hostedCompactionSweepAge),
+	}
+}
+
 // The planner reads catalog metadata only. It orders the groups by their
 // oldest input, so a busy month cannot keep an older eligible group waiting.
 // Tier-2 outputs are final. Native compaction outputs can join tier 2 when
 // DuckLake identifies them by their partial snapshot metadata.
-func (r *postgresNativeRegistry) planHostedCompaction(ctx context.Context, key ProjectWriteKey, at time.Time, sweep bool) (unit hostedCompactionUnit, raw hostedCompactionRawSchedule, err error) {
+func (r *postgresNativeRegistry) planHostedCompaction(ctx context.Context, catalogID string, at time.Time, sweep bool) (unit hostedCompactionUnit, raw hostedCompactionRawSchedule, err error) {
 	ctx, cancel := r.metadataContext(ctx)
 	defer cancel()
-	p, err := r.lookup(ctx, key.ProjectID)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && (!p.Ready || p.Deleted)) {
-		return unit, raw, nil
-	}
-	if err != nil {
-		return unit, raw, err
-	}
-	schema := `"` + SharedNativeSchema(p.CatalogID) + `"`
-	var fileIDs []byte
-	var pairTime, singletonTime sql.NullTime
-	err = r.db.QueryRowContext(ctx, strings.ReplaceAll(hostedCompactionPlanSQL, "meta.", schema+"."), directCatalogArgs([]any{
-		hostedCompactionInputBytes, hostedCompactionUnitBytes, hostedCompactionEventsRows, hostedCompactionHeadsRows,
-		hostedCompactionTierOneFiles, at.Add(-hostedCompactionTierOneAge), hostedCompactionTierTwoFiles,
-		sweep, at.Add(-hostedCompactionSweepAge),
-	})...).Scan(&unit.table, &unit.tier, &fileIDs, &unit.bytes, &pairTime, &singletonTime)
+	schema := `"` + SharedNativeSchema(catalogID) + `"`
+	var inventory hostedCompactionInventory
+	err = r.db.QueryRowContext(ctx, strings.ReplaceAll(hostedCompactionPlanSQL, "meta.", schema+"."),
+		directCatalogArgs(hostedCompactionPlanArgs(at, sweep))...).Scan(inventory.fields()...)
 	if err != nil {
 		return unit, raw, hostedCompactionInventoryError(err)
 	}
-	if pairTime.Valid {
-		raw.pair = pairTime.Time.Add(hostedCompactionTierOneAge)
+	err = inventory.decode()
+	return inventory.unit, inventory.raw, err
+}
+
+// Read the plans and check for due native work in one snapshot. Keep the
+// individual path for unexpected layouts so one member cannot stop the group.
+func (r *postgresNativeRegistry) prefetchHostedCompaction(ctx context.Context, claims []hostedGroupedCompactionClaim, at time.Time) map[int]hostedCompactionInventory {
+	queries := make([]string, 0, len(claims))
+	sweeps := make([]bool, len(claims))
+	thresholds := make([]bool, len(claims))
+	for i, claim := range claims {
+		if claim.nativePending || claim.catalogID != SharedNativeCatalogID(r.source, claim.ProjectID) {
+			continue
+		}
+		sweeps[i] = !claim.sweep.After(at)
+		thresholds[i] = claim.threshold
+		ordinal := strconv.Itoa(i + 1)
+		sweep := "($8::boolean[])[" + ordinal + "]"
+		threshold := "($10::boolean[])[" + ordinal + "]"
+		schema := `"` + SharedNativeSchema(claim.catalogID) + `".`
+		query := strings.NewReplacer("meta.", schema, "$8", sweep).Replace(hostedCompactionPlanSQL)
+		native := strings.NewReplacer("meta.", schema, "$1", "false", "$2", "$11").Replace(hostedCompactionNeedsNativeSQL)
+		queries = append(queries, "SELECT "+strconv.Itoa(i)+",plan.*, CASE WHEN plan.file_ids IS NULL AND ("+sweep+" OR "+threshold+") THEN ("+native+") END FROM ("+query+") plan")
 	}
-	if singletonTime.Valid {
-		raw.singleton = singletonTime.Time.Add(hostedCompactionTierOneAge)
+	if len(queries) == 0 {
+		return nil
 	}
-	if len(fileIDs) > 0 {
-		err = json.Unmarshal(fileIDs, &unit.fileIDs)
+	ctx, cancel := context.WithTimeout(ctx, hostedCompactionPrefetchTime)
+	defer cancel()
+	args := append(hostedCompactionPlanArgs(at, sweeps), thresholds, hostedMergeFileSize)
+	rows, err := r.db.QueryContext(ctx, strings.Join(queries, " UNION ALL "), directCatalogArgs(args)...)
+	if err != nil {
+		return nil
 	}
-	return unit, raw, err
+	defer rows.Close()
+	inventories := make(map[int]hostedCompactionInventory, len(queries))
+	for rows.Next() {
+		var ordinal int
+		var inventory hostedCompactionInventory
+		fields := append([]any{&ordinal}, inventory.fields()...)
+		if err := rows.Scan(append(fields, &inventory.native)...); err != nil || inventory.decode() != nil {
+			return nil
+		}
+		inventories[ordinal] = inventory
+	}
+	if rows.Err() != nil || len(inventories) != len(queries) {
+		return nil
+	}
+	return inventories
 }
 
 // Engine work is reserved for catalog features outside the Go writer contract.
 // Check it when no direct unit is ready on a threshold or daily sweep.
-func (r *postgresNativeRegistry) hostedCompactionNeedsNative(ctx context.Context, project string, encrypted bool) (bool, error) {
+func (r *postgresNativeRegistry) hostedCompactionNeedsNative(ctx context.Context, catalogID string, encrypted bool) (bool, error) {
 	ctx, cancel := r.metadataContext(ctx)
 	defer cancel()
-	p, err := r.lookup(ctx, project)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && (!p.Ready || p.Deleted)) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	schema := `"` + SharedNativeSchema(p.CatalogID) + `"`
+	schema := `"` + SharedNativeSchema(catalogID) + `"`
 	var needed bool
-	err = r.db.QueryRowContext(ctx, strings.ReplaceAll(`
+	err := r.db.QueryRowContext(ctx, strings.ReplaceAll(hostedCompactionNeedsNativeSQL, "meta.", schema+"."), directCatalogArgs([]any{encrypted, hostedMergeFileSize})...).Scan(&needed)
+	return needed, hostedCompactionInventoryError(err)
+}
+
+const hostedCompactionNeedsNativeSQL = `
 WITH tables AS (
  SELECT table_id,table_name FROM meta.ducklake_table
  WHERE end_snapshot IS NULL AND table_name NOT IN(
@@ -124,9 +184,7 @@ SELECT EXISTS(SELECT 1 FROM meta.ducklake_delete_file x JOIN tables USING(table_
      SELECT 1 FROM meta.ducklake_partition_info i
      WHERE i.table_id=d.table_id AND i.partition_id=d.partition_id AND i.end_snapshot IS NULL))
    OR EXISTS(SELECT 1 FROM meta.ducklake_delete_file x WHERE x.table_id=d.table_id AND x.data_file_id=d.data_file_id))
- )`, "meta.", schema+"."), directCatalogArgs([]any{encrypted, hostedMergeFileSize})...).Scan(&needed)
-	return needed, hostedCompactionInventoryError(err)
-}
+ )`
 
 func hostedCompactionInventoryError(err error) error {
 	var pgErr *pgconn.PgError

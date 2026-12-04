@@ -34,17 +34,7 @@ func (s *DuckLakeStore) claimHostedMaintenance(ctx context.Context, registry *po
 		s.Mu.Unlock()
 		return nativeCleanupAttempt{}, errors.New("DuckLake is closed")
 	}
-	due, err := registry.hostedMaintenanceDue(ctx, table, at)
 	s.Mu.Unlock()
-	if err != nil {
-		if ctx.Err() != nil {
-			return nativeCleanupAttempt{}, ctx.Err()
-		}
-		return nativeCleanupAttempt{}, errors.New("DuckLake source unavailable")
-	}
-	if !due {
-		return nativeCleanupAttempt{}, sql.ErrNoRows
-	}
 	return registry.claimDue(ctx, table, at, next)
 }
 

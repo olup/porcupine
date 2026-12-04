@@ -296,16 +296,21 @@ func (oauthTokenStore) GetByRefresh(context.Context, string) (liboauth.TokenInfo
 }
 
 func (s *Service) authenticateOAuthToken(ctx context.Context, raw, resource string) (auth.Principal, error) {
+	a, _, err := s.authenticateOAuthTokenWithExpiry(ctx, raw, resource)
+	return a, err
+}
+
+func (s *Service) authenticateOAuthTokenWithExpiry(ctx context.Context, raw, resource string) (auth.Principal, time.Time, error) {
 	if s.oauth == nil || (resource != s.resources.apiResource && resource != s.resources.mcpResource) {
-		return auth.Principal{}, oautherrors.ErrInvalidAccessToken
+		return auth.Principal{}, time.Time{}, oautherrors.ErrInvalidAccessToken
 	}
 	info, err := (oauthTokenStore{s: s}).GetByAccess(ctx, raw)
 	if err != nil {
-		return auth.Principal{}, err
+		return auth.Principal{}, time.Time{}, err
 	}
 	stored, ok := info.(*oauthStoredToken)
 	if !ok || stored.resource != resource {
-		return auth.Principal{}, oautherrors.ErrInvalidAccessToken
+		return auth.Principal{}, time.Time{}, oautherrors.ErrInvalidAccessToken
 	}
 	var current auth.Principal
 	if stored.grantID != "" {
@@ -315,26 +320,30 @@ func (s *Service) authenticateOAuthToken(ctx context.Context, raw, resource stri
 	}
 	if err != nil {
 		if authenticationUnavailable(err) {
-			return auth.Principal{}, auth.ErrUnavailable
+			return auth.Principal{}, time.Time{}, auth.ErrUnavailable
 		}
-		return auth.Principal{}, oautherrors.ErrInvalidAccessToken
+		return auth.Principal{}, time.Time{}, oautherrors.ErrInvalidAccessToken
 	}
 	if stored.grantID == "" && len(current.TenantIDs) == 1 && !slices.Equal(stored.projects, current.Projects) {
-		return auth.Principal{}, oautherrors.ErrInvalidAccessToken
+		return auth.Principal{}, time.Time{}, oautherrors.ErrInvalidAccessToken
 	}
 	if stored.grantID != "" && tenantAdminConsent(strings.Fields(info.GetScope())) && len(current.TenantAdmins) == 1 {
-		return current, nil
+		return current, info.GetAccessCreateAt().Add(info.GetAccessExpiresIn()), nil
 	}
+	return scopeOAuthActor(current, info.GetScope(), stored.projects), info.GetAccessCreateAt().Add(info.GetAccessExpiresIn()), nil
+}
+
+func scopeOAuthActor(current auth.Principal, scope string, projects []string) auth.Principal {
 	allowed := oauthPermissions(current)
 	permissions := []string{}
-	for _, permission := range strings.Split(info.GetScope(), " ") {
+	for _, permission := range strings.Split(scope, " ") {
 		if slices.Contains(allowed, permission) && slices.Contains(auth.Permissions(), permission) {
 			permissions = append(permissions, permission)
 		}
 	}
 	current.Permissions = permissions
-	current.Projects = oauthProjectIntersection(stored.projects, current.Projects)
-	return current, nil
+	current.Projects = oauthProjectIntersection(projects, current.Projects)
+	return current
 }
 
 func oauthProjectIntersection(issued, current []string) []string {

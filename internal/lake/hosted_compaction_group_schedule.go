@@ -10,6 +10,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/olup/porcupine/internal/event"
 )
 
@@ -17,6 +18,7 @@ const hostedCompactionDispatchSpread = time.Minute
 
 type hostedGroupedCompactionClaim struct {
 	nativeCleanupAttempt
+	catalogID     string
 	sweep         time.Time
 	nativePending bool
 	threshold     bool
@@ -62,15 +64,27 @@ func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Tim
 	members := make([]int, 0, len(claims))
 	var groupBytes int64
 	var groupFiles int
+	var inventories map[int]hostedCompactionInventory
+	if !s.Config.Encrypted {
+		inventories = registry.prefetchHostedCompaction(ctx, claims, now)
+	}
 	for i, claim := range claims {
-		key := ProjectWriteKey{SourceID: registry.source, ProjectID: claim.ProjectID}
+		if claim.catalogID != SharedNativeCatalogID(registry.source, claim.ProjectID) {
+			results[i].err = errors.New("shared analytical catalog identity changed")
+			continue
+		}
 		sweep := !claim.sweep.After(now)
 		if claim.nativePending {
 			native[i] = true
 			continue
 		}
 		if !s.Config.Encrypted {
-			unit, raw, err := registry.planHostedCompaction(ctx, key, now, sweep)
+			inventory, prefetched := inventories[i]
+			unit, raw := inventory.unit, inventory.raw
+			var err error
+			if !prefetched {
+				unit, raw, err = registry.planHostedCompaction(ctx, claim.catalogID, now, sweep)
+			}
 			if err != nil {
 				if errors.Is(err, ErrDirectLiveUnsupported) {
 					native[i] = true
@@ -85,15 +99,20 @@ func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Tim
 					continue
 				}
 				members = append(members, i)
+				key := ProjectWriteKey{SourceID: registry.source, ProjectID: claim.ProjectID}
 				plans = append(plans, hostedCompactionPlan{key: key, units: []hostedCompactionUnit{unit}})
 				groupBytes += unit.bytes
 				groupFiles += len(unit.fileIDs)
 				continue
 			}
 			results[i].raw = raw
+			if prefetched {
+				native[i] = inventory.native.Bool
+				continue
+			}
 		}
 		if sweep || claim.threshold || s.Config.Encrypted {
-			native[i], results[i].err = registry.hostedCompactionNeedsNative(ctx, claim.ProjectID, s.Config.Encrypted)
+			native[i], results[i].err = registry.hostedCompactionNeedsNative(ctx, claim.catalogID, s.Config.Encrypted)
 			if errors.Is(results[i].err, ErrDirectLiveUnsupported) {
 				native[i], results[i].err = true, nil
 			}
@@ -181,16 +200,13 @@ func (r *postgresNativeRegistry) claimHostedCompactionGroup(ctx context.Context,
 	ctx, cancel := r.metadataContext(ctx)
 	defer cancel()
 	id := event.NewID()
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return "", nil, err
-	}
-	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `
+	// Consume the entire implicit transaction response before dispatching. A
+	// lost response can leave the claim in place until its lease expires.
+	rows, err := r.db.QueryContext(ctx, `
 WITH source AS MATERIALIZED (
  SELECT 1 FROM pc_native_sources WHERE source_id=$1 AND fingerprint=$2
 ), candidates AS MATERIALIZED (
- SELECT p.source_id,p.project_id,p.last_attempt,p.pending_files >= $7 OR p.pending_weight >= $8 AS threshold
+ SELECT p.source_id,p.project_id,c.catalog_id,p.last_attempt,p.pending_files >= $7 OR p.pending_weight >= $8 AS threshold
  FROM pc_native_compaction p
  JOIN pc_native_projects c USING(source_id,project_id)
  WHERE p.source_id=$1 AND p.next_attempt<=$3 AND c.ready=1 AND c.deleted=0
@@ -201,11 +217,11 @@ WITH source AS MATERIALIZED (
  UPDATE pc_native_compaction p SET attempt_id=$4,last_attempt=$3,next_attempt=$5,state='running',
    pending_files=0,pending_weight=0
  FROM candidates c WHERE p.source_id=c.source_id AND p.project_id=c.project_id
- RETURNING p.project_id,p.sweep_after,p.native_pending,c.last_attempt,c.threshold
+ RETURNING p.project_id,c.catalog_id,p.sweep_after,p.native_pending,c.last_attempt,c.threshold
 )
-SELECT EXISTS(SELECT 1 FROM source),c.project_id,c.sweep_after,c.native_pending,c.threshold
+SELECT EXISTS(SELECT 1 FROM source),c.project_id,c.catalog_id,c.sweep_after,c.native_pending,c.threshold
 FROM (SELECT 1) v LEFT JOIN claimed c ON true ORDER BY c.last_attempt,c.project_id`,
-		r.source, r.fingerprint, at.UnixMilli(), id, at.Add(hostedCompactionClaimTTL).UnixMilli(), hostedCompactionGroupProjects,
+		pgx.QueryExecModeExec, r.source, r.fingerprint, at.UnixMilli(), id, at.Add(hostedCompactionClaimTTL).UnixMilli(), hostedCompactionGroupProjects,
 		hostedCompactionTierOneFiles, hostedCompactionGroupBytes)
 	if err != nil {
 		return "", nil, err
@@ -214,10 +230,10 @@ FROM (SELECT 1) v LEFT JOIN claimed c ON true ORDER BY c.last_attempt,c.project_
 	var claims []hostedGroupedCompactionClaim
 	for rows.Next() {
 		var valid bool
-		var project sql.NullString
+		var project, catalog sql.NullString
 		var sweep sql.NullInt64
 		var native, threshold sql.NullBool
-		if err := rows.Scan(&valid, &project, &sweep, &native, &threshold); err != nil {
+		if err := rows.Scan(&valid, &project, &catalog, &sweep, &native, &threshold); err != nil {
 			return "", nil, err
 		}
 		if !valid {
@@ -226,6 +242,7 @@ FROM (SELECT 1) v LEFT JOIN claimed c ON true ORDER BY c.last_attempt,c.project_
 		if project.Valid {
 			claims = append(claims, hostedGroupedCompactionClaim{
 				nativeCleanupAttempt: nativeCleanupAttempt{ProjectID: project.String, ID: id},
+				catalogID:            catalog.String,
 				sweep:                time.UnixMilli(sweep.Int64), nativePending: native.Bool, threshold: threshold.Bool,
 			})
 		}
@@ -233,10 +250,7 @@ FROM (SELECT 1) v LEFT JOIN claimed c ON true ORDER BY c.last_attempt,c.project_
 	if err := rows.Err(); err != nil {
 		return "", nil, err
 	}
-	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
-		return "", nil, context.DeadlineExceeded
-	}
-	return id, claims, tx.Commit()
+	return id, claims, nil
 }
 
 func (r *postgresNativeRegistry) finishHostedCompactionGroup(ctx context.Context, attempt string, now time.Time, finished []hostedCompactionScheduleResult) error {
@@ -268,7 +282,7 @@ UPDATE pc_native_compaction p SET state=f.state,sweep_after=f.sweep_after,native
    ELSE f.next_attempt END
 FROM locked f
 WHERE p.source_id=$1 AND p.attempt_id=$2 AND p.project_id=f.project AND p.state='running'`,
-		r.source, attempt, string(encoded), now.UnixMilli(), hostedCompactionTierOneFiles,
+		pgx.QueryExecModeExec, r.source, attempt, string(encoded), now.UnixMilli(), hostedCompactionTierOneFiles,
 		hostedCompactionGroupBytes, hostedCompactionDispatchSpread.Milliseconds(), hostedCompactionTierOneAge.Milliseconds())
 	return err
 }

@@ -85,13 +85,16 @@ func (b FlushBatch) RecoverBeforeSplit() bool { return b.recoverFirst }
 type DailyKeyFunc func(context.Context, string) ([]byte, error)
 
 type BufferConfig struct {
-	MaxBytes, ProjectMaxBytes, FlushBytes                int64
-	MaxEvents, ProjectMaxEvents, MaxProjects, MaxFlushes int
-	FlushEvents, FlushIdentityCommands                   int
-	FlushInterval, RetryMin, RetryMax                    time.Duration
-	Clock                                                func() time.Time
-	Metrics                                              *observability.Registry
-	// FlushGroup enables worker-wide age ticks and dispatches each group on one flush slot.
+	MaxBytes, ProjectMaxBytes, FlushBytes   int64
+	MaxEvents, ProjectMaxEvents, MaxFlushes int
+	FlushEvents, FlushIdentityCommands      int
+	FlushInterval, RetryMin, RetryMax       time.Duration
+	Clock                                   func() time.Time
+	Metrics                                 *observability.Registry
+	TraceFlushes                            bool
+	// MaxProjects limits admission for the single-project writer.
+	MaxProjects int
+	// FlushGroup runs the hosted direct writer at a fixed worker cadence.
 	FlushGroup *FlushGroupConfig
 	// ClassifyFlushError returns a quarantine code or a code for a request rejected before commit.
 	ClassifyFlushError func(error) (projectCode, requestCode string)
@@ -112,8 +115,8 @@ func (c BufferConfig) validate() error {
 	if c.ProjectMaxBytes > c.MaxBytes || c.ProjectMaxEvents > c.MaxEvents || c.FlushBytes > c.ProjectMaxBytes {
 		return errors.New("project buffer limits and flush threshold exceed their enclosing capacity")
 	}
-	if g := c.FlushGroup; g != nil && (g.Writer == nil || g.MaxProjects <= 0 || g.MaxBytes <= 0 || g.MaxDuration <= 0) {
-		return errors.New("grouped flush writer, project limit, byte limit and duration must be configured")
+	if g := c.FlushGroup; g != nil && (g.Writer == nil || g.MaxBytes <= 0 || g.MaxDuration <= 0) {
+		return errors.New("grouped flush writer, byte limit and duration must be configured")
 	}
 	return nil
 }
@@ -123,6 +126,7 @@ type bufferedProject struct {
 	pendingBytes     int64
 	pendingCommands  int
 	oldest           time.Time
+	boardedGroup     uint64
 	ready            []*FlushBatch
 	running          bool
 	retryDelay       time.Duration
@@ -298,19 +302,6 @@ func (b *Buffer) Accept(ctx context.Context, batch Batch, peer Peer, withReceipt
 			}
 		}
 	}
-	if b.lockAdmission != nil {
-		release, err := b.lockAdmission(ctx, batch.ProjectID)
-		if err != nil {
-			switch {
-			case errors.Is(err, ErrProjectFenced):
-				return nil, apierr.New(404, "project not found")
-			case errors.Is(err, ErrProjectQuarantined):
-				return nil, ErrProjectQuarantined
-			}
-			return nil, &Failure{Message: "project admission unavailable", Retry: true}
-		}
-		defer release()
-	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -330,6 +321,19 @@ func (b *Buffer) Accept(ctx context.Context, batch Batch, peer Peer, withReceipt
 		if withReceipts {
 			receipts[i] = BufferedReceipt{MessageID: input.Event.MessageID, UUID: input.Event.UUID}
 		}
+	}
+	if b.lockAdmission != nil {
+		release, err := b.lockAdmission(ctx, batch.ProjectID)
+		if err != nil {
+			switch {
+			case errors.Is(err, ErrProjectFenced):
+				return nil, apierr.New(404, "project not found")
+			case errors.Is(err, ErrProjectQuarantined):
+				return nil, ErrProjectQuarantined
+			}
+			return nil, &Failure{Message: "project admission unavailable", Retry: true}
+		}
+		defer release()
 	}
 	if b.journal != nil {
 		if err := b.journal.append(ctx, batch.ProjectID, owned); err != nil {
@@ -438,9 +442,9 @@ func (w flushWork) fits(c BufferConfig) bool {
 	return w.rows <= c.FlushEvents && w.commands <= c.FlushIdentityCommands && w.bytes <= c.FlushBytes
 }
 
-// Seal the longest bounded prefix of whole requests. An admitted request
+// Select the longest bounded prefix of whole requests. An admitted request
 // larger than a flush target is allowed to run on its own.
-func (b *Buffer) sealPending(project string, p *bufferedProject) error {
+func (b *Buffer) pendingFlushWork(p *bufferedProject) (flushWork, int) {
 	var work, prefix flushWork
 	var requests int
 	for i, event := range p.pending {
@@ -453,6 +457,9 @@ func (b *Buffer) sealPending(project string, p *bufferedProject) error {
 			continue
 		}
 		fits := work.fits(b.config)
+		if group := b.config.FlushGroup; group != nil {
+			fits = work.bytes <= group.MaxBytes
+		}
 		if requests != 0 && !fits {
 			break
 		}
@@ -462,6 +469,11 @@ func (b *Buffer) sealPending(project string, p *bufferedProject) error {
 			break
 		}
 	}
+	return prefix, requests
+}
+
+func (b *Buffer) sealPending(project string, p *bufferedProject) error {
+	prefix, requests := b.pendingFlushWork(p)
 	batch := &FlushBatch{ID: newLiveBatchID(), ProjectID: project, Events: p.pending[:prefix.rows:prefix.rows], oldest: p.oldest, bytes: prefix.bytes}
 	if b.journal != nil {
 		if err := b.journal.seal(b.ctx, batch, requests); err != nil {
@@ -497,9 +509,9 @@ func (b *Buffer) run() {
 	}()
 	// Leave room for new requests while a batch commits, including when a request crosses the trigger.
 	flushEvents := min(b.config.FlushEvents, max(1, b.config.ProjectMaxEvents/3))
-	var groupCutoff, nextGroupTick time.Time
+	var groups groupedSchedule
 	if b.config.FlushGroup != nil {
-		nextGroupTick = b.config.Clock().Add(b.config.FlushInterval)
+		groups.nextTick = b.config.Clock().Add(b.config.FlushInterval)
 	}
 	for {
 		b.mu.Lock()
@@ -513,12 +525,10 @@ func (b *Buffer) run() {
 			if b.config.FlushGroup == nil {
 				b.scheduleSingles(now, flushEvents, &wait)
 			} else {
-				if !now.Before(nextGroupTick) {
-					groupCutoff = now
-					nextGroupTick = now.Add(b.config.FlushInterval)
+				b.scheduleGrouped(now, &groups, &wait)
+				if now.Before(groups.nextTick) {
+					wait = min(wait, groups.nextTick.Sub(now))
 				}
-				wait = min(wait, nextGroupTick.Sub(now))
-				b.scheduleGrouped(now, groupCutoff, flushEvents, &wait)
 			}
 			stopping = b.ctx.Err() != nil
 			b.draining = b.draining || stopping
@@ -598,9 +608,10 @@ func (b *Buffer) startSingle(p *bufferedProject) {
 	batch := *p.ready[0]
 	p.running = true
 	b.running++
+	ctx := b.traceFlushBoarding(b.ctx, []FlushBatch{batch}, nil)
 	go func() {
 		started := time.Now()
-		err := b.writer(b.ctx, batch)
+		err := b.writer(ctx, batch)
 		b.completed <- flushCompletion{project: batch.ProjectID, id: batch.ID, err: err, elapsed: time.Since(started)}
 	}()
 }
@@ -795,7 +806,7 @@ func (b *Buffer) checkCapacityLocked(projectID string, size int64, count int) (*
 	}
 	projectSize, overhead, projectEvents := int64(0), int64(0), 0
 	if p == nil {
-		if len(b.projects) >= b.config.MaxProjects {
+		if b.config.FlushGroup == nil && len(b.projects) >= b.config.MaxProjects {
 			return nil, 0, &Failure{Message: "buffer is full", Retry: true, Pressure: true}
 		}
 		overhead = bufferedProjectOverhead + int64(len(projectID))
@@ -807,7 +818,16 @@ func (b *Buffer) checkCapacityLocked(projectID string, size int64, count int) (*
 			projectEvents += len(batch.Events)
 		}
 	}
-	if size > b.config.MaxBytes-b.bytes-overhead || count > b.config.MaxEvents-b.events || size > b.config.ProjectMaxBytes-projectSize || count > b.config.ProjectMaxEvents-projectEvents {
+	if size > b.config.MaxBytes-b.bytes-overhead || count > b.config.MaxEvents-b.events {
+		return nil, 0, &Failure{Message: "buffer is full", Retry: true, Pressure: true}
+	}
+	byteLimit, eventLimit := b.config.ProjectMaxBytes, b.config.ProjectMaxEvents
+	if g := b.config.FlushGroup; g != nil && g.BorrowProjectCapacity &&
+		b.bytes+overhead+size <= b.config.MaxBytes/2 && b.events+count <= b.config.MaxEvents/2 {
+		byteLimit += min(byteLimit, b.config.MaxBytes-byteLimit)
+		eventLimit += min(eventLimit, b.config.MaxEvents-eventLimit)
+	}
+	if size > byteLimit-projectSize || count > eventLimit-projectEvents {
 		return nil, 0, &Failure{Message: "buffer is full", Retry: true, Pressure: true}
 	}
 	return p, overhead, nil

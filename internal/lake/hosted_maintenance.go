@@ -225,33 +225,27 @@ func (p *ProjectLake) hostedMaintenanceAttempt(ctx context.Context, fence Projec
 	if !validProjectWriteFence(fence) || !p.shared || p.projectID != fence.Key.ProjectID || p.sharedStore.Config.SharedSourceID != fence.Key.SourceID {
 		return ErrProjectWriteFenceStale
 	}
-	conn, err := p.DB.Conn(ctx)
+	tx, err := p.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer tx.Rollback()
+	// Check the engine contract on the same attached catalog transaction as
+	// the snapshot read. A separate autocommit read can borrow and reset an
+	// additional PostgreSQL session for each maintenance unit.
+	var guardedSnapshot, afterSnapshot int64
 	var retries int
-	if err := conn.QueryRowContext(ctx, `SELECT current_setting('ducklake_max_retry_count')`).Scan(&retries); err != nil {
+	var engine, extension string
+	if err := tx.QueryRowContext(ctx, `SELECT current_setting('ducklake_max_retry_count'), version(), settings.extension_version, head.id
+FROM ducklake_settings('lake') settings CROSS JOIN ducklake_current_snapshot('lake') head`).
+		Scan(&retries, &engine, &extension, &guardedSnapshot); err != nil {
 		return err
 	}
 	if retries != 0 {
 		return errors.New("hosted maintenance requires native commit retries disabled")
 	}
-	var engine, extension string
-	if err := conn.QueryRowContext(ctx, `SELECT version(),extension_version FROM ducklake_settings('lake')`).Scan(&engine, &extension); err != nil {
-		return err
-	}
 	if engine != "v2.0.0" || extension != "417a9117f5" {
 		return errors.New("hosted maintenance requires the verified DuckDB v2.0.0 and DuckLake 417a9117f5 engine contract")
-	}
-	tx, err := conn.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	var guardedSnapshot, afterSnapshot int64
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM ducklake_current_snapshot('lake')`).Scan(&guardedSnapshot); err != nil {
-		return err
 	}
 	state, err := readHostedStream(ctx, p.sharedStore.SharedCatalog, fence.Key)
 	if err != nil {

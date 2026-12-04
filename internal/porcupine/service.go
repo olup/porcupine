@@ -714,7 +714,7 @@ func (s *Service) Handler() http.Handler {
 			return
 		}
 		if s.hosted != nil {
-			if _, err := s.hosted.incarnation.current(); err != nil || !s.hosted.buffer.Available() {
+			if _, err := s.hosted.incarnation.current(); err != nil || !s.hosted.capture.fresh() || !s.hosted.buffer.Available() {
 				problem(w, 503, "hosted ingestion unavailable")
 				return
 			}
@@ -870,38 +870,31 @@ func (s *Service) captureNormalized(w http.ResponseWriter, r *http.Request, root
 		}
 		r = r.WithContext(ctx)
 	}
-	var a auth.Principal
+	var bearer string
 	var err error
-	authenticatedAPI := false
 	if len(r.Header.Values("Authorization")) != 0 {
-		var access string
-		access, err = auth.BearerCredential(r)
-		if err == nil && strings.HasPrefix(access, clientIngestionKeyPrefix) {
-			a, err = s.authenticateIngestionKey(r.Context(), access)
-		} else if err == nil {
-			resource := ""
-			if s.resources != nil {
-				resource = s.resources.apiResource
+		bearer, err = auth.BearerCredential(r)
+	}
+	var a auth.Principal
+	var mode string
+	var authenticatedAPI bool
+	var capture hostedCaptureAuthority
+	var lease hostedCaptureLease
+	if err == nil {
+		if s.hosted != nil {
+			capture, lease, err = s.hosted.capture.resolve(r.Context(), bearer, rawKey, func(ctx context.Context) (hostedCaptureAuthority, error) {
+				return s.loadHostedCaptureAuthority(ctx, bearer, rawKey)
+			})
+			a, authenticatedAPI = capture.actor, capture.api
+			if err == nil && a.External != nil {
+				// Signed credentials still follow the verifier's signing key
+				// refresh and expiry rules on cache hits.
+				verifier := s.resources.external
+				_, err = verifier.Verify(r.Context(), bearer, verifier.Config().APIAudience, s.clock())
 			}
-			a, err = s.authenticateResource(r.Context(), access, resource)
-			authenticatedAPI = err == nil && s.resources != nil && (a.ServiceKey || a.External != nil || strings.HasPrefix(access, "pc_at_"))
+		} else {
+			a, authenticatedAPI, _, err = s.authenticateCapturePrincipal(r.Context(), bearer, rawKey)
 		}
-		if err == nil && rawKey != "" {
-			var selector auth.Principal
-			selector, err = s.authenticateIngestionKey(r.Context(), rawKey)
-			if err == nil {
-				if selector.Can("events:write") && len(selector.Projects) == 1 && selector.Projects[0] != "*" && auth.Authorize(a, "events:write", selector.Projects[0]) && (a.SourceID == "" || selector.SourceID == "" || a.SourceID == selector.SourceID) {
-					a.Projects = []string{selector.Projects[0]}
-					if selector.SourceID != "" {
-						a.SourceID = selector.SourceID
-					}
-				} else {
-					err = errors.New("project key outside token scope")
-				}
-			}
-		}
-	} else {
-		a, err = s.authenticateIngestionKey(r.Context(), rawKey)
 	}
 	if err != nil {
 		if writeAuthenticationUnavailable(w, err) {
@@ -910,20 +903,24 @@ func (s *Service) captureNormalized(w http.ResponseWriter, r *http.Request, root
 		problem(w, 401, "invalid ingestion credential")
 		return
 	}
-	if !a.Can("events:write") || len(a.Projects) != 1 || a.Projects[0] == "*" {
+	if !captureProjectScoped(a) {
 		problem(w, 403, "ingestion requires a key scoped to one project with events:write")
 		return
 	}
 	projectID := a.Projects[0]
-	var tenantID, mode string
 	if s.hosted == nil {
 		err = s.requireProjectActive(r.Context(), projectID)
 	} else {
-		tenantID, mode, err = s.hostedCapturePolicy(r.Context(), projectID)
+		mode, err = capture.project.mode, capture.projectErr
 	}
 	if err != nil {
 		writeManagementProblem(w, err)
 		return
+	}
+	if s.hosted != nil {
+		ctx, cancel := context.WithDeadline(r.Context(), lease.deadline)
+		defer cancel()
+		r = r.WithContext(context.WithValue(ctx, hostedCaptureLeaseKey{}, lease))
 	}
 	ctx, finish, active := s.activity.begin(r.Context(), projectID)
 	if !active {
@@ -981,7 +978,14 @@ func (s *Service) captureNormalized(w http.ResponseWriter, r *http.Request, root
 				return
 			}
 		}
-		if err := s.hosted.flusher.policy.admit(ctx, tenantID, exceptions); err != nil {
+		deadline := lease.deadline
+		err = s.hosted.capture.admit(capture.project, &lease, exceptions)
+		if err == nil && lease.deadline.Before(deadline) {
+			quotaCtx, cancel := context.WithDeadline(ctx, lease.deadline)
+			defer cancel()
+			ctx = quotaCtx
+		}
+		if err != nil {
 			s.observeAcceptance(ctx, nil, err)
 			if !writeTenantIngestionError(w, err, nativeResponse, mixed) {
 				w.Header().Set("Retry-After", "1")
@@ -992,6 +996,14 @@ func (s *Service) captureNormalized(w http.ResponseWriter, r *http.Request, root
 	}
 	if s.geoIPCountry != nil && a.ClientIngestionKey {
 		s.enrichLiveGeoIP(r, prepared, batch, peer.Address)
+	}
+	if capture.project.quarantined {
+		err = acceptance.ErrProjectQuarantined
+		s.metrics.observeHostedAdmissionGuard(ctx.Err(), err, 0)
+		w.Header().Set("Retry-After", "1")
+		s.observeAcceptance(ctx, nil, err)
+		write(w, 503, map[string]string{"error": err.Error(), "code": "project_ingestion_quarantined"})
+		return
 	}
 	result, err := s.acceptance.Accept(ctx, prepared, peer, nativeResponse)
 	s.observeAcceptance(ctx, result, err)
@@ -1005,7 +1017,7 @@ func (s *Service) captureNormalized(w http.ResponseWriter, r *http.Request, root
 			return
 		}
 		var failure *acceptance.Failure
-		if errors.As(err, &failure) && failure.Retry {
+		if errors.As(err, &failure) && failure.Retry || s.hosted != nil && errors.Is(err, context.DeadlineExceeded) {
 			w.Header().Set("Retry-After", "1")
 		}
 		if errors.Is(err, acceptance.ErrProjectQuarantined) {

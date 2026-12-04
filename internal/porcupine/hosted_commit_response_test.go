@@ -55,16 +55,36 @@ func (c *hostedLostCommitConn) BeginTx(ctx context.Context, o driver.TxOptions) 
 	return hostedLostCommitTx{Tx: t, c: c}, nil
 }
 func (c *hostedLostCommitConn) ExecContext(ctx context.Context, q string, a []driver.NamedValue) (driver.Result, error) {
-	if strings.HasPrefix(q, "UPDATE pipeline_effect_streams SET sequence=") {
+	if strings.HasPrefix(strings.TrimSpace(q), "UPDATE pipeline_effect_streams SET sequence=") {
 		c.publishing = true
 	}
 	return c.Conn.(driver.ExecerContext).ExecContext(ctx, q, a)
 }
+func (c *hostedLostCommitConn) CheckNamedValue(v *driver.NamedValue) error {
+	return c.Conn.(driver.NamedValueChecker).CheckNamedValue(v)
+}
 func (c *hostedLostCommitConn) QueryContext(ctx context.Context, q string, a []driver.NamedValue) (driver.Rows, error) {
+	if q == publishDirectLiveSQL {
+		c.publishing = true
+	}
 	if c.reservationReads != nil && strings.HasPrefix(q, "SELECT tenant_id,batch_id,artifact_prefix,") {
 		c.reservationReads.Add(1)
 	}
-	return c.Conn.(driver.QueryerContext).QueryContext(ctx, q, a)
+	rows, err := c.Conn.(driver.QueryerContext).QueryContext(ctx, q, a)
+	if err != nil || !strings.HasPrefix(q, "SELECT commit_hosted_direct_train(") || !c.lose.CompareAndSwap(true, false) {
+		return rows, err
+	}
+	// Drain the real implicit transaction before losing its result. The
+	// production client must recover the proof even if no reply reached it.
+	values := make([]driver.Value, len(rows.Columns()))
+	for err == nil {
+		err = rows.Next(values)
+	}
+	closeErr := rows.Close()
+	if err != io.EOF || closeErr != nil {
+		return nil, errors.Join(err, closeErr)
+	}
+	return nil, errors.New("injected lost actual PG commit response")
 }
 
 type hostedLostCommitTx struct {
@@ -82,10 +102,7 @@ func (t hostedLostCommitTx) Commit() error {
 	return nil
 }
 func installLostHostedCommit(dbURL string, p *hostedEffectPublisher, lose *atomic.Bool, reservationReads *atomic.Int64) (*sql.DB, error) {
-	name := "hosted_lost_commit_" + eventapi.NewID()
-	// Every fixture gets a separate registry entry without storing its DSN there.
-	sql.Register(name, hostedLostCommitDriver{lose: lose, reservationReads: reservationReads})
-	db, err := sql.Open(name, dbURL)
+	db, err := openLostHostedCommitDB(dbURL, lose, reservationReads)
 	if err != nil {
 		return nil, err
 	}
@@ -94,6 +111,13 @@ func installLostHostedCommit(dbURL string, p *hostedEffectPublisher, lose *atomi
 	p.control = db
 	p.usage = &meter
 	return db, nil
+}
+
+func openLostHostedCommitDB(dbURL string, lose *atomic.Bool, reservationReads *atomic.Int64) (*sql.DB, error) {
+	name := "hosted_lost_commit_" + eventapi.NewID()
+	// Every fixture gets a separate registry entry without storing its DSN there.
+	sql.Register(name, hostedLostCommitDriver{lose: lose, reservationReads: reservationReads})
+	return sql.Open(name, dbURL)
 }
 
 // This bridge delegates every native statement to the already-open DuckDB

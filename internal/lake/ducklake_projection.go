@@ -548,7 +548,10 @@ func lakeCatalogVersion(ctx context.Context, db *sql.DB, initializing bool) (int
 
 // The caller selects one fixed catalog alias. Restore uses the same read-only
 // format validation as ordinary opening before translating a supported archive.
-func applicationCatalogVersion(ctx context.Context, db *sql.DB, catalog string, initializing bool) (int, error) {
+func applicationCatalogVersion(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, catalog string, initializing bool) (int, error) {
 	if catalog != "lake" && catalog != "archive" {
 		return 0, errors.New("invalid analytical catalog alias")
 	}

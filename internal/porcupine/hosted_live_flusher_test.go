@@ -805,6 +805,7 @@ func runHostedFlusherFixture(t *testing.T, versioned bool) {
 	if err = fa.FlushLive(t.Context(), identityDuplicate); err != nil {
 		t.Fatal("known identity needed new budget", err)
 	}
+	waitHostedCaptureRefresh(t, a.service)
 	for _, payload := range []string{
 		`{"type":"track","message_id":"new-track","actor_id":"person","name":"page"}`,
 		`{"type":"identify","message_id":"new-identity","user_id":"person","anonymous_id":"anon","set":{"plan":"team"}}`,

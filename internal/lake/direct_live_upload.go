@@ -20,12 +20,16 @@ type directGroupUpload struct {
 	cancelPUT   context.CancelFunc
 	recordError func(error)
 	err         error
+	timing      *DirectLiveMemberTiming
+	putTimings  []directGroupPUTTiming
 }
 
 type directGroupPUTResult struct {
 	attempted bool
 	err       error
 }
+
+type directGroupPUTTiming struct{ started, ended time.Time }
 
 func (s *DuckLakeStore) uploadDirectLiveGroup(ctx context.Context, prepared []*directPreparedLive, deadline time.Time, stats *DirectLiveCycleStats) time.Duration {
 	if len(prepared) == 0 {
@@ -53,6 +57,7 @@ func (s *DuckLakeStore) uploadDirectLiveGroup(ctx context.Context, prepared []*d
 			continue
 		}
 		p.attemptID = upload.intent.AttemptID
+		upload.timing = p.member.Timing
 		upload.recordError = func(err error) {
 			p.outcome.Err = err
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -118,6 +123,9 @@ func (s *DuckLakeStore) uploadDirectGroup(ctx context.Context, uploads []*direct
 		default:
 			upload.putCtx, upload.cancelPUT = context.WithDeadline(upload.ctx, putDeadline)
 			upload.results = make([]directGroupPUTResult, len(upload.files))
+			if upload.timing != nil {
+				upload.putTimings = make([]directGroupPUTTiming, len(upload.files))
+			}
 			authorized = append(authorized, upload)
 		}
 	}
@@ -184,7 +192,13 @@ func (s *DuckLakeStore) runDirectGroupPUTs(uploads []*directGroupUpload) {
 					result.err = context.Cause(upload.putCtx)
 					continue
 				}
+				if upload.putTimings != nil {
+					upload.putTimings[i].started = time.Now()
+				}
 				result.attempted, result.err = upload.put(i)
+				if upload.putTimings != nil {
+					upload.putTimings[i].ended = time.Now()
+				}
 				<-s.directPUTSlots
 			}
 		})
@@ -217,10 +231,20 @@ func (u *directGroupUpload) put(i int) (bool, error) {
 
 func (u *directGroupUpload) recordPUTs(stats *DirectLiveCycleStats) {
 	var err error
+	var first, last time.Time
 	for i, result := range u.results {
 		if result.attempted {
 			stats.AttemptedPUTs++
 			stats.CompressedBytes += u.files[i].size
+			if u.putTimings != nil {
+				timing := u.putTimings[i]
+				if first.IsZero() || timing.started.Before(first) {
+					first = timing.started
+				}
+				if timing.ended.After(last) {
+					last = timing.ended
+				}
+			}
 		}
 		switch {
 		case !result.attempted:
@@ -231,6 +255,9 @@ func (u *directGroupUpload) recordPUTs(stats *DirectLiveCycleStats) {
 		if err == nil || errors.Is(result.err, context.DeadlineExceeded) {
 			err = result.err
 		}
+	}
+	if u.timing != nil && !first.IsZero() {
+		u.timing.Upload = last.Sub(first)
 	}
 	u.setError(err)
 }

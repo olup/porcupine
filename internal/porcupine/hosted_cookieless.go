@@ -5,41 +5,45 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
+	"sync"
+
+	"github.com/jackc/pgx/v5"
 )
 
-type hostedCookielessKeys struct{ db *sql.DB }
+type hostedCookielessKeys struct {
+	db      *sql.DB
+	capture *hostedCaptureCache
 
-func (k hostedCookielessKeys) CookielessKey(ctx context.Context, day string) ([]byte, error) {
-	var latest sql.NullString
-	shared, err := k.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer shared.Rollback()
-	if _, err = shared.ExecContext(ctx, `SELECT pg_advisory_xact_lock(1886352211,3)`); err != nil {
-		return nil, err
-	}
-	if err = shared.QueryRowContext(ctx, `SELECT max(day) FROM shared_cookieless_keys`).Scan(&latest); err != nil {
-		return nil, err
-	}
-	if latest.Valid && latest.String > day {
+	mu     sync.Mutex
+	day    string
+	secret []byte
+}
+
+func (k *hostedCookielessKeys) CookielessKey(ctx context.Context, day string) ([]byte, error) {
+	k.capture.mu.RLock()
+	latestSharedDay := k.capture.cookielessDay
+	k.capture.mu.RUnlock()
+
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if day < latestSharedDay || day < k.day {
 		return nil, errors.New("cookieless clock moved before the active identity day")
 	}
-	secret := make([]byte, 32)
-	if _, err = rand.Read(secret); err != nil {
+	if k.day == day {
+		return k.secret, nil
+	}
+	var candidate [32]byte
+	if _, err := rand.Read(candidate[:]); err != nil {
 		return nil, err
 	}
-	if _, err = shared.ExecContext(ctx, `INSERT INTO shared_cookieless_keys(day,secret) VALUES($1,$2) ON CONFLICT DO NOTHING`, day, secret); err != nil {
+	var secret []byte
+	ctx = context.WithValue(ctx, hostedCaptureQueryKey{}, true)
+	if err := k.db.QueryRowContext(ctx, `SELECT hosted_cookieless_key($1,$2)`, pgx.QueryExecModeExec, day, candidate[:]).Scan(&secret); err != nil {
 		return nil, err
 	}
-	if err = shared.QueryRowContext(ctx, `SELECT secret FROM shared_cookieless_keys WHERE day=$1`, day).Scan(&secret); err != nil {
-		return nil, err
+	if secret == nil {
+		return nil, errors.New("cookieless clock moved before the active identity day")
 	}
-	if _, err = shared.ExecContext(ctx, `DELETE FROM shared_cookieless_keys WHERE day<$1`, day); err != nil {
-		return nil, err
-	}
-	if err = shared.Commit(); err != nil {
-		return nil, err
-	}
+	k.day, k.secret = day, secret
 	return secret, nil
 }

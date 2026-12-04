@@ -38,14 +38,14 @@ Each worker processes up to 32 capture requests at a time. When all slots are oc
 
 | Buffer setting | Default |
 | --- | --- |
-| Dispatch trigger | 30 seconds in durable mode or 2 seconds in buffered mode, or 5 MiB for one project |
-| Per worker | 64 MiB, 100,000 rows, and 1,024 active projects |
+| Flush interval | 30 seconds in durable mode or 2 seconds in buffered mode |
+| Per worker | 64 MiB and 100,000 rows. The DuckDB writer also limits admission to 1,024 active projects. |
 | Per project | 8 MiB and 10,000 rows |
 | Concurrent flushes per worker | 8 |
 
 The buffer limits cover pending and in-flight work, including overhead. Size process memory for handlers, native engines, and caches too. Flush retries can keep events in memory beyond the timer. A query can return `delivery.pending_unknown: true` because its worker cannot inspect other workers' buffers. Verify the expected events in SQL before treating a deployment as drained.
 
-If a worker loses its PostgreSQL lease, `/readyz` returns 503 and the worker pauses write admission. The worker retains pending batches in memory and retries after acquiring a fresh lease. If recovery quarantines one project, all workers reject new ingestion for that project with `project_ingestion_quarantined` and `Retry-After: 1`. A successful recovery or flush clears the quarantine. [Instance status and quarantine reasons](instance-status.md#interpret-the-response)
+If a worker loses its PostgreSQL lease, `/readyz` returns 503 and the worker pauses write admission. The worker retains pending batches in memory and retries after acquiring a fresh lease. Capture authority invalidates on PostgreSQL notifications and pauses when the worker detects that the notification connection has closed or when the last successful version check is 33 seconds old. As workers observe a project quarantine, they reject ingestion for that project with `project_ingestion_quarantined` and `Retry-After: 1`. A successful recovery or flush clears the quarantine. [Instance status and quarantine reasons](instance-status.md#interpret-the-response)
 
 ### Durable admission
 
@@ -57,11 +57,15 @@ Scope the journal directory to the server user and protect the disk as event dat
 
 ### Tune the hosted flush timer
 
-In the hosted profile, set `acceptance.flush_interval` or `PORCUPINE_ACCEPTANCE_FLUSH_INTERVAL` to a duration from `1s` through `30s`. For example, use `"acceptance": {"mode": "buffered", "flush_interval": "10s"}`. When the setting is omitted, durable mode uses a 30-second timer and buffered mode uses a 2-second timer. A batch becomes eligible to flush when the oldest pending event reaches that age, the pending batch reaches 5 MiB, or it reaches one-third of the project event capacity (3,333 events by default). The count trigger gives the worker room to accept more events while the first batch commits. Requests stay atomic and traffic bursts can still fill the buffer.
+In the hosted profile, set `acceptance.flush_interval` or `PORCUPINE_ACCEPTANCE_FLUSH_INTERVAL` to a duration from `1s` through `30s`. For example, use `"acceptance": {"mode": "buffered", "flush_interval": "10s"}`. When the setting is omitted, durable mode uses a 30-second timer and buffered mode uses a 2-second timer. The `duckdb` writer uses a timer for each project based on its oldest pending event and can flush sooner at 5 MiB or one-third of its nominal event capacity. Requests stay atomic and traffic bursts can still fill the buffer.
 
 ### Choose the hosted live writer
 
-`acceptance.live_writer` defaults to `direct` in hosted mode. Set it to `duckdb` to use the DuckDB writer for all live flushes. `PORCUPINE_HOSTED_LIVE_WRITER` overrides the file. The direct writer groups eligible projects at a worker-wide flush tick. The 5 MiB and event count triggers can still flush a project early. Each group admits up to 16 projects and 32 MiB of buffered work, with a 25-second deadline. Later groups take the remaining due projects. Busy projects retry on a subsequent tick.
+`acceptance.live_writer` defaults to `direct` in hosted mode. Set it to `duckdb` to use the DuckDB writer for all live flushes. `PORCUPINE_HOSTED_LIVE_WRITER` overrides the file.
+
+The direct writer on each worker groups all ready projects once per flush interval. Groups have a 64 MiB charge limit and a 25-second deadline. If the ready work exceeds 64 MiB, the excess can depart in a separate group without waiting for the next tick. A worker can also flush early when its queue reaches 90% of its event or byte capacity, or a project reaches 75% of its nominal capacity. The oldest eligible project gets first choice, then projects under pressure. Retries honor backoff and retain the original batch ID. Monitor early and capacity-driven departures with `porcupine_flush_train_departures_total`.
+
+A direct-writer project can use up to twice its nominal queue limits of 10,000 events and 8 MiB. Borrowing requires the whole worker queue, including the new request and in-flight work, to fit within half of both its event and byte capacity. The worker always enforces the full queue limits.
 
 The direct writer supports the pinned unencrypted DuckLake 1.1 layout. A live flush for an encrypted catalog or another incompatible layout uses DuckDB for that project. The worker logs the project and reason and increments `porcupine_direct_live_fallbacks_total{reason}`. DuckDB serves queries and runs imports, mutations, and history cleanup. Hosted compaction uses Go for compatible Parquet and DuckDB for exceptional files. [Hosted maintenance](ducklake-cleanup.md#hosted-profile)
 
@@ -75,9 +79,9 @@ In one hosted test, each case sent 24 HTTP events to one project at one event pe
 
 ### Size hosted flush concurrency
 
-Set `acceptance.flush_concurrency` or `PORCUPINE_HOSTED_FLUSH_CONCURRENCY` to an integer from 1 through 16. The default is 8 per worker in both hosted modes. The limit applies to live flush dispatch and to the coordinator sessions shared by live flushes and other project writes. A project can hold only one write session across workers. Go compaction reads and encodes files before attempting the write lock. It skips busy projects and holds one coordinator slot during its bounded batch of uploads and catalog commits. DuckDB maintenance yields between units when a writer is waiting on the same project.
+Set `acceptance.flush_concurrency` or `PORCUPINE_HOSTED_FLUSH_CONCURRENCY` to an integer from 1 through 16. The default is 8 per worker in both hosted modes. The limit applies to live flush dispatch and to the coordinator sessions shared by live flushes and other project writes. The direct writer runs one normal group at a time. Oversized requests and split recovery can use the other flush slots. A project can hold only one write session across workers. Go compaction reads and encodes files before attempting the write lock. It skips busy projects and holds one coordinator slot during its bounded batch of uploads and catalog commits. DuckDB maintenance yields between units when a writer is waiting on the same project.
 
-The eight slots let more projects make progress while other flushes wait for PostgreSQL and S3. In the OVH test, an average of 3.48 of the four coordinator slots were busy while the engine and PostgreSQL used about one CPU core combined. On a two-core worker, eight flushes can still saturate CPU if batches grow or provider latency drops. Measure CPU with production-sized batches, queries, and maintenance before raising the limit.
+In an earlier OVH test, an average of 3.48 of the four coordinator slots were busy while the engine and PostgreSQL used about one CPU core combined. On a two-core worker, eight flushes can still saturate CPU if batches grow or provider latency drops. Measure CPU with production-sized batches, queries, and maintenance before raising the limit.
 
 Hosted analytical admission sets aside one of the two default query slots while live flushes are active. Queries already running can finish alongside flushes. Fallback compaction and history cleanup use a private engine within the worker memory budget.
 
@@ -119,7 +123,7 @@ The Go runtime includes journal data, HTTP handlers, and direct Parquet work. Di
 
 DuckDB's memory limit covers its buffer manager. The 16 MiB charge and cgroup headroom account for other memory approximately, so measure total process and cgroup usage with your workload. DuckDB can spill up to 256 MiB to each engine's temporary directory.
 
-Budget a PostgreSQL metadata connection for each resident engine and extra connections for transient engine work. Each coordinator session pins one connection from the control pool. That pool allows 16 connections plus one per configured flush slot above four, for 20 by default and 28 at 16 slots. The analytical registry pool has a separate ceiling of `max_open_projects` plus 16, or 80 by default. Multiply the per-worker budget by the number of workers and leave space for other PostgreSQL clients. Lower `max_open_projects` if resident engines exceed the database budget.
+Budget a PostgreSQL metadata connection for each resident engine, one session each for capture-authority and maintenance notifications, and extra connections for transient engine work. Each coordinator session pins one connection from the control pool. That pool allows 16 connections plus one per configured flush slot above four, for 20 by default and 28 at 16 slots. The analytical registry pool has a separate ceiling of `max_open_projects` plus 16, or 80 by default. Multiply the per-worker budget by the number of workers and leave space for other PostgreSQL clients. Lower `max_open_projects` if resident engines exceed the database budget.
 
 ## Drain a worker
 

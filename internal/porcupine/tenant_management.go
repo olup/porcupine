@@ -207,6 +207,9 @@ func (s *Service) managementUpdateTenant(ctx context.Context, input *TenantUpdat
 	if err := tx.Commit(); err != nil {
 		return nil, apierr.New(503, "tenant storage unavailable")
 	}
+	if input.Body.IngestionAllowed != nil {
+		s.invalidateHostedCapture()
+	}
 	out := &TenantOutput{}
 	out.Body.Tenant = t
 	return out, nil
@@ -241,6 +244,7 @@ func (s *Service) managementUpdateTenantBudgets(ctx context.Context, input *Tena
 	if err := tx.Commit(); err != nil {
 		return nil, apierr.New(503, "tenant storage unavailable")
 	}
+	s.invalidateHostedCapture()
 	out := &TenantOutput{}
 	out.Body.Tenant = t
 	return out, nil

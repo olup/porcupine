@@ -53,35 +53,36 @@ WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 AND object_key=$4 AND reti
 // CleanupHostedRetiredDirectUploads observes interrupted PUTs after project
 // deletion. The native registry tombstone and deletion authorization survive
 // the atomic schema drop. Previously unknown objects still need a witnessed
-// restore floor and grace before an exact-version deletion.
-func (s *DuckLakeStore) CleanupHostedRetiredDirectUploads(ctx context.Context, now, floor time.Time) error {
+// restore floor and grace before an exact-version deletion. A full batch
+// signals that additional work may be available at the next maintenance tick.
+func (s *DuckLakeStore) CleanupHostedRetiredDirectUploads(ctx context.Context, now, floor time.Time) (bool, error) {
 	_, fileBefore, err := HostedCleanupHorizon(s.Config, now, floor)
 	if err != nil {
-		return err
+		return false, err
 	}
 	r, ok := s.registry.(*postgresNativeRegistry)
 	if !ok || s.Remote == nil || !s.Config.Hosted {
-		return ErrHostedProjectNotReady
+		return false, ErrHostedProjectNotReady
 	}
 	ctx, cancel := context.WithTimeout(ctx, hostedCompactionTimeout)
 	defer cancel()
 	candidates, err := r.claimRetiredDirectUploads(ctx, now, fileBefore)
 	if err != nil {
-		return err
+		return false, err
 	}
 	for _, candidate := range candidates {
 		scope := candidate.scope
 		if scope.CatalogID != SharedNativeCatalogID(scope.Key.SourceID, scope.Key.ProjectID) || s.Remote.sourceID != scope.Key.SourceID {
-			return ErrProjectWriteFenceStale
+			return false, ErrProjectWriteFenceStale
 		}
 		if err := s.validateDirectUploadCleanupKey(scope, candidate.key); err != nil {
-			return err
+			return false, err
 		}
 		if _, err := s.reconcileDirectUpload(ctx, r, scope, candidate.directUploadCandidate, now); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return len(candidates) == directUploadSweepSize, nil
 }
 
 type retiredDirectUpload struct {

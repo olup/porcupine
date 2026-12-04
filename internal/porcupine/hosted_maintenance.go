@@ -5,13 +5,14 @@ import (
 	"errors"
 	"log/slog"
 	"strconv"
+	"time"
 
 	duckdb "github.com/duckdb/duckdb-go/v2"
 	"github.com/jackc/pgx/v5/pgconn"
-	"time"
 
 	eventapi "github.com/olup/porcupine/internal/event"
 	lakeapi "github.com/olup/porcupine/internal/lake"
+	"github.com/olup/porcupine/internal/observability"
 )
 
 type hostedMaintenance struct {
@@ -19,43 +20,114 @@ type hostedMaintenance struct {
 	done chan struct{}
 }
 
-// Each tick runs one bounded compaction group and one history cleanup pass.
-func (s *Service) startHostedMaintenance(interval time.Duration) *hostedMaintenance {
+func (h *hostedRuntime) wakeMaintenance() {
+	select {
+	case h.maintenanceWake <- struct{}{}:
+	default:
+	}
+}
+
+// A departure can wake maintenance once per scheduled interval. The timer
+// keeps compaction and cleanup running when there are no departures.
+func (s *Service) startHostedMaintenance(spacing time.Duration) *hostedMaintenance {
 	h := s.hosted
+	spacing = max(spacing, 5*time.Second)
 	ctx, stop := context.WithCancel(context.Background())
 	worker := &hostedMaintenance{stop: stop, done: make(chan struct{})}
 	go func() {
 		defer close(worker.done)
-		ticker := time.NewTicker(max(interval, 5*time.Second))
-		defer ticker.Stop()
+		wake := make(chan struct{}, 1)
+		listenerDone := make(chan struct{})
+		go func() {
+			defer close(listenerDone)
+			h.native.WatchHostedMaintenance(ctx, wake)
+		}()
+		defer func() { <-listenerDone }()
+		idle := time.NewTimer(spacing)
+		defer idle.Stop()
+		var nextPass time.Time
+		var nextProbe, nextRetiredSweep time.Time
 		for {
+			reason := "idle"
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
-				now := s.clock()
-				write, cancel := h.flusher.incarnation.writeContext(ctx)
-				err := h.native.CompactHostedGroupsDue(write, now, h.flusher.coordinator, s.beginHostedCompactionActivity, s.compactHostedProject)
-				cancel()
-				if err != nil && ctx.Err() == nil {
-					slog.Warn("hosted project compaction deferred", "error_code", hostedMaintenanceErrorCode(err))
+			case <-wake:
+				nextProbe = time.Time{}
+				continue
+			case <-h.maintenanceWake:
+				if time.Now().Before(nextPass) {
+					continue
 				}
-				if err := h.native.CleanupHostedDue(ctx, now, h.flusher.coordinator, s.cleanupHostedHistory); err != nil && ctx.Err() == nil {
-					slog.Warn("hosted history cleanup deferred", "error_code", hostedMaintenanceErrorCode(err))
+				reason = "departure"
+			case <-idle.C:
+			}
+			// Consume one pending registry notification before making a decision.
+			select {
+			case <-wake:
+				nextProbe = time.Time{}
+			default:
+			}
+			nextPass = time.Now().Add(spacing)
+			idle.Reset(spacing)
+			now := s.clock()
+			if !now.Before(nextProbe) {
+				if s.metrics != nil {
+					s.metrics.Add("porcupine_hosted_maintenance_probes_total", 1, observability.Label{Name: "reason", Value: reason})
 				}
-				if h.recoveryFloor != nil && !h.native.Config.DisableCleanup {
-					floor, err := h.recoveryFloor(ctx)
-					if err == nil {
-						err = h.native.CleanupHostedRetiredDirectUploads(ctx, now, floor)
-					}
-					if err != nil && !errors.Is(err, lakeapi.ErrHostedCleanupGuard) && ctx.Err() == nil {
-						slog.Warn("hosted direct upload cleanup deferred", "error_code", hostedMaintenanceErrorCode(err))
-					}
+				nextProbe = s.runDueHostedMaintenance(ctx, now)
+			}
+			if h.recoveryFloor != nil && !h.native.Config.DisableCleanup && !now.Before(nextRetiredSweep) {
+				var more bool
+				floor, err := h.recoveryFloor(ctx)
+				if err == nil {
+					more, err = h.native.CleanupHostedRetiredDirectUploads(ctx, now, floor)
+				}
+				// Claimed uploads already wait a minute before rechecking.
+				// After a partial sweep, check for peer work on that cadence.
+				if err == nil && !more || errors.Is(err, lakeapi.ErrHostedCleanupGuard) {
+					nextRetiredSweep = now.Add(time.Minute)
+				}
+				if err != nil && !errors.Is(err, lakeapi.ErrHostedCleanupGuard) && ctx.Err() == nil {
+					slog.Warn("hosted direct upload cleanup deferred", "error_code", hostedMaintenanceErrorCode(err))
 				}
 			}
 		}
 	}()
 	return worker
+}
+
+func (s *Service) runDueHostedMaintenance(ctx context.Context, now time.Time) time.Time {
+	h := s.hosted
+	compaction, cleanup, err := h.native.HostedMaintenanceDeadlines(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("hosted maintenance schedule deferred", "error_code", hostedMaintenanceErrorCode(err))
+		}
+		return now.Add(time.Minute)
+	}
+	if !compaction.IsZero() && !now.Before(compaction) {
+		write, cancel := h.flusher.incarnation.writeContext(ctx)
+		err := h.native.CompactHostedGroupsDue(write, now, h.flusher.coordinator, s.beginHostedCompactionActivity, s.compactHostedProject)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			slog.Warn("hosted project compaction deferred", "error_code", hostedMaintenanceErrorCode(err))
+		}
+	}
+	if !cleanup.IsZero() && !now.Before(cleanup) {
+		if err := h.native.CleanupHostedDue(ctx, now, h.flusher.coordinator, s.cleanupHostedHistory); err != nil && ctx.Err() == nil {
+			slog.Warn("hosted history cleanup deferred", "error_code", hostedMaintenanceErrorCode(err))
+		}
+	}
+	// A due schedule can have more work after one bounded pass. Recheck on
+	// the next tick. When both are quiet, also recover missed notifications.
+	next := now.Add(time.Minute)
+	for _, at := range []time.Time{compaction, cleanup} {
+		if !at.IsZero() && at.Before(next) {
+			next = at
+		}
+	}
+	return next
 }
 
 func (s *Service) beginHostedCompactionActivity(ctx context.Context, key lakeapi.ProjectWriteKey) (func() error, error) {
@@ -64,7 +136,7 @@ func (s *Service) beginHostedCompactionActivity(ctx context.Context, key lakeapi
 	finish := func() error { return f.finishProjectActivity(ctx, key.ProjectID, ticket) }
 	// Return the acknowledgement even on a failed begin. PostgreSQL may have
 	// committed the ticket before the connection lost the reply.
-	return finish, f.incarnation.beginActivity(ctx, f.publisher.control, key.ProjectID, ticket)
+	return finish, f.beginNativeActivity(ctx, key, ticket)
 }
 
 func (s *Service) compactHostedProject(ctx context.Context, session *lakeapi.ProjectWriteSession) (stats lakeapi.DuckLakeMaintenanceStats, err error) {

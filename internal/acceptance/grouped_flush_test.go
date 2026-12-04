@@ -4,25 +4,35 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/olup/porcupine/internal/observability"
 )
 
 func TestGroupedFlushBoundsAndOrder(t *testing.T) {
 	t.Parallel()
-	for _, limit := range []string{"projects", "bytes"} {
-		t.Run(limit, func(t *testing.T) {
+	for _, draining := range []bool{false, true} {
+		t.Run(fmt.Sprintf("draining=%v", draining), func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				c := testBufferConfig()
 				c.MaxFlushes = 1
+				c.TraceFlushes = true
 				var calls [][]string
+				var departures []FlushDeparture
+				var notifications int
 				c.FlushGroup = &FlushGroupConfig{
-					MaxProjects: 4, MaxBytes: c.MaxBytes, MaxDuration: time.Second,
+					MaxBytes:    2*bufferedInputBytes(testBufferBatch("a", 1).Events[0]) + 64,
+					MaxDuration: time.Second,
+					OnDeparture: func() { notifications++ },
 					Writer: func(ctx context.Context, batches []FlushBatch) []error {
+						departures = append(departures, *LiveFlushBoarding(ctx).Departure)
 						deadline, ok := ctx.Deadline()
 						if !ok || time.Until(deadline) != time.Second {
 							t.Error("group did not receive its configured deadline")
@@ -35,15 +45,21 @@ func TestGroupedFlushBoundsAndOrder(t *testing.T) {
 						return make([]error, len(batches))
 					},
 				}
-				if limit == "projects" {
-					c.FlushGroup.MaxProjects = 2
-				} else {
-					c.FlushGroup.MaxBytes = 2*bufferedInputBytes(testBufferBatch("a", 1).Events[0]) + 64
-				}
 				b := newTestBuffer(t, c, unexpectedSingleFlush(t))
+				synctest.Wait()
+				start := time.Now()
+				charges := make(map[string]int64)
 				for _, project := range []string{"z", "b", "c", "a", "y"} {
-					acceptGroupedTestBatch(t, b, project, 1)
+					batch := testBufferBatch(project, 1)
+					charges[project] = bufferedInputBytes(batch.Events[0])
+					if _, err := b.Accept(t.Context(), batch, Peer{}, false); err != nil {
+						t.Fatal(err)
+					}
 					time.Sleep(time.Nanosecond)
+				}
+				if !draining {
+					time.Sleep(time.Until(start.Add(c.FlushInterval)))
+					synctest.Wait()
 				}
 				if err := b.Drain(t.Context()); err != nil {
 					t.Fatal(err)
@@ -52,12 +68,40 @@ func TestGroupedFlushBoundsAndOrder(t *testing.T) {
 				if !slices.EqualFunc(calls, want, slices.Equal[[]string]) {
 					t.Fatalf("group calls %v, want %v", calls, want)
 				}
+				wantNotifications := 3
+				if draining {
+					wantNotifications = 0
+				}
+				if notifications != wantNotifications || len(departures) != len(want) {
+					t.Fatalf("got %d maintenance notifications and %d traces for %d departures", notifications, len(departures), len(want))
+				}
+				for i, projects := range want {
+					count := len(projects)
+					var bytes int64
+					for _, project := range projects {
+						bytes += charges[project]
+					}
+					trigger, closure := groupBytes, groupBytes
+					if draining {
+						trigger = groupDrain
+					} else if i == 0 {
+						trigger = groupTimer
+					}
+					if i == 2 {
+						closure = "time"
+					}
+					want := FlushDeparture{Trigger: trigger, Closure: closure, Interval: c.FlushInterval,
+						Events: count, Bytes: bytes, LeftBehind: 5 - i*2 - count}
+					if departures[i] != want {
+						t.Fatalf("departure %d got %+v, want %+v", i, departures[i], want)
+					}
+				}
 			})
 		})
 	}
 }
 
-func TestGroupedFlushThresholdsUseAnAvailableSlot(t *testing.T) {
+func TestGroupedFlushThresholdsBoardWaitingProjects(t *testing.T) {
 	t.Parallel()
 	for _, limit := range []string{"events", "bytes"} {
 		t.Run(limit, func(t *testing.T) {
@@ -66,21 +110,26 @@ func TestGroupedFlushThresholdsUseAnAvailableSlot(t *testing.T) {
 				type call struct {
 					batches []FlushBatch
 					finish  chan struct{}
+					trigger string
 				}
-				calls := make(chan call, 2)
+				calls := make(chan call, 3)
 				c := testBufferConfig()
+				c.TraceFlushes = true
+				var notifications int
 				c.MaxFlushes = 2
 				c.FlushInterval = time.Minute
 				if limit == "events" {
-					c.ProjectMaxEvents = 6
+					c.ProjectMaxEvents = 2
 				} else {
-					c.FlushBytes = 2 * bufferedInputBytes(testBufferBatch("c", 1).Events[0])
+					c.ProjectMaxBytes = 2*bufferedInputBytes(testBufferBatch("c", 1).Events[0]) + 64
+					c.FlushBytes = c.ProjectMaxBytes
 				}
 				c.FlushGroup = &FlushGroupConfig{
-					MaxProjects: 4, MaxBytes: c.MaxBytes, MaxDuration: time.Second,
+					MaxBytes: c.MaxBytes, MaxDuration: time.Second,
+					OnDeparture: func() { notifications++ },
 					Writer: func(ctx context.Context, batches []FlushBatch) []error {
 						finish := make(chan struct{})
-						calls <- call{batches, finish}
+						calls <- call{batches, finish, LiveFlushBoarding(ctx).Departure.Trigger}
 						results := make([]error, len(batches))
 						select {
 						case <-finish:
@@ -106,24 +155,325 @@ func TestGroupedFlushThresholdsUseAnAvailableSlot(t *testing.T) {
 					t.Fatalf("age trigger started %d cycles", len(calls))
 				}
 				group := <-calls
-				if len(group.batches) != 2 {
+				if len(group.batches) != 2 || group.trigger != groupTimer {
 					t.Fatalf("age trigger grouped %d projects", len(group.batches))
 				}
+				time.Sleep(time.Millisecond)
+				acceptGroupedTestBatch(t, b, "a", 1)
 				acceptGroupedTestBatch(t, b, "c", 2)
 				synctest.Wait()
-				if len(calls) != 1 || b.Snapshot().Inflight != 3 {
-					t.Fatal("threshold-triggered project did not flush while the age group was in flight")
+				if len(calls) != 0 || b.Snapshot().Inflight != 2 || len(group.batches[0].Events) != 1 {
+					t.Fatal("pending events joined or bypassed the cycle in flight")
 				}
-				single := <-calls
-				if len(single.batches) != 1 || single.batches[0].ProjectID != "c" || len(single.batches[0].Events) != 2 {
-					t.Fatalf("unexpected threshold call %v", single.batches)
-				}
-				close(single.finish)
 				close(group.finish)
+				synctest.Wait()
+				if len(calls) != 1 {
+					t.Fatalf("pressure triggered %d groups after the first group finished", len(calls))
+				}
+				next := <-calls
+				if next.trigger != groupPressure || len(next.batches) != 2 || next.batches[0].ProjectID != "a" || len(next.batches[0].Events) != 1 ||
+					next.batches[0].ID == group.batches[0].ID || next.batches[1].ProjectID != "c" || len(next.batches[1].Events) != 2 {
+					t.Fatalf("pressure departure did not board the waiting projects: %v", next.batches)
+				}
+				close(next.finish)
+				acceptGroupedTestBatch(t, b, "d", 1)
+				time.Sleep(c.FlushInterval - time.Millisecond - time.Nanosecond)
+				synctest.Wait()
+				if len(calls) != 0 {
+					t.Fatal("sent a third group before the next tick")
+				}
+				time.Sleep(time.Nanosecond)
+				synctest.Wait()
+				if len(calls) != 1 {
+					t.Fatalf("pressure departure changed the next scheduled tick: %d groups", len(calls))
+				}
+				last := <-calls
+				if last.trigger != groupTimer || len(last.batches) != 1 || last.batches[0].ProjectID != "d" {
+					t.Fatalf("next tick boarded unexpected work: %+v", last)
+				}
+				close(last.finish)
 				if err := b.Drain(t.Context()); err != nil {
 					t.Fatal(err)
 				}
+				if notifications != 3 {
+					t.Fatalf("got %d maintenance notifications for three departures", notifications)
+				}
 			})
+		})
+	}
+}
+
+func TestGroupedFlushFixedCadenceBoardsEveryProject(t *testing.T) {
+	t.Parallel()
+	for _, period := range []time.Duration{10 * time.Second, 30 * time.Second} {
+		t.Run(period.String(), func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				const projects, hotBatches, hotSize = 100, 42, 100
+				c := testBufferConfig()
+				c.FlushInterval = period
+				c.MaxProjects = 32
+				c.TraceFlushes = true
+				c.Metrics = observability.NewRegistry("hosted")
+				departures := make(chan FlushDeparture, 2)
+				c.FlushGroup = &FlushGroupConfig{
+					MaxBytes: 64 << 20, MaxDuration: 25 * time.Second,
+					Writer: func(ctx context.Context, batches []FlushBatch) []error {
+						if len(batches) != projects || batches[0].ProjectID != "hot" || len(batches[0].Events) != hotBatches*hotSize {
+							t.Errorf("train boarded %d projects or did not board the hot project's entire queue", len(batches))
+						}
+						select {
+						case departures <- *LiveFlushBoarding(ctx).Departure:
+						default:
+							t.Error("train departed more often than expected")
+						}
+						return make([]error, len(batches))
+					},
+				}
+				b := newTestBuffer(t, c, unexpectedSingleFlush(t))
+				synctest.Wait()
+				start := time.Now()
+				for cycle := 1; cycle <= 2; cycle++ {
+					for i := 1; i < projects; i++ {
+						acceptGroupedTestBatch(t, b, fmt.Sprintf("project-%03d", i), 1)
+					}
+					for range hotBatches {
+						acceptGroupedTestBatch(t, b, "hot", hotSize)
+						time.Sleep(period / (hotBatches + 1))
+					}
+					tick := start.Add(time.Duration(cycle) * period)
+					time.Sleep(time.Until(tick) - time.Nanosecond)
+					synctest.Wait()
+					if count := len(departures); count != 0 {
+						t.Fatalf("cycle %d started early with %d departures", cycle, count)
+					}
+					time.Sleep(time.Nanosecond)
+					synctest.Wait()
+					if count := len(departures); count != 1 {
+						t.Fatalf("cycle %d had %d departures, want 1", cycle, count)
+					}
+					got := <-departures
+					if got.Trigger != groupTimer || got.Closure != "time" || got.LeftBehind != 0 || got.Interval != period ||
+						got.Events != projects-1+hotBatches*hotSize || got.Bytes <= c.FlushBytes {
+						t.Fatalf("unexpected departure %+v", got)
+					}
+				}
+				if err := b.Drain(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				var metrics strings.Builder
+				c.Metrics.Write(&metrics, nil)
+				if want := `porcupine_flush_train_departures_total{profile="hosted",trigger="timer",closure="time"} 2`; !strings.Contains(metrics.String(), want) {
+					t.Fatalf("missing counter %q in %s", want, metrics.String())
+				}
+			})
+		})
+	}
+}
+
+func TestGroupedFlushBoardsOldestAndPressureProjects(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c := testBufferConfig()
+		c.ProjectMaxEvents = 2
+		var calls [][]string
+		c.FlushGroup = &FlushGroupConfig{
+			MaxBytes: 3*bufferedInputBytes(testBufferBatch("oldest", 1).Events[0]) + 64, MaxDuration: time.Second,
+			Writer: func(_ context.Context, batches []FlushBatch) []error {
+				var projects []string
+				for _, batch := range batches {
+					projects = append(projects, batch.ProjectID)
+				}
+				calls = append(calls, projects)
+				return make([]error, len(batches))
+			},
+		}
+		b := newTestBuffer(t, c, unexpectedSingleFlush(t))
+		for _, project := range []string{"oldest", "recent"} {
+			acceptGroupedTestBatch(t, b, project, 1)
+			time.Sleep(time.Nanosecond)
+		}
+		acceptGroupedTestBatch(t, b, "urgent", 2)
+		synctest.Wait()
+		if want := [][]string{{"oldest", "urgent"}, {"recent"}}; !slices.EqualFunc(calls, want, slices.Equal[[]string]) {
+			t.Fatalf("groups %v, want %v", calls, want)
+		}
+		if err := b.Drain(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestGroupedFlushWorkerPressureBoardsSmallProjects(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c := testBufferConfig()
+		c.MaxEvents, c.ProjectMaxEvents = 10, 10
+		calls := make(chan []FlushBatch, 1)
+		c.FlushGroup = &FlushGroupConfig{
+			MaxBytes: c.MaxBytes, MaxDuration: time.Second,
+			Writer: func(_ context.Context, batches []FlushBatch) []error {
+				calls <- batches
+				return make([]error, len(batches))
+			},
+		}
+		b := newTestBuffer(t, c, unexpectedSingleFlush(t))
+		for _, project := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
+			acceptGroupedTestBatch(t, b, project, 1)
+		}
+		synctest.Wait()
+		if len(calls) != 0 {
+			t.Fatal("worker flushed small projects below the queue pressure threshold")
+		}
+		acceptGroupedTestBatch(t, b, "i", 1)
+		synctest.Wait()
+		if len(calls) != 1 {
+			t.Fatalf("worker pressure started %d cycles, want 1", len(calls))
+		}
+		if group := <-calls; len(group) != 9 {
+			t.Fatalf("worker pressure boarded %d projects, want 9", len(group))
+		}
+		if err := b.Drain(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestGroupedFlushUsesSealedPrefixForByteLimit(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c := testBufferConfig()
+		eventBytes := bufferedInputBytes(testBufferBatch("p", 1).Events[0])
+		calls := make(chan []FlushBatch, 3)
+		finish := make(chan struct{})
+		c.FlushGroup = &FlushGroupConfig{
+			MaxBytes: 2*eventBytes + 64, MaxDuration: time.Second,
+			Writer: func(ctx context.Context, batches []FlushBatch) []error {
+				calls <- batches
+				select {
+				case <-finish:
+				case <-ctx.Done():
+				}
+				return make([]error, len(batches))
+			},
+		}
+		b := newTestBuffer(t, c, unexpectedSingleFlush(t))
+		acceptGroupedTestBatch(t, b, "p", 2)
+		time.Sleep(c.FlushInterval)
+		synctest.Wait()
+		for range 3 {
+			acceptGroupedTestBatch(t, b, "p", 1)
+		}
+		close(finish)
+		if err := b.Drain(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if len(calls) != 3 {
+			t.Fatalf("got %d grouped flushes, want 3", len(calls))
+		}
+		for _, count := range []int{2, 2, 1} {
+			if group := <-calls; len(group) != 1 || len(group[0].Events) != count {
+				t.Fatalf("grouped flush %v did not take a bounded prefix of %d events", group, count)
+			}
+		}
+	})
+}
+
+func TestGroupedFlushOversizedRequestCanProceedDuringAnotherTrain(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c := testBufferConfig()
+		c.MaxFlushes = 2
+		groupStarted, finishGroup := make(chan struct{}), make(chan struct{})
+		single := make(chan FlushBatch, 1)
+		c.FlushGroup = &FlushGroupConfig{
+			MaxBytes:    2 * bufferedInputBytes(testBufferBatch("a", 1).Events[0]),
+			MaxDuration: time.Second,
+			Writer: func(ctx context.Context, batches []FlushBatch) []error {
+				close(groupStarted)
+				select {
+				case <-finishGroup:
+				case <-ctx.Done():
+				}
+				return make([]error, len(batches))
+			},
+		}
+		b := newTestBuffer(t, c, func(_ context.Context, batch FlushBatch) error {
+			single <- batch
+			return nil
+		})
+		acceptGroupedTestBatch(t, b, "a", 1)
+		time.Sleep(c.FlushInterval)
+		<-groupStarted
+		acceptGroupedTestBatch(t, b, "b", 3)
+		synctest.Wait()
+		if len(single) != 1 {
+			t.Fatal("oversized request did not reach the fallback slot")
+		}
+		if batch := <-single; batch.ProjectID != "b" || len(batch.Events) != 3 || batch.CanSplit() {
+			t.Fatalf("fallback did not receive the whole request: %+v", batch)
+		}
+		close(finishGroup)
+		if err := b.Drain(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestGroupedFlushProjectBorrowsCapacity(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"events", "bytes"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			for _, reserve := range []bool{false, true} {
+				synctest.Test(t, func(t *testing.T) {
+					c := testBufferConfig()
+					workerHalf := 16
+					if reserve {
+						workerHalf = 8
+					}
+					if kind == "events" {
+						c.ProjectMaxEvents, c.MaxEvents = 4, 2*workerHalf
+					} else {
+						charge := bufferedInputBytes(testBufferBatch("p", 1).Events[0])
+						c.ProjectMaxBytes, c.FlushBytes = 4*charge, 4*charge
+						c.MaxBytes = 2 * (int64(workerHalf)*charge + 2*(bufferedProjectOverhead+1))
+					}
+					finish := make(chan struct{})
+					c.FlushGroup = &FlushGroupConfig{
+						MaxBytes: c.MaxBytes, MaxDuration: time.Second, BorrowProjectCapacity: true,
+						Writer: func(ctx context.Context, batches []FlushBatch) []error {
+							select {
+							case <-finish:
+							case <-ctx.Done():
+							}
+							return make([]error, len(batches))
+						},
+					}
+					b := newTestBuffer(t, c, unexpectedSingleFlush(t))
+					acceptGroupedTestBatch(t, b, "p", 4)
+					synctest.Wait()
+					if b.Snapshot().Inflight != 1 {
+						t.Fatal("expected the first project to be in flight")
+					}
+					borrow := 4
+					if reserve {
+						acceptGroupedTestBatch(t, b, "q", 2)
+						borrow = 2
+					}
+					acceptGroupedTestBatch(t, b, "p", borrow)
+					_, err := b.Accept(t.Context(), testBufferBatch("p", 1), Peer{}, false)
+					var failure *Failure
+					if !errors.As(err, &failure) || !failure.Pressure {
+						t.Fatalf("borrowed past bound (worker reserve %v): %v", reserve, err)
+					}
+					acceptGroupedTestBatch(t, b, "q", 1)
+					close(finish)
+					if err := b.Drain(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+				})
+			}
 		})
 	}
 }
@@ -136,11 +486,13 @@ func TestGroupedFlushRetriesAtNextTick(t *testing.T) {
 		c.RetryMin = 10 * time.Millisecond
 		maxDuration := 100 * time.Millisecond
 		calls := make(chan []FlushBatch, 2)
+		attempts := 0
 		c.FlushGroup = &FlushGroupConfig{
-			MaxProjects: 4, MaxBytes: c.MaxBytes, MaxDuration: maxDuration,
+			MaxBytes: c.MaxBytes, MaxDuration: maxDuration,
 			Writer: func(ctx context.Context, batches []FlushBatch) []error {
+				attempts++
 				calls <- slices.Clone(batches)
-				if len(batches) == 2 {
+				if attempts == 1 {
 					<-ctx.Done()
 					return []error{ctx.Err(), nil}
 				}
@@ -161,19 +513,81 @@ func TestGroupedFlushRetriesAtNextTick(t *testing.T) {
 		if snapshot := b.Snapshot(); len(calls) != 0 || snapshot.Events != 1 || snapshot.Inflight != 0 || !snapshot.failed {
 			t.Fatalf("group timeout did not release its successful member and defer its retry: %+v", snapshot)
 		}
+		acceptGroupedTestBatch(t, b, "c", 1)
 		time.Sleep(c.FlushInterval - maxDuration - c.RetryMin)
 		synctest.Wait()
 		if len(calls) != 1 {
 			t.Fatalf("next tick scheduled %d retries", len(calls))
 		}
 		retry := <-calls
-		if len(retry) != 1 || retry[0].ProjectID != "a" || retry[0].ID != first[0].ID {
-			t.Fatalf("retry changed project or batch ID: %v", retry)
+		if len(retry) != 2 || retry[0].ProjectID != "a" || retry[0].ID != first[0].ID || retry[1].ProjectID != "c" {
+			t.Fatalf("retry changed its batch or left the healthy peer behind: %v", retry)
 		}
 		if err := b.Drain(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestGroupedFlushDeferredRetryUsesProjectPressure(t *testing.T) {
+	t.Parallel()
+	for _, limit := range []string{"events", "bytes"} {
+		t.Run(limit, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				c := testBufferConfig()
+				c.FlushInterval = 30 * time.Second
+				c.RetryMin = 10 * time.Millisecond
+				if limit == "events" {
+					c.ProjectMaxEvents = 4
+				} else {
+					c.ProjectMaxBytes = 4*bufferedInputBytes(testBufferBatch("busy", 1).Events[0]) - 64
+					c.FlushBytes = c.ProjectMaxBytes
+				}
+				calls := make(chan FlushBatch, 2)
+				attempt := 0
+				c.FlushGroup = &FlushGroupConfig{
+					MaxBytes: c.MaxBytes, MaxDuration: time.Second,
+					Writer: func(_ context.Context, batches []FlushBatch) []error {
+						calls <- batches[0]
+						attempt++
+						if attempt == 1 {
+							return []error{ErrFlushDeferred}
+						}
+						return []error{nil}
+					},
+				}
+				b := newTestBuffer(t, c, unexpectedSingleFlush(t))
+				acceptGroupedTestBatch(t, b, "busy", 2)
+				synctest.Wait()
+				if len(calls) != 0 {
+					t.Fatal("initial batch flushed before the age tick")
+				}
+				time.Sleep(c.FlushInterval)
+				synctest.Wait()
+				first := nextFlush(t, calls)
+				time.Sleep(time.Nanosecond)
+				acceptGroupedTestBatch(t, b, "busy", 1)
+				time.Sleep(c.RetryMin - 2*time.Nanosecond)
+				synctest.Wait()
+				if len(calls) != 0 {
+					t.Fatal("pressure bypassed the retry backoff")
+				}
+				time.Sleep(time.Nanosecond)
+				synctest.Wait()
+				if len(calls) != 1 {
+					t.Fatalf("pressure scheduled %d retries when backoff elapsed, want 1", len(calls))
+				}
+				retry := <-calls
+				if retry.ID != first.ID || len(retry.Events) != 2 {
+					t.Fatalf("retry changed the sealed batch: %v", retry)
+				}
+				if err := b.Drain(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
 }
 
 func TestGroupedFlushJournalRestoresFailedMember(t *testing.T) {
@@ -197,7 +611,7 @@ func TestGroupedFlushJournalRestoresFailedMember(t *testing.T) {
 	c := testBufferConfig()
 	c.RetryMin, c.RetryMax = time.Hour, time.Hour
 	c.FlushGroup = &FlushGroupConfig{
-		MaxProjects: 4, MaxBytes: c.MaxBytes, MaxDuration: time.Second,
+		MaxBytes: c.MaxBytes, MaxDuration: time.Second,
 		Writer: func(_ context.Context, batches []FlushBatch) []error {
 			first <- batches
 			return []error{nil, errors.New("publication unavailable")}
@@ -262,10 +676,11 @@ func TestGroupedFlushDeferredMemberKeepsJournalAdmission(t *testing.T) {
 	}
 	c := testBufferConfig()
 	c.ProjectMaxEvents = 2
+	c.FlushInterval = time.Millisecond
 	c.RetryMin, c.RetryMax = time.Hour, time.Hour
 	attempted := make(chan FlushBatch, 1)
 	c.FlushGroup = &FlushGroupConfig{
-		MaxProjects: 4, MaxBytes: c.MaxBytes, MaxDuration: time.Second,
+		MaxBytes: c.MaxBytes, MaxDuration: time.Second,
 		Writer: func(_ context.Context, batches []FlushBatch) []error {
 			attempted <- batches[0]
 			return []error{ErrFlushDeferred}

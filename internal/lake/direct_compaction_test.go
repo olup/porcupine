@@ -324,7 +324,7 @@ func TestDuckLakeS3SharedPostgresDirectCompactionConcurrentWrites(t *testing.T) 
 	keys := newDirectLiveTestParquetKeys(t, writer, stale.Key.ProjectID, before)
 	orphans := slices.DeleteFunc(keys, func(key string) bool { return !strings.HasSuffix(key, "-compact-1.parquet") })
 	if len(orphans) != 1 {
-		t.Fatalf("stale savepoint left no staged output for reconciliation: %v", orphans)
+		t.Fatalf("stale compaction left no staged output for reconciliation: %v", orphans)
 	}
 	healthyKeys := directLiveTestParquetKeys(t, writer, healthy.Key.ProjectID)
 	assertDirectLiveTestOrphanCleanup(t, reader, coordinator, stale.Key, orphans, healthyKeys)
@@ -334,6 +334,76 @@ func TestDuckLakeS3SharedPostgresDirectCompactionConcurrentWrites(t *testing.T) 
 	}
 	if got := compactionTestQuery(t, reader, stale, `SELECT DISTINCT project_id FROM lake.current_events`); !slices.Equal(got, []string{stale.Key.ProjectID}) {
 		t.Fatalf("project deletion crossed the compacted project boundary: %v", got)
+	}
+}
+
+func TestDuckLakeS3SharedPostgresDirectCompactionRollsBackFailedMember(t *testing.T) {
+	t.Parallel()
+	skipInShort(t)
+	ctx, writer, reader, config := sharedNativeStores(t)
+	db := writer.SharedCatalog
+	coordinator := directLiveTestCoordinator(t, db)
+	healthy := newCompactionTestProject(t, reader, config.SharedSourceID, "healthy")
+	broken := newCompactionTestProject(t, reader, config.SharedSourceID, "broken")
+	peer := newCompactionTestProject(t, reader, config.SharedSourceID, "peer")
+	scopes := []HostedProjectScope{healthy, broken, peer}
+	plans := make([]hostedCompactionPlan, len(scopes))
+	before := make([]int64, len(scopes))
+	for i, scope := range scopes {
+		var checkpoint NativeEffectCheckpoint
+		for batch := range 3 {
+			checkpoint = appendCompactionTestEvents(t, writer, coordinator, scope, checkpoint, batch, 1)
+		}
+		plans[i] = compactionTestPlan(t, writer, scope, "current_events", "1")
+		before[i] = compactionTestSnapshot(t, writer, scope)
+	}
+
+	// Fail the last write for the broken project after the first two
+	// projects have changed their catalogs.
+	if _, err := db.ExecContext(ctx, `
+CREATE FUNCTION reject_compaction_upload_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN RAISE EXCEPTION 'injected compaction upload settlement failure'; END;
+$$;
+CREATE TRIGGER reject_compaction_upload_settlement BEFORE DELETE ON pc_native_direct_uploads
+FOR EACH ROW WHEN (OLD.project_id='broken') EXECUTE FUNCTION reject_compaction_upload_settlement()`); err != nil {
+		t.Fatal(err)
+	}
+	outcomes := writer.compactHostedGroup(ctx, coordinator, nil, plans)
+	assertCompactionTestSuccess(t, outcomes[0], 3)
+	assertCompactionTestSuccess(t, outcomes[2], 3)
+	if broken := outcomes[1]; broken.err == nil || broken.stats.Completed ||
+		!strings.Contains(broken.err.Error(), "injected compaction upload settlement failure") {
+		t.Fatalf("failed member outcome = %+v", broken)
+	}
+
+	for i, scope := range scopes {
+		wantSnapshot, wantFiles, wantUploads := before[i], 3, 1
+		if scope != broken {
+			wantSnapshot, wantFiles, wantUploads = before[i]+1, 1, 0
+		}
+		if snapshot := compactionTestSnapshot(t, writer, scope); snapshot != wantSnapshot {
+			t.Fatalf("%s snapshot = %d, want %d", scope.Key.ProjectID, snapshot, wantSnapshot)
+		}
+		rows := compactionTestQuery(t, reader, scope, `SELECT
+(SELECT count(*) FROM lake.current_events)::VARCHAR || '/' ||
+(SELECT count(*) FROM ducklake_list_files('lake','current_events'))::VARCHAR`)
+		if want := []string{fmt.Sprintf("6/%d", wantFiles)}; !slices.Equal(rows, want) {
+			t.Fatalf("%s layout = %v, want %v", scope.Key.ProjectID, rows, want)
+		}
+		var uploads int
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pc_native_direct_uploads
+WHERE source_id=$1 AND project_id=$2 AND state='uploaded'`, scope.Key.SourceID, scope.Key.ProjectID).Scan(&uploads); err != nil || uploads != wantUploads {
+			t.Fatalf("%s uploaded intents = %d, want %d: %v", scope.Key.ProjectID, uploads, wantUploads, err)
+		}
+	}
+	// PostgreSQL assigns separate xmin values when each member writes in a
+	// savepoint. Both successful writes should belong to the same transaction.
+	var healthyXID, peerXID string
+	if err := db.QueryRowContext(ctx, `SELECT
+ (SELECT xmin::text FROM `+SharedNativeSchema(healthy.CatalogID)+`.ducklake_snapshot WHERE snapshot_id=$1),
+ (SELECT xmin::text FROM `+SharedNativeSchema(peer.CatalogID)+`.ducklake_snapshot WHERE snapshot_id=$2)`,
+		before[0]+1, before[2]+1).Scan(&healthyXID, &peerXID); err != nil || healthyXID != peerXID {
+		t.Fatalf("healthy snapshots have transaction IDs %q and %q: %v", healthyXID, peerXID, err)
 	}
 }
 

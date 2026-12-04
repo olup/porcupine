@@ -45,8 +45,8 @@ func (s *Service) tenantOwnedPrincipals() string {
 
 func (s *Service) registerTenantDeletion(api huma.API, op func(string, string, string, string, auth.OperationAccess, int) huma.Operation) {
 	operator := auth.OperationAccess{Permission: "instance:admin"}
-	start := op("delete-tenant", "DELETE", "/api/v1/tenants/{tenant_id}", "Block this tenant immediately and start resumable deletion; deployment operator only", operator, 202)
-	start.Description = "The durable fence blocks ingestion and resource access before cleanup. Retry the same tenant ID. Customer-owned published pipeline outputs are excluded. logically_deleted never claims that S3 object versions or backups have been purged."
+	start := op("delete-tenant", "DELETE", "/api/v1/tenants/{tenant_id}", "Fence this tenant and start resumable deletion. Requires deployment operator access.", operator, 202)
+	start.Description = "The durable fence blocks resource access and new hosted live flush authorization before cleanup. Other hosted workers update capture authority on notification, with a fallback version check within 33 seconds. Retry the same tenant ID. Customer-owned published pipeline outputs are excluded. logically_deleted never claims that S3 object versions or backups have been purged."
 	huma.Register(api, start, s.managementDeleteTenant)
 	huma.Register(api, op("get-tenant-deletion", "GET", "/api/v1/tenants/{tenant_id}/deletion", "Read deletion progress after tenant removal; deployment operator only", operator, 200), s.managementTenantDeletion)
 }
@@ -122,7 +122,7 @@ func (s *Service) beginTenantDeletion(ctx context.Context, tenant string) error 
 		return err
 	}
 	if deleted {
-		return tx.Commit()
+		return s.commitTenantCaptureFence(tx)
 	}
 	lock := ""
 	if s.shared != nil {
@@ -168,7 +168,15 @@ SELECT id,tenant_id,0 FROM projects WHERE tenant_id=$1 ON CONFLICT(project_id) D
 			return err
 		}
 	}
-	return tx.Commit()
+	return s.commitTenantCaptureFence(tx)
+}
+
+func (s *Service) commitTenantCaptureFence(tx *sql.Tx) error {
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.invalidateHostedCapture()
+	return nil
 }
 
 // Assign ownership to credentials issued before it was recorded at creation.

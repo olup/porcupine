@@ -188,22 +188,6 @@ LEFT JOIN ` + table + ` p ON p.source_id=c.source_id AND p.project_id=c.project_
 WHERE c.source_id=$1 AND c.ready=1 AND c.deleted=0 AND (p.next_attempt IS NULL OR p.next_attempt<=$2)`
 }
 
-func (r *postgresNativeRegistry) hostedMaintenanceDue(ctx context.Context, table string, at time.Time) (bool, error) {
-	ctx, cancel := r.metadataContext(ctx)
-	defer cancel()
-	var fingerprint string
-	var due bool
-	err := r.db.QueryRowContext(ctx, `SELECT fingerprint,EXISTS(SELECT 1 `+nativeDueProjects(table)+`)
-FROM pc_native_sources WHERE source_id=$1`, r.source, at.UnixMilli()).Scan(&fingerprint, &due)
-	if err != nil {
-		return false, err
-	}
-	if r.source == "" || fingerprint != r.fingerprint {
-		return false, errors.New("shared analytical storage configuration changed")
-	}
-	return due, nil
-}
-
 func (r *postgresNativeRegistry) claimDue(ctx context.Context, table string, at, next time.Time) (nativeCleanupAttempt, error) {
 	ctx, cancel := r.metadataContext(ctx)
 	defer cancel()
@@ -217,19 +201,34 @@ func (r *postgresNativeRegistry) claimDue(ctx context.Context, table string, at,
 	defer tx.Rollback()
 	// The project row may become lockable after a concurrent claim commits.
 	// Recheck the actual conflict row even if the candidate snapshot was stale.
-	err = tx.QueryRowContext(ctx, `WITH candidate AS (
+	var valid bool
+	var project sql.NullString
+	err = tx.QueryRowContext(ctx, `WITH source AS MATERIALIZED (
+SELECT 1 FROM pc_native_sources WHERE source_id=$1 AND fingerprint=$5 AND source_id<>''
+), candidate AS (
 SELECT c.source_id,c.project_id `+nativeDueProjects(table)+`
+AND EXISTS(SELECT 1 FROM source)
 ORDER BY coalesce(p.last_attempt,0),c.project_id FOR UPDATE OF c SKIP LOCKED LIMIT 1
-)
+), claimed AS (
 INSERT INTO `+table+`(source_id,project_id,attempt_id,next_attempt,last_attempt,state)
 SELECT source_id,project_id,$3,$4,$2,'running' FROM candidate
 ON CONFLICT(source_id,project_id) DO UPDATE
 SET attempt_id=excluded.attempt_id,next_attempt=excluded.next_attempt,last_attempt=excluded.last_attempt,state='running'
 WHERE `+table+`.next_attempt<=$2
-RETURNING project_id`, r.source, at.UnixMilli(), a.ID, next.UnixMilli()).Scan(&a.ProjectID)
+RETURNING project_id
+)
+SELECT EXISTS(SELECT 1 FROM source),p.project_id FROM (SELECT 1) v LEFT JOIN claimed p ON true`,
+		r.source, at.UnixMilli(), a.ID, next.UnixMilli(), r.fingerprint).Scan(&valid, &project)
 	if err != nil {
 		return a, err
 	}
+	if !valid {
+		return a, errors.New("DuckLake source unavailable")
+	}
+	if !project.Valid {
+		return a, sql.ErrNoRows
+	}
+	a.ProjectID = project.String
 	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
 		return a, context.DeadlineExceeded
 	}

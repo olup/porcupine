@@ -3,6 +3,7 @@ package lake
 import (
 	"context"
 	"database/sql"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -57,7 +58,7 @@ INSERT INTO ` + schema + `.ducklake_partition_info VALUES(1,1,NULL);`)
 	}
 	plan := func(sweep bool, tier, firstID, count int) hostedCompactionRawSchedule {
 		t.Helper()
-		unit, raw, err := registry.planHostedCompaction(ctx, key, at, sweep)
+		unit, raw, err := registry.planHostedCompaction(ctx, catalog.CatalogID, at, sweep)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -89,7 +90,7 @@ INSERT INTO ` + schema + `.ducklake_partition_info VALUES(1,1,NULL);`)
 	plan(false, 1, 1, hostedCompactionTierOneFiles)
 	exec(`INSERT INTO ` + schema + `.ducklake_delete_file VALUES(1,1,1)`)
 	plan(false, 0, 0, 0)
-	if native, err := registry.hostedCompactionNeedsNative(ctx, key.ProjectID, false); err != nil || !native {
+	if native, err := registry.hostedCompactionNeedsNative(ctx, catalog.CatalogID, false); err != nil || !native {
 		t.Fatal("historical attached deletes were not reserved for native compaction", native, err)
 	}
 
@@ -98,6 +99,43 @@ INSERT INTO ` + schema + `.ducklake_partition_info VALUES(1,1,NULL);`)
 	plan(false, 1, 512, 11)
 	seed(1024, hostedCompactionTierTwoFiles-1, 1, 500, 100_000, "6", "-compact-1")
 	plan(false, 1, 512, 11)
+	plan(true, 2, 1024, hostedCompactionTierTwoFiles-1)
+	other := SharedNativeCatalogID(registry.source, "other")
+	otherSchema := `"` + SharedNativeSchema(other) + `"`
+	exec(`CREATE SCHEMA ` + otherSchema)
+	t.Cleanup(func() { _, _ = db.ExecContext(context.Background(), `DROP SCHEMA IF EXISTS `+otherSchema+` CASCADE`) })
+	for _, table := range []string{"ducklake_table", "ducklake_snapshot", "ducklake_data_file", "ducklake_file_partition_value", "ducklake_partition_info", "ducklake_delete_file", "ducklake_metadata"} {
+		exec(`CREATE VIEW ` + otherSchema + `.` + table + ` AS SELECT * FROM ` + schema + `.` + table)
+	}
+	claims := []hostedGroupedCompactionClaim{
+		{nativeCleanupAttempt: nativeCleanupAttempt{ProjectID: key.ProjectID}, catalogID: catalog.CatalogID, sweep: at},
+		{nativeCleanupAttempt: nativeCleanupAttempt{ProjectID: "other"}, catalogID: other, sweep: at.Add(time.Hour)},
+	}
+	inventories := registry.prefetchHostedCompaction(ctx, claims, at)
+	if len(inventories) != len(claims) {
+		t.Fatalf("grouped planner returned %d inventories, want %d", len(inventories), len(claims))
+	}
+	for i, claim := range claims {
+		unit, raw, err := registry.planHostedCompaction(ctx, claim.catalogID, at, !claim.sweep.After(at))
+		got := inventories[i]
+		if err != nil || got.unit.table != unit.table || got.unit.tier != unit.tier || got.unit.bytes != unit.bytes ||
+			!slices.Equal(got.unit.fileIDs, unit.fileIDs) || got.raw != raw {
+			t.Fatalf("grouped inventory %d = %+v, want %+v and %+v: %v", i, got, unit, raw, err)
+		}
+	}
+	// An omitted direct unit can still need a native rewrite. The grouped
+	// snapshot evaluates the same gate as the per-project fallback.
+	exec(`UPDATE ` + schema + `.ducklake_data_file SET end_snapshot=3 WHERE data_file_id>=512`)
+	exec(`UPDATE ` + schema + `.ducklake_delete_file SET end_snapshot=NULL WHERE data_file_id=1`)
+	if got := registry.prefetchHostedCompaction(ctx, claims, at); len(got) != 2 || !got[0].native.Valid || !got[0].native.Bool || got[1].native.Valid {
+		t.Fatalf("grouped planner did not gate the native rewrite by the sweep deadline: %+v", got)
+	}
+	exec(`UPDATE ` + schema + `.ducklake_delete_file SET end_snapshot=1 WHERE data_file_id=1`)
+	exec(`UPDATE ` + schema + `.ducklake_data_file SET end_snapshot=NULL WHERE data_file_id>=512`)
+	exec(`DROP SCHEMA ` + otherSchema + ` CASCADE`)
+	if got := registry.prefetchHostedCompaction(ctx, claims, at); got != nil {
+		t.Fatalf("grouped planner did not defer on missing schema: %+v", got)
+	}
 	plan(true, 2, 1024, hostedCompactionTierTwoFiles-1)
 	seed(1024+hostedCompactionTierTwoFiles-1, 1, 3, 500, 100_000, "6", "-compact-1")
 	seed(1024+hostedCompactionTierTwoFiles, 1, 3, 500, 100_000, "6", "-compact-1")
@@ -125,6 +163,9 @@ func TestSharedPostgresHostedCompactionThresholdWake(t *testing.T) {
 	_, attempts, err := registry.claimHostedCompactionGroup(ctx, at)
 	if err != nil || len(attempts) != 1 {
 		t.Fatal(attempts, err)
+	}
+	if got, want := attempts[0].catalogID, SharedNativeCatalogID(registry.source, project); got != want {
+		t.Fatalf("claimed catalog ID = %q, want %q", got, want)
 	}
 	attempts[0].sweep = at.Add(time.Hour)
 	finish := func(a hostedGroupedCompactionClaim) {

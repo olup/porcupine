@@ -348,6 +348,7 @@ func (s *Service) oauthRevoke(w http.ResponseWriter, r *http.Request) {
 		oauthTokenError(w, 503, "temporarily_unavailable")
 		return
 	}
+	s.invalidateHostedCapture()
 	w.WriteHeader(200)
 }
 
