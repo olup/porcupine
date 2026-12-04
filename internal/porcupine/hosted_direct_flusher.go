@@ -237,6 +237,9 @@ func (m hostedDirectFlushMember) finish(ctx context.Context, outcome lakeapi.Dir
 		if errors.Is(outcome.Err, lakeapi.ErrDirectBufferBusy) {
 			return errors.Join(acceptance.ErrFlushDeferred, outcome.Err)
 		}
+		if outcome.PUTTimedOut && ctx.Err() == nil {
+			return errors.Join(acceptance.ErrFlushUploadTimeout, outcome.Err)
+		}
 		// Only a member-specific timeout can trigger recovery before splitting.
 		if outcome.MemberTimedOut && m.prepared.canSplit {
 			return m.prepared.finish(ctx, nil, outcome.Err)

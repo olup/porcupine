@@ -37,6 +37,10 @@ var ErrBatchTooLarge = errors.New("hosted live batch exceeds output limits")
 // outcome before trying smaller batches.
 var ErrNativeFlushTimeout = errors.New("hosted live native write timed out")
 
+// ErrFlushUploadTimeout schedules a sealed journal batch after retry backoff.
+// Its Parquet PUT timed out before the batch reached the native catalog commit.
+var ErrFlushUploadTimeout = errors.New("hosted live Parquet upload timed out")
+
 // ErrSplitLiveBatch confirms that a successor fence and native history ruled
 // out any commit for the original batch.
 var ErrSplitLiveBatch = errors.New("hosted live batch can be split after recovery")
@@ -127,6 +131,7 @@ type bufferedProject struct {
 	running          bool
 	retryDelay       time.Duration
 	retryAt          time.Time
+	retryUpload      bool
 	admissionBlocked bool
 	quarantine       string
 }
@@ -613,6 +618,7 @@ func (b *Buffer) complete(result flushCompletion) {
 		return
 	}
 	p.running = false
+	p.retryUpload = false
 	b.running--
 	if result.grouped {
 		b.groupRunning--
@@ -690,6 +696,7 @@ func (b *Buffer) complete(result flushCompletion) {
 		if errors.Is(result.err, ErrNativeFlushTimeout) && p.ready[0].CanSplit() {
 			p.ready[0].recoverFirst = true
 		}
+		p.retryUpload = b.journal != nil && projectCode == "" && errors.Is(result.err, ErrFlushUploadTimeout)
 		switch {
 		case projectCode != "" && p.quarantine != projectCode:
 			p.quarantine = projectCode

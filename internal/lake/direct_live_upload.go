@@ -20,10 +20,12 @@ type directGroupUpload struct {
 	cancelPUT   context.CancelFunc
 	recordError func(error)
 	err         error
+	putTimedOut bool
 }
 
 type directGroupPUTResult struct {
 	attempted bool
+	timedOut  bool
 	err       error
 }
 
@@ -55,6 +57,7 @@ func (s *DuckLakeStore) uploadDirectLiveGroup(ctx context.Context, prepared []*d
 		p.attemptID = upload.intent.AttemptID
 		upload.recordError = func(err error) {
 			p.outcome.Err = err
+			p.outcome.PUTTimedOut = upload.putTimedOut
 			if errors.Is(err, context.DeadlineExceeded) {
 				p.timeout = "upload"
 			}
@@ -184,7 +187,7 @@ func (s *DuckLakeStore) runDirectGroupPUTs(uploads []*directGroupUpload) {
 					result.err = context.Cause(upload.putCtx)
 					continue
 				}
-				result.attempted, result.err = upload.put(i)
+				*result = upload.put(i)
 				<-s.directPUTSlots
 			}
 		})
@@ -202,25 +205,30 @@ func (s *DuckLakeStore) runDirectGroupPUTs(uploads []*directGroupUpload) {
 	workers.Wait()
 }
 
-func (u *directGroupUpload) put(i int) (bool, error) {
+func (u *directGroupUpload) put(i int) directGroupPUTResult {
 	if err := context.Cause(u.putCtx); err != nil {
-		return false, err
+		return directGroupPUTResult{err: err}
 	}
 	timeout := time.Duration(u.catalog.remote.Config.RequestTimeoutSeconds) * time.Second
 	ctx, cancel := context.WithTimeout(u.putCtx, timeout)
 	defer cancel()
-	if err := u.catalog.upload(ctx, u.files[i], u.intent.Keys[i]); err != nil {
-		return true, directLivePhaseError(ctx, err)
+	err := directLivePhaseError(ctx, u.catalog.upload(ctx, u.files[i], u.intent.Keys[i]))
+	return directGroupPUTResult{
+		attempted: true,
+		timedOut:  errors.Is(err, context.DeadlineExceeded) && u.ctx.Err() == nil,
+		err:       err,
 	}
-	return true, nil
 }
 
 func (u *directGroupUpload) recordPUTs(stats *DirectLiveCycleStats) {
 	var err error
+	var timedOut, otherPUTError bool
 	for i, result := range u.results {
 		if result.attempted {
 			stats.AttemptedPUTs++
 			stats.CompressedBytes += u.files[i].size
+			timedOut = timedOut || result.timedOut
+			otherPUTError = otherPUTError || result.err != nil && !result.timedOut
 		}
 		switch {
 		case !result.attempted:
@@ -232,5 +240,6 @@ func (u *directGroupUpload) recordPUTs(stats *DirectLiveCycleStats) {
 			err = result.err
 		}
 	}
+	u.putTimedOut = timedOut && !otherPUTError
 	u.setError(err)
 }

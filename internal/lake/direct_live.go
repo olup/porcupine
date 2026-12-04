@@ -61,6 +61,7 @@ type DirectLiveOutcome struct {
 	Err            error
 	FallbackReason string // Preparation refused this batch before staging effects or objects.
 	MemberTimedOut bool   // A member's own phase deadline expired during precommit work.
+	PUTTimedOut    bool   // A Parquet PUT was in flight when its upload deadline expired.
 }
 
 // DirectLiveCycleStats counts attempted catalog and upload operations, including
