@@ -1,6 +1,6 @@
 # Host Porcupine
 
-Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.30.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
+Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.30.1). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
 
 <a id="choose-a-storage-mode"></a>
 
@@ -63,6 +63,12 @@ Review [persistent storage and memory settings](reference/hosting-options.md#per
 ## Upgrade
 
 Follow the steps for your installed version.
+
+### Upgrade from v0.30.0
+
+v0.30.1 applies no migrations. Historical imports batch canonical writes within each committed chunk, reducing small Parquet files while keeping the existing deduplication and recovery protocol. Hosted workers also reuse verified installed DuckDB extensions and automatically reopen quarantined query engines after stalled scopes return and their reservations clear.
+
+Drain and restart hosted workers on the new image; durable workers replay pending batches after restart. Resume interrupted imports using their existing jobs. To return to v0.30.0, restart on that image; no restore is needed.
 
 ### Upgrade from v0.29.0
 
