@@ -56,6 +56,7 @@ func decodeDirectLiveUUIDWindow(snapshot sql.NullInt64, raw []byte) (directLiveU
 type directLiveFileMutation struct {
 	files, retired, stats string
 	claimArgs             []any
+	committedAt           time.Time
 }
 
 // The prepared statistics and pinned snapshot come from the same read. A
@@ -65,7 +66,7 @@ const directLiveCommitClaimCTEs = directSnapshotHeadCTE + `, claimed AS (
  INSERT INTO meta.ducklake_snapshot(snapshot_id,snapshot_time,schema_version,next_catalog_id,next_file_id)
  SELECT snapshot_id+1,clock_timestamp(),schema_version,next_catalog_id,$23 FROM latest
  WHERE snapshot_id=$4::bigint-1 AND schema_version=$19 AND next_catalog_id=$20 AND next_file_id=$21 AND snapshot_time=$22
- RETURNING snapshot_id
+ RETURNING snapshot_id,snapshot_time
 ), changed AS (
  INSERT INTO meta.ducklake_snapshot_changes(snapshot_id,changes_made,author,commit_extra_info)
  SELECT snapshot_id,$24,CASE WHEN $25<>'' THEN 'porcupine-bookkeeping-v1' END,nullif($25,'') FROM claimed
@@ -90,9 +91,12 @@ func (s *DuckLakeStore) writeDirectLiveMetadata(ctx context.Context, tx *sql.Tx,
 	p.stats.AttemptedPGStatements++
 	var result directLiveMutationResult
 	err := tx.QueryRowContext(ctx, "WITH "+mutationSQL.ctes+" SELECT "+mutationSQL.result,
-		directCatalogArgs(mutationSQL.args)...).Scan(&result.scopeID, &result.uploaded, &result.snapshotClaimed)
+		directCatalogArgs(mutationSQL.args)...).Scan(&result.scopeID, &result.uploaded, &result.snapshotClaimed, &result.snapshotTime)
 	if err != nil {
 		return 0, directSnapshotWriteError(err)
+	}
+	if mutation != nil && result.snapshotTime.Valid {
+		mutation.committedAt = result.snapshotTime.Time
 	}
 	return result.scopeID.Int64, result.validate(completedUploads)
 }
@@ -101,6 +105,7 @@ type directLiveMutationResult struct {
 	scopeID         sql.NullInt64
 	uploaded        int
 	snapshotClaimed bool
+	snapshotTime    sql.NullTime
 }
 
 func (r directLiveMutationResult) validate(completedUploads int) error {
@@ -147,11 +152,12 @@ func directLiveMutationSQL(p *directPreparedLive, snapshot int64, mutation *dire
 	args := []any{scope.Key.SourceID, scope.Key.ProjectID, scope.StreamID,
 		snapshot, int64(p.window), uuids, admitted, cutoff, limit, p.member.Batch.ID, p.duplicateFingerprint,
 		scope.CatalogID, p.fence.Epoch, p.fence.AcquisitionID, p.attemptID}
-	prefix, guard, claimed := "", "", "true"
+	prefix, guard, claimed, snapshotTime := "", "", "true", "NULL::timestamptz"
 	files, retired, statistics := "$16", "$17", "$18"
 	if mutation != nil && len(mutation.claimArgs) > 0 {
 		prefix = p.catalog.sql(directLiveCommitClaimCTEs)
 		claimed = "EXISTS (SELECT FROM changed)"
+		snapshotTime = "(SELECT snapshot_time FROM claimed)"
 		guard = " WHERE " + claimed
 		files = "(SELECT $16::jsonb FROM changed)"
 		retired = "(SELECT $17::jsonb FROM changed)"
@@ -165,7 +171,7 @@ func directLiveMutationSQL(p *directPreparedLive, snapshot int64, mutation *dire
 		args = append(args, mutation.claimArgs...)
 	}
 	return directLiveMutationQuery{ctes: ctes, args: args,
-		result: "(SELECT scope_id FROM position),(SELECT count(*) FROM uploads)," + claimed}
+		result: "(SELECT scope_id FROM position),(SELECT count(*) FROM uploads)," + claimed + "," + snapshotTime}
 }
 
 func directLiveIndexCTEs(incoming, guard string) string {

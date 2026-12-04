@@ -109,7 +109,7 @@ func seedHostedListEvents(t *testing.T, ctx context.Context, writer *DuckLakeSto
 
 func readLegacyHostedListEvents(t *testing.T, ctx context.Context, r *HostedReader, project string, limit int) []event.Event {
 	t.Helper()
-	p, release, err := r.lease(ctx, project)
+	p, release, err := r.store.leaseHostedProjectExisting(ctx, project)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -5,8 +5,8 @@ import (
 	"time"
 )
 
-// WarmQueryEngine starts DuckDB and loads extensions without attaching a
-// catalog. The caller schedules at most one warmup on this worker.
+// WarmQueryEngine prepares DuckDB and can attach a validated local catalog.
+// The caller schedules at most one warmup on this worker.
 func (r *HostedReader) WarmQueryEngine(ctx context.Context, project string) {
 	s := r.store
 	key := hostedQueryEngineKey(project)
@@ -21,9 +21,24 @@ func (r *HostedReader) WarmQueryEngine(ctx context.Context, project string) {
 	s.opening[key] = pending
 	s.Mu.Unlock()
 
-	// A foreground query must hold project activity before touching the
-	// catalog, configuring a Parquet route, or accessing project objects.
-	p, err := s.prepareHostedQueryEngine(ctx, project)
+	var p *ProjectLake
+	var err error
+	if s.queryParquet != nil {
+		metadata, unpin := s.queryMirror.peek(project)
+		if metadata != nil {
+			// A validated generation can attach using only local metadata and
+			// a loopback route. Reads that validate against project objects wait
+			// for a foreground lease.
+			if metadata.engineValidated.Load() && metadata.relativePaths {
+				p, err = s.openHostedQueryEngine(ctx, nil, metadata, unpin)
+			} else {
+				unpin()
+			}
+		}
+	}
+	if p == nil && err == nil {
+		p, err = s.prepareHostedQueryEngine(ctx, project)
+	}
 	if err == nil {
 		p.idleMemoryBytes = hostedEngineMemory(p.DB)
 		p.lastUsed = time.Now()
@@ -34,6 +49,9 @@ func (r *HostedReader) WarmQueryEngine(ctx context.Context, project string) {
 		err = ctx.Err()
 		if err == nil && (s.memoryBudget.UnderPressure() || p.idleMemoryBytes > int64(s.Config.MemoryLimitMB)<<20) {
 			err = ErrHostedEngineMemory
+		}
+		if err == nil && p.query.metadata != nil && !s.queryMirror.isCurrent(project, p.query.metadata) {
+			err = errHostedQueryGenerationChanged
 		}
 	}
 	err = s.completeHostedQueryOpenLocked(key, pending, p, err)
@@ -47,7 +65,7 @@ func (r *HostedReader) WarmQueryEngine(ctx context.Context, project string) {
 // A speculative open uses spare capacity. Foreground reads and writes can
 // evict idle engines or retry on pressure using their normal admission rules.
 func (s *DuckLakeStore) hasWarmEngineRoomLocked(key string) bool {
-	if !s.Config.Hosted || s.closed || s.deletionActive ||
+	if !s.Config.Hosted || s.queryMirror == nil || s.closed || s.deletionActive ||
 		s.Projects[key] != nil || s.opening[key] != nil ||
 		len(s.Projects)+len(s.opening) >= s.Config.MaxOpenProjects {
 		return false

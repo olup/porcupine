@@ -222,11 +222,12 @@ func (s *DuckLakeStore) validateDirectCompactionInstall(ctx context.Context, tx 
 	return directCompactionInstall{catalog: c, outputs: outputs, objectKeys: objectKeys, tables: tables, retired: retired}, nil
 }
 
-func (s *DuckLakeStore) writeDirectCompaction(ctx context.Context, install directCompactionInstall, stream hostedStreamState, fence ProjectWriteFence, attemptID string) error {
+func (s *DuckLakeStore) writeDirectCompaction(ctx context.Context, install directCompactionInstall, stream hostedStreamState, fence ProjectWriteFence, attemptID string, delta *hostedQueryDelta) error {
 	c := install.catalog
 	// Recheck the head after reading the inputs. Another writer must claim
 	// that same head before changing any of the validated metadata.
-	if err := c.claimSnapshot(ctx, int64(len(install.outputs)), directSnapshotInsertSQL); err != nil {
+	claimed, err := c.claimSnapshot(ctx, int64(len(install.outputs)))
+	if err != nil {
 		return err
 	}
 	if err := c.recordCompactionSnapshot(ctx, stream, fence, install.tables); err != nil {
@@ -235,10 +236,29 @@ func (s *DuckLakeStore) writeDirectCompaction(ctx context.Context, install direc
 	if err := c.retireCompactionInputs(ctx, install.retired); err != nil {
 		return err
 	}
-	if err := c.registerCompactionOutputs(ctx, install.outputs); err != nil {
+	data, err := encodeDirectFiles(c.snapshot.nextFileID, install.outputs)
+	if err != nil {
 		return err
 	}
-	return s.finishDirectCompactionUploads(ctx, c.tx, stream.Scope, fence, attemptID, install.objectKeys)
+	files := string(data)
+	if err := c.registerCompactionOutputs(ctx, install.outputs, files); err != nil {
+		return err
+	}
+	if err := s.finishDirectCompactionUploads(ctx, c.tx, stream.Scope, fence, attemptID, install.objectKeys); err != nil {
+		return err
+	}
+	if delta != nil {
+		prior := c.snapshot
+		prior.time = prior.time.UTC()
+		*delta = hostedQueryDelta{
+			scope: stream.Scope, from: prior, to: claimed,
+			files: files, retiredDataIDs: make([]int64, 0, len(install.retired)), compaction: true,
+		}
+		for id := range install.retired {
+			delta.retiredDataIDs = append(delta.retiredDataIDs, id)
+		}
+	}
+	return nil
 }
 
 func (c *directCatalog) recordCompactionSnapshot(ctx context.Context, stream hostedStreamState, fence ProjectWriteFence, tables map[int64]bool) error {
@@ -306,12 +326,8 @@ SELECT data_file_id,path,true,statement_timestamp() FROM retired`), string(encod
 	return err
 }
 
-func (c *directCatalog) registerCompactionOutputs(ctx context.Context, outputs []directFile) error {
-	data, err := encodeDirectFiles(c.snapshot.nextFileID, outputs)
-	if err != nil {
-		return err
-	}
-	_, err = c.exec(ctx, c.sql(`
+func (c *directCatalog) registerCompactionOutputs(ctx context.Context, outputs []directFile, data string) error {
+	_, err := c.exec(ctx, c.sql(`
 WITH files AS (
  SELECT * FROM jsonb_to_recordset($1::jsonb) AS f(`+directFileMetadataColumns+`,begin_snapshot bigint,row_id_start bigint,partial_max bigint)
 ), registered AS (
@@ -320,7 +336,7 @@ WITH files AS (
  SELECT data_file_id,table_id,begin_snapshot,path,true,'parquet',record_count,file_size_bytes,footer_size,
    row_id_start,partition_id,row_group_count,partial_max FROM files
  RETURNING data_file_id,table_id
-)`+directFilePartitionCTE+directWriteFileStatsSQL), string(data))
+)`+directFilePartitionCTE+directWriteFileStatsSQL), data)
 	if err != nil {
 		return err
 	}

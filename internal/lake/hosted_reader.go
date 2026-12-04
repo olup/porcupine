@@ -14,6 +14,7 @@ import (
 type analyticalProjectLease func(context.Context, string) (*ProjectLake, func(), error)
 
 type hostedQueryTraceKey struct{}
+type freshHostedCatalogKey struct{}
 
 var hostedQueryEngineIDs atomic.Uint64
 
@@ -27,6 +28,16 @@ func HostedQueryPhase(ctx context.Context, phase string, engineID uint64) {
 	}
 }
 
+// WithFreshHostedCatalog asks the hosted reader to verify the project's head.
+func WithFreshHostedCatalog(ctx context.Context) context.Context {
+	return context.WithValue(ctx, freshHostedCatalogKey{}, true)
+}
+
+func forceHostedQueryHead(ctx context.Context) bool {
+	fresh, _ := ctx.Value(freshHostedCatalogKey{}).(bool)
+	return fresh
+}
+
 // HostedReader attaches only existing, initialized hosted catalogs. It never
 // creates a project, migrates its schema, or falls back to the legacy opener.
 type HostedReader struct {
@@ -34,18 +45,30 @@ type HostedReader struct {
 }
 
 func NewHostedReader(store *DuckLakeStore) (*HostedReader, error) {
-	if store == nil || store.SharedCatalog == nil || store.Config.SharedSourceID == "" {
+	if store == nil || store.queryMirror == nil {
 		return nil, errors.New("hosted reads require a shared native catalog")
 	}
 	return &HostedReader{store: store}, nil
 }
 
-func (r *HostedReader) Query(ctx context.Context, project, rawSQL string, parameters map[string]string, limits QueryExecutionLimits) (AnalyticsResult, error) {
-	lease := r.leaseInteractive
-	if limits.EventSelection != nil {
-		lease = r.lease
+// PollCatalogs checks the projects already mirrored by this worker until ctx ends.
+func (s *DuckLakeStore) PollCatalogs(ctx context.Context, period time.Duration) {
+	s.queryMirror.run(ctx, period)
+}
+
+// CatalogMirrorUsage reports the number of resident projects and their total bytes.
+func (s *DuckLakeStore) CatalogMirrorUsage() (projects int, bytes int64) {
+	if s.queryMirror == nil {
+		return 0, 0
 	}
-	return queryProject(ctx, lease, project, rawSQL, parameters, limits)
+	return len(s.queryMirror.sizes()), s.queryMirror.used()
+}
+
+func (r *HostedReader) Query(ctx context.Context, project, rawSQL string, parameters map[string]string, limits QueryExecutionLimits) (AnalyticsResult, error) {
+	if limits.EventSelection != nil {
+		ctx = WithFreshHostedCatalog(ctx)
+	}
+	return queryProject(ctx, r.leaseInteractive, project, rawSQL, parameters, limits)
 }
 
 func (r *HostedReader) Catalog(ctx context.Context, input EventCatalogInput) (EventCatalog, error) {
@@ -54,23 +77,6 @@ func (r *HostedReader) Catalog(ctx context.Context, input EventCatalogInput) (Ev
 
 func (r *HostedReader) Profile(ctx context.Context, project string, options EventProfileOptions, asOf time.Time) (EventProfileRead, error) {
 	return profileProject(ctx, r.leaseInteractive, project, options, asOf)
-}
-
-func (r *HostedReader) lease(ctx context.Context, project string) (*ProjectLake, func(), error) {
-	HostedQueryPhase(ctx, "project_scope_lookup", 0)
-	key := ProjectWriteKey{SourceID: r.store.Config.SharedSourceID, ProjectID: project}
-	if _, err := r.store.lookupHostedProjectScope(ctx, key, false); err != nil {
-		return nil, nil, err
-	}
-	HostedQueryPhase(ctx, "engine_lease", 0)
-	p, release, err := r.store.leaseHostedProjectExistingMode(ctx, project, leaseExistingQueryProject)
-	if err != nil {
-		return nil, nil, err
-	}
-	return p, func() {
-		HostedQueryPhase(ctx, "engine_release", p.engineID)
-		release()
-	}, nil
 }
 
 // RecycleEngine retires the idle resident engine. Existing writer or
@@ -89,7 +95,6 @@ func (r *HostedReader) RecycleEngine(ctx context.Context, project string) bool {
 			return false
 		}
 	}
-	s.queryImages.take(project).remove()
 	pending := &projectOpening{done: make(chan struct{})}
 	var engines []*ProjectLake
 	for _, key := range keys {

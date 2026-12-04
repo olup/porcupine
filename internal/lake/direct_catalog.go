@@ -485,14 +485,14 @@ func (c *directCatalog) commitSnapshot(ctx context.Context, files []directFile, 
 		return err
 	}
 	snapshot := c.snapshot
-	globalStats, err := c.claimLiveSnapshot(ctx, fileCount, changes, files, deletes)
+	globalStats, _, err := c.claimLiveSnapshot(ctx, fileCount, changes, files, deletes)
 	if err != nil {
 		return err
 	}
 	if err := c.registerFiles(ctx, snapshot.id+1, snapshot.nextFileID, globalStats, files, deletes); err != nil {
 		return err
 	}
-	return c.registerDeletes(ctx, snapshot.id+1, snapshot.nextFileID+int64(len(files)), deletes)
+	return c.registerDeletes(ctx, snapshot.id+1, snapshot.nextFileID+int64(len(files)), deletes, nil)
 }
 
 func directSnapshotChanges(files []directFile, deletes []directDelete) (int64, string, error) {
@@ -525,7 +525,7 @@ const directSnapshotInsertSQL = `
  INSERT INTO meta.ducklake_snapshot(snapshot_id,snapshot_time,schema_version,next_catalog_id,next_file_id)
  SELECT snapshot_id+1,clock_timestamp(),schema_version,next_catalog_id,$6 FROM latest
  WHERE snapshot_id=$1 AND schema_version=$2 AND next_catalog_id=$3 AND next_file_id=$4 AND snapshot_time=$5
- RETURNING snapshot_id`
+ RETURNING snapshot_id,snapshot_time`
 
 func (c *directCatalog) snapshotClaimArgs(fileCount int64, extra []any) ([]any, error) {
 	snapshot := c.snapshot
@@ -544,21 +544,25 @@ func directSnapshotWriteError(err error) error {
 	return err
 }
 
-func (c *directCatalog) claimSnapshot(ctx context.Context, fileCount int64, insert string, extra ...any) error {
-	args, err := c.snapshotClaimArgs(fileCount, extra)
+func (c *directCatalog) claimSnapshot(ctx context.Context, fileCount int64) (directSnapshot, error) {
+	args, err := c.snapshotClaimArgs(fileCount, nil)
 	if err != nil {
-		return err
+		return directSnapshot{}, err
 	}
 	// DuckLake claims the same primary key. This serializes writers that
 	// prepared against the same snapshot on a different backend.
-	result, err := c.exec(ctx, c.sql(directSnapshotHeadSQL+insert), args...)
+	var id int64
+	var committedAt time.Time
+	err = c.queryRow(ctx, c.sql(directSnapshotHeadSQL+directSnapshotInsertSQL), args...).Scan(&id, &committedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return directSnapshot{}, errDirectSnapshotConflict
+	}
 	if err != nil {
-		return directSnapshotWriteError(err)
+		return directSnapshot{}, directSnapshotWriteError(err)
 	}
-	if affected, err := result.RowsAffected(); err != nil || affected != 1 {
-		return errors.Join(errDirectSnapshotConflict, err)
-	}
-	return nil
+	claimed := c.snapshot.advance(fileCount, committedAt)
+	claimed.id = id
+	return claimed, nil
 }
 
 func directChanges(prefix string, tables map[int64]bool) []string {
@@ -734,7 +738,7 @@ type directGlobalColumnStats struct {
 	MaxExact     *bool   `json:"max_is_exact"`
 }
 
-func (c *directCatalog) claimLiveSnapshot(ctx context.Context, fileCount int64, changes string, files []directFile, deletes []directDelete) (string, error) {
+func (c *directCatalog) claimLiveSnapshot(ctx context.Context, fileCount int64, changes string, files []directFile, deletes []directDelete) (string, time.Time, error) {
 	ids := make([]int64, 0, len(files)+len(deletes))
 	for _, f := range files {
 		ids = append(ids, f.table.id)
@@ -744,7 +748,7 @@ func (c *directCatalog) claimLiveSnapshot(ctx context.Context, fileCount int64, 
 	}
 	args, err := c.snapshotClaimArgs(fileCount, []any{changes, c.bookkeepingChange, ids})
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	// The snapshot primary key also serializes DuckLake writers. Read the
 	// stats used to compute new bounds in the same statement as the claim.
@@ -754,35 +758,35 @@ func (c *directCatalog) claimLiveSnapshot(ctx context.Context, fileCount int64, 
  SELECT snapshot_id,$7,CASE WHEN $8<>'' THEN 'porcupine-bookkeeping-v1' END,nullif($8,'') FROM claimed
  RETURNING snapshot_id
 )
-SELECT t.table_id,t.record_count,s.column_id,s.contains_null,s.min_value,s.max_value,s.min_is_exact,s.max_is_exact
-FROM changed
+SELECT claimed.snapshot_time,t.table_id,t.record_count,s.column_id,s.contains_null,s.min_value,s.max_value,s.min_is_exact,s.max_is_exact
+FROM changed JOIN claimed USING(snapshot_id)
 LEFT JOIN meta.ducklake_table_stats t ON t.table_id=ANY($9::bigint[])
 LEFT JOIN meta.ducklake_table_column_stats s USING(table_id)`), args...)
 	if err != nil {
-		return "", directSnapshotWriteError(err)
+		return "", time.Time{}, directSnapshotWriteError(err)
 	}
 	defer rows.Close()
 	stats := newDirectGlobalStats()
-	claimed := false
+	var committedAt time.Time
 	for rows.Next() {
-		claimed = true
 		var stat directGlobalColumnStats
 		var tableID, count sql.NullInt64
 		var columnID sql.NullInt32
-		if err := rows.Scan(&tableID, &count, &columnID, &stat.ContainsNull, &stat.Min, &stat.Max, &stat.MinExact, &stat.MaxExact); err != nil {
-			return "", err
+		if err := rows.Scan(&committedAt, &tableID, &count, &columnID, &stat.ContainsNull, &stat.Min, &stat.Max, &stat.MinExact, &stat.MaxExact); err != nil {
+			return "", time.Time{}, err
 		}
 		if err := stats.add(tableID, count, columnID, stat); err != nil {
-			return "", err
+			return "", time.Time{}, err
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return "", directSnapshotWriteError(err)
+		return "", time.Time{}, directSnapshotWriteError(err)
 	}
-	if !claimed {
-		return "", errDirectSnapshotConflict
+	if committedAt.IsZero() {
+		return "", time.Time{}, errDirectSnapshotConflict
 	}
-	return stats.merge(files, deletes)
+	merged, err := stats.merge(files, deletes)
+	return merged, committedAt, err
 }
 
 func mergePreparedDirectLiveStats(raw []byte, files []directFile) (string, error) {
@@ -943,21 +947,22 @@ func directNumericBound(kind, value string) (uint64, bool) {
 	return 0, false
 }
 
-func (c *directCatalog) registerDeletes(ctx context.Context, snapshot, firstID int64, deletes []directDelete) error {
+type directDeleteMetadata struct {
+	ID         int64  `json:"delete_file_id"`
+	TableID    int64  `json:"table_id"`
+	DataFileID int64  `json:"data_file_id"`
+	Begin      int64  `json:"begin_snapshot"`
+	Path       string `json:"path"`
+	Rows       int64  `json:"delete_count"`
+	Size       int64  `json:"file_size_bytes"`
+	Footer     int64  `json:"footer_size"`
+	Groups     int    `json:"row_group_count"`
+	PartialMax *int64 `json:"partial_max"`
+}
+
+func (c *directCatalog) registerDeletes(ctx context.Context, snapshot, firstID int64, deletes []directDelete, delta *hostedQueryDelta) error {
 	if len(deletes) == 0 {
 		return nil
-	}
-	type deleteMetadata struct {
-		ID         int64  `json:"delete_file_id"`
-		TableID    int64  `json:"table_id"`
-		DataFileID int64  `json:"data_file_id"`
-		Begin      int64  `json:"begin_snapshot"`
-		Path       string `json:"path"`
-		Rows       int64  `json:"delete_count"`
-		Size       int64  `json:"file_size_bytes"`
-		Footer     int64  `json:"footer_size"`
-		Groups     int    `json:"row_group_count"`
-		PartialMax *int64 `json:"partial_max"`
 	}
 	type replacement struct {
 		ID         int64  `json:"delete_file_id"`
@@ -966,14 +971,14 @@ func (c *directCatalog) registerDeletes(ctx context.Context, snapshot, firstID i
 		URI        string `json:"uri"`
 	}
 	var whole []int64
-	positional := make([]deleteMetadata, 0, len(deletes))
+	positional := make([]directDeleteMetadata, 0, len(deletes))
 	replacements := make([]replacement, 0, len(deletes))
 	for _, d := range deletes {
 		if d.wholeFile {
 			whole = append(whole, d.target.id)
 			continue
 		}
-		meta := deleteMetadata{
+		meta := directDeleteMetadata{
 			ID: firstID + int64(len(positional)), TableID: d.target.table.id, DataFileID: d.target.id,
 			Begin: d.file.begin, Path: d.file.path, Rows: d.file.rows, Size: d.file.size, Footer: d.file.footer, Groups: d.file.groups,
 		}
@@ -996,6 +1001,7 @@ func (c *directCatalog) registerDeletes(ctx context.Context, snapshot, firstID i
 	// Each target is either ended or receives a positional file. Replacements
 	// retain their original deletion snapshots and use DuckLake's cleanup schedule.
 	var ended, scheduled int
+	positionalJSON := string(encodedPositional)
 	err = c.queryRow(ctx, c.sql(`
 WITH ended_data AS (
  UPDATE meta.ducklake_data_file SET end_snapshot=$1 WHERE data_file_id=ANY($2::bigint[]) AND end_snapshot IS NULL
@@ -1019,9 +1025,19 @@ WITH ended_data AS (
    path text,delete_count bigint,file_size_bytes bigint,footer_size bigint,row_group_count bigint,partial_max bigint)
 )
 SELECT (SELECT count(*) FROM ended_data),(SELECT count(*) FROM scheduled)`),
-		snapshot, whole, string(encodedReplacements), string(encodedPositional)).Scan(&ended, &scheduled)
-	if err == nil && (ended != len(whole) || scheduled != len(replacements)) {
+		snapshot, whole, string(encodedReplacements), positionalJSON).Scan(&ended, &scheduled)
+	if err != nil {
+		return err
+	}
+	if ended != len(whole) || scheduled != len(replacements) {
 		return errDirectSnapshotConflict
 	}
-	return err
+	if delta != nil {
+		delta.deleteFiles = positionalJSON
+		delta.retiredDataIDs = whole
+		for _, replacement := range replacements {
+			delta.retiredDeleteIDs = append(delta.retiredDeleteIDs, replacement.ID)
+		}
+	}
+	return nil
 }

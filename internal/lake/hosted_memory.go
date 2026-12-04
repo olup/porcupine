@@ -40,7 +40,7 @@ func (s *DuckLakeStore) reserveHostedEngineLocked(existing *ProjectLake, preferR
 		}
 		p := s.Projects[id]
 		used -= hostedEngineCharge(p, active)
-		if err := s.closeIdleProjectLocked(id, true); err != nil {
+		if err := s.closeIdleProjectLocked(id); err != nil {
 			return err
 		}
 		if pressure {
@@ -82,7 +82,7 @@ func (s *DuckLakeStore) releaseHostedEngineLease(p *ProjectLake, lease *projectL
 	p.idleMemoryBytes = idle
 	invalidated := p.query != nil && p.query.invalidated
 	if len(p.leases) == 0 && (invalidated || idle > int64(s.Config.MemoryLimitMB)<<20 || s.memoryBudget.UnderPressure()) {
-		_ = s.closeIdleProjectLocked(p.engineKey(), !invalidated)
+		_ = s.closeIdleProjectLocked(p.engineKey())
 	}
 	p.notifyIdle()
 }
@@ -117,24 +117,10 @@ func (s *DuckLakeStore) oldestIdleProjectLocked(exclude *ProjectLake, preferRece
 	return oldest
 }
 
-func (s *DuckLakeStore) closeIdleProjectLocked(project string, keepQueryImage bool) error {
+func (s *DuckLakeStore) closeIdleProjectLocked(project string) error {
 	p := s.Projects[project]
-	var image *hostedQueryImage
-	if keepQueryImage && p.query != nil {
-		image, p.query.image = p.query.image, nil
-	}
 	err := p.close()
 	delete(s.Projects, project)
-	if image != nil {
-		if err == nil {
-			catalog := p.query.catalog
-			image.head, image.clone = catalog.head, catalog.clone
-			image.basePath, image.rebase = catalog.basePath, catalog.dataPath != catalog.basePath
-			s.queryImages.keep(image)
-		} else {
-			image.remove()
-		}
-	}
 	s.observeHostedEngine(hostedEngineEvicted)
 	return err
 }

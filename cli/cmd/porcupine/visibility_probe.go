@@ -223,6 +223,9 @@ func (p visibilityProbe) post(ctx context.Context, endpoint, token string, body 
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	if endpoint == p.queryURL {
+		req.Header.Set("X-Porcupine-Query-Operation", "visibility")
+	}
 	res, err := p.client.Do(req)
 	if errors.Is(err, context.DeadlineExceeded) {
 		return errors.New("HTTP request timed out")

@@ -3,9 +3,11 @@ package lake
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,6 +31,7 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 
 	config.Directory = t.TempDir()
 	config.Hosted = true
+	config.MaxOpenProjects = 1
 	config.QueryParquetCacheMB = 8
 	store, err := NewDuckLake(config)
 	if err != nil {
@@ -65,7 +68,7 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 	const statement = `SELECT project_id, uuid FROM events ORDER BY id`
 	limits := DefaultQueryExecutionLimits()
 	limits.Timeout = 15 * time.Second
-	read := func(project string, want ...string) map[string]uint64 {
+	read := func(ctx context.Context, project string, want ...string) map[string]uint64 {
 		t.Helper()
 		phases := make(map[string]uint64)
 		traced := WithHostedQueryTrace(ctx, func(phase string, engineID uint64) { phases[phase] = engineID })
@@ -93,7 +96,7 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 
 	project := selected.Key.ProjectID
 	want := []string{"batch-0-first", "batch-0-second", "batch-1-first", "batch-1-second"}
-	first := read(project, want...)
+	first := read(ctx, project, want...)
 	engineID := first["engine_publish"]
 	if engineID == 0 || first["native_execute"] != engineID {
 		t.Fatalf("initial query did not publish and use a cached engine: %v", first)
@@ -102,12 +105,16 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 	if initialGets == 0 {
 		t.Fatal("initial query did not populate the worker's Parquet cache")
 	}
-	trace.statements = nil
-	if phases := read(project, want...); phases["catalog_cache_hit"] != engineID || phases["native_execute"] != engineID {
+	if statements := trace.take(); !slices.ContainsFunc(statements, func(statement string) bool {
+		return strings.Contains(statement, "ducklake_snapshot")
+	}) {
+		t.Fatalf("initial mirror load did not read the catalog head: %q", statements)
+	}
+	if phases := read(ctx, project, want...); phases["catalog_cache_hit"] != engineID || phases["native_execute"] != engineID {
 		t.Fatalf("identical query did not reuse engine %d: %v", engineID, phases)
 	}
-	if len(trace.statements) != 1 || !strings.Contains(trace.statements[0], "pc_native_projects") || !strings.Contains(trace.statements[0], "ducklake_snapshot") {
-		t.Fatalf("warm query ran %d PostgreSQL statements, want one scope and snapshot lookup: %q", len(trace.statements), trace.statements)
+	if statements := trace.take(); len(statements) != 0 {
+		t.Fatalf("warm query ran PostgreSQL statements: %q", statements)
 	}
 
 	evict := func(project string) {
@@ -116,60 +123,98 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer store.Mu.Unlock()
-		if err := store.closeIdleProjectLocked(hostedQueryEngineKey(project), true); err != nil {
+		key := hostedQueryEngineKey(project)
+		metadata := store.Projects[key].query.metadata
+		if err := store.closeIdleProjectLocked(key); err != nil {
 			t.Fatal(err)
 		}
-		if store.queryImages.idle[project] == nil {
-			t.Fatal("eviction did not retain the validated catalog")
+		if !store.queryMirror.isCurrent(project, metadata) {
+			t.Fatal("engine eviction discarded the current catalog")
 		}
 	}
-	evict(project)
-	trace.statements = nil
-	reopened := read(project, want...)
+	siblingProject := sibling.Key.ProjectID
+	siblingEngine := read(ctx, siblingProject, "batch-9-first", "batch-9-second")["engine_publish"]
+	if siblingEngine == 0 || siblingEngine == engineID {
+		t.Fatalf("projects did not get separate engines: selected=%d sibling=%d", engineID, siblingEngine)
+	}
+	if err := store.Mu.Lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	selectedResident := store.Projects[hostedQueryEngineKey(project)] != nil
+	store.Mu.Unlock()
+	if selectedResident {
+		t.Fatal("opening the sibling did not evict the selected engine")
+	}
+	initialGets = objectGets.Load()
+	trace.take()
+	reopened := read(ctx, project, want...)
 	engineID = reopened["engine_publish"]
 	if got := objectGets.Load(); engineID == 0 || engineID == first["engine_publish"] || got != initialGets {
 		t.Fatalf("warm and reopened queries made %d additional Parquet GETs, expected a new cached engine: %v", got-initialGets, reopened)
 	}
-	if reopened["catalog_cache_hit"] != engineID || reopened["catalog_cache_fill"] != 0 ||
-		len(trace.statements) != 1 || !strings.Contains(trace.statements[0], "ducklake_snapshot") {
-		t.Fatalf("reopened engine copied metadata: phases %v, PostgreSQL statements %q", reopened, trace.statements)
+	if statements := trace.take(); reopened["engine_attach"] != engineID || len(statements) != 0 {
+		t.Fatalf("reopened engine did not attach the local catalog: phases %v, PostgreSQL statements %q", reopened, statements)
 	}
-	siblingEngine := read(sibling.Key.ProjectID, "batch-9-first", "batch-9-second")["engine_publish"]
-	if siblingEngine == 0 || siblingEngine == engineID {
-		t.Fatalf("projects did not get separate engines: selected=%d sibling=%d", engineID, siblingEngine)
-	}
-	evict(sibling.Key.ProjectID)
 	appendCompactionTestEvents(t, otherWriter, coordinator, sibling, siblingCheckpoint, 10, 1)
 	siblingEvents := []string{"batch-9-first", "batch-9-second", "batch-10-first", "batch-10-second"}
-	if phases := read(sibling.Key.ProjectID, siblingEvents...); phases["catalog_cache_fill"] == 0 || phases["catalog_cache_hit"] != 0 {
-		t.Fatalf("query reused a detached catalog for a changed head: %v", phases)
-	} else {
-		siblingEngine = phases["engine_publish"]
+	trace.take()
+	siblingEngine = read(ctx, siblingProject, "batch-9-first", "batch-9-second")["engine_publish"]
+	if statements := trace.take(); len(statements) != 0 {
+		t.Fatalf("ordinary query checked for a new PostgreSQL head: %q", statements)
 	}
-
-	olderHead, err := store.lookupHostedQueryHead(ctx, project)
+	fresh := WithFreshHostedCatalog(ctx)
+	if phases := read(fresh, siblingProject, siblingEvents...); phases["engine_publish"] == 0 || phases["native_execute"] == siblingEngine {
+		t.Fatalf("query did not attach the new catalog generation: %v", phases)
+	}
+	siblingMetadata, unpinSibling, err := store.queryMirror.get(ctx, siblingProject, false)
 	if err != nil {
 		t.Fatal(err)
 	}
+	unpinSibling()
+
+	older, unpin, err := store.queryMirror.get(ctx, project, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if unpin != nil {
+			unpin()
+		}
+	}()
 	appendCompactionTestEvents(t, otherWriter, coordinator, selected, checkpoint, 2, 1)
 	want = append(want, "batch-2-first", "batch-2-second")
-	if phases := read(project, want...); phases["catalog_cache_refresh"] != engineID || phases["native_execute"] != engineID {
-		t.Fatalf("append did not refresh engine %d: %v", engineID, phases)
+	if phases := read(fresh, project, want...); phases["engine_publish"] == 0 || phases["native_execute"] == engineID {
+		t.Fatalf("append did not replace engine %d: %v", engineID, phases)
+	} else {
+		engineID = phases["engine_publish"]
 	}
-	leased, release, err := store.leaseHostedQueryEngine(ctx, olderHead)
+	_, releaseOld, err := store.leaseHostedQueryEngine(ctx, older, unpin)
+	unpin = nil
+	if releaseOld != nil {
+		releaseOld()
+	}
+	if !errors.Is(err, errHostedQueryGenerationChanged) {
+		t.Fatalf("lease using pre-append catalog generation returned %v", err)
+	}
+	leased, release, err := reader.leaseInteractive(ctx, project)
 	if err != nil {
-		t.Fatal("lease using the pre-append catalog head", err)
+		t.Fatal(err)
 	}
-	leasedID, leasedSnapshot := leased.engineID, leased.query.head.snapshot
+	leasedID, leasedSnapshot := leased.engineID, leased.query.metadata.head.snapshot
 	var threads, asyncThreads, readAheadDepth int
-	settingsErr := leased.DB.QueryRowContext(ctx, `SELECT current_setting('threads'),current_setting('async_threads'),current_setting('read_ahead_depth')`).
-		Scan(&threads, &asyncThreads, &readAheadDepth)
+	var postgresLoaded bool
+	settingsErr := leased.DB.QueryRowContext(ctx, `SELECT current_setting('threads'),current_setting('async_threads'),current_setting('read_ahead_depth'),
+ EXISTS(SELECT 1 FROM duckdb_extensions() WHERE extension_name='postgres_scanner' AND loaded)`).
+		Scan(&threads, &asyncThreads, &readAheadDepth, &postgresLoaded)
 	release()
-	if leasedID != engineID || leasedSnapshot != olderHead.snapshot+1 {
-		t.Fatalf("lease using pre-append snapshot %d used engine %d at snapshot %d, want engine %d at snapshot %d", olderHead.snapshot, leasedID, leasedSnapshot, engineID, olderHead.snapshot+1)
+	if leasedID != engineID || leasedSnapshot != older.head.snapshot+1 {
+		t.Fatalf("lease after append used engine %d at snapshot %d, want engine %d at snapshot %d", leasedID, leasedSnapshot, engineID, older.head.snapshot+1)
 	}
 	if settingsErr != nil || threads != store.Config.Threads || asyncThreads != 1 || readAheadDepth != -1 {
 		t.Fatalf("cached query engine settings = (%d, %d, %d), want (%d, 1, -1), error %v", threads, asyncThreads, readAheadDepth, store.Config.Threads, settingsErr)
+	}
+	if postgresLoaded {
+		t.Fatal("query engine loaded the PostgreSQL extension")
 	}
 	preCompact := compactionTestSnapshot(t, writer, selected)
 	beforeRewrite := objectGets.Load()
@@ -178,8 +223,15 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 	if got := compactionTestSnapshot(t, writer, selected); got != preCompact+1 {
 		t.Fatalf("compaction snapshot = %d, want %d", got, preCompact+1)
 	}
-	if phases := read(project, want...); phases["catalog_cache_refresh"] != engineID || phases["native_execute"] != engineID {
-		t.Fatalf("compaction did not refresh engine %d: %v", engineID, phases)
+	store.queryMirror.poll(ctx)
+	trace.take()
+	if phases := read(ctx, project, want...); phases["engine_publish"] == 0 || phases["native_execute"] == engineID {
+		t.Fatalf("compaction did not replace engine %d: %v", engineID, phases)
+	} else {
+		engineID = phases["engine_publish"]
+	}
+	if statements := trace.take(); len(statements) != 0 {
+		t.Fatalf("query after background refresh ran PostgreSQL statements: %q", statements)
 	}
 	if objectGets.Load() <= beforeRewrite {
 		t.Fatal("query did not fetch the replacement Parquet after compaction")
@@ -227,7 +279,7 @@ FROM meta.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1`)).Scan(&id, &next
 	if id, file, version, active := snapshot(); id != beforeDelete+1 || file != nextFile || version != schemaVersion || active != 0 {
 		t.Fatalf("after retirement got snapshot %d, next file ID %d, schema version %d and %d active files, want %d, %d, %d and 0", id, file, version, active, beforeDelete+1, nextFile, schemaVersion)
 	}
-	if phases := read(project); phases["engine_publish"] == 0 || phases["engine_publish"] == engineID || phases["native_execute"] != phases["engine_publish"] {
+	if phases := read(fresh, project); phases["engine_publish"] == 0 || phases["engine_publish"] == engineID || phases["native_execute"] != phases["engine_publish"] {
 		t.Fatalf("file retirement did not replace engine %d: %v", engineID, phases)
 	}
 	readCount("0")
@@ -241,15 +293,15 @@ FROM meta.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1`)).Scan(&id, &next
 	requireDenied := func(project, state string) {
 		t.Helper()
 		var phases []string
-		traced := WithHostedQueryTrace(ctx, func(phase string, _ uint64) { phases = append(phases, phase) })
+		traced := WithHostedQueryTrace(fresh, func(phase string, _ uint64) { phases = append(phases, phase) })
 		result, err := reader.Query(traced, project, statement, nil, limits)
 		if queryStatus(err) != http.StatusServiceUnavailable || len(result.Data) != 0 || slices.Contains(phases, "native_execute") {
 			t.Fatalf("%s project query returned %+v, %v with phases %v", state, result, err, phases)
 		}
 	}
 	requireDenied(project, "sealed")
-	if store.queryImages.idle[project] != nil {
-		t.Fatal("sealed project retained its detached catalog")
+	if _, kept := store.queryMirror.sizes()[project]; kept {
+		t.Fatal("sealed project remained in the mirror")
 	}
 	if err := writer.AcknowledgeNativeEffects(ctx, fence, selected, seal.FinalSequence); err != nil {
 		t.Fatal(err)
@@ -261,11 +313,12 @@ FROM meta.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1`)).Scan(&id, &next
 		t.Fatal(err)
 	}
 	requireDenied(project, "deleted")
-	if phases := read(sibling.Key.ProjectID, siblingEvents...); phases["catalog_cache_hit"] != siblingEngine {
-		t.Fatalf("selected project removal disturbed sibling engine %d: %v", siblingEngine, phases)
+	read(fresh, siblingProject, siblingEvents...)
+	if !store.queryMirror.isCurrent(siblingProject, siblingMetadata) {
+		t.Fatal("selected project removal discarded the sibling's catalog generation")
 	}
-	evict(sibling.Key.ProjectID)
-	testHostedQueryWarmJoin(t, ctx, reader, sibling.Key.ProjectID, limits, len(siblingEvents))
+	evict(siblingProject)
+	testHostedQueryWarmJoin(t, ctx, reader, siblingProject, limits, len(siblingEvents))
 	const updateFingerprint = `UPDATE pc_native_sources SET fingerprint=$1 WHERE source_id=$2`
 	fingerprint := store.registry.(*postgresNativeRegistry).fingerprint
 	if _, err := writer.SharedCatalog.ExecContext(ctx, updateFingerprint, "changed fixture fingerprint", config.SharedSourceID); err != nil {
@@ -286,10 +339,14 @@ func testHostedQueryWarmJoin(t *testing.T, ctx context.Context, reader *HostedRe
 	warmStarted := make(chan uint64, 1)
 	allowOpen := make(chan struct{})
 	warmDone := make(chan struct{})
+	var warmAttached bool
 	go func() {
 		defer close(warmDone)
 		started := false
 		warming := WithHostedQueryTrace(ctx, func(phase string, id uint64) {
+			if phase == "engine_attach" {
+				warmAttached = true
+			}
 			if phase == "engine_open" && !started {
 				started = true
 				warmStarted <- id
@@ -341,8 +398,9 @@ func testHostedQueryWarmJoin(t *testing.T, ctx context.Context, reader *HostedRe
 	}
 	close(allowOpen)
 	<-queryDone
-	if err != nil || len(result.Data) != rows || phases["native_execute"] != warmedID || phases["engine_open"] != 0 ||
-		phases["engine_attach"] != warmedID || phases["catalog_cache_hit"] != warmedID {
+	<-warmDone
+	if err != nil || len(result.Data) != rows || !warmAttached || phases["native_execute"] != warmedID || phases["engine_open"] != 0 ||
+		phases["engine_attach"] != 0 || phases["catalog_cache_hit"] != warmedID {
 		t.Fatalf("panel did not reuse warm engine %d: result %+v, error %v, phases %v", warmedID, result, err, phases)
 	}
 	for _, row := range result.Data {
@@ -359,10 +417,23 @@ func (c hostedQueryCacheHTTPClient) Do(request *http.Request) (*http.Response, e
 	return c(request)
 }
 
-type hostedQueryPostgresTrace struct{ statements []string }
+type hostedQueryPostgresTrace struct {
+	mu         sync.Mutex
+	statements []string
+}
+
+func (t *hostedQueryPostgresTrace) take() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	statements := t.statements
+	t.statements = nil
+	return statements
+}
 
 func (t *hostedQueryPostgresTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	t.mu.Lock()
 	t.statements = append(t.statements, data.SQL)
+	t.mu.Unlock()
 	return ctx
 }
 
@@ -373,7 +444,9 @@ func (*hostedQueryPostgresTrace) TraceBatchStart(ctx context.Context, _ *pgx.Con
 }
 
 func (t *hostedQueryPostgresTrace) TraceBatchQuery(_ context.Context, _ *pgx.Conn, data pgx.TraceBatchQueryData) {
+	t.mu.Lock()
 	t.statements = append(t.statements, data.SQL)
+	t.mu.Unlock()
 }
 
 func (*hostedQueryPostgresTrace) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}
@@ -387,11 +460,10 @@ func traceHostedQueryPostgres(t *testing.T, store *DuckLakeStore) *hostedQueryPo
 	trace := &hostedQueryPostgresTrace{}
 	config.Tracer = trace
 	db := stdlib.OpenDB(*config)
-	registry := store.registry.(*postgresNativeRegistry)
-	original := store.SharedCatalog
-	store.SharedCatalog, registry.db = db, db
+	original := store.queryMirror.db
+	store.queryMirror.db = db
 	t.Cleanup(func() {
-		store.SharedCatalog, registry.db = original, original
+		store.queryMirror.db = original
 		if err := db.Close(); err != nil {
 			t.Error(err)
 		}

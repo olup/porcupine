@@ -228,7 +228,8 @@ reached. Compare phase sums over the same scrape window.
 | `control_auth`, `control`, `shared_permit` | HTTP authentication, project query policy, and the shared PostgreSQL permit, respectively. |
 | `admission_queue_wait` | Time to acquire a worker slot, including time spent waiting before a refusal. |
 | `engine_open`, `engine_open_wait` | Time to open an analytical engine or wait for another request to open it. |
-| `catalog_cache_fill`, `catalog_cache_refresh` | Time to build or refresh the local DuckLake catalog copy. |
+| `engine_attach` | Time to attach the worker-local DuckLake catalog to an engine. |
+| `catalog_cache_fill`, `catalog_cache_refresh` | Time a read spends loading a project on first use or explicitly refreshing its mirror. The periodic refresh runs outside request timing. |
 | `native_execute` | DuckDB execution, including storage reads and any catalog I/O DuckDB performs during execution. |
 | `result_encoding` | Result size checks and HTTP response serialization. |
 
@@ -236,7 +237,9 @@ The `engine` label is `warm`, `cold`, `open_wait`, or `none`. For example,
 a request refused before it reaches an engine reports `engine="none"`.
 The SQL endpoint accepts the optional `X-Porcupine-Query-Operation` header
 for labeling. Recognized values are `trends`, `funnel`, `retention`, and
-`visibility`. Other requests to the SQL endpoint report `operation="sql"`.
+`visibility`. On hosted workers, `visibility` also checks the project's current catalog head. Other requests to the SQL endpoint report `operation="sql"`.
+
+`porcupine_query_catalog_mirror_projects` and `porcupine_query_catalog_mirror_bytes` report the current worker-local mirror inventory.
 
 `porcupine_query_watchdog_firings_total{operation}` counts execution scopes
 that reach their watchdog deadline. `porcupine_query_project_recoveries_total`
