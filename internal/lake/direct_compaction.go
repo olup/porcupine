@@ -236,16 +236,13 @@ func (s *DuckLakeStore) installHostedCompactionGroup(ctx context.Context, group 
 	if len(ready) == 0 {
 		return
 	}
-	err := group.RunControlTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `SELECT set_config('lock_timeout','250ms',true),set_config('statement_timeout','750ms',true)`); err != nil {
-			return err
-		}
+	err := group.runControlTx(ctx, "750ms", func(ctx context.Context, tx *sql.Tx, held map[int64]bool) error {
 		for _, i := range ready {
 			p := &prepared[i]
 			if _, err := tx.ExecContext(ctx, "SAVEPOINT pc_direct_compaction_member"); err != nil {
 				return err
 			}
-			outcomes[i].err = s.writePreparedHostedCompaction(ctx, group, tx, p)
+			outcomes[i].err = s.writePreparedHostedCompaction(ctx, group, tx, held, p)
 			if outcomes[i].err != nil {
 				if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT pc_direct_compaction_member"); err != nil {
 					return fmt.Errorf("rollback direct compaction member: %w", err)
@@ -272,7 +269,10 @@ func (s *DuckLakeStore) installHostedCompactionGroup(ctx context.Context, group 
 	}
 }
 
-func (s *DuckLakeStore) writePreparedHostedCompaction(ctx context.Context, group *ProjectWriteGroup, tx *sql.Tx, p *preparedHostedCompaction) error {
+func (s *DuckLakeStore) writePreparedHostedCompaction(ctx context.Context, group *ProjectWriteGroup, tx *sql.Tx, held map[int64]bool, p *preparedHostedCompaction) error {
+	if !group.ownsFence(p.fence, held) {
+		return ErrProjectWriteFenceStale
+	}
 	stream, err := readHostedStream(ctx, tx, p.fence.Key)
 	if err != nil {
 		return err
@@ -280,5 +280,5 @@ func (s *DuckLakeStore) writePreparedHostedCompaction(ctx context.Context, group
 	if stream.Scope != p.scope {
 		return ErrProjectWriteFenceStale
 	}
-	return s.writeDirectCompaction(ctx, group, tx, p.catalog, stream, p.fence, p.replacements, p.upload.intent.AttemptID)
+	return s.writeDirectCompaction(ctx, tx, p.catalog, stream, p.fence, p.replacements, p.upload.intent.AttemptID)
 }

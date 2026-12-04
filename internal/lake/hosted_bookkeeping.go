@@ -26,20 +26,27 @@ func (s *DuckLakeStore) beginHostedBookkeepingRead(ctx context.Context) (*sql.Tx
 	return s.SharedCatalog.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 }
 
+const hostedStreamColumns = `p.catalog_id,p.ready<>0,p.deleted<>0,
+ h.catalog_id,h.stream_id,h.fence_epoch,h.fence_nonce,h.generation,h.state,h.next_effect_seq,
+ h.ack_effect_seq,h.sealed_effect_seq,h.identity_ready,h.tenant_id`
+
+const hostedStreamTables = `FROM pc_native_projects p LEFT JOIN pc_native_hosted_streams h USING(source_id,project_id)`
+
 func readHostedStream(ctx context.Context, q hostedBookkeepingQuery, key ProjectWriteKey) (hostedStreamState, error) {
+	return scanHostedStream(key, q.QueryRowContext(ctx, `SELECT `+hostedStreamColumns+` `+hostedStreamTables+`
+WHERE p.source_id=$1 AND p.project_id=$2`, key.SourceID, key.ProjectID))
+}
+
+func scanHostedStream(key ProjectWriteKey, row *sql.Row, extra ...any) (hostedStreamState, error) {
 	state := hostedStreamState{Scope: HostedProjectScope{Key: key}}
 	var registryCatalog string
 	var ready, deleted bool
 	var stream, catalog, nonce, status sql.NullString
 	var epoch, generation, high, ack sql.NullInt64
 	var identityReady sql.NullBool
-	err := q.QueryRowContext(ctx, `SELECT p.catalog_id,p.ready<>0,p.deleted<>0,
- h.catalog_id,h.stream_id,h.fence_epoch,h.fence_nonce,h.generation,h.state,h.next_effect_seq,
- h.ack_effect_seq,h.sealed_effect_seq,h.identity_ready,h.tenant_id
-FROM pc_native_projects p LEFT JOIN pc_native_hosted_streams h USING(source_id,project_id)
-WHERE p.source_id=$1 AND p.project_id=$2`, key.SourceID, key.ProjectID).Scan(
-		&registryCatalog, &ready, &deleted, &catalog, &stream, &epoch, &nonce, &generation, &status, &high, &ack,
-		&state.Sealed, &identityReady, &state.Tenant)
+	fields := []any{&registryCatalog, &ready, &deleted, &catalog, &stream, &epoch, &nonce, &generation, &status, &high, &ack,
+		&state.Sealed, &identityReady, &state.Tenant}
+	err := row.Scan(append(fields, extra...)...)
 	if err != nil {
 		return state, err
 	}
@@ -100,6 +107,10 @@ WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 AND day=$4 AND effect_seq<
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
+	return addHostedTotals(total, live, imported)
+}
+
+func addHostedTotals(total NativeSourceTotals, live, imported int64) ([]NativeSourceTotals, error) {
 	if live < 0 || imported < 0 || total.Live > math.MaxInt64-live || total.Import > math.MaxInt64-imported {
 		return nil, errors.New("native usage counter exhausted")
 	}
@@ -225,23 +236,27 @@ func (state hostedStreamState) authorize(fence ProjectWriteFence, tenant string,
 }
 
 func verifyHostedPredecessor(ctx context.Context, q hostedBookkeepingQuery, state hostedStreamState, checkpoint NativeEffectCheckpoint) error {
-	if checkpoint.Sequence < 0 || checkpoint.Sequence > state.High {
-		return ErrNativeEvidenceGap
-	}
-	if checkpoint.Sequence < state.High {
-		return ErrNativeEffectsPending
-	}
-	if checkpoint.Sequence == 0 {
-		if checkpoint.Fingerprint != "" {
-			return ErrNativeEvidenceGap
-		}
-		return nil
+	if err := validateHostedPredecessor(state, checkpoint); err != nil || checkpoint.Sequence == 0 {
+		return err
 	}
 	proof, err := readHostedProofAt(ctx, q, state.Scope, checkpoint.Sequence)
 	if err != nil {
 		return err
 	}
 	if proof.ProofFingerprint != checkpoint.Fingerprint {
+		return ErrNativeEvidenceGap
+	}
+	return nil
+}
+
+func validateHostedPredecessor(state hostedStreamState, checkpoint NativeEffectCheckpoint) error {
+	if checkpoint.Sequence < 0 || checkpoint.Sequence > state.High {
+		return ErrNativeEvidenceGap
+	}
+	if checkpoint.Sequence < state.High {
+		return ErrNativeEffectsPending
+	}
+	if checkpoint.Sequence == 0 && checkpoint.Fingerprint != "" {
 		return ErrNativeEvidenceGap
 	}
 	return nil

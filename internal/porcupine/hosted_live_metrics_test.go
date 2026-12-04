@@ -49,7 +49,7 @@ func TestSharedHostedAdmissionGuardAndPermitMetrics(t *testing.T) {
 	_, a, b := sharedQueryTestFixture(t)
 	ctx := t.Context()
 	registry := observability.NewRegistry("hosted")
-	f := &hostedLiveFlusher{publisher: &hostedEffectPublisher{control: a.control}, metrics: &operationalMetrics{Registry: registry}}
+	cache := &hostedCaptureCache{generation: 1, metrics: &operationalMetrics{Registry: registry}}
 	first := query.New(a.queries.Limits(), time.Now, registry)
 	first.Bind(a.control, "first-metrics", 0)
 	second := query.New(b.queries.Limits(), time.Now, registry)
@@ -59,21 +59,31 @@ func TestSharedHostedAdmissionGuardAndPermitMetrics(t *testing.T) {
 		t.Error("query ran without a permit")
 		return nil
 	}
-	admission, err := f.lockLiveAdmission(ctx, "a")
+	lease := hostedCaptureLease{project: "a", generation: 1, deadline: time.Now().Add(hostedCaptureFreshness)}
+	capture := context.WithValue(ctx, hostedCaptureLeaseKey{}, lease)
+	admission, err := cache.lockAdmission(capture, "a")
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The capture guard no longer holds a shared project row lock.
 	bounded, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	_, err = second.Catalog(bounded, "a", shouldNotRead)
+	_, err = second.Catalog(bounded, "a", func(context.Context) error { return nil })
 	cancel()
 	admission()
-	if queryStatus(err) != 429 {
-		t.Fatalf("query permit waiting for ingestion's shared lock returned %v", err)
+	if err != nil {
+		t.Fatalf("capture blocked a query permit: %v", err)
 	}
-	var waitingMetrics strings.Builder
-	registry.Write(&waitingMetrics, nil)
-	requireMetric(t, waitingMetrics.String(), `porcupine_query_shared_permit_lock_duration_seconds_bucket{profile="hosted",le="0.1"} 0`)
 
+	expired, cancel := context.WithDeadline(capture, time.Now().Add(-time.Second))
+	defer cancel()
+	if _, err := cache.lockAdmission(expired, "a"); err == nil {
+		t.Fatal("an expired capture request passed the guard")
+	}
+	if _, err := cache.lockAdmission(capture, "unknown-project"); err == nil {
+		t.Fatal("a capture lease authorized an unrelated project")
+	}
+
+	// A genuine PostgreSQL lock still exercises the query timeout metrics.
 	tx, err := b.control.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -82,20 +92,14 @@ func TestSharedHostedAdmissionGuardAndPermitMetrics(t *testing.T) {
 	if _, err := tx.ExecContext(ctx, `SELECT t.id FROM tenants t JOIN projects p ON p.tenant_id=t.id WHERE p.id='a' FOR UPDATE OF t,p`); err != nil {
 		t.Fatal(err)
 	}
-	bounded, cancel = context.WithTimeout(ctx, 250*time.Millisecond)
-	admission, err = f.lockLiveAdmission(bounded, "a")
+	bounded, cancel = context.WithTimeout(ctx, 500*time.Millisecond)
+	_, err = second.Catalog(bounded, "a", shouldNotRead)
 	cancel()
-	if admission != nil {
-		admission()
-	}
-	if err == nil {
-		t.Fatal("ingestion admission passed the query permit's exclusive lock")
-	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.lockLiveAdmission(ctx, "unknown-project"); !errors.Is(err, errHostedProjectFenced) {
-		t.Fatalf("missing project guard returned %v", err)
+	if queryStatus(err) != 429 {
+		t.Fatalf("query permit waiting for a shared lock returned %v", err)
 	}
 
 	background, ok := first.TryBackground(ctx)
@@ -120,16 +124,15 @@ func TestSharedHostedAdmissionGuardAndPermitMetrics(t *testing.T) {
 	registry.Write(&out, nil)
 	for _, line := range []string{
 		`porcupine_ingestion_admission_guard_duration_seconds_count{profile="hosted",outcome="acquired"} 1`,
-		`porcupine_ingestion_admission_guard_duration_seconds_count{profile="hosted",outcome="fenced"} 1`,
+		`porcupine_ingestion_admission_guard_duration_seconds_count{profile="hosted",outcome="error"} 1`,
 		`porcupine_ingestion_admission_guard_duration_seconds_count{profile="hosted",outcome="timeout"} 1`,
-		`porcupine_ingestion_admission_guard_duration_seconds_bucket{profile="hosted",outcome="timeout",le="0.1"} 0`,
 		`porcupine_query_admissions_total{profile="hosted",operation="catalog",outcome="worker_limited"} 1`,
 		`porcupine_query_admissions_total{profile="hosted",operation="catalog",outcome="tenant_limited"} 1`,
 		`porcupine_query_admissions_total{profile="hosted",operation="catalog",outcome="timeout"} 1`,
-		`porcupine_query_shared_permit_duration_seconds_count{profile="hosted",outcome="admitted"} 1`,
+		`porcupine_query_shared_permit_duration_seconds_count{profile="hosted",outcome="admitted"} 2`,
 		`porcupine_query_shared_permit_duration_seconds_count{profile="hosted",outcome="tenant_limited"} 1`,
 		`porcupine_query_shared_permit_duration_seconds_count{profile="hosted",outcome="timeout"} 1`,
-		`porcupine_query_shared_permit_lock_duration_seconds_count{profile="hosted"} 3`,
+		`porcupine_query_shared_permit_lock_duration_seconds_count{profile="hosted"} 4`,
 	} {
 		requireMetric(t, out.String(), line)
 	}

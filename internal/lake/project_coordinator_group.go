@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"slices"
 	"sync"
@@ -156,27 +157,13 @@ func (g *ProjectWriteGroup) Session(key ProjectWriteKey) *ProjectWriteSession {
 	return g.sessions[key]
 }
 
-// OwnsFence validates the member and the lock on the transaction's backend.
-func (g *ProjectWriteGroup) OwnsFence(ctx context.Context, tx *sql.Tx, fence ProjectWriteFence) error {
+// ownsFence matches the member to the locks verified on the transaction backend.
+func (g *ProjectWriteGroup) ownsFence(fence ProjectWriteFence, held map[int64]bool) bool {
 	member := g.Session(fence.Key)
-	if member == nil || fence.StreamID == "" || member.Fence(fence.StreamID) != fence {
-		return ErrProjectWriteFenceStale
-	}
-	var owned bool
-	high, low := member.lockParts()
-	if err := tx.QueryRowContext(ctx, `SELECT `+projectWriteOwnsLockSQL, g.pid, high, low).Scan(&owned); err != nil {
-		return err
-	}
-	if !owned {
-		return ErrProjectWriteFenceStale
-	}
-	return nil
+	return member != nil && fence.StreamID != "" && member.Fence(fence.StreamID) == fence && held[member.lock]
 }
 
-func (g *ProjectWriteGroup) RunControlTx(ctx context.Context, work func(context.Context, *sql.Tx) error) error {
-	if work == nil {
-		return ErrProjectWriteFenceStale
-	}
+func (g *ProjectWriteGroup) runControlTx(ctx context.Context, statementTimeout string, work func(context.Context, *sql.Tx, map[int64]bool) error) error {
 	g.operations.Lock()
 	defer g.operations.Unlock()
 	if g.ctx.Err() != nil {
@@ -191,15 +178,30 @@ func (g *ProjectWriteGroup) RunControlTx(ctx context.Context, work func(context.
 		return err
 	}
 	defer tx.Rollback()
-	var pid int
-	if err := tx.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
+	var owned bool
+	var locks []byte
+	if err := tx.QueryRowContext(ctx, `WITH backend AS MATERIALIZED (SELECT pg_backend_pid()=$1 AS matches)
+SELECT matches, CASE WHEN matches AND set_config('lock_timeout','250ms',true)<>''
+ AND set_config('statement_timeout',coalesce(nullif($2,''),current_setting('statement_timeout')),true)<>'' THEN (
+ SELECT coalesce(json_agg((l.classid::bigint << 32) | l.objid::bigint),'[]') FROM pg_locks l
+ WHERE l.pid=$1 AND l.locktype='advisory' AND l.granted AND l.mode='ExclusiveLock' AND l.objsubid=1
+ AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
+) END FROM backend`, g.pid, statementTimeout).Scan(&owned, &locks); err != nil {
 		return err
 	}
-	if pid != g.pid {
+	if !owned {
 		g.cancel(ErrProjectWriteSessionLost)
 		return ErrProjectWriteSessionLost
 	}
-	if err := work(ctx, tx); err != nil {
+	var ids []int64
+	if err := json.Unmarshal(locks, &ids); err != nil {
+		return err
+	}
+	held := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		held[id] = true
+	}
+	if err := work(ctx, tx, held); err != nil {
 		return err
 	}
 	if g.commit != nil {

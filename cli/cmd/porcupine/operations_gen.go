@@ -214,7 +214,7 @@ var operations = []operation{
 	},
 	{
 		ID: "delete-tenant", Method: "DELETE", Path: "/api/v1/tenants/{tenant_id}",
-		Summary: "Block this tenant immediately and start resumable deletion; deployment operator only",
+		Summary: "Fence this tenant and start resumable deletion. Requires deployment operator access.",
 		Params: []parameter{
 			{Name: "tenant_id", In: "path", Type: "string", Description: "", Required: true},
 		},

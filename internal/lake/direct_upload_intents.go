@@ -180,19 +180,6 @@ func lockDirectUploadProject(ctx context.Context, tx *sql.Tx, scope HostedProjec
 const directUploadAttemptFilter = `source_id=$1 AND project_id=$2 AND catalog_id=$3 AND stream_id=$4 AND fence_epoch=$5 AND fence_nonce=$6
 AND attempt_id=$7 AND NOT retired`
 
-func (s *DuckLakeStore) finishDirectUploadIntent(ctx context.Context, tx *sql.Tx, scope HostedProjectScope, fence ProjectWriteFence, attempt string, count int) error {
-	if _, err := s.directUploadRegistry(scope, fence); err != nil {
-		return err
-	}
-	if attempt == "" && count == 0 {
-		return nil
-	}
-	result, err := tx.ExecContext(ctx, `DELETE FROM pc_native_direct_uploads
-WHERE `+directUploadAttemptFilter+` AND state='uploaded'`, scope.Key.SourceID, scope.Key.ProjectID,
-		scope.CatalogID, scope.StreamID, fence.Epoch, fence.AcquisitionID, attempt)
-	return directUploadRowCount(result, err, count)
-}
-
 func directUploadRowCount(result sql.Result, err error, want int) error {
 	if err != nil {
 		return err

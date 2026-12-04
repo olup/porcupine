@@ -26,6 +26,8 @@ type hostedRuntime struct {
 	native        *lakeapi.DuckLakeStore
 	flusher       *hostedLiveFlusher
 	buffer        *acceptance.Buffer
+	capture       *hostedCaptureCache
+	captureDone   chan struct{}
 	stopBuffer    context.CancelFunc
 	stopRecovery  context.CancelFunc
 	recoveryDone  chan struct{}
@@ -184,19 +186,28 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	buffer.FlushBytes = min(buffer.FlushBytes, buffer.ProjectMaxBytes)
 	lifetime, cancel := context.WithCancel(context.Background())
 	h.stopBuffer = cancel
-	keys := (hostedCookielessKeys{control}).CookielessKey
+	h.capture = &hostedCaptureCache{db: control, metrics: s.metrics, clock: s.clock}
+	if err := h.capture.refresh(ctx); err != nil {
+		return nil, fmt.Errorf("load hosted capture authority: %w", err)
+	}
+	h.captureDone = make(chan struct{})
+	go func() {
+		defer close(h.captureDone)
+		h.capture.run(lifetime)
+	}()
+	keys := (&hostedCookielessKeys{db: control, capture: h.capture}).CookielessKey
 	if c.AcceptanceMode == AcceptanceModeDurable {
 		db, unlock, openErr := openHostedJournal(ctx, c.DBPath, lakeConfig.SharedSourceID)
 		if openErr != nil {
 			return nil, openErr
 		}
 		h.flusher.liveDurability = acceptance.Durable
-		h.buffer, err = acceptance.NewJournalBuffer(ctx, lifetime, buffer, flushLive, h.flusher.lockLiveAdmission, keys, db, unlock)
+		h.buffer, err = acceptance.NewJournalBuffer(ctx, lifetime, buffer, flushLive, h.capture.lockAdmission, keys, db, unlock)
 		if err != nil {
 			err = errors.Join(err, db.Close(), unlock())
 		}
 	} else {
-		h.buffer, err = acceptance.NewBuffer(lifetime, buffer, flushLive, h.flusher.lockLiveAdmission, keys)
+		h.buffer, err = acceptance.NewBuffer(lifetime, buffer, flushLive, h.capture.lockAdmission, keys)
 	}
 	if err != nil {
 		return nil, err
@@ -267,6 +278,9 @@ func (s *Service) closeHosted() error {
 	}
 	if h.stopBuffer != nil {
 		h.stopBuffer()
+	}
+	if h.captureDone != nil {
+		<-h.captureDone
 	}
 	if err := errors.Join(drainErr, s.awaitHostedNativeReturn(h.nativeGrace)); err != nil {
 		// In-flight flushes, analytics or maintenance still own native
