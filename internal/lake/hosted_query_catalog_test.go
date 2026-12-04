@@ -194,4 +194,8 @@ func TestSharedHostedQueryCatalogRefresh(t *testing.T) {
 	}
 	check(`SELECT sum(id) FROM lake.current_events`, 21)
 	check(`SELECT count(*) FROM query_metadata.ducklake_data_file`, 3)
+	t.Run("encrypted image WAL", func(t *testing.T) {
+		t.Parallel()
+		testHostedQueryCatalogImageRoundTrip(t, true)
+	})
 }
