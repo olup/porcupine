@@ -1,0 +1,264 @@
+package porcupine
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/olup/porcupine/internal/importsource"
+)
+
+var errImportSourceCleanupPending = errors.New("import source cleanup pending")
+var errImportSourceStoreChanged = errors.New("import source storage configuration changed while owned sources remain")
+
+const importSourceCleanupJobs = 8
+const importSourceCleanupObjects = 32
+
+// One sweep is bounded independently of total uploaded source size. The durable
+// namespace predates PUT and survives job/project deletion and worker restart.
+func (m *importManager) cleanupImportSources(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	result := m.expireImportSources(ctx)
+	scopes, err := m.listImportSourceCleanup(ctx, "", importSourceCleanupJobs)
+	if err != nil {
+		return errors.Join(result, err)
+	}
+	for _, scope := range scopes {
+		err := m.cleanupImportSourceScope(ctx, scope)
+		if err != nil && !errors.Is(err, errImportSourceCleanupPending) {
+			result = errors.Join(result, err)
+		}
+		if ctx.Err() != nil {
+			return errors.Join(result, ctx.Err())
+		}
+	}
+	return errors.Join(result, m.cleanupRetiredImportWrites(ctx))
+}
+
+func (m *importManager) expireImportSources(ctx context.Context) error {
+	rows, err := m.db.QueryContext(ctx, `SELECT project_id,id FROM import_uploads WHERE source_generation<>'' AND state IN ('uploading','queued','processing','paused') AND expires_at_ms<=$1 ORDER BY expires_at_ms,id LIMIT $2`, m.rules.clock().UnixMilli(), importSourceCleanupJobs)
+	if err != nil {
+		return err
+	}
+	var jobs [][2]string
+	for rows.Next() {
+		var job [2]string
+		if err := rows.Scan(&job[0], &job[1]); err != nil {
+			rows.Close()
+			return err
+		}
+		jobs = append(jobs, job)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	var result error
+	for _, job := range jobs {
+		if err := m.terminalizeImportJob(ctx, job[0], job[1], "expired", "source_expired"); err != nil {
+			result = errors.Join(result, err)
+		}
+	}
+	return result
+}
+
+func (m *importManager) cleanupProjectImportSources(ctx context.Context, project string) error {
+	if m == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	scopes, err := m.listImportSourceCleanup(ctx, project, importSourceCleanupJobs)
+	if err != nil {
+		return err
+	}
+	for _, scope := range scopes {
+		if err := m.cleanupImportSourceScope(ctx, scope); err != nil && !errors.Is(err, errImportSourceCleanupPending) {
+			return err
+		}
+	}
+	var pending bool
+	if err := m.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM import_source_cleanup WHERE project_id=$1 AND state<>'purged')`, project).Scan(&pending); err != nil {
+		return err
+	}
+	if pending {
+		return errImportSourceCleanupPending
+	}
+	return nil
+}
+
+func (m *importManager) importSourceHeld(ctx context.Context, scope importsource.Scope) (bool, error) {
+	if m.service == nil {
+		return false, nil
+	}
+	var held bool
+	err := m.service.control.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM import_source_restore_holds WHERE project_id=$1 AND job_id=$2 AND source_generation=$3)
+OR EXISTS(SELECT 1 FROM restored_artifact_holds WHERE project_id=$1)`, scope.ProjectID, scope.JobID, scope.Generation).Scan(&held)
+	return held, err
+}
+
+func (m *importManager) importSourceSettled(ctx context.Context, c importSourceCleanup) (bool, error) {
+	held, err := m.importSourceHeld(ctx, c.Scope)
+	if err != nil || held {
+		return false, err
+	}
+	if m.hosted != nil {
+		// Unreturned PUTs/commit publication retain their lifecycle tickets. A
+		// reclaimed ticket still leaves the persisted deadline and recovery floor.
+		var busy bool
+		err := m.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM hosted_project_activity WHERE project_id=$1)`, c.Scope.ProjectID).Scan(&busy)
+		return !busy, err
+	}
+	var pending bool
+	// Project deletion explicitly discards its journal. Other terminal imports
+	// retain their source until the frozen delivery cut, including quarantine.
+	err = m.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM import_uploads j JOIN events e ON e.project_id=j.project_id AND e.id<=j.delivery_cursor WHERE j.project_id=$1 AND j.id=$2 AND e.delivered=0) AND NOT EXISTS(SELECT 1 FROM project_deletions WHERE project_id=$1)`, c.Scope.ProjectID, c.Scope.JobID).Scan(&pending)
+	return !pending, err
+}
+
+func (m *importManager) sourceRecoveryFloor(ctx context.Context, marked time.Time) error {
+	if m.hosted == nil {
+		return nil
+	}
+	if m.service == nil || m.service.hosted == nil || marked.IsZero() {
+		return errHostedRecoveryFloor
+	}
+	return m.service.hosted.checkCleanupRecoveryFloor(ctx, m.rules.clock(), marked)
+}
+
+func (m *importManager) cleanupImportSourceScope(ctx context.Context, c importSourceCleanup) error {
+	if m.sourceStore == nil || m.sourceStore.ID() != c.StoreID {
+		return errImportSourceStoreChanged
+	}
+	settled, err := m.importSourceSettled(ctx, c)
+	if err != nil {
+		return err
+	}
+	if !settled {
+		if err := m.postponeImportSourceCleanup(ctx, c.Scope, c.Revision, m.rules.clock().Add(time.Minute)); err != nil {
+			return err
+		}
+		return errImportSourceCleanupPending
+	}
+	if c.State == "active" || c.State == "pending" {
+		c, err = m.fenceImportSourceCleanup(ctx, c.Scope, c.Revision)
+		if err != nil {
+			return err
+		}
+	}
+	if m.rules.clock().Before(c.After) {
+		return errImportSourceCleanupPending
+	}
+	if err := m.sourceRecoveryFloor(ctx, c.MarkedAt); err != nil {
+		return errors.Join(err, m.postponeImportSourceCleanup(ctx, c.Scope, c.Revision, m.rules.clock().Add(time.Minute)))
+	}
+	empty, err := sweepImportSourceArtifacts(ctx, m.sourceStore, c.Scope, "")
+	if err != nil {
+		return err
+	}
+	if !empty {
+		return errImportSourceCleanupPending
+	}
+	if c.State != "scanning" {
+		if err := m.deferImportSourceCleanup(ctx, c.Scope, c.Revision, m.rules.clock().Add(importSourceLateWriteWindow)); err != nil {
+			return err
+		}
+		return errImportSourceCleanupPending
+	}
+	// Verify guards again after provider work. Settlement alone releases reserved
+	// source capacity; execution completion never releases it.
+	settled, err = m.importSourceSettled(ctx, c)
+	if err != nil {
+		return err
+	}
+	if !settled {
+		return errImportSourceCleanupPending
+	}
+	return m.settleImportSourceCleanup(ctx, c.Scope, c.Revision)
+}
+
+// Always restart full-scope scans from the beginning. Deleting exact versions
+// cannot skip items shifted by deletion, and repeated scans discover lost PUT
+// responses and late multipart parts. Provider cursors are opaque.
+func sweepImportSourceArtifacts(ctx context.Context, store importsource.Store, scope importsource.Scope, intent string) (bool, error) {
+	cursor := ""
+	for pages := 0; pages < 4; pages++ {
+		var page importsource.Page
+		var err error
+		if intent == "" {
+			page, err = store.Inventory(ctx, scope, cursor)
+		} else {
+			page, err = store.InventoryIntent(ctx, scope, intent, cursor)
+		}
+		if err != nil {
+			return false, err
+		}
+		if len(page.Artifacts) > 0 {
+			for _, artifact := range page.Artifacts[:min(len(page.Artifacts), importSourceCleanupObjects)] {
+				if intent != "" && !importsource.MatchesIntent(scope, artifact, intent) {
+					return false, importsource.ErrInvalid
+				}
+				if err := store.Delete(ctx, scope, artifact); err != nil {
+					return false, err
+				}
+			}
+			return false, nil
+		}
+		if page.Next == "" {
+			return true, nil
+		}
+		if page.Next == cursor {
+			return false, errors.New("import source inventory cursor did not advance")
+		}
+		cursor = page.Next
+	}
+	return false, errImportSourceCleanupPending
+}
+
+func (m *importManager) cleanupRetiredImportWrites(ctx context.Context) error {
+	writes, err := m.listRetiredImportWrites(ctx, importSourceCleanupJobs)
+	if err != nil {
+		return err
+	}
+	for _, w := range writes {
+		if m.sourceStore == nil || m.sourceStore.ID() != w.StoreID {
+			return errImportSourceStoreChanged
+		}
+		held, err := m.importSourceHeld(ctx, w.Scope)
+		if err != nil {
+			return err
+		}
+		if held {
+			if err := m.postponeRetiredImportWrite(ctx, w, m.rules.clock().Add(time.Minute)); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := m.sourceRecoveryFloor(ctx, w.MarkedAt); err != nil {
+			if err := m.postponeRetiredImportWrite(ctx, w, m.rules.clock().Add(time.Minute)); err != nil {
+				return err
+			}
+			continue
+		}
+		empty, err := sweepImportSourceArtifacts(ctx, m.sourceStore, w.Scope, w.IntentID)
+		if err != nil {
+			return err
+		}
+		if !empty {
+			continue
+		}
+		if w.Round == 0 {
+			if err := m.deferRetiredImportWrite(ctx, w, m.rules.clock().Add(importSourceLateWriteWindow)); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := m.finishRetiredImportWrite(ctx, w); err != nil {
+			return err
+		}
+	}
+	return nil
+}

@@ -146,7 +146,8 @@ func (f *hostedLiveFlusher) verifyNoHostedCatalogEvidence(ctx context.Context, p
  SELECT 1 FROM pipeline_effect_streams WHERE project_id=$1
  UNION ALL SELECT 1 FROM hosted_mutation_projects WHERE project_id=$1
  UNION ALL SELECT 1 FROM hosted_mutation_intents WHERE project_id=$1
- UNION ALL SELECT 1 FROM import_uploads WHERE project_id=$1
+ UNION ALL SELECT 1 FROM import_uploads j JOIN import_upload_files f ON f.job_id=j.id
+ WHERE j.project_id=$1 AND (f.generation<>0 OR f.parser_key<>'')
 )`, project).Scan(&hasEvidence)
 	if err == nil && hasEvidence {
 		return lakeapi.ErrNativeEvidenceGap

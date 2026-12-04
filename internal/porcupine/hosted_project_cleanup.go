@@ -104,6 +104,7 @@ func (s *Service) cleanHostedProject(ctx context.Context, project string) error 
 		err := s.control.QueryRowContext(ctx, `SELECT seal.tenant_id,seal.catalog_id,seal.stream_id,seal.final_sequence,
 EXISTS(SELECT 1 FROM hosted_project_activity WHERE project_id=$1)
 OR EXISTS(SELECT 1 FROM restored_artifact_holds WHERE project_id=$1)
+OR EXISTS(SELECT 1 FROM import_source_restore_holds WHERE project_id=$1)
 FROM hosted_project_seals seal
 JOIN project_deletions d ON d.project_id=seal.project_id AND d.tenant_id=seal.tenant_id
 JOIN projects p ON p.id=d.project_id AND p.tenant_id=d.tenant_id
@@ -134,6 +135,9 @@ WHERE seal.project_id=$1 AND seal.source_id=$2 AND d.completed=0`, project, key.
 			return err
 		}
 		if err := h.checkCleanupRecoveryFloor(ctx, observed, inventoried); err != nil {
+			return err
+		}
+		if err := s.imports.cleanupProjectImportSources(ctx, project); err != nil {
 			return err
 		}
 		more, err := s.sweepHostedProjectObjects(ctx, session, seal.Scope, tenant)
@@ -204,6 +208,9 @@ func (s *Service) recordHostedProjectInventory(ctx context.Context, session *lak
 	}
 	artifacts = append(artifacts, outputs...)
 	return session.RunControlTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if err := stageImportSourceCleanupTx(ctx, tx, seal.Scope.Key.ProjectID); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO hosted_project_cleanup(project_id) VALUES($1)`, seal.Scope.Key.ProjectID); err != nil {
 			return err
 		}
@@ -274,7 +281,9 @@ func (s *Service) completeHostedProjectCleanup(ctx context.Context, session *lak
 		if err := tx.QueryRowContext(ctx, `SELECT
 EXISTS(SELECT 1 FROM hosted_project_cleanup_objects WHERE project_id=$1)
 OR EXISTS(SELECT 1 FROM hosted_project_activity WHERE project_id=$1)
-OR EXISTS(SELECT 1 FROM restored_artifact_holds WHERE project_id=$1)`, project).Scan(&pending); err != nil {
+OR EXISTS(SELECT 1 FROM restored_artifact_holds WHERE project_id=$1)
+OR EXISTS(SELECT 1 FROM import_source_restore_holds WHERE project_id=$1)
+OR EXISTS(SELECT 1 FROM import_source_cleanup WHERE project_id=$1 AND state<>'purged')`, project).Scan(&pending); err != nil {
 			return err
 		}
 		if pending {
