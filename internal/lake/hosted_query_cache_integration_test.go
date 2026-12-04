@@ -175,6 +175,7 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	engineID = leased.engineID
 	older := leased.query.metadata.head.snapshot
 	appendCompactionTestEvents(t, store, coordinator, selected, checkpoint, 2, 1)
 	want = append(want, "batch-2-first", "batch-2-second")
