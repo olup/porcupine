@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/olup/porcupine/internal/acceptance"
 	eventapi "github.com/olup/porcupine/internal/event"
 	lakeapi "github.com/olup/porcupine/internal/lake"
@@ -291,7 +292,7 @@ func (f *hostedLiveFlusher) finishDirectActivities(ctx context.Context, members 
 	defer cancel()
 	_, err := f.publisher.control.ExecContext(bounded, `DELETE FROM hosted_project_activity
 USING unnest($1::text[],$2::text[]) AS returned(project_id,activity_id)
-WHERE hosted_project_activity.project_id=returned.project_id AND hosted_project_activity.activity_id=returned.activity_id`, projects, tickets)
+WHERE hosted_project_activity.project_id=returned.project_id AND hosted_project_activity.activity_id=returned.activity_id`, pgx.QueryExecModeExec, projects, tickets)
 	if err != nil {
 		for _, member := range members {
 			f.returnedActivities.Store(member.activity, struct{}{})

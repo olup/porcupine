@@ -3,6 +3,8 @@ package lake
 import (
 	"context"
 	"database/sql"
+
+	"github.com/jackc/pgx/v5"
 )
 
 type projectWriteSocketSettings struct {
@@ -52,7 +54,7 @@ FROM lock_release`
 
 func (s *ProjectWriteSession) configureSocket(ctx context.Context) error {
 	var appliedIdle, appliedInterval, appliedCount, appliedTimeout any
-	return s.conn.QueryRowContext(ctx, configureProjectWriteSocketSQL).Scan(
+	return s.conn.QueryRowContext(ctx, configureProjectWriteSocketSQL, pgx.QueryExecModeExec).Scan(
 		&s.pid, &s.socket.idle, &s.socket.interval, &s.socket.count, &s.socket.userTimeout,
 		&appliedIdle, &appliedInterval, &appliedCount, &appliedTimeout,
 	)

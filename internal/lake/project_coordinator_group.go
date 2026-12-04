@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/olup/porcupine/internal/event"
 )
 
@@ -131,7 +132,7 @@ func compareProjectWriteKeys(a, b ProjectWriteKey) int {
 }
 
 func readProjectGroupEpochs(ctx context.Context, conn *sql.Conn, pid int, locks []int64) ([]int64, error) {
-	rows, err := conn.QueryContext(ctx, tryProjectWriteGroupSQL, locks, pid)
+	rows, err := conn.QueryContext(ctx, tryProjectWriteGroupSQL, pgx.QueryExecModeExec, locks, pid)
 	if err != nil {
 		return nil, errors.Join(ErrProjectWriteSessionLost, ctx.Err())
 	}
@@ -186,7 +187,7 @@ SELECT matches, CASE WHEN matches AND set_config('lock_timeout','250ms',true)<>'
  SELECT coalesce(json_agg((l.classid::bigint << 32) | l.objid::bigint),'[]') FROM pg_locks l
  WHERE l.pid=$1 AND l.locktype='advisory' AND l.granted AND l.mode='ExclusiveLock' AND l.objsubid=1
  AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
-) END FROM backend`, g.pid, statementTimeout).Scan(&owned, &locks); err != nil {
+) END FROM backend`, pgx.QueryExecModeExec, g.pid, statementTimeout).Scan(&owned, &locks); err != nil {
 		return err
 	}
 	if !owned {
@@ -228,7 +229,7 @@ func (g *ProjectWriteGroup) Release() error {
 		defer cancel()
 		var restored bool
 		socket := g.socket
-		if g.conn.QueryRowContext(ctx, releaseProjectWriteGroupSQL, g.locks, socket.idle, socket.interval, socket.count, socket.userTimeout, g.pid).Scan(&restored) != nil || !restored {
+		if g.conn.QueryRowContext(ctx, releaseProjectWriteGroupSQL, pgx.QueryExecModeExec, g.locks, socket.idle, socket.interval, socket.count, socket.userTimeout, g.pid).Scan(&restored) != nil || !restored {
 			discardProjectConnection(g.conn)
 			g.releaseErr = ErrProjectWriteSessionLost
 		} else {
