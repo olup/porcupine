@@ -7,7 +7,7 @@ The running instance's contracts are authoritative. Send credentials and events 
 ## Connect
 
 - Person using an agent: connect the MCP client to `INSTANCE_ORIGIN/mcp` and complete OAuth with S256 PKCE. An administrator invites the email once; the person requests an email verification code when connecting a tool. Configured OIDC is another sign-in option.
-- Person using the CLI: install the version matching the server ([current release](https://github.com/olup/porcupine/releases/tag/v0.30.1)), set `PORCUPINE_URL` to the instance origin, then run `porcupine login`.
+- Person using the CLI: install the version matching the server ([current release](https://github.com/olup/porcupine/releases/tag/v0.31.0)), set `PORCUPINE_URL` to the instance origin, then run `porcupine login`.
 - Backend or shared agent: use a scoped service credential from private configuration. API and MCP credentials have separate audiences. Never put keys, codes, or token responses in prompts, logs, or URLs.
 
 [Connect tools](https://olup.github.io/porcupine/docs/connect-tools.md) · [Access](https://olup.github.io/porcupine/docs/access.md)
@@ -47,7 +47,7 @@ For web capture into a mixed project, follow the [PostHog browser quickstart](ht
 
 Native ingestion accepts `track`, `pageview`, and `identify` at `/ingest/v1/events`; `/ingest/v1/schema` publishes the live schema. The credential selects the project. Keep the producer's message ID stable on retry. Supported PostHog SDK profiles and Segment endpoints map into the same native contract.
 
-For history, use `porcupine import --project PROJECT_ID --format native FILE_OR_DIRECTORY`, selecting `native`, `posthog`, or `segment`. The CLI validates, uploads, resumes, preserves occurrence times, and waits for analytical visibility. Historical native JSONL needs a producer ID and occurrence time; convert custom CSV or arbitrary JSON to that documented format. Do not write a custom upload script for a supported format.
+For history, use `porcupine import --project PROJECT_ID --format native FILE_OR_DIRECTORY`, selecting `native`, `posthog`, or `segment`. The CLI validates, uploads compressed source blocks, submits a background job, preserves occurrence times, and defaults to waiting for analytical visibility. Use `--wait uploaded` to exit after durable source upload and submission; processing continues on the server. Uploaded bytes are not accepted events. Inspect a detached job with `porcupine import status IMPORT_ID --project PROJECT_ID`, or wait with `porcupine import wait IMPORT_ID --project PROJECT_ID --until delivered`. Historical native JSONL needs a producer ID and occurrence time; convert custom CSV or arbitrary JSON to that documented format. Do not write a custom upload script for a supported format.
 
 [Event contract](https://olup.github.io/porcupine/docs/reference/native-event-contract.md) · [Import guide](https://olup.github.io/porcupine/docs/imports.md)
 

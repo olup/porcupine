@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.31.0
+
+- Historical imports now upload immutable compressed source blocks and submit a durable background job. `porcupine import --wait uploaded` returns after the source is stored and queued; processing continues after the client exits and resumes from a durable cursor after a worker restart. The default `--wait delivered` waits for analytical visibility. Upload, processing, acceptance and delivery progress are reported separately. Source upload never counts as event acceptance. [Import history](docs/imports.md)
+- The import API replaces the previous upload protocol with checksummed block upload, manifest submission, status, cancellation and bounded execution authorization. Install the matching CLI; `--no-wait` is replaced by the explicit wait stages. Native credentials are rechecked for each processing batch, and external human tokens grant finite authority for the exact submitted job. Sources use durable local storage in standalone mode or shared S3 in hosted mode, with tracked cleanup and restore holds. [HTTP protocol](docs/reference/posthog-import.md)
+- A historical import can initialize a fresh hosted project without a preliminary live event. Original event timestamps and producer IDs are preserved, and historical imports do not trigger live pipeline outputs. (#242)
+- Historical native batches prefetch event heads and identity state, apply identity changes in source order, and write final profile and link changes in bulk. The final nonempty batch can complete its file in the same commit, while retained native proofs remain replayable.
+- Hosted maintenance reserves one private engine budget without also leasing an unused resident engine. Compaction and cleanup failures log bounded error categories without exposing database messages or event values.
+- Startup applies SQLite journal migration 14 and local control migration 15 in standalone mode, or PostgreSQL control migration 34 and hosted native registry migration 13. Existing accepted events and completed import records remain; unfinished old uploads require reupload with the new CLI. The public SQL contract is unchanged. Drain and stop older workers before upgrading. [Upgrade from v0.30.1](docs/hosting.md#upgrade-from-v0301)
+
 ## 0.30.1
 
 - Historical import chunks batch accepted events into canonical event and identity writes instead of inserting each row separately. This avoids one small Parquet file per row in each table while preserving atomic chunk commits, stable IDs, UUID deduplication and replay recovery.
