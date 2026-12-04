@@ -619,6 +619,9 @@ func directLiveTestStores(t *testing.T) (*DuckLakeStore, *DuckLakeStore, *direct
 	t.Cleanup(server.Close)
 	fixture.storage.Endpoint = server.URL
 	config := DuckLakeConfig{PostgresURL: dsn, SharedSourceID: event.NewID(), S3: &fixture.storage, MemoryLimitMB: 128, Threads: 1, MaxOpenProjects: 2, DisableCleanup: true}
+	// This test advances cleanup relative to the real catalog timestamps. Keep
+	// both writers on the same live clock within the UUID retention window.
+	now := time.Now().UTC()
 	open := func() *DuckLakeStore {
 		t.Helper()
 		config.Directory = t.TempDir()
@@ -626,7 +629,7 @@ func directLiveTestStores(t *testing.T) (*DuckLakeStore, *DuckLakeStore, *direct
 		if err != nil {
 			t.Fatal(err)
 		}
-		store.liveClock = func() time.Time { return time.Date(2026, 12, 1, 23, 59, 59, 0, time.UTC) }
+		store.liveClock = func() time.Time { return now }
 		t.Cleanup(func() {
 			if err := store.Close(); err != nil {
 				t.Error(err)
