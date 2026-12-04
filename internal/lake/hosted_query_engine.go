@@ -457,7 +457,9 @@ func (s *DuckLakeStore) attachHostedQueryEngine(ctx context.Context, p *ProjectL
 	if err := attachHostedQueryMetadata(ctx, db, metadata, false); err != nil {
 		return err
 	}
-	attach := fmt.Sprintf(`ATTACH %s AS lake (READ_ONLY, METADATA_CATALOG '%s', METADATA_SCHEMA 'main',
+	// DuckLake passes its access mode to query_metadata. The public SQL
+	// policy enforces read-only queries before they reach this engine.
+	attach := fmt.Sprintf(`ATTACH %s AS lake (METADATA_CATALOG '%s', METADATA_SCHEMA 'main',
  DATA_PATH %s, OVERRIDE_DATA_PATH %t, CREATE_IF_NOT_EXISTS false, AUTOMATIC_MIGRATION false,
  DUCKLAKE_VERSION '1.1', DATA_INLINING_ROW_LIMIT 0, ENCRYPTED %t%s)`,
 		LakeLiteral("ducklake:"+metadata.path), hostedQueryMetadataCatalog, LakeLiteral(dataPath), dataPath != metadata.basePath,

@@ -100,7 +100,7 @@ func TestSharedHostedQueryCatalogRefresh(t *testing.T) {
 		if err := attachHostedQueryMetadata(ctx, reader, image, false); err != nil {
 			t.Fatal("attach writable metadata", err)
 		}
-		attach := fmt.Sprintf(`ATTACH %s AS lake (READ_ONLY, METADATA_CATALOG 'query_metadata', METADATA_SCHEMA 'main',
+		attach := fmt.Sprintf(`ATTACH %s AS lake (METADATA_CATALOG 'query_metadata', METADATA_SCHEMA 'main',
  DATA_PATH %s, OVERRIDE_DATA_PATH true, CREATE_IF_NOT_EXISTS false, AUTOMATIC_MIGRATION false,
  DUCKLAKE_VERSION '1.1', DATA_INLINING_ROW_LIMIT 0, ENCRYPTED true, META_ENCRYPTION_KEY %s)`,
 			LakeLiteral("ducklake:"+image.path), LakeLiteral(directory), LakeLiteral(image.key))
