@@ -17,7 +17,6 @@ import (
 	"github.com/olup/porcupine/internal/apierr"
 	"github.com/olup/porcupine/internal/auth"
 	eventapi "github.com/olup/porcupine/internal/event"
-	lakeapi "github.com/olup/porcupine/internal/lake"
 	"github.com/olup/porcupine/internal/query"
 )
 
@@ -199,9 +198,6 @@ func (s *Service) registerManagement(m *http.ServeMux) huma.API {
 		operation := query.PhaseSQL
 		if hostedSQL {
 			operation = queryPhaseOperationFromHeader(req.Header.Values(queryOperationHeader))
-			if operation == query.PhaseVisibility {
-				ctx = huma.WithContext(ctx, lakeapi.WithFreshHostedCatalog(ctx.Context()))
-			}
 		}
 		if measured {
 			measuredCtx, finish := s.queries.MeasureHostedRequest(ctx.Context(), operation)

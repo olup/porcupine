@@ -3,7 +3,6 @@ package lake
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -163,8 +162,8 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 		t.Fatalf("ordinary query checked for a new PostgreSQL head: %q", statements)
 	}
 	fresh := WithFreshHostedCatalog(ctx)
-	if phases := read(fresh, siblingProject, siblingEvents...); phases["engine_publish"] == 0 || phases["native_execute"] == siblingEngine {
-		t.Fatalf("query did not attach the new catalog generation: %v", phases)
+	if phases := read(fresh, siblingProject, siblingEvents...); phases["engine_attach"] != 0 || phases["native_execute"] != siblingEngine {
+		t.Fatalf("peer append did not refresh engine %d in place: %v", siblingEngine, phases)
 	}
 	siblingMetadata, unpinSibling, err := store.queryMirror.get(ctx, siblingProject, false)
 	if err != nil {
@@ -172,50 +171,50 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 	}
 	unpinSibling()
 
-	older, unpin, err := store.queryMirror.get(ctx, project, false)
+	leased, release, err := reader.leaseInteractive(ctx, project)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		if unpin != nil {
-			unpin()
-		}
-	}()
-	appendCompactionTestEvents(t, otherWriter, coordinator, selected, checkpoint, 2, 1)
+	older := leased.query.metadata.head.snapshot
+	appendCompactionTestEvents(t, store, coordinator, selected, checkpoint, 2, 1)
 	want = append(want, "batch-2-first", "batch-2-second")
-	if phases := read(fresh, project, want...); phases["engine_publish"] == 0 || phases["native_execute"] == engineID {
-		t.Fatalf("append did not replace engine %d: %v", engineID, phases)
-	} else {
-		engineID = phases["engine_publish"]
+	var stillAttached int64
+	err = leased.DB.QueryRowContext(ctx, `SELECT max(snapshot_id) FROM query_metadata.main.ducklake_snapshot`).Scan(&stillAttached)
+	release()
+	if err != nil || stillAttached != older {
+		t.Fatalf("local append changed the leased catalog before demand: snapshot %d, want %d, error %v", stillAttached, older, err)
 	}
-	_, releaseOld, err := store.leaseHostedQueryEngine(ctx, older, unpin)
-	unpin = nil
-	if releaseOld != nil {
-		releaseOld()
+	trace.take()
+	if phases := read(ctx, project, want...); phases["engine_attach"] != 0 || phases["native_execute"] != engineID {
+		t.Fatalf("local append did not refresh engine %d in place: %v", engineID, phases)
 	}
-	if !errors.Is(err, errHostedQueryGenerationChanged) {
-		t.Fatalf("lease using pre-append catalog generation returned %v", err)
+	if statements := trace.take(); len(statements) != 0 {
+		t.Fatalf("query after local append ran PostgreSQL statements: %q", statements)
 	}
-	leased, release, err := reader.leaseInteractive(ctx, project)
+	leased, release, err = reader.leaseInteractive(ctx, project)
 	if err != nil {
 		t.Fatal(err)
 	}
 	leasedID, leasedSnapshot := leased.engineID, leased.query.metadata.head.snapshot
 	var threads, asyncThreads, readAheadDepth int
-	var readOnlyMirror, postgresAttached bool
+	var writableMirror, readOnlyLake, postgresAttached bool
 	settingsErr := leased.DB.QueryRowContext(ctx, `SELECT current_setting('threads'),current_setting('async_threads'),current_setting('read_ahead_depth'),
- EXISTS(SELECT 1 FROM duckdb_databases() WHERE database_name=? AND type='duckdb' AND readonly),
+ EXISTS(SELECT 1 FROM duckdb_databases() WHERE database_name=? AND type='duckdb' AND NOT readonly),
+ EXISTS(SELECT 1 FROM duckdb_databases() WHERE database_name='lake' AND readonly),
  EXISTS(SELECT 1 FROM duckdb_databases() WHERE type LIKE 'postgres%')`, hostedQueryMetadataCatalog).
-		Scan(&threads, &asyncThreads, &readAheadDepth, &readOnlyMirror, &postgresAttached)
+		Scan(&threads, &asyncThreads, &readAheadDepth, &writableMirror, &readOnlyLake, &postgresAttached)
 	release()
-	if leasedID != engineID || leasedSnapshot != older.head.snapshot+1 {
-		t.Fatalf("lease after append used engine %d at snapshot %d, want engine %d at snapshot %d", leasedID, leasedSnapshot, engineID, older.head.snapshot+1)
+	if leasedID != engineID || leasedSnapshot != older+1 {
+		t.Fatalf("lease after append used engine %d at snapshot %d, want engine %d at snapshot %d", leasedID, leasedSnapshot, engineID, older+1)
 	}
 	if settingsErr != nil || threads != store.Config.Threads || asyncThreads != 1 || readAheadDepth != -1 {
 		t.Fatalf("cached query engine settings = (%d, %d, %d), want (%d, 1, -1), error %v", threads, asyncThreads, readAheadDepth, store.Config.Threads, settingsErr)
 	}
-	if !readOnlyMirror || postgresAttached {
-		t.Fatalf("query engine attachments: read-only local mirror=%t, PostgreSQL=%t", readOnlyMirror, postgresAttached)
+	if !writableMirror || !readOnlyLake || postgresAttached {
+		t.Fatalf("query engine attachments: writable local mirror=%t, read-only DuckLake=%t, PostgreSQL=%t", writableMirror, readOnlyLake, postgresAttached)
+	}
+	if result, err := reader.Query(ctx, project, `SELECT * FROM query_metadata.main.ducklake_data_file`, nil, limits); err == nil || len(result.Data) != 0 {
+		t.Fatalf("interactive SQL reached internal metadata: %+v, %v", result, err)
 	}
 	preCompact := compactionTestSnapshot(t, writer, selected)
 	beforeRewrite := objectGets.Load()
@@ -226,10 +225,8 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 	}
 	store.queryMirror.poll(ctx)
 	trace.take()
-	if phases := read(ctx, project, want...); phases["engine_publish"] == 0 || phases["native_execute"] == engineID {
-		t.Fatalf("compaction did not replace engine %d: %v", engineID, phases)
-	} else {
-		engineID = phases["engine_publish"]
+	if phases := read(ctx, project, want...); phases["engine_attach"] != 0 || phases["native_execute"] != engineID {
+		t.Fatalf("compaction did not refresh engine %d in place: %v", engineID, phases)
 	}
 	if statements := trace.take(); len(statements) != 0 {
 		t.Fatalf("query after background refresh ran PostgreSQL statements: %q", statements)
@@ -249,6 +246,30 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 		}
 	}
 	readCount("6")
+	owner := acquireFenceSession(t, coordinator, selected.Key)
+	maintenanceSQL := func(statement string) {
+		t.Helper()
+		if err := writer.runHostedMaintenance(ctx, owner, func(ctx context.Context, fence ProjectWriteFence, _ HostedProjectScope, open func() (*ProjectLake, error)) error {
+			p, err := open()
+			if err != nil {
+				return err
+			}
+			return p.hostedMaintenanceStatement(ctx, owner, fence, statement, false, &DuckLakeMaintenanceStats{})
+		}); err != nil {
+			t.Fatalf("apply fixture catalog change: %v", err)
+		}
+	}
+	maintenanceSQL(`DELETE FROM lake.current_events WHERE uuid='batch-0-first'`)
+	var deleteFiles int
+	if err := writer.SharedCatalog.QueryRowContext(ctx, compactionTestSQL(selected, `SELECT count(*)
+FROM meta.ducklake_delete_file d JOIN meta.ducklake_table t USING (table_id)
+WHERE t.table_name='current_events' AND d.end_snapshot IS NULL`)).Scan(&deleteFiles); err != nil || deleteFiles != 1 {
+		t.Fatalf("positional delete files = %d, want 1, error %v", deleteFiles, err)
+	}
+	if phases := read(fresh, project, want[1:]...); phases["engine_attach"] != 0 || phases["native_execute"] != engineID {
+		t.Fatalf("positional delete did not refresh engine %d in place: %v", engineID, phases)
+	}
+	readCount("5")
 	snapshot := func() (id, nextFile, schemaVersion, activeFiles int64) {
 		t.Helper()
 		err := writer.SharedCatalog.QueryRowContext(ctx, compactionTestSQL(selected, `SELECT snapshot_id,next_file_id,schema_version,
@@ -264,26 +285,33 @@ FROM meta.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1`)).Scan(&id, &next
 	if files != 1 {
 		t.Fatalf("compaction left %d active event files, want one", files)
 	}
-	owner := acquireFenceSession(t, coordinator, selected.Key)
 	// Retire the compacted file as a unit, without writing the additional
 	// tombstones produced by the event mutation API.
-	err = writer.runHostedMaintenance(ctx, owner, func(ctx context.Context, fence ProjectWriteFence, _ HostedProjectScope, open func() (*ProjectLake, error)) error {
-		p, err := open()
-		if err != nil {
-			return err
-		}
-		return p.hostedMaintenanceStatement(ctx, owner, fence, `DELETE FROM lake.current_events`, false, &DuckLakeMaintenanceStats{})
-	})
-	if err != nil {
-		t.Fatal("retire compacted event file", err)
-	}
+	maintenanceSQL(`DELETE FROM lake.current_events`)
 	if id, file, version, active := snapshot(); id != beforeDelete+1 || file != nextFile || version != schemaVersion || active != 0 {
 		t.Fatalf("after retirement got snapshot %d, next file ID %d, schema version %d and %d active files, want %d, %d, %d and 0", id, file, version, active, beforeDelete+1, nextFile, schemaVersion)
 	}
-	if phases := read(fresh, project); phases["engine_publish"] == 0 || phases["engine_publish"] == engineID || phases["native_execute"] != phases["engine_publish"] {
-		t.Fatalf("file retirement did not replace engine %d: %v", engineID, phases)
+	if phases := read(fresh, project); phases["engine_attach"] != 0 || phases["native_execute"] != engineID {
+		t.Fatalf("file retirement did not refresh engine %d in place: %v", engineID, phases)
 	}
 	readCount("0")
+	maintenanceSQL(`CREATE TABLE lake.main.mirror_schema_fixture (id BIGINT)`)
+	if _, _, version, _ := snapshot(); version != schemaVersion+1 {
+		t.Fatalf("schema version = %d, want %d", version, schemaVersion+1)
+	}
+	if phases := read(fresh, project); phases["engine_attach"] != 0 || phases["native_execute"] != engineID {
+		t.Fatalf("schema change did not refresh engine %d in place: %v", engineID, phases)
+	}
+	leased, release, err = reader.leaseInteractive(ctx, project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schemaRows int64
+	err = leased.DB.QueryRowContext(ctx, `SELECT count(*) FROM lake.main.mirror_schema_fixture`).Scan(&schemaRows)
+	release()
+	if err != nil || schemaRows != 0 {
+		t.Fatalf("attached engine could not read new schema: rows %d error %v", schemaRows, err)
+	}
 	evict(project)
 
 	fence := owner.Fence(selected.StreamID)

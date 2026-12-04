@@ -229,7 +229,7 @@ reached. Compare phase sums over the same scrape window.
 | `admission_queue_wait` | Time to acquire a worker slot, including time spent waiting before a refusal. |
 | `engine_open`, `engine_open_wait` | Time to open an analytical engine or wait for another request to open it. |
 | `engine_attach` | Time to attach the worker-local DuckLake catalog to an engine. |
-| `catalog_cache_fill`, `catalog_cache_refresh` | Time a read spends loading a project on first use or explicitly refreshing its mirror. The periodic refresh runs outside request timing. |
+| `catalog_cache_fill`, `catalog_cache_refresh` | Time a read spends loading a project on first use or updating an attached mirror. Periodic peer refreshes run outside request timing. |
 | `native_execute` | DuckDB execution, including storage reads and any catalog I/O DuckDB performs during execution. |
 | `result_encoding` | Result size checks and HTTP response serialization. |
 
@@ -237,7 +237,7 @@ The `engine` label is `warm`, `cold`, `open_wait`, or `none`. For example,
 a request refused before it reaches an engine reports `engine="none"`.
 The SQL endpoint accepts the optional `X-Porcupine-Query-Operation` header
 for labeling. Recognized values are `trends`, `funnel`, `retention`, and
-`visibility`. On hosted workers, `visibility` also checks the project's current catalog head. Other requests to the SQL endpoint report `operation="sql"`.
+`visibility`. Probes use the same catalog as ordinary SQL requests. Other requests to the SQL endpoint report `operation="sql"`.
 
 `porcupine_query_catalog_mirror_projects` and `porcupine_query_catalog_mirror_bytes` report the current worker-local mirror inventory.
 
