@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -233,52 +234,70 @@ func (s *DuckLakeStore) installHostedCompactionGroup(ctx context.Context, group 
 			ready = append(ready, i)
 		}
 	}
-	if len(ready) == 0 {
-		return
-	}
-	err := group.runControlTx(ctx, "750ms", func(ctx context.Context, tx *sql.Tx, held map[int64]bool) error {
-		for _, i := range ready {
-			p := &prepared[i]
-			if _, err := tx.ExecContext(ctx, "SAVEPOINT pc_direct_compaction_member"); err != nil {
-				return err
-			}
-			outcomes[i].err = s.writePreparedHostedCompaction(ctx, group, tx, held, p)
-			if outcomes[i].err != nil {
-				if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT pc_direct_compaction_member"); err != nil {
-					return fmt.Errorf("rollback direct compaction member: %w", err)
+	for len(ready) > 0 {
+		memberFailed := false
+		err := group.runControlTx(ctx, "750ms", func(ctx context.Context, tx *sql.Tx, held map[int64]bool) error {
+			for _, i := range ready {
+				p := &prepared[i]
+				stream, install, err := s.revalidateHostedCompaction(ctx, group, tx, held, p)
+				if err != nil && canSkipHostedCompaction(err) {
+					outcomes[i].err = err
+					continue
+				}
+				if err == nil {
+					err = s.writeDirectCompaction(ctx, install, stream, p.fence, p.upload.intent.AttemptID)
+				}
+				if err != nil {
+					outcomes[i].err = err
+					memberFailed = true
+					return err
 				}
 			}
-			if _, err := tx.ExecContext(ctx, "RELEASE SAVEPOINT pc_direct_compaction_member"); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	for _, i := range ready {
-		if outcomes[i].err != nil {
+			return nil
+		})
+		if memberFailed {
+			// A member error before COMMIT rolls back the transaction. Retry
+			// its peers using the same uploaded objects and held project locks.
+			ready = slices.DeleteFunc(ready, func(i int) bool { return outcomes[i].err != nil })
 			continue
 		}
-		outcomes[i].err = err
-		if err == nil {
-			for _, r := range prepared[i].replacements {
-				outcomes[i].stats.FilesProcessed += int64(len(r.inputs))
-				outcomes[i].stats.FilesCreated++
+		for _, i := range ready {
+			if outcomes[i].err != nil {
+				continue
 			}
-			outcomes[i].stats.Completed = true
+			outcomes[i].err = err
+			if err == nil {
+				for _, r := range prepared[i].replacements {
+					outcomes[i].stats.FilesProcessed += int64(len(r.inputs))
+					outcomes[i].stats.FilesCreated++
+				}
+				outcomes[i].stats.Completed = true
+			}
 		}
+		return
 	}
 }
 
-func (s *DuckLakeStore) writePreparedHostedCompaction(ctx context.Context, group *ProjectWriteGroup, tx *sql.Tx, held map[int64]bool, p *preparedHostedCompaction) error {
+// These validation results leave the transaction usable. All write errors and
+// unexpected read errors require rollback before another member can proceed.
+func canSkipHostedCompaction(err error) bool {
+	return errors.Is(err, errDirectSnapshotConflict) || errors.Is(err, ErrProjectWriteFenceStale) ||
+		errors.Is(err, errSharedNativeDeleted) || errors.Is(err, ErrHostedProjectNotReady) ||
+		errors.Is(err, ErrDirectLiveUnsupported) || errors.Is(err, sql.ErrNoRows)
+}
+
+func (s *DuckLakeStore) revalidateHostedCompaction(ctx context.Context, group *ProjectWriteGroup, tx *sql.Tx, held map[int64]bool,
+	p *preparedHostedCompaction) (hostedStreamState, directCompactionInstall, error) {
 	if !group.ownsFence(p.fence, held) {
-		return ErrProjectWriteFenceStale
+		return hostedStreamState{}, directCompactionInstall{}, ErrProjectWriteFenceStale
 	}
 	stream, err := readHostedStream(ctx, tx, p.fence.Key)
 	if err != nil {
-		return err
+		return hostedStreamState{}, directCompactionInstall{}, err
 	}
-	if stream.Scope != p.scope {
-		return ErrProjectWriteFenceStale
+	if stream.Scope != p.scope || p.upload.intent.AttemptID == "" {
+		return hostedStreamState{}, directCompactionInstall{}, ErrProjectWriteFenceStale
 	}
-	return s.writeDirectCompaction(ctx, tx, p.catalog, stream, p.fence, p.replacements, p.upload.intent.AttemptID)
+	install, err := s.validateDirectCompactionInstall(ctx, tx, p.catalog, p.scope, p.replacements)
+	return stream, install, err
 }

@@ -110,8 +110,9 @@ type directPreparedLive struct {
 
 // CommitDirectLiveGroup prepares and uploads immutable objects before writing
 // catalog metadata. The transaction runs on the PostgreSQL backend holding all
-// member project locks. Savepoints isolate member failures. Only a successful
-// outer commit returns fresh evidence. Results preserve the input order.
+// member project locks. Individual authorization callbacks use savepoints.
+// Group authorization lets the caller retry peers after a pre-COMMIT write
+// failure. Only a successful outer commit returns fresh evidence.
 func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *ProjectWriteGroup, members []DirectLiveMember,
 	hooks ...DirectLiveGroupHooks) ([]DirectLiveOutcome, DirectLiveCycleStats) {
 	var groupHooks DirectLiveGroupHooks
@@ -557,7 +558,7 @@ func (s *DuckLakeStore) commitPreparedDirectLive(ctx context.Context, group *Pro
 			// failed or unknown COMMIT response never takes this branch.
 			return errors.Join(ErrDirectLivePublication, err)
 		}
-		single := len(ready) == 1
+		savepoints := len(ready) > 1 && hooks.Authorize == nil
 		exec := func(statement string) error {
 			stats.AttemptedPGStatements++
 			_, err := tx.ExecContext(ctx, statement)
@@ -571,7 +572,7 @@ func (s *DuckLakeStore) commitPreparedDirectLive(ctx context.Context, group *Pro
 				p.outcome.Err = err
 				continue
 			}
-			if !single {
+			if savepoints {
 				if err := exec("SAVEPOINT pc_direct_live_member"); err != nil {
 					return err
 				}
@@ -584,9 +585,11 @@ func (s *DuckLakeStore) commitPreparedDirectLive(ctx context.Context, group *Pro
 			if p.member.Timing != nil {
 				p.member.Timing.Catalog = time.Since(started)
 			}
-			if single {
+			if !savepoints {
 				if p.outcome.Err != nil {
-					return p.outcome.Err
+					// The failed member keeps its own error. The caller can
+					// retry the peers only after this pre-COMMIT rollback.
+					return errors.Join(ErrDirectLivePublication, p.outcome.Err)
 				}
 				continue
 			}

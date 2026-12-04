@@ -46,9 +46,10 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 	<-service.eventCatalogRefresh.Done()
 	projectIDs := make([]string, projects)
 	keys := make([]string, projects)
+	warmUUIDs := make([]string, projects)
 	for i := range projects {
 		projectIDs[i], keys[i] = sharedJourneyProject(t, host.URL, defaultTenantID, fmt.Sprintf("wire count %d", i))
-		hostedCleanupWrite(t, service, projectIDs[i], "warm direct writer")
+		warmUUIDs[i] = hostedCleanupWrite(t, service, projectIDs[i], "warm direct writer")
 	}
 	// Observe the version that includes project creation before the cold lookup.
 	if err := service.hosted.capture.refresh(t.Context()); err != nil {
@@ -108,9 +109,42 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 		t.Errorf("drain made %d PostgreSQL exchanges and %d statements, want at most %d and %d: %q",
 			len(flush.exchanges), flush.statements, exchangeBudget, statementBudget, flush.exchanges)
 	}
+	if projects == 2 {
+		at := time.Now().UTC()
+		mixedBatches := make([]acceptance.FlushBatch, len(projectIDs))
+		for i, uuid := range []string{warmUUIDs[0], eventapi.NewID()} {
+			e := eventapi.Event{
+				ProjectID: projectIDs[i], UUID: uuid, Event: "mixed flush", DistinctID: "actor",
+				Properties: json.RawMessage(`{}`), Context: json.RawMessage(`{}`),
+				Timestamp: at.Format(time.RFC3339Nano), ReceivedAt: at.Format(time.RFC3339Nano),
+			}
+			mixedBatches[i] = acceptance.FlushBatch{
+				ID: eventapi.NewID(), ProjectID: e.ProjectID,
+				Events: []acceptance.BufferedEvent{{Input: acceptance.Input{Event: e}, AdmittedAt: at}},
+			}
+		}
+		wire.take()
+		for _, err := range service.hosted.flusher.FlushLiveGroup(t.Context(), mixedBatches) {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		mixed := wire.take()
+		for _, query := range mixed.exchanges {
+			if strings.Contains(query, "SAVEPOINT pc_direct_live_member") {
+				t.Errorf("mixed duplicate and fresh flush tried a member savepoint: %q", query)
+			}
+		}
+		var duplicateReceipt bool
+		if err := service.control.QueryRowContext(t.Context(), `SELECT EXISTS(
+SELECT 1 FROM pc_native_direct_live_duplicates WHERE project_id=$1 AND batch_id=$2)`,
+			projectIDs[0], mixedBatches[0].ID).Scan(&duplicateReceipt); err != nil || !duplicateReceipt {
+			t.Fatalf("mixed flush did not record the duplicate batch receipt: %v", err)
+		}
+	}
 	for i, project := range projectIDs {
 		want := 2
-		if i == 0 {
+		if i == 0 || projects == 2 {
 			want = 3
 		}
 		var published int

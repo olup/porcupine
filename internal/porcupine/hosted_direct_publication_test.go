@@ -259,4 +259,23 @@ FOR EACH ROW EXECUTE FUNCTION reject_direct_test_snapshot()`); err != nil {
 		t.Fatalf("isolated catalog write returned %v", results)
 	}
 	assertPublished(restarted, [2]int64{4, 2}, 6, 4)
+
+	// A duplicate receipt uses the separate member write path. An exception
+	// there must also let a fresh peer finish.
+	if _, err := restarted.control.ExecContext(ctx, `
+DROP TRIGGER reject_direct_test_snapshot ON `+catalog+`.ducklake_snapshot;
+CREATE FUNCTION reject_direct_test_duplicate() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN RAISE EXCEPTION 'injected duplicate receipt rejection'; END;
+$$;
+CREATE TRIGGER reject_direct_test_duplicate BEFORE INSERT ON pc_native_direct_live_duplicates
+FOR EACH ROW WHEN (NEW.project_id=`+lakeapi.LakeLiteral(projects[0])+`)
+EXECUTE FUNCTION reject_direct_test_duplicate()`); err != nil {
+		t.Fatal(err)
+	}
+	batches[0].ID = eventapi.NewID()
+	results = restarted.hosted.flusher.FlushLiveGroup(ctx, batches)
+	if results[0] == nil || !strings.Contains(results[0].Error(), "injected duplicate receipt rejection") || results[1] != nil {
+		t.Fatalf("isolated duplicate receipt returned %v", results)
+	}
+	assertPublished(restarted, [2]int64{4, 3}, 7, 5)
 }

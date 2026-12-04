@@ -25,7 +25,15 @@ type directCompactionReplacement struct {
 	output directFile
 }
 
-func (c *directCatalog) loadCompactionInputs(ctx context.Context, unit hostedCompactionUnit) ([]directCompactionInput, error) {
+type directCompactionInstall struct {
+	catalog    *directCatalog
+	outputs    []directFile
+	objectKeys []string
+	tables     map[int64]bool
+	retired    map[int64]string
+}
+
+func (c *directCatalog) loadCompactionInputs(ctx context.Context, unit hostedCompactionUnit) (_ []directCompactionInput, err error) {
 	table := c.tables[unit.table]
 	if table == nil || len(unit.fileIDs) < 2 {
 		return nil, directUnsupported(directFallbackLayout, "unrecognized DuckLake compaction unit")
@@ -49,7 +57,11 @@ ORDER BY d.data_file_id`), c.snapshot.id, table.id, unit.fileIDs)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			err = closeErr
+		}
+	}()
 	inputs := make([]directCompactionInput, 0, len(unit.fileIDs))
 	var size int64
 	for rows.Next() {
@@ -136,33 +148,30 @@ func (f directCompactionInput) matches(other directCompactionInput) bool {
 		f.partialMax == other.partialMax && f.partitionID == other.partitionID && slices.Equal(f.partitions, other.partitions)
 }
 
-func (s *DuckLakeStore) writeDirectCompaction(ctx context.Context, tx *sql.Tx, prepared *directCatalog, stream hostedStreamState, fence ProjectWriteFence, units []directCompactionReplacement, attemptID string) error {
-	if prepared.meta != SharedNativeSchema(stream.Scope.CatalogID) || len(units) == 0 || attemptID == "" {
-		return ErrProjectWriteFenceStale
+func (s *DuckLakeStore) validateDirectCompactionInstall(ctx context.Context, tx *sql.Tx, prepared *directCatalog, scope HostedProjectScope, units []directCompactionReplacement) (directCompactionInstall, error) {
+	if prepared.meta != SharedNativeSchema(scope.CatalogID) || len(units) == 0 {
+		return directCompactionInstall{}, ErrProjectWriteFenceStale
 	}
 	catalog := *prepared
 	c := &catalog
 	c.tx = tx
 	latest, err := c.latest(ctx)
 	if err != nil {
-		return err
+		return directCompactionInstall{}, err
 	}
 	if latest.id < c.snapshot.id || latest.schemaVersion != c.snapshot.schemaVersion {
-		return errDirectSnapshotConflict
+		return directCompactionInstall{}, errDirectSnapshotConflict
 	}
 	if latest.id > c.snapshot.id {
 		// An unrelated append can advance the catalog during the object reads.
 		// Validate the current contract and recheck all selected files below.
-		c, err = openDirectCatalog(ctx, s, stream.Scope, tx, c.stats)
+		c, err = openDirectCatalog(ctx, s, scope, tx, c.stats)
 		if err != nil {
-			return err
+			return directCompactionInstall{}, err
 		}
 		if c.snapshot.schemaVersion != prepared.snapshot.schemaVersion {
-			return errDirectSnapshotConflict
+			return directCompactionInstall{}, errDirectSnapshotConflict
 		}
-	}
-	if err := c.claimSnapshot(ctx, int64(len(units)), directSnapshotInsertSQL); err != nil {
-		return err
 	}
 	outputs := make([]directFile, 0, len(units))
 	objectKeys := make([]string, 0, len(units))
@@ -173,7 +182,7 @@ func (s *DuckLakeStore) writeDirectCompaction(ctx context.Context, tx *sql.Tx, p
 		if len(unit.inputs) < 2 || f.table == nil || c.tables[f.table.name] == nil ||
 			f.table.id != c.tables[f.table.name].id || f.rows <= 0 || f.size <= 0 || f.footer <= 0 || f.groups <= 0 ||
 			len(f.stats) != len(f.table.columns) || f.rowIDStart.Valid || !f.partialMax.Valid {
-			return errors.New("invalid direct compaction output")
+			return directCompactionInstall{}, errors.New("invalid direct compaction output")
 		}
 		plan := hostedCompactionUnit{table: f.table.name, fileIDs: make([]int64, 0, len(unit.inputs))}
 		for _, input := range unit.inputs {
@@ -181,45 +190,55 @@ func (s *DuckLakeStore) writeDirectCompaction(ctx context.Context, tx *sql.Tx, p
 		}
 		current, err := c.loadCompactionInputs(ctx, plan)
 		if err != nil {
-			return err
+			return directCompactionInstall{}, err
 		}
 		var count int64
 		begin, end := int64(math.MaxInt64), int64(0)
 		for i, input := range current {
 			if !input.matches(unit.inputs[i]) {
-				return errDirectSnapshotConflict
+				return directCompactionInstall{}, errDirectSnapshotConflict
 			}
 			if _, duplicate := retired[input.id]; duplicate || input.rows > math.MaxInt64-count || input.uri == f.uri {
-				return errors.New("invalid direct compaction input set")
+				return directCompactionInstall{}, errors.New("invalid direct compaction input set")
 			}
 			retired[input.id] = strings.TrimPrefix(input.uri, c.dataPath)
 			count += input.rows
 			begin, end = min(begin, input.begin), max(end, input.schemaSnapshot)
 		}
 		if count != f.rows || begin != f.begin || end != f.partialMax.Int64 || !slices.Equal(f.partitions, current[0].partitions) {
-			return errors.New("direct compaction output does not match its inputs")
+			return directCompactionInstall{}, errors.New("direct compaction output does not match its inputs")
 		}
 		uri, err := c.objectURI(c.tables[f.table.name].path, f.path, true)
 		if err != nil || uri != f.uri || f.path == "" {
-			return errors.New("invalid direct compaction output path")
+			return directCompactionInstall{}, errors.New("invalid direct compaction output path")
 		}
-		key, err := s.directUploadKey(stream.Scope, uri)
+		key, err := s.directUploadKey(scope, uri)
 		if err != nil {
-			return err
+			return directCompactionInstall{}, err
 		}
 		tables[f.table.id] = true
 		outputs, objectKeys = append(outputs, f), append(objectKeys, key)
 	}
-	if err := c.recordCompactionSnapshot(ctx, stream, fence, tables); err != nil {
+	return directCompactionInstall{catalog: c, outputs: outputs, objectKeys: objectKeys, tables: tables, retired: retired}, nil
+}
+
+func (s *DuckLakeStore) writeDirectCompaction(ctx context.Context, install directCompactionInstall, stream hostedStreamState, fence ProjectWriteFence, attemptID string) error {
+	c := install.catalog
+	// Recheck the head after reading the inputs. Another writer must claim
+	// that same head before changing any of the validated metadata.
+	if err := c.claimSnapshot(ctx, int64(len(install.outputs)), directSnapshotInsertSQL); err != nil {
 		return err
 	}
-	if err := c.retireCompactionInputs(ctx, retired); err != nil {
+	if err := c.recordCompactionSnapshot(ctx, stream, fence, install.tables); err != nil {
 		return err
 	}
-	if err := c.registerCompactionOutputs(ctx, outputs); err != nil {
+	if err := c.retireCompactionInputs(ctx, install.retired); err != nil {
 		return err
 	}
-	return s.finishDirectCompactionUploads(ctx, tx, stream.Scope, fence, attemptID, objectKeys)
+	if err := c.registerCompactionOutputs(ctx, install.outputs); err != nil {
+		return err
+	}
+	return s.finishDirectCompactionUploads(ctx, c.tx, stream.Scope, fence, attemptID, install.objectKeys)
 }
 
 func (c *directCatalog) recordCompactionSnapshot(ctx context.Context, stream hostedStreamState, fence ProjectWriteFence, tables map[int64]bool) error {
