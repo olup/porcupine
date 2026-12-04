@@ -41,7 +41,7 @@ func TestSharedHostedQueryCatalogRefresh(t *testing.T) {
 		SharedCatalog: metadata,
 		Config:        DuckLakeConfig{PostgresURL: dsn, SharedSourceID: source, MetadataTimeoutSeconds: 10, Encrypted: true},
 		Remote:        &DuckLakeObjectStore{Namespace: "native/" + source + "/", Config: DuckLakeS3Config{Bucket: "fixture"}},
-		registry:      &postgresNativeRegistry{db: metadata, source: source},
+		registry:      &postgresNativeRegistry{db: metadata, source: source, fingerprint: "fixture"},
 	}
 	for _, stmt := range []struct {
 		sql  string
@@ -84,6 +84,7 @@ func TestSharedHostedQueryCatalogRefresh(t *testing.T) {
 	write(store.sharedNativeAttach(directory, catalogID, true))
 	write(`CREATE TABLE lake.current_events(id BIGINT, kind VARCHAR); CREATE TABLE lake.native_commit_proofs(id BIGINT)`)
 	write(`INSERT INTO lake.current_events VALUES (1,'live'), (2,'remove'), (3,'live'); INSERT INTO lake.native_commit_proofs VALUES (1)`)
+	write(`ALTER TABLE lake.current_events SET PARTITIONED BY (kind)`)
 	if _, err := metadata.ExecContext(ctx, `UPDATE `+schema+`.ducklake_metadata SET value=$1 WHERE key='data_path'`, store.Remote.projectPath(project)); err != nil {
 		t.Fatal(err)
 	}
@@ -120,8 +121,18 @@ func TestSharedHostedQueryCatalogRefresh(t *testing.T) {
 	check(`SELECT count(*) FROM query_metadata.ducklake_snapshot`, 1)
 	check(`SELECT count(*) FROM query_metadata.ducklake_snapshot_changes`, 0)
 	check(`SELECT count(*) FROM query_metadata.ducklake_data_file d JOIN query_metadata.ducklake_table t USING(table_id) WHERE t.table_name='native_commit_proofs'`, 0)
-	write(`DELETE FROM lake.current_events WHERE id=2; INSERT INTO lake.current_events VALUES (8,'new')`)
-	if err := catalog.refresh(ctx, reader, old); !errors.Is(err, errHostedQueryCatalog) {
+	const definitionOID = `SELECT table_oid FROM duckdb_tables() WHERE database_name='query_metadata' AND table_name='ducklake_table'`
+	var retainedDefinition int64
+	if err := reader.QueryRowContext(ctx, definitionOID).Scan(&retainedDefinition); err != nil {
+		t.Fatal(err)
+	}
+	write(`DELETE FROM lake.current_events WHERE id=2`)
+	stale := latest()
+	write(`INSERT INTO lake.current_events VALUES (8,'new')`)
+	if stale.witness.nextFileID <= old.witness.nextFileID {
+		t.Fatal("test needs a stale head that would otherwise qualify for refresh")
+	}
+	if err := catalog.refresh(ctx, reader, stale); !errors.Is(err, errHostedQueryCatalog) {
 		t.Fatalf("stale snapshot refresh returned %v", err)
 	}
 	check(`SELECT sum(id) FROM lake.current_events`, 6)
@@ -129,6 +140,8 @@ func TestSharedHostedQueryCatalogRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(`SELECT sum(id) FROM lake.current_events`, 12)
+	check(`SELECT sum(id) FROM lake.current_events WHERE kind='new'`, 8)
+	check(`SELECT count(*) FROM query_metadata.ducklake_file_partition_value`, 1)
 	check(`SELECT count(*) FROM query_metadata.ducklake_delete_file WHERE encryption_key IS NOT NULL`, 1)
 	check(`SELECT count(*) FROM query_metadata.ducklake_data_file WHERE encryption_key IS NOT NULL`, 2)
 	write(`INSERT INTO lake.current_events VALUES (9,'new')`)
@@ -146,4 +159,17 @@ func TestSharedHostedQueryCatalogRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(`SELECT sum(id) FROM lake.current_events`, 21)
+	beforeRewrite := latest()
+	write(`CALL ducklake_rewrite_data_files('lake','current_events',delete_threshold=>0)`)
+	afterRewrite := latest()
+	if afterRewrite.snapshot <= beforeRewrite.snapshot {
+		t.Fatal("test did not rewrite an active file")
+	}
+	if err := catalog.refresh(ctx, reader, afterRewrite); err != nil {
+		t.Fatal(err)
+	}
+	check(`SELECT sum(id) FROM lake.current_events`, 21)
+	check(`SELECT count(*) FROM query_metadata.ducklake_delete_file`, 0)
+	check(`SELECT count(*) FROM query_metadata.ducklake_data_file`, 3)
+	check(definitionOID, retainedDefinition)
 }

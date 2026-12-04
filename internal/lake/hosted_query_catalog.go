@@ -24,15 +24,15 @@ const hostedQueryMaxMetadataRows = 250_000
 
 var errHostedQueryCatalog = errors.New("unsupported hosted query catalog")
 
-// A reader gets the latest catalog and never performs time travel or maintenance.
-// Keep schema, partition and mapping history: old Parquet can still be active.
-// The snapshot and file visibility rules below are tied to DuckLake 1.1.
-var hostedQueryMetadataTables = []struct {
+type hostedQueryMetadataTable struct {
 	name   string
 	filter string
-}{
+}
+
+// DuckLake 1.1 caches definitions and table schema history by schema_version.
+// Keep that history for older Parquet and copy it only when attaching.
+var hostedQueryStableMetadata = []hostedQueryMetadataTable{
 	{"metadata", ""},
-	{"snapshot", " ORDER BY snapshot_id DESC LIMIT 1"},
 	{"snapshot_changes", " LIMIT 0"},
 	{"schema", ""},
 	{"table", ""},
@@ -40,20 +40,11 @@ var hostedQueryMetadataTables = []struct {
 	{"tag", ""},
 	{"column_tag", ""},
 	{"view_column_tag", ""},
-	{"data_file", " WHERE " + hostedQueryVisibleFiles},
-	{"delete_file", " WHERE end_snapshot IS NULL AND " + hostedQueryFileExists},
-	{"file_column_stats", " WHERE " + hostedQueryFileExists},
-	{"file_variant_stats", " WHERE " + hostedQueryFileExists},
-	{"file_partition_value", " WHERE " + hostedQueryFileExists},
 	{"column", ""},
-	{"table_stats", ""},
-	{"table_column_stats", ""},
 	{"partition_info", ""},
 	{"partition_column", ""},
 	{"files_scheduled_for_deletion", " LIMIT 0"},
 	{"inlined_data_tables", " LIMIT 0"},
-	{"column_mapping", ""},
-	{"name_mapping", ""},
 	{"schema_versions", ""},
 	{"macro", ""},
 	{"macro_impl", ""},
@@ -61,6 +52,23 @@ var hostedQueryMetadataTables = []struct {
 	{"sort_info", ""},
 	{"sort_expression", ""},
 }
+
+// The reader only serves the latest snapshot. Both mapping tables can gain rows
+// while the schema version stays fixed, since they use the file ID sequence.
+var hostedQueryMutableMetadata = []hostedQueryMetadataTable{
+	{"snapshot", " ORDER BY snapshot_id DESC LIMIT 1"},
+	{"data_file", " WHERE " + hostedQueryVisibleFiles},
+	{"delete_file", " WHERE end_snapshot IS NULL AND " + hostedQueryFileExists},
+	{"file_column_stats", " WHERE " + hostedQueryFileExists},
+	{"file_variant_stats", " WHERE " + hostedQueryFileExists},
+	{"file_partition_value", " WHERE " + hostedQueryFileExists},
+	{"table_stats", ""},
+	{"table_column_stats", ""},
+	{"column_mapping", ""},
+	{"name_mapping", ""},
+}
+
+var hostedQueryMetadataTables = slices.Concat(hostedQueryStableMetadata, hostedQueryMutableMetadata)
 
 const hostedQueryVisibleFiles = `end_snapshot IS NULL AND table_id NOT IN (
  SELECT table_id FROM meta.ducklake_table WHERE table_name IN ('native_commit_proofs','live_commit_proofs')
@@ -71,13 +79,17 @@ const hostedQueryFileExists = `EXISTS (
 )`
 
 type hostedQueryCatalog struct {
-	postgres *sql.DB
-	scope    HostedProjectScope
-	basePath string
-	dataPath string
-	// These are attachment options DuckLake loads once. Refresh must keep them.
+	postgres  *sql.DB
+	head      hostedQueryHead
+	basePath  string
+	dataPath  string
 	encrypted bool
-	settings  string
+	clone     hostedQueryCatalogClone
+}
+
+type hostedQueryCatalogClone struct {
+	shape        string
+	stableBudget hostedQueryMetadataBudget
 }
 
 type hostedQueryMetadataBudget struct {
@@ -103,8 +115,8 @@ func newHostedQueryCatalog(ctx context.Context, db *sql.DB, store *DuckLakeStore
 	if dataPath == "" {
 		dataPath = basePath
 	}
-	c := &hostedQueryCatalog{postgres: store.SharedCatalog, scope: scope, basePath: basePath, dataPath: dataPath,
-		encrypted: store.Config.Encrypted, settings: head.settings}
+	c := &hostedQueryCatalog{postgres: store.SharedCatalog, basePath: basePath, dataPath: dataPath,
+		encrypted: store.Config.Encrypted}
 	var extension string
 	err := db.QueryRowContext(ctx, `SELECT extension_version FROM duckdb_extensions() WHERE extension_name='ducklake' AND loaded`).Scan(&extension)
 	if err != nil || extension != hostedQueryDuckLakeExtension {
@@ -113,7 +125,7 @@ func newHostedQueryCatalog(ctx context.Context, db *sql.DB, store *DuckLakeStore
 	if _, err := db.ExecContext(ctx, `ATTACH ':memory:' AS `+hostedQueryMetadataCatalog); err != nil {
 		return nil, err
 	}
-	if err := c.copy(ctx, db, head); err != nil {
+	if err := c.copy(ctx, db, head, false); err != nil {
 		return nil, err
 	}
 	attach := fmt.Sprintf(`ATTACH 'ducklake::memory:' AS lake (METADATA_CATALOG '%s', METADATA_SCHEMA 'main',
@@ -127,13 +139,14 @@ func newHostedQueryCatalog(ctx context.Context, db *sql.DB, store *DuckLakeStore
 }
 
 func (c *hostedQueryCatalog) refresh(ctx context.Context, db *sql.DB, head hostedQueryHead) error {
-	if head.scope != c.scope || head.settings != c.settings {
+	if head.scope != c.head.scope || head.settings != c.head.settings ||
+		head.witness.schemaVersion != c.head.witness.schemaVersion || head.witness.nextFileID <= c.head.witness.nextFileID {
 		return errHostedQueryCatalog
 	}
-	return c.copy(ctx, db, head)
+	return c.copy(ctx, db, head, true)
 }
 
-func (c *hostedQueryCatalog) copy(ctx context.Context, db *sql.DB, head hostedQueryHead) error {
+func (c *hostedQueryCatalog) copy(ctx context.Context, db *sql.DB, head hostedQueryHead, refresh bool) error {
 	pgConn, err := c.postgres.Conn(ctx)
 	if err != nil {
 		return err
@@ -149,6 +162,7 @@ func (c *hostedQueryCatalog) copy(ctx context.Context, db *sql.DB, head hostedQu
 		return err
 	}
 	defer localTx.Rollback()
+	clone := c.clone
 	if err := pgConn.Raw(func(driverConn any) error {
 		conn, ok := driverConn.(*stdlib.Conn)
 		if !ok {
@@ -159,41 +173,61 @@ func (c *hostedQueryCatalog) copy(ctx context.Context, db *sql.DB, head hostedQu
 			return err
 		}
 		defer remote.Rollback(ctx)
-		if err := c.copyTables(ctx, remote, local, localTx, head); err != nil {
+		if err := c.copyTables(ctx, remote, local, localTx, head, refresh, &clone); err != nil {
 			return err
 		}
 		return remote.Commit(ctx)
 	}); err != nil {
 		return err
 	}
-	return localTx.Commit()
+	if err := localTx.Commit(); err != nil {
+		return err
+	}
+	c.head, c.clone = head, clone
+	return nil
 }
 
-func (c *hostedQueryCatalog) copyTables(ctx context.Context, remote pgx.Tx, local *sql.Conn, localTx *sql.Tx, head hostedQueryHead) error {
-	schema := SharedNativeSchema(c.scope.CatalogID)
+func (c *hostedQueryCatalog) copyTables(ctx context.Context, remote pgx.Tx, local *sql.Conn, localTx *sql.Tx, head hostedQueryHead, refresh bool, clone *hostedQueryCatalogClone) error {
+	scope := head.scope
+	schema := SharedNativeSchema(scope.CatalogID)
 	qualified := strings.NewReplacer("meta.", pgx.Identifier{schema}.Sanitize()+".")
 	tables := make([]string, len(hostedQueryMetadataTables))
 	for i, table := range hostedQueryMetadataTables {
 		tables[i] = "ducklake_" + table.name
 	}
 	var batch pgx.Batch
+	// Check the relation shape even on refresh so that changes to an attachment's
+	// retained tables still invalidate it.
 	batch.Queue(qualified.Replace(`
 SELECT s.snapshot_id,s.schema_version,s.next_catalog_id,s.next_file_id,s.snapshot_time,
  (SELECT value FROM meta.ducklake_metadata WHERE scope IS NULL AND key='version'),
  (SELECT value FROM meta.ducklake_metadata WHERE scope IS NULL AND key='data_path'),
  (SELECT value FROM meta.ducklake_metadata WHERE scope IS NULL AND key='encrypted'),
- `+hostedQuerySettingsSQL("meta")+`,
+ `+hostedQuerySettingsSQL("meta")+`, catalog_shape.signature,
  EXISTS (SELECT 1 FROM meta.ducklake_metadata WHERE key='data_inlining_row_limit' AND value<>'0')
  OR EXISTS (SELECT 1 FROM meta.ducklake_inlined_data_tables)
- OR EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema=$1
-            AND starts_with(table_name,'ducklake_') AND NOT (table_name=ANY($2::text[]))),
+ OR catalog_shape.unsupported,
  EXISTS (SELECT 1 FROM pc_native_hosted_streams h JOIN pc_native_projects p USING (source_id,project_id)
          WHERE h.source_id=$3 AND h.project_id=$4 AND h.catalog_id=$5 AND h.stream_id=$6
            AND h.state='open' AND h.identity_ready AND p.catalog_id=h.catalog_id AND p.ready=1 AND p.deleted=0)
-FROM meta.ducklake_snapshot s ORDER BY s.snapshot_id DESC LIMIT 1`),
-		schema, tables, c.scope.Key.SourceID, c.scope.Key.ProjectID, c.scope.CatalogID, c.scope.StreamID)
-	for i, table := range hostedQueryMetadataTables {
-		batch.Queue(qualified.Replace("SELECT r.* FROM meta." + tables[i] + " r" + table.filter))
+FROM meta.ducklake_snapshot s
+CROSS JOIN (
+ SELECT coalesce(md5(string_agg(ROW(r.oid,a.attnum,a.attname,a.atttypid,a.atttypmod)::text, ','
+                               ORDER BY r.relname,a.attnum)), '') AS signature,
+        coalesce(bool_or(NOT (r.relname=ANY($2::text[]))), false) AS unsupported
+ FROM pg_catalog.pg_namespace n
+ JOIN pg_catalog.pg_class r ON r.relnamespace=n.oid
+ LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=r.oid AND a.attnum>0 AND NOT a.attisdropped
+ WHERE n.nspname=$1 AND r.relkind IN ('r','p','v','f','m') AND starts_with(r.relname,'ducklake_')
+) catalog_shape
+ORDER BY s.snapshot_id DESC LIMIT 1`),
+		schema, tables, scope.Key.SourceID, scope.Key.ProjectID, scope.CatalogID, scope.StreamID)
+	copyTables := hostedQueryMetadataTables
+	if refresh {
+		copyTables = hostedQueryMutableMetadata
+	}
+	for _, table := range copyTables {
+		batch.Queue(qualified.Replace("SELECT r.* FROM meta.ducklake_" + table.name + " r" + table.filter))
 	}
 	batchCtx, cancel := context.WithCancel(ctx)
 	results := remote.SendBatch(batchCtx, &batch)
@@ -203,19 +237,22 @@ FROM meta.ducklake_snapshot s ORDER BY s.snapshot_id DESC LIMIT 1`),
 		_ = results.Close()
 	}()
 	var observed directSnapshot
-	var version, path, encryption, settings string
+	var version, path, encryption, settings, shape string
 	var unsupported, open bool
 	if err := results.QueryRow().Scan(&observed.id, &observed.schemaVersion, &observed.nextCatalogID, &observed.nextFileID, &observed.time,
-		&version, &path, &encryption, &settings, &unsupported, &open); err != nil {
+		&version, &path, &encryption, &settings, &shape, &unsupported, &open); err != nil {
 		return err
 	}
-	if unsupported || !open || version != "1.1" || path != c.basePath || encryption != strconv.FormatBool(c.encrypted) || settings != c.settings ||
+	if unsupported || !open || version != "1.1" || path != c.basePath || encryption != strconv.FormatBool(c.encrypted) || settings != head.settings ||
+		(refresh && clone.shape != shape) ||
 		observed.id != head.snapshot || observed.schemaVersion != head.witness.schemaVersion || observed.nextCatalogID != head.witness.nextCatalogID ||
 		observed.nextFileID != head.witness.nextFileID || !observed.time.Equal(head.witness.time) {
 		return errHostedQueryCatalog
 	}
-	var budget hostedQueryMetadataBudget
-	for _, table := range tables {
+	clone.shape = shape
+	budget := clone.stableBudget
+	for i, copied := range copyTables {
+		table := "ducklake_" + copied.name
 		rows, err := results.Query()
 		if err != nil {
 			return fmt.Errorf("read hosted query metadata %s: %w", table, err)
@@ -227,6 +264,9 @@ FROM meta.ducklake_snapshot s ORDER BY s.snapshot_id DESC LIMIT 1`),
 		rows.Close()
 		if err != nil {
 			return fmt.Errorf("copy hosted query metadata %s: %w", table, err)
+		}
+		if !refresh && i+1 == len(hostedQueryStableMetadata) {
+			clone.stableBudget = budget
 		}
 	}
 	return results.Close()
