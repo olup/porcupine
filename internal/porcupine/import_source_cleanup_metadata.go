@@ -232,3 +232,49 @@ func (m *importManager) advanceImportParserCleanup(ctx context.Context, scope im
 	}
 	return nil
 }
+
+// A drained local project has no filesystem operation left that can publish a
+// late rename. Keep the durable namespace and two inventory passes, while
+// replacing provider deadlines with that stronger local completion evidence.
+func (m *importManager) fenceDrainedLocalImportSourceCleanup(ctx context.Context, project string) error {
+	if !m.drainedLocalImportSources(ctx, project) {
+		return apierr.New(409, "local import source activity has not drained")
+	}
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := m.writeLock(ctx, tx); err != nil {
+		return err
+	}
+	var sealed bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM project_deletions WHERE project_id=$1) AND NOT EXISTS(SELECT 1 FROM import_uploads WHERE project_id=$1 AND state IN ('uploading','queued','processing','paused'))`, project).Scan(&sealed); err != nil {
+		return err
+	}
+	if !sealed {
+		return apierr.New(409, "local import project is not sealed for deletion")
+	}
+	now := m.rules.clock().UnixMilli()
+	if _, err := tx.ExecContext(ctx, `UPDATE import_source_cleanup SET state=CASE WHEN state IN ('active','pending') THEN 'fenced' ELSE state END,after_ms=$1,write_deadline_ms=$1,marked_at_ms=CASE WHEN marked_at_ms=0 THEN $1 ELSE marked_at_ms END,revision=revision+1 WHERE project_id=$2 AND store_id=$3 AND state<>'purged'`, now, project, m.sourceStore.ID()); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE import_source_writes SET state='retired',error_code='cancelled' WHERE project_id=$1 AND store_id=$2 AND state='writing'`, project, m.sourceStore.ID()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (m *importManager) deferDrainedLocalImportSourceCleanup(ctx context.Context, scope importsource.Scope, revision int64) error {
+	if !m.drainedLocalImportSources(ctx, scope.ProjectID) {
+		return apierr.New(409, "local import source activity has not drained")
+	}
+	result, err := m.db.ExecContext(ctx, `UPDATE import_source_cleanup SET state='scanning',after_ms=$1,parser_after_file='',parser_complete=0,revision=revision+1 WHERE project_id=$2 AND job_id=$3 AND source_generation=$4 AND revision=$5 AND store_id=$6 AND state IN ('fenced','scanning') AND EXISTS(SELECT 1 FROM project_deletions WHERE project_id=$2) AND NOT EXISTS(SELECT 1 FROM import_uploads WHERE project_id=$2 AND state IN ('uploading','queued','processing','paused'))`, m.rules.clock().UnixMilli(), scope.ProjectID, scope.JobID, scope.Generation, revision, m.sourceStore.ID())
+	if err != nil {
+		return err
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		return apierr.New(409, "local import cleanup scope changed or project remains active")
+	}
+	return nil
+}
