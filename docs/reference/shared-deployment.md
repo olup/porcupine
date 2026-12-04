@@ -79,7 +79,7 @@ Set `acceptance.flush_concurrency` or `PORCUPINE_HOSTED_FLUSH_CONCURRENCY` to an
 
 The eight slots let more projects make progress while other flushes wait for PostgreSQL and S3. In the OVH test, an average of 3.48 of the four coordinator slots were busy while the engine and PostgreSQL used about one CPU core combined. On a two-core worker, eight flushes can still saturate CPU if batches grow or provider latency drops. Measure CPU with production-sized batches, queries, and maintenance before raising the limit.
 
-Hosted analytical admission sets aside one of the two default query slots while live flushes are active. Queries already running can finish alongside flushes. Fallback compaction and history cleanup use a private engine within the worker memory budget.
+Hosted analytical admission sets aside one query slot while live flushes are active. Queries already running can finish alongside flushes. Fallback compaction and history cleanup use a private engine within the worker memory budget. [Interactive query ceilings](configuration.md#interactive-query-ceilings)
 
 ## Resident project engines
 
