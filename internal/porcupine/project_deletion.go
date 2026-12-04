@@ -142,6 +142,7 @@ func (s *Service) deleteProject(ctx context.Context, id string) error {
 		return apierr.New(503, "project deletion is waiting for local work; retry DELETE")
 	}
 	defer finishActivity()
+	ctx = context.WithValue(ctx, drainedImportSourceProjectKey{}, id)
 	ctx = context.WithValue(ctx, projectCleanupContextKey{}, true)
 	var alreadyCompleted bool
 	if err := s.control.QueryRowContext(ctx, `SELECT completed FROM project_deletions WHERE project_id=$1`, id).Scan(&alreadyCompleted); err == nil && alreadyCompleted {

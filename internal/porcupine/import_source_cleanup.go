@@ -14,6 +14,17 @@ var errImportSourceStoreChanged = errors.New("import source storage configuratio
 const importSourceCleanupJobs = 8
 const importSourceCleanupObjects = 32
 
+// Set only while standalone project deletion holds its activity drain. Local
+// filesystem writes have actually returned at this cut: unlike S3 requests,
+// they cannot commit a delayed object after the drain completes.
+type drainedImportSourceProjectKey struct{}
+
+func (m *importManager) drainedLocalImportSources(ctx context.Context, project string) bool {
+	_, local := m.sourceStore.(*importsource.Local)
+	drained, _ := ctx.Value(drainedImportSourceProjectKey{}).(string)
+	return m.hosted == nil && local && drained == project
+}
+
 // One sweep is bounded independently of total uploaded source size. The durable
 // namespace predates PUT and survives job/project deletion and worker restart.
 func (m *importManager) cleanupImportSources(ctx context.Context) error {
@@ -28,7 +39,7 @@ func (m *importManager) cleanupImportSources(ctx context.Context) error {
 		return errors.Join(result, err)
 	}
 	for _, scope := range scopes {
-		err := m.cleanupImportSourceScope(ctx, scope)
+		err := m.cleanupImportSourceScopeActive(ctx, scope)
 		if err != nil && !errors.Is(err, errImportSourceCleanupPending) {
 			result = errors.Join(result, err)
 		}
@@ -37,6 +48,18 @@ func (m *importManager) cleanupImportSources(ctx context.Context) error {
 		}
 	}
 	return errors.Join(result, m.cleanupRetiredImportWrites(ctx))
+}
+
+func (m *importManager) cleanupImportSourceScopeActive(ctx context.Context, scope importSourceCleanup) error {
+	if m.hosted == nil && m.service != nil {
+		work, finish, admitted := m.service.activity.begin(ctx, scope.Scope.ProjectID)
+		if !admitted {
+			return errImportSourceCleanupPending
+		}
+		defer finish()
+		ctx = work
+	}
+	return m.cleanupImportSourceScope(ctx, scope)
 }
 
 func (m *importManager) expireImportSources(ctx context.Context) error {
@@ -71,13 +94,25 @@ func (m *importManager) cleanupProjectImportSources(ctx context.Context, project
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	scopes, err := m.listImportSourceCleanup(ctx, project, importSourceCleanupJobs)
-	if err != nil {
-		return err
-	}
-	for _, scope := range scopes {
-		if err := m.cleanupImportSourceScope(ctx, scope); err != nil && !errors.Is(err, errImportSourceCleanupPending) {
+	passes := 1
+	if m.drainedLocalImportSources(ctx, project) {
+		if err := m.fenceDrainedLocalImportSourceCleanup(ctx, project); err != nil {
 			return err
+		}
+		// One bounded deletion page and two empty inventories can complete a
+		// small local import in this request. Larger inventories remain durable
+		// work for deletion recovery, without an unbounded DELETE handler.
+		passes = 3
+	}
+	for range passes {
+		scopes, err := m.listImportSourceCleanup(ctx, project, importSourceCleanupJobs)
+		if err != nil {
+			return err
+		}
+		for _, scope := range scopes {
+			if err := m.cleanupImportSourceScope(ctx, scope); err != nil && !errors.Is(err, errImportSourceCleanupPending) {
+				return err
+			}
 		}
 	}
 	var pending bool
@@ -178,7 +213,13 @@ func (m *importManager) cleanupImportSourceScope(ctx context.Context, c importSo
 		return errImportSourceCleanupPending
 	}
 	if c.State != "scanning" {
-		if err := m.deferImportSourceCleanup(ctx, c.Scope, c.Revision, m.rules.clock().Add(importSourceLateWriteWindow)); err != nil {
+		var err error
+		if m.drainedLocalImportSources(ctx, c.Scope.ProjectID) {
+			err = m.deferDrainedLocalImportSourceCleanup(ctx, c.Scope, c.Revision)
+		} else {
+			err = m.deferImportSourceCleanup(ctx, c.Scope, c.Revision, m.rules.clock().Add(importSourceLateWriteWindow))
+		}
+		if err != nil {
 			return err
 		}
 		return errImportSourceCleanupPending
