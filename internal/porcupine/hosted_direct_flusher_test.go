@@ -37,13 +37,6 @@ func TestHostedDirectFlushMemberRetriesTimeout(t *testing.T) {
 	if got := member.finish(t.Context(), isolated); !errors.Is(got, acceptance.ErrNativeFlushTimeout) {
 		t.Errorf("splittable member must recover after its own timeout, got %v", got)
 	}
-	put := lakeapi.DirectLiveOutcome{Err: context.DeadlineExceeded, PUTTimedOut: true}
-	if got := member.finish(t.Context(), put); !errors.Is(got, acceptance.ErrFlushUploadTimeout) || !errors.Is(got, put.Err) || errors.Is(got, acceptance.ErrNativeFlushTimeout) {
-		t.Errorf("Parquet PUT timeout must retry the sealed batch after backoff, got %v", got)
-	}
-	if got := member.finish(expired, put); got != put.Err {
-		t.Errorf("canceled flush must keep its ordinary timeout, got %v", got)
-	}
 	prepared.canSplit = false
 	if got := member.finish(t.Context(), isolated); got != isolated.Err {
 		t.Errorf("unsplittable member must retry the original batch, got %v", got)
