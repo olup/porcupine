@@ -91,6 +91,15 @@ func TestDuckLakeS3SharedPostgresHostedMaintenanceRetriesFreshGuard(t *testing.T
 	if err := b.Close(); err == nil {
 		t.Fatal("store closed while dedicated engine was active")
 	}
+	if len(b.Projects) != 0 {
+		t.Fatal("private maintenance opened an unused resident engine")
+	}
+	if err := b.DeleteProject(ctx, scope.Key.ProjectID); err == nil || err.Error() != "DuckLake project is in use" {
+		t.Fatal("shared deletion did not protect private maintenance", err)
+	}
+	if err := b.DropSealedHostedProject(ctx, HostedProjectSeal{Scope: scope}); err == nil || err.Error() != "DuckLake project is in use" {
+		t.Fatal("hosted deletion did not protect private maintenance", err)
+	}
 	// Another native commit with this still-valid acquisition occupies snapshot+1.
 	// Maintenance must retry the whole guarded transaction, without a new epoch.
 	if err := fenceWitnessTx(ctx, p, fence, "intervening", nil, nil, nil); err != nil {

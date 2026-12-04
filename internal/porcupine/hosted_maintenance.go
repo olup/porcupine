@@ -4,6 +4,10 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strconv"
+
+	duckdb "github.com/duckdb/duckdb-go/v2"
+	"github.com/jackc/pgx/v5/pgconn"
 	"time"
 
 	eventapi "github.com/olup/porcupine/internal/event"
@@ -34,10 +38,10 @@ func (s *Service) startHostedMaintenance(interval time.Duration) *hostedMaintena
 				err := h.native.CompactHostedGroupsDue(write, now, h.flusher.coordinator, s.beginHostedCompactionActivity, s.compactHostedProject)
 				cancel()
 				if err != nil && ctx.Err() == nil {
-					slog.Warn("hosted project compaction deferred")
+					slog.Warn("hosted project compaction deferred", "error_code", hostedMaintenanceErrorCode(err))
 				}
 				if err := h.native.CleanupHostedDue(ctx, now, h.flusher.coordinator, s.cleanupHostedHistory); err != nil && ctx.Err() == nil {
-					slog.Warn("hosted history cleanup deferred")
+					slog.Warn("hosted history cleanup deferred", "error_code", hostedMaintenanceErrorCode(err))
 				}
 				if h.recoveryFloor != nil && !h.native.Config.DisableCleanup {
 					floor, err := h.recoveryFloor(ctx)
@@ -45,7 +49,7 @@ func (s *Service) startHostedMaintenance(interval time.Duration) *hostedMaintena
 						err = h.native.CleanupHostedRetiredDirectUploads(ctx, now, floor)
 					}
 					if err != nil && !errors.Is(err, lakeapi.ErrHostedCleanupGuard) && ctx.Err() == nil {
-						slog.Warn("hosted direct upload cleanup deferred")
+						slog.Warn("hosted direct upload cleanup deferred", "error_code", hostedMaintenanceErrorCode(err))
 					}
 				}
 			}
@@ -94,4 +98,43 @@ func (s *Service) cleanupHostedHistory(ctx context.Context, session *lakeapi.Pro
 		err = nil
 	}
 	return stats, err
+}
+
+// Database messages can contain credentials, object URLs or event values.
+// Log only known categories and typed database codes, never their messages.
+func hostedMaintenanceErrorCode(err error) string {
+	switch {
+	case errors.Is(err, lakeapi.ErrHostedEngineMemory):
+		return "engine_memory"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, lakeapi.ErrProjectWriteFenceStale):
+		return "fence_stale"
+	case errors.Is(err, lakeapi.ErrProjectWriteSessionLost):
+		return "session_lost"
+	case errors.Is(err, lakeapi.ErrProjectWriteBusy):
+		return "writer_busy"
+	case errors.Is(err, lakeapi.ErrHostedCleanupGuard):
+		return "restore_guard"
+	}
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) {
+		if len(pg.Code) == 5 {
+			valid := true
+			for _, c := range pg.Code {
+				valid = valid && (c >= '0' && c <= '9' || c >= 'A' && c <= 'Z')
+			}
+			if valid {
+				return "postgres_" + pg.Code
+			}
+		}
+		return "postgres"
+	}
+	var native *duckdb.Error
+	if errors.As(err, &native) {
+		return "duckdb_" + strconv.Itoa(int(native.Type))
+	}
+	return "other"
 }

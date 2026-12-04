@@ -367,7 +367,7 @@ func (s *DuckLakeStore) DropSealedHostedProject(ctx context.Context, seal Hosted
 	defer s.Mu.Unlock()
 	project := scope.Key.ProjectID
 	p := s.Projects[project]
-	if s.opening[project] != nil || (p != nil && len(p.leases) != 0) {
+	if s.opening[project] != nil || s.maintaining == project || (p != nil && len(p.leases) != 0) {
 		return errors.New("DuckLake project is in use")
 	}
 	tx, err := registry.db.BeginTx(ctx, nil)

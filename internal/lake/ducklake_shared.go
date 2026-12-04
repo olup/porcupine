@@ -199,7 +199,7 @@ func (s *DuckLakeStore) deleteSharedNativeProject(ctx context.Context, project s
 	if err := s.Mu.Lock(ctx); err != nil {
 		return err
 	}
-	busy := s.opening[project] != nil
+	busy := s.opening[project] != nil || s.maintaining == project
 	if p := s.Projects[project]; p != nil && len(p.leases) != 0 {
 		busy = true
 	}
