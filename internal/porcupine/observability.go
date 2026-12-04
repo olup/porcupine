@@ -104,6 +104,19 @@ func (s *Service) metricGauges() []observability.Gauge {
 		events, bytes, oldest = int64(snapshot.Events), snapshot.Bytes, snapshot.Oldest
 		eventCapacity, byteCapacity = snapshot.CapacityEvents, snapshot.CapacityBytes
 		add("flush_inflight", float64(snapshot.Inflight))
+		if s.hosted.native != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			engines, err := s.hosted.native.HostedQueryMemoryStats(ctx)
+			cancel()
+			if err == nil {
+				add("hosted_engines_resident", float64(engines.Resident))
+				add("hosted_engines_opening", float64(engines.Opening))
+				add("hosted_engines_active", float64(engines.Active))
+				add("hosted_engines_sampled", float64(engines.SampledEngines))
+				add("hosted_engine_reservation_bytes", float64(engines.ReservedBytes))
+				add("hosted_engine_duckdb_sample_bytes", float64(engines.DuckDBBytes))
+			}
+		}
 		sampled = true
 	} else if sample := s.metrics.journal.Load(); sample != nil {
 		events, bytes, oldest = sample.events, sample.bytes, sample.oldest

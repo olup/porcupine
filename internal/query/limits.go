@@ -32,6 +32,16 @@ func Normalize(raw *InteractiveQueryConfig) (InteractiveQueryConfig, error) {
 	return c, nil
 }
 
+// NormalizeHosted keeps an unspecified cap open for resource-based sizing.
+// Persisted tenant limits are independent of any given worker's resources.
+func NormalizeHosted(raw *InteractiveQueryConfig) (InteractiveQueryConfig, error) {
+	c, err := Normalize(raw)
+	if raw == nil || raw.MaxConcurrent == 0 {
+		c.MaxConcurrent = 64
+	}
+	return c, err
+}
+
 func (deployment InteractiveQueryConfig) Effective(tenant InteractiveQueryConfig) InteractiveQueryConfig {
 	return InteractiveQueryConfig{
 		MaxConcurrent:  min(deployment.MaxConcurrent, tenant.MaxConcurrent),

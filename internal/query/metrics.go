@@ -34,9 +34,13 @@ func (m *metrics) backend(contextErr, err error, op operation, elapsed time.Dura
 }
 
 func (r *Runtime) AppendGauges(gauges []observability.Gauge) []observability.Gauge {
+	r.capacity.mu.Lock()
+	active, queued := r.capacity.active, r.capacity.waiting.size
+	r.capacity.mu.Unlock()
 	gauges = append(gauges,
-		observability.Gauge{Name: "porcupine_query_slots_used", Value: float64(r.UsedSlots())},
-		observability.Gauge{Name: "porcupine_query_slots_capacity", Value: float64(r.limits.MaxConcurrent)},
+		observability.Gauge{Name: "porcupine_query_slots_used", Value: float64(active)},
+		observability.Gauge{Name: "porcupine_query_slots_capacity", Value: float64(r.capacity.max)},
+		observability.Gauge{Name: "porcupine_query_waiters", Value: float64(queued)},
 		observability.Gauge{Name: "porcupine_query_unhealthy_projects", Value: float64(len(r.Status().UnhealthyProjects))})
 	for op, name := range operationNames {
 		gauges = append(gauges, observability.Gauge{Name: "porcupine_query_active", Value: float64(r.metrics.active[op].Load()),
@@ -68,7 +72,7 @@ func admissionOutcome(contextErr, err error) string {
 		return "admitted"
 	case "error":
 		switch {
-		case errors.Is(err, errWorkerFull):
+		case errors.Is(err, errWorkerFull), errors.Is(err, errHostedWorkerFull):
 			return "worker_limited"
 		case errors.Is(err, errTenantFull):
 			return "tenant_limited"

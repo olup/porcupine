@@ -25,6 +25,7 @@ type hostedQueries struct {
 	mu            sync.Mutex
 	returned      map[string]*permit
 	inFlight      int
+	sqlReads      sqlCoalescer
 }
 
 // UseHostedActivity registers the project lifetime blocker inside the same

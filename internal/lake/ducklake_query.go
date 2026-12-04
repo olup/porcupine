@@ -22,6 +22,10 @@ func (s *DuckLakeStore) Query(ctx context.Context, project, rawSQL string, param
 }
 
 func queryProject(ctx context.Context, lease analyticalProjectLease, project, rawSQL string, parameters map[string]string, limits QueryExecutionLimits) (AnalyticsResult, error) {
+	return queryProjectWithSnapshot(ctx, lease, project, rawSQL, parameters, limits, nil)
+}
+
+func queryProjectWithSnapshot(ctx context.Context, lease analyticalProjectLease, project, rawSQL string, parameters map[string]string, limits QueryExecutionLimits, probe *interactiveSnapshotProbe) (AnalyticsResult, error) {
 	if limits.Timeout <= 0 || limits.MaxRows < 1 || limits.MaxRows > 100000 || limits.MaxResultBytes < 256 || limits.MaxResultBytes > 64<<20 {
 		return AnalyticsResult{}, apierr.New(500, "invalid interactive execution limits")
 	}
@@ -76,6 +80,21 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 		HostedQueryPhase(ctx, "native_connection_close", p.engineID)
 		_ = conn.Close()
 	}()
+	read := conn.QueryContext
+	if probe != nil {
+		var snapshot InteractiveSnapshot
+		if statement.Shareable() {
+			HostedQueryPhase(ctx, "pin_native_snapshot", p.engineID)
+			if tx, pinned := pinInteractiveSnapshot(ctx, conn, probe.scope); tx != nil {
+				defer func() {
+					HostedQueryPhase(ctx, "native_transaction_close", p.engineID)
+					_ = tx.Rollback()
+				}()
+				read, snapshot = tx.QueryContext, pinned
+			}
+		}
+		probe.publish(snapshot)
+	}
 	var columns []AnalyticsResultColumn
 	var types []duckdb.TypeInfo
 	columnAliases := ""
@@ -117,7 +136,7 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 		return AnalyticsResult{}, apierr.Detailed(429, "result_byte_limit", "analytics result byte limit reached", "Select fewer columns or use create-event-export for a larger result.", "")
 	}
 	HostedQueryPhase(ctx, "native_execute", p.engineID)
-	rows, err := conn.QueryContext(ctx, prefix+"SELECT CAST(to_json("+alias+") AS VARCHAR) FROM ("+canonical+") AS "+alias+columnAliases+" LIMIT "+strconv.Itoa(maxRows+1), args...)
+	rows, err := read(ctx, prefix+"SELECT CAST(to_json("+alias+") AS VARCHAR) FROM ("+canonical+") AS "+alias+columnAliases+" LIMIT "+strconv.Itoa(maxRows+1), args...)
 	if err != nil {
 		return AnalyticsResult{}, DuckLakeQueryError(ctx, err)
 	}
@@ -241,6 +260,7 @@ func duckLakeProjectError(ctx context.Context, err error) error {
 }
 
 var duckLakeUnknownColumn = regexp.MustCompile(`Referenced column "([A-Za-z_][A-Za-z0-9_]{0,63})" not found`)
+var errDuckLakeOutOfMemory = apierr.New(429, "analytics resource limit reached")
 
 func DuckLakeQueryError(ctx context.Context, err error) error {
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -253,7 +273,9 @@ func DuckLakeQueryError(ctx context.Context, err error) error {
 	var failure *duckdb.Error
 	if errors.As(err, &failure) {
 		switch failure.Type {
-		case duckdb.ErrorTypeOutOfMemory, duckdb.ErrorTypeInterrupt:
+		case duckdb.ErrorTypeOutOfMemory:
+			return errDuckLakeOutOfMemory
+		case duckdb.ErrorTypeInterrupt:
 			return apierr.New(429, "analytics resource limit reached")
 		case duckdb.ErrorTypeBinder:
 			firstLine := strings.SplitN(failure.Msg, "\n", 2)[0]

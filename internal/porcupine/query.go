@@ -188,7 +188,11 @@ func (s *Service) analyticsQuery(ctx context.Context, input *AnalyticsQueryInput
 	if reader == nil {
 		return nil, apierr.New(503, "analytics storage is not configured")
 	}
-	result, bounds, err := s.queries.SQL(ctx, reader, input.ID, input.Body.SQL, input.Body.Parameters, timeRange)
+	var scope query.CredentialScope
+	if s.hostedReader != nil {
+		scope = analyticsCredentialScope(ctx, input.ID)
+	}
+	result, bounds, err := s.queries.SQLForCredential(ctx, reader, scope, input.ID, input.Body.SQL, input.Body.Parameters, timeRange)
 	if err != nil {
 		return nil, err
 	}

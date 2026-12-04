@@ -124,6 +124,7 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 	if err := ctx.Err(); err != nil {
 		return nil, InteractiveQueryConfig{}, reservation{}, lake.DuckLakeQueryError(ctx, err)
 	}
+	started := time.Now()
 	lookup, stopLookup := context.WithTimeout(ctx, r.limits.timeout())
 	tenant, limits, err := projectPolicy(lookup, r.control, project)
 	stopLookup()
@@ -133,7 +134,9 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 	if err := ctx.Err(); err != nil {
 		return nil, InteractiveQueryConfig{}, reservation{}, lake.DuckLakeQueryError(ctx, err)
 	}
-	started := time.Now()
+	if r.hosted == nil {
+		started = time.Now()
+	}
 	limits = r.limits.Effective(limits)
 	localTenant := tenant
 	if r.worker != "" {
@@ -142,19 +145,25 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 	var releaseSlot func()
 	if r.hosted != nil {
 		// Queue before acquiring the shared permit and project activity blocker.
-		releaseSlot, err = r.capacity.acquireHosted(ctx, min(hostedQueryMaxWait, limits.timeout()))
+		releaseSlot, err = r.capacity.acquireHosted(ctx, project, started.Add(limits.timeout()), min(hostedExecutionReserve, limits.timeout()/4))
 	} else {
 		releaseSlot, err = r.capacity.tryAcquire(localTenant, limits.MaxConcurrent)
 	}
 	if err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil && !errors.Is(err, errHostedWorkerFull) {
 			err = lake.DuckLakeQueryError(ctx, err)
 		}
 		return nil, InteractiveQueryConfig{}, reservation{}, err
 	}
 	var permit *permit
 	if r.worker != "" {
-		limits, permit, err = r.acquirePermit(ctx, project, tenant)
+		permitContext := ctx
+		if r.hosted != nil {
+			var stopPermit context.CancelFunc
+			permitContext, stopPermit = context.WithDeadline(ctx, started.Add(limits.timeout()))
+			defer stopPermit()
+		}
+		limits, permit, err = r.acquirePermit(permitContext, project, tenant)
 		if err != nil {
 			releaseSlot()
 			return nil, InteractiveQueryConfig{}, reservation{}, err

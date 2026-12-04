@@ -30,6 +30,16 @@ func (m *ContextMutex) Lock(ctx context.Context) error {
 	}
 }
 
+func (m *ContextMutex) TryLock() bool {
+	m.once.Do(func() { m.gate = make(chan struct{}, 1) })
+	select {
+	case m.gate <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
 func (m *ContextMutex) Unlock() {
 	select {
 	case <-m.gate:

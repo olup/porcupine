@@ -79,7 +79,17 @@ Set `acceptance.flush_concurrency` or `PORCUPINE_HOSTED_FLUSH_CONCURRENCY` to an
 
 The eight slots let more projects make progress while other flushes wait for PostgreSQL and S3. In the OVH test, an average of 3.48 of the four coordinator slots were busy while the engine and PostgreSQL used about one CPU core combined. On a two-core worker, eight flushes can still saturate CPU if batches grow or provider latency drops. Measure CPU with production-sized batches, queries, and maintenance before raising the limit.
 
-Hosted analytical admission sets aside one of the two default query slots while live flushes are active. Queries already running can finish alongside flushes. Fallback compaction and history cleanup use a private engine within the worker memory budget.
+Hosted analytical admission sets aside one slot while live flushes are active. It pauses new queries when capture requests are waiting for the HTTP guard or when the live buffer is nearly full or substantially behind its flush schedule. Queries already running can finish alongside flushes. Fallback compaction and history cleanup use a private engine within the worker memory budget.
+
+## Interactive reads
+
+Hosted workers use short-window CPU pressure from Linux cgroup v2. They pause new reads when the share of time with runnable tasks waiting for CPU reaches 45%, and resume when it drops below 35%. The probe includes visible ancestors with CPU quotas. If pressure data is unavailable, the worker allows up to two reads per effective CPU, within the worker's hard ceiling and live-flush reservation.
+
+The worker's hard ceiling is the number of query engine reservations that fit in its read budget plus the effective CPU count. At most 64 queries can execute concurrently per worker. Set `query.max_concurrent` or `PORCUPINE_QUERY_MAX_CONCURRENT` to impose a lower ceiling. Existing tenant policies keep their stored limits. A tenant provisioned with a two-query limit still has two shared permits across workers. An operator can update that limit through the [tenant budgets API](tenants.md#interactive-query-limits).
+
+Queries wait in arrival order within each project. The queue rotates among projects and gives requests up to two seconds while leaving time for execution. It also caps the number of waiting requests to bound memory during a burst. When the worker refuses capacity, it returns HTTP 429 with `worker_limited` and `Retry-After: 1`.
+
+Identical supported scalar aggregates over `events` can share an overlapping execution. Every caller must authorize the same project and match the credential's access scope, the SQL and parameters, the time range, and the DuckLake snapshot. The worker drops shared results when the execution finishes.
 
 ## Resident project engines
 
@@ -113,7 +123,9 @@ At startup, a hosted worker uses the smallest finite Linux memory cgroup limit i
 | Staged direct Parquet buffers, within the Go share | 6.25% | 128 MiB |
 | Other native allocations and operating system headroom | 20% | 410 MiB |
 
-An opening or leased engine charges its configured DuckDB memory limit and 16 MiB for native overhead. An idle engine charges its last reported DuckDB memory use, including cached remote Parquet blocks, plus the same overhead. When the total would exceed the engine share, the worker closes idle engines in least-recently-used order. If active work still occupies the budget, queries return HTTP 429 with `worker_limited` and live flushes retry. The worker can also close idle engines or refuse new engine leases when cgroup usage excluding inactive file pages reaches 80% of the limit.
+An opening or leased engine charges its current DuckDB buffer limit and 16 MiB for native overhead. Interactive reads start with a buffer limit of up to 48 MiB. A read that runs out of buffer memory can retry at the configured limit if the worker has enough memory and the request has time left. Writes and private maintenance engines still use the configured limit. The read budget leaves room for one full engine, so a native live flush can obtain a lease even when reads reach their budget.
+
+An idle engine charges its last reported DuckDB memory use, including cached remote Parquet blocks, plus the same overhead. When the total would exceed the engine share, the worker closes idle engines in least-recently-used order. The worker can also close idle engines or refuse new leases as cgroup usage excluding inactive file pages approaches 80% of the limit. Queries return `worker_limited` when active work occupies the available memory, and live flushes retry if they cannot obtain a lease.
 
 The Go runtime includes journal data, HTTP handlers, and direct Parquet work. Direct compaction divides the Go space outside the queue and staging limits between its preparation workers. A 2 GiB worker prepares up to two compactions at once and uses up to 38 MiB per unit for each of the input, decoded-row, and Arrow limits. Lower `queue.max_bytes` and `GOMEMLIMIT` settings still apply. The live admission limit takes effect for new requests. A worker can replay a journal that exceeds a newly lowered limit. Direct flushes and compaction share a staged Parquet buffer budget and can run up to 64 PUTs across the worker. A direct PUT starts its [object-request timeout](ducklake-s3.md) after getting a slot, within the group deadline. A successful PUT keeps its result while peers finish. A timed-out PUT leaves the object's state for the upload ledger to reconcile and the sealed batch retries with its original ID.
 

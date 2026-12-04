@@ -53,3 +53,33 @@ func TestDetectWorkerMemoryLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkerMemoryPressureIncludesNewReservation(t *testing.T) {
+	t.Parallel()
+	const workerLimit = 1024 << 20
+	for _, v := range []struct {
+		name, current, reclaim string
+	}{
+		{"v2", "memory.current", "inactive_file"},
+		{"v1", "memory.usage_in_bytes", "total_inactive_file"},
+	} {
+		t.Run(v.name, func(t *testing.T) {
+			t.Parallel()
+			budget := Budget{limit: workerLimit, group: "worker", current: v.current}
+			root := fstest.MapFS{
+				"worker/" + v.current: {Data: []byte("880803840\n")},             // 840 MiB
+				"worker/memory.stat":  {Data: []byte(v.reclaim + " 67108864\n")}, // 64 MiB
+			}
+			if budget.underPressureFor(root, 0) || budget.underPressureFor(root, 32<<20) {
+				t.Fatal("reclaimable file data prevented admission below 80%")
+			}
+			if !budget.underPressureFor(root, 48<<20) {
+				t.Fatal("admitted a reservation beyond 80%")
+			}
+			delete(root, "worker/memory.stat")
+			if !budget.underPressureFor(root, 0) {
+				t.Fatal("discarded usage when reclaimable bytes were unknown")
+			}
+		})
+	}
+}

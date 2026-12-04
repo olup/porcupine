@@ -1,7 +1,6 @@
 package query
 
 import (
-	"container/list"
 	"context"
 	"sync"
 
@@ -17,8 +16,9 @@ type capacity struct {
 	active      int
 	byTenant    map[string]int
 	liveFlushes int
-	waiting     list.List
+	waiting     hostedQueue
 	changed     chan struct{}
+	hosted      hostedResources
 }
 
 func (c *capacity) tryAcquire(tenant string, limit int) (func(), error) {
@@ -39,9 +39,12 @@ func (c *capacity) tryAcquire(tenant string, limit int) (func(), error) {
 // none to run could starve outputs and exports indefinitely.
 func (r *Runtime) TryBackground(ctx context.Context) (func(), bool) {
 	c := &r.capacity
+	if c.capturePressured() {
+		return nil, false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if ctx.Err() != nil || c.active != 0 || c.waiting.Len() != 0 || !c.hostedSlotAvailable() {
+	if ctx.Err() != nil || c.active != 0 || c.waiting.size != 0 || c.hostedLimitReason("", false) != "" {
 		return nil, false
 	}
 	return c.reserve(""), true

@@ -38,7 +38,7 @@ type hostedRuntime struct {
 func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, err error) {
 	ctx, stop := context.WithTimeout(context.Background(), 30*time.Second)
 	defer stop()
-	config, err := query.Normalize(c.InteractiveQueries)
+	config, err := query.NormalizeHosted(c.InteractiveQueries)
 	if err != nil {
 		return nil, err
 	}
@@ -83,6 +83,10 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		return nil, err
 	}
 	h.native = s.lake
+	s.queries.ConfigureHostedCapacity(h.native)
+	if s.metrics != nil {
+		h.native.SetHostedEngineMetrics(s.metrics.Registry)
+	}
 	s.queries.Bind(control, s.shared.workerID, time.Duration(max(0, s.lakeS3RequestTimeoutSeconds)+max(0, s.lakeMetadataTimeoutSeconds))*time.Second)
 	if err := s.initializeOAuthClients(ctx); err != nil {
 		return nil, err
@@ -195,6 +199,8 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		return nil, err
 	}
 	s.acceptance = h.buffer
+	capturePressure := &hostedCapturePressure{buffer: h.buffer, waiters: s.captureWaiters}
+	s.queries.SetHostedCapturePressure(capturePressure.underPressure)
 	s.startDeletionRecovery()
 	s.startHostedRecovery(lakeConfig.MaintenanceInterval)
 	h.maintenance = s.startHostedMaintenance(lakeConfig.MaintenanceInterval)

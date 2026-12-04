@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Hosted workers automatically reopen a quarantined project's query engine after stalled scopes return and their reservations clear. Affected queries receive `503 analytics_engine_unhealthy` with `Retry-After` during recovery. Workers stay ready for capture and other projects, and watchdog logs report the query phase and engine ID. [Hosted query supervision](docs/reference/shared-deployment.md#native-timeouts-and-worker-supervision)
+- Hosted workers admit interactive reads based on live capture backlog, CPU pressure, and the shared engine memory budget. Queries wait briefly in a project-fair queue and return `worker_limited` with `Retry-After` when capacity stays busy. Existing tenant permit limits still apply. [Interactive reads](docs/reference/shared-deployment.md#interactive-reads)
 - Workers verify installed DuckDB extensions at startup. Engine opens reuse the installed files when their device, inode, size, and modification time match. A changed or missing file triggers signed loading. In-place edits that preserve size and modification time pass this check. Production container images store the extensions on a read-only filesystem. [Resident project engines](docs/reference/shared-deployment.md#resident-project-engines)
 
 ## 0.30.0

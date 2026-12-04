@@ -223,6 +223,15 @@ that reach their watchdog deadline. `porcupine_query_project_recoveries_total`
 counts quarantines that clear. `porcupine_query_unhealthy_projects` reports
 the number of quarantined projects on this worker.
 
+Hosted workers expose `porcupine_query_waiters`, `porcupine_query_queued_total`,
+and the `porcupine_query_queue_wait_seconds` histogram. The
+`porcupine_query_refused_total{reason}` counter separates `capture_pressure`,
+`cpu_pressure`, `memory`, `deadline`, and `fairness` refusals. The
+`porcupine_hosted_query_engines_total{outcome}` counter tracks warm leases,
+cold opens, evictions, and full-memory retries. Divide warm leases by warm plus
+cold leases to monitor the warm hit rate. `porcupine_query_coalesced_total`
+counts requests served by an already running read.
+
 ## Collect server logs
 
 Watchdog entries include `project_id`, `operation`, the last recorded `phase`,

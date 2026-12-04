@@ -29,6 +29,7 @@ type sqlGuard struct {
 	rowNames        map[string]bool
 	referencedNames []string
 	needsPerson     bool
+	unstable        bool
 }
 
 // Prepare returns canonical SQL and its checked parameter bindings.
@@ -155,11 +156,13 @@ type Statement struct {
 	parameters  map[string]bool
 	usesEvents  bool
 	needsPerson bool
+	shareable   bool
 }
 
 func (s Statement) UsesEvents() bool              { return s.usesEvents }
 func (s Statement) HasParameter(name string) bool { return s.parameters[name] }
 func (s Statement) NeedsPerson() bool             { return s.needsPerson }
+func (s Statement) Shareable() bool               { return s.shareable }
 
 // Inspect checks every AST node, including CTEs and nested expressions. The
 // supplied database must already expose only this project's analytical views.
@@ -208,7 +211,8 @@ func inspectSelect(parsed parsedSelect, serialized string) (Statement, error) {
 	for _, name := range guard.referencedNames {
 		guard.needsPerson = guard.needsPerson || guard.rowNames[name]
 	}
-	return Statement{serialized: serialized, parameters: guard.parameters, usesEvents: guard.eventSources > 0, needsPerson: guard.needsPerson}, nil
+	return Statement{serialized: serialized, parameters: guard.parameters, usesEvents: guard.eventSources > 0, needsPerson: guard.needsPerson,
+		shareable: !guard.unstable && shareableQuery(parsed.Statements[0])}, nil
 }
 
 func (g *sqlGuard) walk(value any, sources map[string]bool, depth int) error {
@@ -254,12 +258,15 @@ func (g *sqlGuard) walk(value any, sources map[string]bool, depth int) error {
 					return unsupportedSQL()
 				}
 				g.needsPerson = g.needsPerson || node["ref_type"] == "NATURAL" || node["ref_type"] == "POSITIONAL"
+				g.unstable = g.unstable || node["ref_type"] == "POSITIONAL" || node["ref_type"] == "ASOF" || node["join_type"] == "SINGLE"
 				columns, _ := node["using_columns"].([]any)
 				for _, column := range columns {
 					name, _ := column.(string)
 					g.needsPerson = g.needsPerson || isPersonColumn(strings.ToLower(name))
 				}
-			case "ORDER_MODIFIER", "LIMIT_MODIFIER", "DISTINCT_MODIFIER", "ORDER_DEFAULT", "ASCENDING", "DESCENDING":
+			case "LIMIT_MODIFIER":
+				g.unstable = true
+			case "ORDER_MODIFIER", "DISTINCT_MODIFIER", "ORDER_DEFAULT", "ASCENDING", "DESCENDING":
 			default:
 				return unsupportedSQL()
 			}
@@ -328,6 +335,9 @@ func (g *sqlGuard) expression(node map[string]any, class string) error {
 		}
 		name, _ := columns[len(columns)-1].(string)
 		name = strings.ToLower(name)
+		// A comparison can implicitly cast a string or bound parameter to
+		// DuckDB's temporal type without an explicit CAST node.
+		g.unstable = g.unstable || name == "event_time"
 		switch name {
 		case "current_user", "session_user", "user", "current_role", "current_catalog", "current_schema", "current_database", "original_snapshot", "identity_snapshot", "payload", "is_deleted":
 			return unsupportedSQL()
@@ -336,6 +346,7 @@ func (g *sqlGuard) expression(node map[string]any, class string) error {
 		g.referencedNames = append(g.referencedNames, name)
 	case "FUNCTION", "WINDOW":
 		name, _ := node["function_name"].(string)
+		g.unstable = g.unstable || class == "WINDOW" || !shareableFunction(strings.ToLower(name))
 		if !unqualified(node, "schema", "catalog") || node["export_state"] == true {
 			return policyError("unsupported_sql", "Qualified functions or exported aggregate state are not allowed", "Call an allowed unqualified function from get-event-schema.", "")
 		}
@@ -367,7 +378,17 @@ func (g *sqlGuard) expression(node map[string]any, class string) error {
 		default:
 			return unsupportedSQL()
 		}
-	case "CONSTANT", "CAST", "CASE", "BETWEEN", "SUBQUERY":
+	case "CAST", "SUBQUERY":
+		g.unstable = true
+	case "CONSTANT":
+		value, _ := node["value"].(map[string]any)
+		typ, _ := value["type"].(map[string]any)
+		switch typ["id"] {
+		case "NULL", "SQLNULL", "BOOLEAN", "VARCHAR", "INTEGER", "BIGINT", "HUGEINT", "DOUBLE", "DECIMAL":
+		default:
+			g.unstable = true
+		}
+	case "CASE", "BETWEEN":
 	case "COMPARISON":
 		switch kind {
 		case "COMPARE_EQUAL", "COMPARE_NOTEQUAL", "COMPARE_LESSTHAN", "COMPARE_GREATERTHAN", "COMPARE_LESSTHANOREQUALTO", "COMPARE_GREATERTHANOREQUALTO", "COMPARE_DISTINCT_FROM", "COMPARE_NOT_DISTINCT_FROM":

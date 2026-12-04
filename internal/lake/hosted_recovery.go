@@ -33,7 +33,7 @@ func (s *DuckLakeStore) leaseHostedProjectExisting(ctx context.Context, project 
 		return nil, nil, err
 	}
 	defer s.Mu.Unlock()
-	return s.leaseProjectModeLocked(ctx, project, true)
+	return s.leaseProjectModeLocked(ctx, project, true, hostedEngineWrite)
 }
 
 // LookupHostedProjectExisting never bootstraps a registry record, schema, or
@@ -158,7 +158,7 @@ func (s *DuckLakeStore) lockResidentHostedWriter(ctx context.Context, project st
 		s.Mu.Unlock()
 		return func() {}, nil
 	}
-	release, err := s.leaseResidentProjectLocked(p)
+	release, err := s.leaseResidentProjectLocked(ctx, p, hostedEngineWrite)
 	s.Mu.Unlock()
 	if err != nil {
 		return nil, err

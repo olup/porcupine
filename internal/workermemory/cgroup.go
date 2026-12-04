@@ -75,11 +75,19 @@ func (b Budget) QueueBytes() int64 { return b.limit / 8 }
 // UnderPressure accounts for resident usage the engine and Go budgets cannot
 // see. Inactive file pages can be reclaimed by the kernel on demand.
 func (b Budget) UnderPressure() bool {
+	return b.UnderPressureFor(0)
+}
+
+// UnderPressureFor checks whether new resident bytes would reach the guard.
+func (b Budget) UnderPressureFor(additional int64) bool {
+	return b.underPressureFor(os.DirFS("/"), additional)
+}
+
+func (b Budget) underPressureFor(root fs.FS, additional int64) bool {
 	if b.group == "" {
 		return false
 	}
-	root := os.DirFS("/")
-	threshold := b.limit * 4 / 5
+	threshold := b.limit*4/5 - additional
 	current := readBytes(root, path.Join(b.group, b.current))
 	if current < threshold {
 		return false
@@ -90,7 +98,7 @@ func (b Budget) UnderPressure() bool {
 		if key == "inactive_file" && b.current == "memory.current" ||
 			key == "total_inactive_file" && b.current == "memory.usage_in_bytes" {
 			reclaimable, _ := strconv.ParseInt(value, 10, 64)
-			return current-reclaimable >= threshold
+			return max(0, current-reclaimable) >= threshold
 		}
 	}
 	return true

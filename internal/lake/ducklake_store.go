@@ -14,6 +14,7 @@ import (
 
 	"github.com/olup/porcupine/internal/apierr"
 	"github.com/olup/porcupine/internal/event"
+	"github.com/olup/porcupine/internal/observability"
 	"github.com/olup/porcupine/internal/syncx"
 	"github.com/olup/porcupine/internal/workermemory"
 	"golang.org/x/sync/semaphore"
@@ -41,6 +42,7 @@ type DuckLakeStore struct {
 	SharedCatalog    *sql.DB
 	memoryBudget     workermemory.Budget
 	privateEngines   int
+	engineMetrics    atomic.Pointer[observability.Registry]
 	directBuffers    *semaphore.Weighted
 	directPUTSlots   chan struct{}
 	// cacheBudget bounds the external file cache bytes that resident engines
@@ -49,27 +51,35 @@ type DuckLakeStore struct {
 }
 
 type ProjectLake struct {
-	maintenancePending atomic.Bool
-	DB                 *sql.DB
-	write              syncx.ContextMutex
-	maintenance        syncx.ContextMutex
-	directory          string
-	catalogInfo        os.FileInfo
-	leases             map[*projectLease]struct{}
-	leasesStarted      uint64
-	lastUsed           time.Time
-	cachedBytes        int64
-	idleMemoryBytes    int64
-	shared             bool
-	sharedStore        *DuckLakeStore
-	projectID          string
-	engineID           uint64
+	maintenancePending   atomic.Bool
+	DB                   *sql.DB
+	write                syncx.ContextMutex
+	maintenance          syncx.ContextMutex
+	directory            string
+	catalogInfo          os.FileInfo
+	leases               map[*projectLease]struct{}
+	leasesStarted        uint64
+	lastUsed             time.Time
+	cachedBytes          int64
+	idleMemoryBytes      int64
+	memoryLimitMB        int
+	memoryLimitUncertain bool
+	shared               bool
+	sharedStore          *DuckLakeStore
+	projectID            string
+	engineID             uint64
 }
 
-type projectLease struct{ started time.Time }
+type projectLease struct {
+	started time.Time
+	query   bool
+}
 type projectOpening struct {
-	done chan struct{}
-	err  error
+	done          chan struct{}
+	err           error
+	canceled      bool
+	memoryLimitMB int
+	query         bool
 }
 
 func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
@@ -274,10 +284,10 @@ func (s *DuckLakeStore) LeaseProject(ctx context.Context, project string) (*Proj
 // Caller holds s.mu on entry and return. Cold initialization reserves its
 // engine slot, then releases the mutex during credential/file/network work.
 func (s *DuckLakeStore) leaseProjectLocked(ctx context.Context, project string) (*ProjectLake, func(), error) {
-	return s.leaseProjectModeLocked(ctx, project, false)
+	return s.leaseProjectModeLocked(ctx, project, false, hostedEngineWrite)
 }
 
-func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project string, existingOnly bool) (*ProjectLake, func(), error) {
+func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project string, existingOnly bool, demand hostedEngineDemand) (*ProjectLake, func(), error) {
 	if _, err := s.sourceIDLocked(ctx); err != nil {
 		return nil, nil, err
 	}
@@ -304,18 +314,12 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 	if pending := s.opening[project]; pending != nil {
 		HostedQueryPhase(ctx, "engine_open_wait", 0)
 		s.Mu.Unlock()
-		select {
-		case <-ctx.Done():
-		case <-pending.done:
-		}
+		err := pending.wait(ctx)
 		_ = s.Mu.Lock(context.Background())
-		if err := ctx.Err(); err != nil {
+		if err != nil {
 			return nil, nil, err
 		}
-		if pending.err != nil {
-			return nil, nil, pending.err
-		}
-		return s.leaseProjectModeLocked(ctx, project, existingOnly)
+		return s.leaseProjectModeLocked(ctx, project, existingOnly, demand)
 	}
 	if p := s.Projects[project]; p != nil {
 		HostedQueryPhase(ctx, "engine_reservation", p.engineID)
@@ -325,13 +329,20 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 				return nil, nil, errors.New("DuckLake project catalog changed")
 			}
 		}
-		release, err := s.leaseResidentProjectLocked(p)
+		release, err := s.leaseResidentProjectLocked(ctx, p, demand)
 		if err != nil {
 			return nil, nil, err
 		}
 		return p, release, nil
 	}
-	if err := s.reserveHostedEngineLocked(nil); err != nil {
+	return s.openResidentProjectLocked(ctx, project, existingOnly, demand)
+}
+
+// The caller holds s.Mu and has checked the project is neither resident nor opening.
+func (s *DuckLakeStore) openResidentProjectLocked(ctx context.Context, project string, existingOnly bool, demand hostedEngineDemand) (*ProjectLake, func(), error) {
+	limit := s.hostedMemoryLimit(demand)
+	query := demand != hostedEngineWrite
+	if err := s.reserveHostedEngineForLocked(project, nil, limit, query); err != nil {
 		return nil, nil, err
 	}
 	if len(s.Projects)+len(s.opening) >= s.Config.MaxOpenProjects {
@@ -346,34 +357,54 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 			return nil, nil, err
 		}
 	}
-	pending := &projectOpening{done: make(chan struct{})}
+	pending := &projectOpening{done: make(chan struct{}), memoryLimitMB: limit, query: query}
 	s.opening[project] = pending
 	s.Mu.Unlock()
 	HostedQueryPhase(ctx, "engine_open", 0)
-	p, err := s.openProjectMode(ctx, project, nil, existingOnly)
+	p, err := s.openProjectEngineWithLimit(ctx, project, nil, existingOnly, false, limit)
 	if p != nil {
 		HostedQueryPhase(ctx, "engine_publish", p.engineID)
 	}
 	_ = s.Mu.Lock(context.Background())
 	delete(s.opening, project)
-	pending.err = err
 	defer close(pending.done)
-	if err != nil {
-		return nil, nil, err
+	if err == nil {
+		if _, err = s.sourceIDLocked(ctx); err != nil {
+			p.DB.Close()
+		}
 	}
-	if _, err := s.sourceIDLocked(ctx); err != nil {
-		p.DB.Close()
+	if err != nil {
 		pending.err = err
+		pending.canceled = ctx.Err() != nil
 		return nil, nil, err
 	}
 	s.Projects[project] = p
-	return p, s.addProjectLease(p), nil
+	if demand == hostedEngineQuery {
+		s.observeHostedEngine("cold")
+	}
+	return p, s.addProjectLease(p, demand), nil
+}
+
+// A caller with time left can retry when a canceled request owned the first open.
+func (pending *projectOpening) wait(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-pending.done:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if pending.canceled {
+		return nil
+	}
+	return pending.err
 }
 
 // Caller holds s.mu. Each lease records its own start so continuous traffic
 // does not keep the history horizon pinned after an older reader finishes.
-func (s *DuckLakeStore) addProjectLease(p *ProjectLake) func() {
-	lease := &projectLease{started: time.Now()}
+func (s *DuckLakeStore) addProjectLease(p *ProjectLake, demand hostedEngineDemand) func() {
+	lease := &projectLease{started: time.Now(), query: demand != hostedEngineWrite}
 	p.leases[lease] = struct{}{}
 	if s.Config.Hosted {
 		p.leasesStarted++
@@ -443,11 +474,11 @@ func (s *DuckLakeStore) openProjectInitialized(ctx context.Context, project stri
 	return s.openProjectEngine(ctx, project, initialize, false, false, extensions...)
 }
 
-func (s *DuckLakeStore) openProjectMode(ctx context.Context, project string, initialize func(context.Context, *sql.DB) error, existingOnly bool) (*ProjectLake, error) {
-	return s.openProjectEngine(ctx, project, initialize, existingOnly, false)
+func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, initialize func(context.Context, *sql.DB) error, existingOnly, maintenanceOnly bool, extraExtensions ...string) (*ProjectLake, error) {
+	return s.openProjectEngineWithLimit(ctx, project, initialize, existingOnly, maintenanceOnly, s.Config.MemoryLimitMB, extraExtensions...)
 }
 
-func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, initialize func(context.Context, *sql.DB) error, existingOnly, maintenanceOnly bool, extraExtensions ...string) (*ProjectLake, error) {
+func (s *DuckLakeStore) openProjectEngineWithLimit(ctx context.Context, project string, initialize func(context.Context, *sql.DB) error, existingOnly, maintenanceOnly bool, limit int, extraExtensions ...string) (*ProjectLake, error) {
 	var engineID uint64
 	if s.SharedCatalog != nil {
 		engineID = hostedQueryEngineIDs.Add(1)
@@ -563,7 +594,7 @@ func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, i
 		attach = s.sharedNativeAttach(dataPath, catalogID, !ready && !existingOnly)
 	}
 	for _, statement := range []string{
-		fmt.Sprintf("SET memory_limit='%dMiB'", s.Config.MemoryLimitMB),
+		hostedMemoryLimitSQL(limit),
 		fmt.Sprintf("SET threads=%d", s.Config.Threads),
 		"SET TimeZone='UTC'",
 		"SET temp_directory=" + LakeLiteral(filepath.Join(directory, "temp")),
@@ -664,6 +695,11 @@ func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, i
 		"SET autoload_known_extensions=false",
 		"SET lock_configuration=true",
 	}
+	if s.Config.Hosted && !maintenanceOnly {
+		// The store adjusts this one setting when switching the sealed
+		// engine between a query reservation and a fully charged lease.
+		seal = append([]string{"SET allowed_configs=['memory_limit']"}, seal...)
+	}
 	if initialize == nil {
 		seal = append([]string{"SET allowed_directories=[" + allowedDirectories + "]", "SET allowed_paths=" + allowedPaths, "SET enable_external_access=false"}, seal...)
 	} else {
@@ -687,13 +723,13 @@ func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, i
 		}
 	}
 	if s.SharedCatalog != nil {
-		return &ProjectLake{DB: db, directory: directory, leases: make(map[*projectLease]struct{}), lastUsed: time.Now(), shared: true, sharedStore: s, projectID: project, engineID: engineID}, nil
+		return &ProjectLake{DB: db, directory: directory, leases: make(map[*projectLease]struct{}), lastUsed: time.Now(), shared: true, sharedStore: s, projectID: project, engineID: engineID, memoryLimitMB: limit, idleMemoryBytes: -1}, nil
 	}
 	info, err := os.Stat(catalog)
 	if err != nil {
 		return fail(err)
 	}
-	p := &ProjectLake{DB: db, directory: directory, catalogInfo: info, projectID: project, leases: make(map[*projectLease]struct{}), lastUsed: time.Now()}
+	p := &ProjectLake{DB: db, directory: directory, catalogInfo: info, projectID: project, leases: make(map[*projectLease]struct{}), lastUsed: time.Now(), memoryLimitMB: limit, idleMemoryBytes: -1}
 	// An opened catalog can have work left by a previous process or engine.
 	p.maintenancePending.Store(true)
 	return p, nil
@@ -885,7 +921,7 @@ func (s *DuckLakeStore) leaseMaintenanceProject(ctx context.Context, id string, 
 			return nil, errors.New("DuckLake project catalog changed")
 		}
 	}
-	return s.leaseResidentProjectLocked(p)
+	return s.leaseResidentProjectLocked(ctx, p, hostedEngineWrite)
 }
 
 func (p *ProjectLake) maintainPolicy(ctx context.Context, maxCompactions int, serialized bool, maxFileSize int64) (stats DuckLakeMaintenanceStats, err error) {
