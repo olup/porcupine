@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/olup/porcupine/internal/observability"
 )
 
 // FlushGroupFunc follows the FlushFunc contract for each batch. The projects are
@@ -14,9 +16,11 @@ type FlushGroupFunc func(context.Context, []FlushBatch) []error
 
 type FlushGroupConfig struct {
 	Writer      FlushGroupFunc
-	MaxProjects int
 	MaxBytes    int64
 	MaxDuration time.Duration
+	// OnDeparture may wake background work once per group outside shutdown.
+	// It must not block.
+	OnDeparture func()
 	// BorrowProjectCapacity allows projects to double their limits while the
 	// resulting worker occupancy stays within half of both worker limits.
 	BorrowProjectCapacity bool
@@ -25,50 +29,89 @@ type FlushGroupConfig struct {
 var errGroupedFlushResults = errors.New("grouped flush writer returned an incorrect result count")
 
 type groupedFlushCandidate struct {
-	project string
-	state   *bufferedProject
-	oldest  time.Time
-	urgent  bool
+	project  string
+	state    *bufferedProject
+	oldest   time.Time
+	bytes    int64
+	urgent   bool
+	alone    bool
+	byteTail bool
 }
 
-func (b *Buffer) scheduleGrouped(now, cutoff time.Time, flushEvents int, wait *time.Duration) (earlyDeparture bool) {
+const (
+	groupTimer    = "timer"
+	groupPressure = "pressure"
+	groupBytes    = "bytes"
+	groupDrain    = "drain"
+)
+
+type groupedSchedule struct {
+	cutoff, nextTick time.Time
+	generation       uint64
+	more             bool
+}
+
+func (b *Buffer) scheduleGrouped(now time.Time, s *groupedSchedule, wait *time.Duration) {
 	config := *b.config.FlushGroup
 	// Each group uses one slot. Other slots remain available to oversized
 	// requests and recovery that needs a standalone flush.
 	slots := b.config.MaxFlushes - b.running + max(0, b.groupRunning-1)
-	if slots == 0 {
-		return false
+	if slots <= 0 {
+		return
 	}
 	canGroup := b.groupRunning == 0
-	pressure := canGroup && !b.draining && now.After(cutoff) && b.groupPressure(now, flushEvents)
-	if pressure {
-		cutoff = now
+	interval := b.config.FlushInterval
+	// Leave room for requests arriving while the next group is in flight.
+	workerPressure := b.events >= b.config.MaxEvents-b.config.MaxEvents/10 ||
+		b.bytes >= b.config.MaxBytes-b.config.MaxBytes/10
+	var trigger string
+	switch {
+	case b.draining:
+		trigger = groupDrain
+	case canGroup && !now.Before(s.nextTick):
+		trigger = groupTimer
+	case canGroup && s.more:
+		trigger = groupBytes
+	case canGroup && (workerPressure || b.groupHasProjectPressure(now)):
+		trigger = groupPressure
 	}
+	if trigger == groupTimer || trigger == groupPressure {
+		s.generation++
+		s.cutoff = now
+	}
+
 	var candidates []groupedFlushCandidate
 	for project, p := range b.projects {
 		if p.running || len(p.ready) == 0 && len(p.pending) == 0 {
 			continue
 		}
-		oldest, recoverFirst := p.oldest, false
+		oldest, bytes, recoverFirst, byteTail := p.oldest, p.pendingBytes, false, false
 		if len(p.ready) > 0 {
-			oldest, recoverFirst = p.ready[0].oldest, p.ready[0].recoverFirst
+			batch := p.ready[0]
+			oldest, bytes, recoverFirst = batch.oldest, batch.bytes, batch.recoverFirst
+		} else if bytes > config.MaxBytes {
+			// A long queue can still have a bounded first batch.
+			work, _ := b.pendingFlushWork(p)
+			bytes, byteTail = work.bytes, work.bytes < p.pendingBytes
 		}
-		urgent := recoverFirst || b.groupProjectPressure(p, flushEvents)
+		alone := recoverFirst || bytes > config.MaxBytes
+		urgent := b.groupProjectPressure(p)
 		if now.Before(p.retryAt) {
-			if b.draining || urgent {
+			if b.draining || alone || urgent || workerPressure {
 				*wait = min(*wait, p.retryAt.Sub(now))
 			}
 			continue
 		}
-		// Carry over projects that did not fit. A project that already boarded
-		// waits for another trigger before sending its remaining work.
-		if !b.draining && !urgent && (oldest.After(cutoff) || p.retryAt.After(cutoff) || p.boardedAt.Equal(cutoff)) {
-			continue
+		if !alone {
+			if trigger == "" || !canGroup {
+				continue
+			}
+			if trigger == groupBytes && (oldest.After(s.cutoff) || p.retryAt.After(s.cutoff) ||
+				p.boardedGroup == s.generation && len(p.ready) > 0) {
+				continue
+			}
 		}
-		if !canGroup && !recoverFirst && p.pendingBytes <= config.MaxBytes && (len(p.ready) == 0 || p.ready[0].bytes <= config.MaxBytes) {
-			continue
-		}
-		candidates = append(candidates, groupedFlushCandidate{project, p, oldest, urgent})
+		candidates = append(candidates, groupedFlushCandidate{project, p, oldest, bytes, urgent, alone, byteTail})
 	}
 	slices.SortFunc(candidates, func(a, b groupedFlushCandidate) int {
 		if order := a.oldest.Compare(b.oldest); order != 0 {
@@ -90,22 +133,16 @@ func (b *Buffer) scheduleGrouped(now, cutoff time.Time, flushEvents int, wait *t
 			}
 		})
 	}
+
 	var group []FlushBatch
-	var groupBytes int64
+	waitingForSlot := false
+	departure := FlushDeparture{Trigger: trigger, Closure: "time", Interval: interval}
 	for _, c := range candidates {
 		if b.ctx.Err() != nil {
-			return false
+			return
 		}
 		p := c.state
-		bytes, recoverFirst := p.pendingBytes, false
-		if len(p.ready) > 0 {
-			bytes, recoverFirst = p.ready[0].bytes, p.ready[0].recoverFirst
-		} else if bytes > config.MaxBytes-groupBytes {
-			// A long queue can still have a bounded first batch.
-			work, _ := b.pendingFlushWork(p)
-			bytes = work.bytes
-		}
-		if recoverFirst || bytes > config.MaxBytes {
+		if c.alone {
 			if slots == 0 || !b.makeReady(c.project, p, wait) {
 				continue
 			}
@@ -113,7 +150,12 @@ func (b *Buffer) scheduleGrouped(now, cutoff time.Time, flushEvents int, wait *t
 			slots--
 			continue
 		}
-		if !canGroup || len(group) == 0 && slots == 0 || len(group) == config.MaxProjects || bytes > config.MaxBytes-groupBytes {
+		if len(group) == 0 && slots == 0 {
+			waitingForSlot = true
+			continue
+		}
+		if c.bytes > config.MaxBytes-departure.Bytes {
+			departure.LeftBehind++
 			continue
 		}
 		if !b.makeReady(c.project, p, wait) {
@@ -124,54 +166,67 @@ func (b *Buffer) scheduleGrouped(now, cutoff time.Time, flushEvents int, wait *t
 		}
 		batch := p.ready[0]
 		group = append(group, *batch)
-		groupBytes += batch.bytes
+		departure.Bytes += batch.bytes
+		departure.Events += len(batch.Events)
+		if c.byteTail {
+			departure.LeftBehind++
+		}
+	}
+	if trigger == groupTimer && !waitingForSlot {
+		// Keep the original phase after a pressure departure or a slow cycle.
+		s.nextTick = s.nextTick.Add((now.Sub(s.nextTick)/interval + 1) * interval)
+	}
+	if canGroup && !waitingForSlot {
+		s.more = departure.LeftBehind > 0
 	}
 	if len(group) > 0 && b.ctx.Err() == nil {
+		if s.more {
+			departure.Closure = groupBytes
+		}
 		slices.SortFunc(group, func(a, b FlushBatch) int { return strings.Compare(a.ProjectID, b.ProjectID) })
-		b.startGrouped(group, cutoff)
-		return pressure
+		b.startGrouped(group, s.generation, departure)
 	}
-	return false
 }
 
-func (b *Buffer) groupPressure(now time.Time, flushEvents int) bool {
-	if b.events >= b.config.MaxEvents-b.config.MaxEvents/4 || b.bytes >= b.config.MaxBytes-b.config.MaxBytes/4 {
-		return true
-	}
+func (b *Buffer) groupHasProjectPressure(now time.Time) bool {
 	for _, p := range b.projects {
-		if !p.running && !now.Before(p.retryAt) && b.groupProjectPressure(p, flushEvents) {
+		if !p.running && !now.Before(p.retryAt) && b.groupProjectPressure(p) {
 			return true
 		}
 	}
 	return false
 }
 
-func (b *Buffer) groupProjectPressure(p *bufferedProject, flushEvents int) bool {
-	if b.thresholdReached(p, flushEvents) {
-		return true
-	}
-	if p.retryAt.IsZero() || p.admissionBlocked {
+func (b *Buffer) groupProjectPressure(p *bufferedProject) bool {
+	if p.admissionBlocked {
 		return false
 	}
-	// A deferred flush keeps admission open while its sealed work remains
-	// charged to the queue. Use both pending and sealed work for pressure.
 	events, bytes := len(p.pending), p.pendingBytes
 	for _, batch := range p.ready {
 		events += len(batch.Events)
 		bytes += batch.bytes
 	}
-	return events >= flushEvents || bytes >= b.config.FlushBytes
+	return events >= b.config.ProjectMaxEvents-b.config.ProjectMaxEvents/4 ||
+		bytes >= b.config.ProjectMaxBytes-b.config.ProjectMaxBytes/4
 }
 
-func (b *Buffer) startGrouped(batches []FlushBatch, cutoff time.Time) {
+func (b *Buffer) startGrouped(batches []FlushBatch, generation uint64, departure FlushDeparture) {
 	for _, batch := range batches {
 		p := b.projects[batch.ProjectID]
 		p.running = true
-		p.boardedAt = cutoff
+		p.boardedGroup = generation
 	}
 	b.running += len(batches)
 	b.groupRunning = len(batches)
-	ctx := b.traceFlushBoarding(b.ctx, batches)
+	if m := b.config.Metrics; m != nil {
+		m.Add("porcupine_flush_train_departures_total", 1,
+			observability.Label{Name: "trigger", Value: departure.Trigger},
+			observability.Label{Name: "closure", Value: departure.Closure})
+	}
+	ctx := b.traceFlushBoarding(b.ctx, batches, &departure)
+	if notify := b.config.FlushGroup.OnDeparture; notify != nil && departure.Trigger != groupDrain {
+		notify()
+	}
 	go func() {
 		config := b.config.FlushGroup
 		started := time.Now()

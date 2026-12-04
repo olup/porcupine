@@ -12,6 +12,15 @@ type FlushBoarding struct {
 	WorkerEvents int
 	WorkerBytes  int64
 	Projects     map[string]FlushBoardingProject
+	Departure    *FlushDeparture
+}
+
+type FlushDeparture struct {
+	Trigger, Closure string
+	Events           int
+	Bytes            int64
+	LeftBehind       int
+	Interval         time.Duration
 }
 
 type FlushBoardingProject struct {
@@ -29,13 +38,13 @@ func LiveFlushBoarding(ctx context.Context) *FlushBoarding {
 }
 
 // The scheduler calls traceFlushBoarding under b.mu before starting work.
-func (b *Buffer) traceFlushBoarding(ctx context.Context, batches []FlushBatch) context.Context {
+func (b *Buffer) traceFlushBoarding(ctx context.Context, batches []FlushBatch, departure *FlushDeparture) context.Context {
 	if !b.config.TraceFlushes {
 		return ctx
 	}
 	boarding := &FlushBoarding{
 		At: time.Now(), WorkerEvents: b.events, WorkerBytes: b.bytes,
-		Projects: make(map[string]FlushBoardingProject, len(batches)),
+		Projects: make(map[string]FlushBoardingProject, len(batches)), Departure: departure,
 	}
 	for _, batch := range batches {
 		p := b.projects[batch.ProjectID]

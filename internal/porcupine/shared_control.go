@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 	eventapi "github.com/olup/porcupine/internal/event"
+	"github.com/olup/porcupine/internal/lake"
 	"github.com/olup/porcupine/internal/query"
 )
 
@@ -61,8 +62,8 @@ func openSharedControl(ctx context.Context, config SharedConfig) (*sql.DB, error
 		return nil, errors.New("invalid shared PostgreSQL connection configuration")
 	}
 	connector := stdlib.GetConnector(*connection, stdlib.OptionShouldPing(func(ctx context.Context, p stdlib.ShouldPingParams) bool {
-		// The capture probe or lookup already tests this connection in one exchange.
-		return ctx.Value(hostedCaptureQueryKey{}) == nil && p.IdleDuration > time.Second
+		// Capture lookups and train reservations already test the connection.
+		return ctx.Value(hostedCaptureQueryKey{}) == nil && !lake.IsDirectLiveTrainReservation(ctx) && p.IdleDuration > time.Second
 	}))
 	db := sql.OpenDB(sharedPostgresConnector{Connector: connector})
 	db.SetMaxOpenConns(sharedControlMaxOpenConns)

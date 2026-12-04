@@ -202,7 +202,7 @@ func TestSharedPostgresHostedCompactionClaims(t *testing.T) {
 	if err := migrateNativeRegistry(t.Context(), db); err != nil {
 		t.Fatal(err)
 	}
-	r := &postgresNativeRegistry{db: db, source: event.NewID()}
+	r := &postgresNativeRegistry{db: db, source: event.NewID(), fingerprint: "fixture"}
 	ctx := t.Context()
 	if _, err := db.ExecContext(ctx, `INSERT INTO pc_native_sources VALUES($1,'fixture')`, r.source); err != nil {
 		t.Fatal(err)

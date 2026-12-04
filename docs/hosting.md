@@ -1,6 +1,6 @@
 # Host Porcupine
 
-Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.31.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
+Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.31.1). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
 
 <a id="choose-a-storage-mode"></a>
 
@@ -63,6 +63,12 @@ Review [persistent storage and memory settings](reference/hosting-options.md#per
 ## Upgrade
 
 Follow the steps for your installed version.
+
+### Upgrade from v0.31.0
+
+v0.31.1 reduces repeated JSON decoding and allocations when parsing historical PostHog imports. The upload protocol, stored data, public SQL contract and database schemas are unchanged.
+
+Drain and restart hosted workers on the new image; durable workers replay pending batches and submitted import jobs continue from their durable cursor. Restart standalone instances on the new image. To return to v0.31.0, restart on that image; no restore is needed.
 
 ### Upgrade from v0.30.1
 

@@ -25,7 +25,18 @@ const (
 func (f *hostedLiveFlusher) FlushLiveGroup(ctx context.Context, batches []acceptance.FlushBatch) []error {
 	results := make([]error, len(batches))
 	fallbacks := make([]string, len(batches))
-	f.flushDirectLive(ctx, batches, results, fallbacks)
+	existing := f.flushDirectTrain(ctx, batches, results, fallbacks)
+	if len(existing) > 0 {
+		selected := make([]acceptance.FlushBatch, len(existing))
+		for i, index := range existing {
+			selected[i] = batches[index]
+		}
+		existingResults, existingFallbacks := make([]error, len(existing)), make([]string, len(existing))
+		f.flushDirectLive(ctx, selected, existingResults, existingFallbacks)
+		for i, index := range existing {
+			results[index], fallbacks[index] = existingResults[i], existingFallbacks[i]
+		}
+	}
 	if len(batches) > 1 {
 		// A definite pre-COMMIT publication failure aborted the shared
 		// transaction. Retry only its affected projects individually so an

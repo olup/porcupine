@@ -129,6 +129,7 @@ func (s *Service) startUsage() {
 				next, err := s.sampleHostedUsageStorage(work, hostedCursor)
 				stop()
 				hostedCursor = next
+				nextHostedSample = u.clock().Add(hostedStorageSampleCadence)
 				if err == nil && next == "" {
 					nextHostedSample = u.clock().Add(hostedStorageSampleIdle)
 				}
@@ -206,6 +207,7 @@ func (s *Service) sampleUsageStorage(ctx context.Context) error {
 const (
 	hostedStorageSampleBatch   = 32
 	hostedStorageSampleTimeout = 10 * time.Second
+	hostedStorageSampleCadence = 30 * time.Second
 	hostedStorageSampleIdle    = time.Minute
 )
 
@@ -238,27 +240,30 @@ WHERE p.id>$1 AND (u.observed_at IS NULL OR u.observed_at<$3) ORDER BY p.id LIMI
 	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
 		return after, err
 	}
+	// Leave enough of the page deadline to publish successfully read samples.
+	read, cancel := context.WithTimeout(ctx, hostedStorageSampleTimeout-2*time.Second)
+	defer cancel()
+	progress := after
+	samples := make([]usage.StorageSample, 0, len(batch))
 	for _, p := range batch {
-		if err := ctx.Err(); err != nil {
-			return after, err
+		if read.Err() != nil {
+			break
 		}
-		// Resume after attempted projects even if one spends the whole
-		// page budget. Missing samples become eligible on the next sweep.
-		after = p.id
+		progress = p.id
 		observed := s.usage.clock()
-		bytes, err := s.hosted.native.HostedCurrentParquetBytes(ctx, p.id)
+		bytes, err := s.hosted.native.HostedCurrentParquetBytes(read, p.id)
 		if err == nil {
-			sample := usage.StorageSample{TenantID: p.tenant, ProjectID: p.id, Day: usage.Day(observed), ObservedAt: usage.Stamp(observed), Bytes: bytes}
-			if err := s.usage.store.RecordStorageSample(ctx, sample); err != nil {
-				return after, err
-			}
+			samples = append(samples, usage.StorageSample{TenantID: p.tenant, ProjectID: p.id, Day: usage.Day(observed), ObservedAt: usage.Stamp(observed), Bytes: bytes})
 		}
-		if ctx.Err() != nil {
-			return after, ctx.Err()
-		}
+	}
+	if err := s.usage.store.RecordHostedStorageSamples(ctx, samples); err != nil {
+		return after, err
+	}
+	if err := read.Err(); err != nil {
+		return progress, err
 	}
 	if len(batch) < hostedStorageSampleBatch {
 		return "", nil
 	}
-	return after, nil
+	return progress, nil
 }

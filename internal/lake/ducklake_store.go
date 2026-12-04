@@ -609,7 +609,12 @@ func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, i
 			return fail(err)
 		}
 	}
-	if _, err = lakeCatalogVersion(ctx, db, !ready); err != nil {
+	if existingOnly {
+		err = validateExistingHostedCatalog(ctx, db, catalogID)
+	} else {
+		_, err = lakeCatalogVersion(ctx, db, !ready)
+	}
+	if err != nil {
 		return fail(err)
 	}
 	if (s.SharedCatalog != nil || s.Config.Encrypted) && !existingOnly {
@@ -618,12 +623,12 @@ func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, i
 		}
 	}
 	createSharedBase := s.SharedCatalog != nil && !ready
-	if ready {
+	if ready && !existingOnly {
 		var actual string
 		if err = db.QueryRowContext(ctx, "SELECT id FROM lake.catalog_identity").Scan(&actual); err != nil || actual != catalogID {
 			return fail(errors.New("DuckLake project catalog identity changed"))
 		}
-	} else {
+	} else if !ready {
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return fail(err)
@@ -732,6 +737,23 @@ func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, i
 	// An opened catalog can have work left by a previous process or engine.
 	p.maintenancePending.Store(true)
 	return p, nil
+}
+
+func validateExistingHostedCatalog(ctx context.Context, db *sql.DB, catalogID string) error {
+	// Keep the schema and identity reads on one DuckLake snapshot and metadata session.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := applicationCatalogVersion(ctx, tx, "lake", false); err != nil {
+		return err
+	}
+	var actual string
+	if err := tx.QueryRowContext(ctx, "SELECT id FROM lake.catalog_identity").Scan(&actual); err != nil || actual != catalogID {
+		return errors.New("DuckLake project catalog identity changed")
+	}
+	return tx.Commit()
 }
 
 func (s *DuckLakeStore) DeleteProject(ctx context.Context, project string) error {

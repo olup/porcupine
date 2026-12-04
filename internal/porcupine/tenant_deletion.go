@@ -46,7 +46,7 @@ func (s *Service) tenantOwnedPrincipals() string {
 func (s *Service) registerTenantDeletion(api huma.API, op func(string, string, string, string, auth.OperationAccess, int) huma.Operation) {
 	operator := auth.OperationAccess{Permission: "instance:admin"}
 	start := op("delete-tenant", "DELETE", "/api/v1/tenants/{tenant_id}", "Fence this tenant and start resumable deletion. Requires deployment operator access.", operator, 202)
-	start.Description = "The durable fence blocks resource access and new hosted live flush authorization before cleanup. Hosted capture admission can take up to three seconds to observe the fence. Retry the same tenant ID. Customer-owned published pipeline outputs are excluded. logically_deleted never claims that S3 object versions or backups have been purged."
+	start.Description = "The durable fence blocks resource access and new hosted live flush authorization before cleanup. Other hosted workers update capture authority on notification, with a fallback version check within 33 seconds. Retry the same tenant ID. Customer-owned published pipeline outputs are excluded. logically_deleted never claims that S3 object versions or backups have been purged."
 	huma.Register(api, start, s.managementDeleteTenant)
 	huma.Register(api, op("get-tenant-deletion", "GET", "/api/v1/tenants/{tenant_id}/deletion", "Read deletion progress after tenant removal; deployment operator only", operator, 200), s.managementTenantDeletion)
 }

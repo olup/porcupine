@@ -13,8 +13,6 @@ import (
 	"github.com/olup/porcupine/internal/event"
 )
 
-const MaxProjectWriteGroup = 200
-
 // ProjectWriteGroup holds project advisory locks on one physical PostgreSQL
 // connection. A transaction committed on that connection cannot outlive the
 // locks if the backend disconnects.
@@ -31,6 +29,7 @@ type ProjectWriteGroup struct {
 	release    sync.Once
 	releaseErr error
 	commit     func(*sql.Tx) error
+	train      *directLiveTrain
 }
 
 const tryProjectWriteGroupSQL = `
@@ -57,7 +56,7 @@ SELECT CASE WHEN pg_backend_pid()=$6 AND COALESCE((SELECT bool_and(unlocked) FRO
 // TryAcquireGroup acquires one local coordinator slot and tries each project
 // lock in deterministic order. Busy projects have no session in the result.
 func (c *PostgresProjectCoordinator) TryAcquireGroup(ctx context.Context, keys []ProjectWriteKey) (*ProjectWriteGroup, error) {
-	if len(keys) == 0 || len(keys) > MaxProjectWriteGroup {
+	if len(keys) == 0 {
 		return nil, errors.New("invalid number of projects in project write group")
 	}
 	keys = slices.Clone(keys)
@@ -225,6 +224,11 @@ func (g *ProjectWriteGroup) Release() error {
 		g.operations.Lock()
 		defer g.operations.Unlock()
 		g.cancel(ErrProjectWriteSessionLost)
+		if g.train != nil && g.train.released {
+			g.releaseErr = g.conn.Close()
+			<-g.owner.slots
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), g.owner.config.ProbeTimeout)
 		defer cancel()
 		var restored bool

@@ -3,6 +3,7 @@ package porcupine
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -89,6 +90,55 @@ func TestHostedCaptureCacheFencesJournalAdmission(t *testing.T) {
 		t.Fatal("admitted an expired in-flight request")
 	}
 	journaled(1)
+}
+
+func TestSharedHostedCaptureNotificationFencesWarmCredential(t *testing.T) {
+	t.Parallel()
+	dsn, writer, reader := sharedQueryTestFixture(t)
+	ctx := t.Context()
+	if _, err := writer.control.ExecContext(ctx, `INSERT INTO access_keys(id,name,token_hash,permissions,projects,created_at)
+VALUES('notify-key','notify',$1,'["events:write"]','["a"]','now'),('notify-neighbor','neighbor',$2,'["events:write"]','["c"]','now')`,
+		hash("notify-credential"), hash("neighbor-credential")); err != nil {
+		t.Fatal(err)
+	}
+	cache := &hostedCaptureCache{db: reader.control, clock: time.Now, dsn: dsn}
+	watch, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cache.run(watch)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	waitHostedLeaseCondition(t, "initial subscribed authority snapshot", 5*time.Second, func(context.Context) bool {
+		return cache.fresh()
+	})
+	resolve := func(key string) (hostedCaptureLease, error) {
+		_, lease, err := cache.resolve(ctx, "", key, func(work context.Context) (hostedCaptureAuthority, error) {
+			return reader.loadHostedCaptureKey(work, key)
+		})
+		return lease, err
+	}
+	lease, err := resolve("notify-credential")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.control.ExecContext(ctx, `UPDATE access_keys SET revoked_at='now' WHERE id='notify-key'`); err != nil {
+		t.Fatal(err)
+	}
+	waitHostedLeaseCondition(t, "committed cross-worker credential notification", 5*time.Second, func(context.Context) bool {
+		_, err := resolve("notify-credential")
+		return errors.Is(err, sql.ErrNoRows)
+	})
+	if release, err := cache.lockAdmission(context.WithValue(ctx, hostedCaptureLeaseKey{}, lease), "a"); err == nil {
+		release()
+		t.Fatal("an in-flight request retained revoked authority after notification")
+	}
+	if _, err := resolve("neighbor-credential"); err != nil {
+		t.Fatalf("unrelated project could not resolve authority after the notification: %v", err)
+	}
 }
 
 func TestSharedHostedCaptureCacheUpdatesAcrossWorkers(t *testing.T) {

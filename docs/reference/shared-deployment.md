@@ -38,14 +38,14 @@ Each worker processes up to 32 capture requests at a time. When all slots are oc
 
 | Buffer setting | Default |
 | --- | --- |
-| Dispatch trigger | 30 seconds in durable mode or 2 seconds in buffered mode, or 5 MiB for one project |
-| Per worker | 64 MiB, 100,000 rows, and 1,024 active projects |
+| Flush interval | 30 seconds in durable mode or 2 seconds in buffered mode |
+| Per worker | 64 MiB and 100,000 rows. The DuckDB writer also limits admission to 1,024 active projects. |
 | Per project | 8 MiB and 10,000 rows |
 | Concurrent flushes per worker | 8 |
 
 The buffer limits cover pending and in-flight work, including overhead. Size process memory for handlers, native engines, and caches too. Flush retries can keep events in memory beyond the timer. A query can return `delivery.pending_unknown: true` because its worker cannot inspect other workers' buffers. Verify the expected events in SQL before treating a deployment as drained.
 
-If a worker loses its PostgreSQL lease, `/readyz` returns 503 and the worker pauses write admission. The worker retains pending batches in memory and retries after acquiring a fresh lease. If the worker cannot refresh its capture authority for three seconds, it pauses ingestion even if its lease is still valid. As workers observe a project quarantine, they reject ingestion for that project with `project_ingestion_quarantined` and `Retry-After: 1`. A successful recovery or flush clears the quarantine. [Instance status and quarantine reasons](instance-status.md#interpret-the-response)
+If a worker loses its PostgreSQL lease, `/readyz` returns 503 and the worker pauses write admission. The worker retains pending batches in memory and retries after acquiring a fresh lease. Capture authority invalidates on PostgreSQL notifications and pauses when the worker detects that the notification connection has closed or when the last successful version check is 33 seconds old. As workers observe a project quarantine, they reject ingestion for that project with `project_ingestion_quarantined` and `Retry-After: 1`. A successful recovery or flush clears the quarantine. [Instance status and quarantine reasons](instance-status.md#interpret-the-response)
 
 ### Durable admission
 
@@ -57,11 +57,13 @@ Scope the journal directory to the server user and protect the disk as event dat
 
 ### Tune the hosted flush timer
 
-In the hosted profile, set `acceptance.flush_interval` or `PORCUPINE_ACCEPTANCE_FLUSH_INTERVAL` to a duration from `1s` through `30s`. For example, use `"acceptance": {"mode": "buffered", "flush_interval": "10s"}`. When the setting is omitted, durable mode uses a 30-second timer and buffered mode uses a 2-second timer. A project can trigger an earlier flush when its pending work reaches 5 MiB or one-third of its nominal event capacity (3,333 events by default). The `duckdb` writer runs a timer for each project based on its oldest pending event. Requests stay atomic and traffic bursts can still fill the buffer.
+In the hosted profile, set `acceptance.flush_interval` or `PORCUPINE_ACCEPTANCE_FLUSH_INTERVAL` to a duration from `1s` through `30s`. For example, use `"acceptance": {"mode": "buffered", "flush_interval": "10s"}`. When the setting is omitted, durable mode uses a 30-second timer and buffered mode uses a 2-second timer. The `duckdb` writer uses a timer for each project based on its oldest pending event and can flush sooner at 5 MiB or one-third of its nominal event capacity. Requests stay atomic and traffic bursts can still fill the buffer.
 
 ### Choose the hosted live writer
 
-`acceptance.live_writer` defaults to `direct` in hosted mode. Set it to `duckdb` to use the DuckDB writer for all live flushes. `PORCUPINE_HOSTED_LIVE_WRITER` overrides the file. On each worker the direct writer groups waiting projects when the timer expires, a project reaches its flush threshold, or the worker queue reaches 75% of its event or byte capacity. Each group seals up to 16 projects and 32 MiB of work, with a 25-second deadline. Requests admitted during a flush wait for a later group. The next group takes the oldest eligible project first and then fills capacity with projects that have reached their flush thresholds. Retries honor backoff and retain the original batch ID.
+`acceptance.live_writer` defaults to `direct` in hosted mode. Set it to `duckdb` to use the DuckDB writer for all live flushes. `PORCUPINE_HOSTED_LIVE_WRITER` overrides the file.
+
+The direct writer on each worker groups all ready projects once per flush interval. Groups have a 64 MiB charge limit and a 25-second deadline. If the ready work exceeds 64 MiB, the excess can depart in a separate group without waiting for the next tick. A worker can also flush early when its queue reaches 90% of its event or byte capacity, or a project reaches 75% of its nominal capacity. The oldest eligible project gets first choice, then projects under pressure. Retries honor backoff and retain the original batch ID. Monitor early and capacity-driven departures with `porcupine_flush_train_departures_total`.
 
 A direct-writer project can use up to twice its nominal queue limits of 10,000 events and 8 MiB. Borrowing requires the whole worker queue, including the new request and in-flight work, to fit within half of both its event and byte capacity. The worker always enforces the full queue limits.
 
@@ -121,7 +123,7 @@ The Go runtime includes journal data, HTTP handlers, and direct Parquet work. Di
 
 DuckDB's memory limit covers its buffer manager. The 16 MiB charge and cgroup headroom account for other memory approximately, so measure total process and cgroup usage with your workload. DuckDB can spill up to 256 MiB to each engine's temporary directory.
 
-Budget a PostgreSQL metadata connection for each resident engine that attaches the shared catalog and extra connections for transient engine work. Interactive engines with a local catalog copy share the same resident engine budget. Each coordinator session pins one connection from the control pool. That pool allows 16 connections plus one per configured flush slot above four, for 20 by default and 28 at 16 slots. The analytical registry pool has a separate ceiling of `max_open_projects` plus 16, or 80 by default. Multiply the per-worker budget by the number of workers and leave space for other PostgreSQL clients. Lower `max_open_projects` if resident engines exceed the database budget.
+Budget a PostgreSQL metadata connection for each resident engine that attaches the shared catalog, one session each for capture-authority and maintenance notifications, and extra connections for transient engine work. Interactive engines with a local catalog copy share the same resident engine budget. Each coordinator session pins one connection from the control pool. That pool allows 16 connections plus one per configured flush slot above four, for 20 by default and 28 at 16 slots. The analytical registry pool has a separate ceiling of `max_open_projects` plus 16, or 80 by default. Multiply the per-worker budget by the number of workers and leave space for other PostgreSQL clients. Lower `max_open_projects` if resident engines exceed the database budget.
 
 ### Hosted query caches
 
@@ -151,7 +153,7 @@ Interactive SQL, catalog, and profile calls reserve a worker slot and a tenant s
 
 Each project has its own activity ticket. Creating a ticket checks the project and tenant fences in PostgreSQL. The worker can share a ticket among requests in the same project and worker incarnation for up to 30 seconds, with at most eight idle seconds between queries. Project cleanup waits for outstanding tickets, including queries that have received cancellation but still have a live native call. A query with both a current tenant slot and a current project ticket uses worker-local admission. A cold or expired slot or ticket requires PostgreSQL.
 
-Requests recheck project and credential authority before dispatch. Workers apply a changed tenant policy when the authority cache refreshes and stop reusing slots granted with different limits. A worker stops admitting on an authority sample once it reaches three seconds old. With a stable policy and working PostgreSQL leases, grants cannot exceed the tenant's configured concurrency. After a decrease, outstanding grants can admit up to their earlier tenant ceiling during the authority cache window, up to 64 per tenant. Already-running native calls keep their slots until return, with the expiry behavior below.
+Requests recheck project and credential authority before dispatch. Workers apply a changed tenant policy when the authority cache refreshes and stop reusing slots granted with different limits. A worker stops admitting queries when it detects a listener disconnect or when the last successful version check is 33 seconds old. With a stable policy and working PostgreSQL leases, grants cannot exceed the tenant's configured concurrency. After a decrease, outstanding grants can admit up to their earlier tenant ceiling during the authority cache window, up to 64 per tenant. Already-running native calls keep their slots until return, with the expiry behavior below.
 
 ## Native timeouts and worker supervision
 

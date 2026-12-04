@@ -10,6 +10,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/olup/porcupine/internal/event"
 )
 
@@ -63,6 +64,10 @@ func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Tim
 	members := make([]int, 0, len(claims))
 	var groupBytes int64
 	var groupFiles int
+	var inventories map[int]hostedCompactionInventory
+	if !s.Config.Encrypted {
+		inventories = registry.prefetchHostedCompaction(ctx, claims, now)
+	}
 	for i, claim := range claims {
 		if claim.catalogID != SharedNativeCatalogID(registry.source, claim.ProjectID) {
 			results[i].err = errors.New("shared analytical catalog identity changed")
@@ -74,7 +79,12 @@ func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Tim
 			continue
 		}
 		if !s.Config.Encrypted {
-			unit, raw, err := registry.planHostedCompaction(ctx, claim.catalogID, now, sweep)
+			inventory, prefetched := inventories[i]
+			unit, raw := inventory.unit, inventory.raw
+			var err error
+			if !prefetched {
+				unit, raw, err = registry.planHostedCompaction(ctx, claim.catalogID, now, sweep)
+			}
 			if err != nil {
 				if errors.Is(err, ErrDirectLiveUnsupported) {
 					native[i] = true
@@ -96,6 +106,10 @@ func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Tim
 				continue
 			}
 			results[i].raw = raw
+			if prefetched {
+				native[i] = inventory.native.Bool
+				continue
+			}
 		}
 		if sweep || claim.threshold || s.Config.Encrypted {
 			native[i], results[i].err = registry.hostedCompactionNeedsNative(ctx, claim.catalogID, s.Config.Encrypted)
@@ -186,12 +200,9 @@ func (r *postgresNativeRegistry) claimHostedCompactionGroup(ctx context.Context,
 	ctx, cancel := r.metadataContext(ctx)
 	defer cancel()
 	id := event.NewID()
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return "", nil, err
-	}
-	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `
+	// Consume the entire implicit transaction response before dispatching. A
+	// lost response can leave the claim in place until its lease expires.
+	rows, err := r.db.QueryContext(ctx, `
 WITH source AS MATERIALIZED (
  SELECT 1 FROM pc_native_sources WHERE source_id=$1 AND fingerprint=$2
 ), candidates AS MATERIALIZED (
@@ -210,7 +221,7 @@ WITH source AS MATERIALIZED (
 )
 SELECT EXISTS(SELECT 1 FROM source),c.project_id,c.catalog_id,c.sweep_after,c.native_pending,c.threshold
 FROM (SELECT 1) v LEFT JOIN claimed c ON true ORDER BY c.last_attempt,c.project_id`,
-		r.source, r.fingerprint, at.UnixMilli(), id, at.Add(hostedCompactionClaimTTL).UnixMilli(), hostedCompactionGroupProjects,
+		pgx.QueryExecModeExec, r.source, r.fingerprint, at.UnixMilli(), id, at.Add(hostedCompactionClaimTTL).UnixMilli(), hostedCompactionGroupProjects,
 		hostedCompactionTierOneFiles, hostedCompactionGroupBytes)
 	if err != nil {
 		return "", nil, err
@@ -239,10 +250,7 @@ FROM (SELECT 1) v LEFT JOIN claimed c ON true ORDER BY c.last_attempt,c.project_
 	if err := rows.Err(); err != nil {
 		return "", nil, err
 	}
-	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
-		return "", nil, context.DeadlineExceeded
-	}
-	return id, claims, tx.Commit()
+	return id, claims, nil
 }
 
 func (r *postgresNativeRegistry) finishHostedCompactionGroup(ctx context.Context, attempt string, now time.Time, finished []hostedCompactionScheduleResult) error {
@@ -274,7 +282,7 @@ UPDATE pc_native_compaction p SET state=f.state,sweep_after=f.sweep_after,native
    ELSE f.next_attempt END
 FROM locked f
 WHERE p.source_id=$1 AND p.attempt_id=$2 AND p.project_id=f.project AND p.state='running'`,
-		r.source, attempt, string(encoded), now.UnixMilli(), hostedCompactionTierOneFiles,
+		pgx.QueryExecModeExec, r.source, attempt, string(encoded), now.UnixMilli(), hostedCompactionTierOneFiles,
 		hostedCompactionGroupBytes, hostedCompactionDispatchSpread.Milliseconds(), hostedCompactionTierOneAge.Milliseconds())
 	return err
 }

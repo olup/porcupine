@@ -165,7 +165,13 @@ var hostedCaptureSchema string
 //go:embed hosted_direct_activity_v36.sql
 var hostedDirectActivitySchemaV36 string
 
-const hostedQueryAuthoritySchemaV37 = `CREATE CONSTRAINT TRIGGER hosted_query_tenant_policy
+//go:embed hosted_capture_notify_v37.sql
+var hostedCaptureNotifyV37 string
+
+//go:embed hosted_direct_train_v38.sql
+var hostedDirectTrainV38 string
+
+const hostedQueryAuthoritySchemaV39 = `CREATE CONSTRAINT TRIGGER hosted_query_tenant_policy
 AFTER UPDATE OF hot_query_max_concurrent,hot_query_timeout_ms,hot_query_max_rows,hot_query_max_result_bytes ON tenants
 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
 WHEN (OLD.hot_query_max_concurrent IS DISTINCT FROM NEW.hot_query_max_concurrent
@@ -197,11 +203,12 @@ EXECUTE FUNCTION invalidate_hosted_capture();`
 // 31: monthly exception usage.
 // 32: SQL event corrections.
 // 33: per-project feature flag definitions.
-// 34: detached immutable sources and durable import execution metadata.
 // 35: cross-worker invalidation of hosted capture authority.
 // 36: grouped hosted direct flush activity registration and commit authorization.
-// 37: invalidate worker query authority on tenant query budget changes.
-// 38: support worker tenant query leases with separate project activity tickets.
+// 37: notify workers of hosted capture authority changes.
+// 38: reserve and commit grouped direct live writes.
+// 39: invalidate worker query authority on tenant query budget changes.
+// 40: support worker tenant query leases with separate project activity tickets.
 var sharedControlSteps = []string{
 	controlSchema + sharedControlSchema,
 	tenantDeletionSchema,
@@ -249,10 +256,13 @@ FOR EACH ROW WHEN (OLD.generation IS DISTINCT FROM NEW.generation) EXECUTE FUNCT
 	tenantExceptionControlSchema,
 	hostedEventCorrectionSchema,
 	featureflags.Schema,
+	// 34: detached immutable sources and durable import execution metadata.
 	sharedImportSourcesV34,
 	hostedCaptureSchema,
 	hostedDirectActivitySchemaV36,
-	hostedQueryAuthoritySchemaV37,
+	hostedCaptureNotifyV37,
+	hostedDirectTrainV38,
+	hostedQueryAuthoritySchemaV39,
 	`ALTER TABLE shared_query_permits ALTER COLUMN project_id DROP NOT NULL`,
 }
 

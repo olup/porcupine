@@ -6,6 +6,9 @@ import (
 	"errors"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/olup/porcupine/internal/acceptance"
 	eventapi "github.com/olup/porcupine/internal/event"
 	lakeapi "github.com/olup/porcupine/internal/lake"
@@ -96,7 +99,11 @@ func finishHostedProjectActivity(ctx context.Context, db *sql.DB, project, activ
 }
 
 func (i *hostedIncarnation) beginActivity(ctx context.Context, db *sql.DB, project, activityID string) error {
-	tx, err := db.BeginTx(ctx, nil)
+	return i.beginActivityTx(ctx, db, project, activityID, nil)
+}
+
+func (i *hostedIncarnation) beginActivityTx(ctx context.Context, db *sql.DB, project, activityID string, options *sql.TxOptions) error {
+	tx, err := db.BeginTx(ctx, options)
 	if err != nil {
 		return err
 	}
@@ -105,6 +112,34 @@ func (i *hostedIncarnation) beginActivity(ctx context.Context, db *sql.DB, proje
 		return err
 	}
 	return tx.Commit()
+}
+
+func (f *hostedLiveFlusher) beginNativeActivity(ctx context.Context, key lakeapi.ProjectWriteKey, activityID string) error {
+	incarnation, err := f.incarnation.current()
+	if err != nil {
+		return err
+	}
+	db := f.publisher.control
+	var fenced, current, registered bool
+	err = db.QueryRowContext(ctx, `SELECT fenced,lease_valid,registered
+FROM register_hosted_direct_activity(ARRAY[$1::text],ARRAY[$2::text],$3,$4)`,
+		pgx.QueryExecModeExec, key.ProjectID, activityID, incarnation, key.SourceID).Scan(&fenced, &current, &registered)
+	var pgErr *pgconn.PgError
+	switch {
+	case errors.As(err, &pgErr) && pgErr.Code == "PCA01":
+		// The implicit transaction used a stronger database default.
+	case err != nil:
+		return err
+	case fenced:
+		return errHostedProjectFenced
+	case !current:
+		return errHostedIncarnationLost
+	case registered:
+		return nil
+	}
+	// When SKIP LOCKED skipped this project, retain the blocking registration
+	// and recheck deletion in a fresh snapshot once the locks are held.
+	return f.incarnation.beginActivityTx(ctx, db, key.ProjectID, activityID, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 }
 
 func endHostedProjectActivity(ctx context.Context, db *sql.DB, project, activityID string) error {

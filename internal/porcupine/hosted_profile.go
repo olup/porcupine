@@ -19,22 +19,21 @@ import (
 	"github.com/olup/porcupine/internal/workermemory"
 )
 
-const hostedDirectMaxProjects = 16
-
 type hostedRuntime struct {
-	maintenance   *hostedMaintenance
-	incarnation   *hostedIncarnation
-	native        *lakeapi.DuckLakeStore
-	flusher       *hostedLiveFlusher
-	buffer        *acceptance.Buffer
-	capture       *hostedCaptureCache
-	captureDone   chan struct{}
-	stopBuffer    context.CancelFunc
-	stopRecovery  context.CancelFunc
-	recoveryDone  chan struct{}
-	scratch       string
-	recoveryFloor HostedRecoveryFloor
-	nativeGrace   time.Duration
+	maintenance     *hostedMaintenance
+	maintenanceWake chan struct{}
+	incarnation     *hostedIncarnation
+	native          *lakeapi.DuckLakeStore
+	flusher         *hostedLiveFlusher
+	buffer          *acceptance.Buffer
+	capture         *hostedCaptureCache
+	captureDone     chan struct{}
+	stopBuffer      context.CancelFunc
+	stopRecovery    context.CancelFunc
+	recoveryDone    chan struct{}
+	scratch         string
+	recoveryFloor   HostedRecoveryFloor
+	nativeGrace     time.Duration
 }
 
 func hostedInteractiveQueryConfig(raw *query.InteractiveQueryConfig, lakeConfig lakeapi.DuckLakeConfig, procs int, engineBytes int64) (query.InteractiveQueryConfig, error) {
@@ -162,6 +161,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	h.flusher.beginLiveFlush = s.queries.BeginLiveFlush
 	flushLive := h.flusher.FlushLive
 	if cmp.Or(c.HostedLiveWriter, DefaultHostedLiveWriter) == HostedLiveWriterDirect {
+		h.maintenanceWake = make(chan struct{}, 1)
 		h.native.SharedCatalog.SetMaxIdleConns(lakeapi.DirectLivePrepareWorkers)
 		flushLive = h.flusher.FlushLiveGroupFallback
 		h.flusher.directDedupWindow = c.HostedLiveDedupWindow
@@ -169,8 +169,8 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 			h.flusher.directDedupWindow = 48 * time.Hour
 		}
 		buffer.FlushGroup = &acceptance.FlushGroupConfig{
-			Writer: h.flusher.FlushLiveGroup, MaxProjects: hostedDirectMaxProjects,
-			MaxBytes: 32 << 20, MaxDuration: 25 * time.Second, BorrowProjectCapacity: true,
+			Writer: h.flusher.FlushLiveGroup, MaxBytes: 64 << 20, MaxDuration: 25 * time.Second,
+			BorrowProjectCapacity: true, OnDeparture: h.wakeMaintenance,
 		}
 		buffer.TraceFlushes = os.Getenv("BENCH_TRACE_LIVE_FLUSHES") == "1"
 	}
@@ -202,7 +202,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	buffer.FlushBytes = min(buffer.FlushBytes, buffer.ProjectMaxBytes)
 	lifetime, cancel := context.WithCancel(context.Background())
 	h.stopBuffer = cancel
-	h.capture = &hostedCaptureCache{db: control, metrics: s.metrics, clock: s.clock}
+	h.capture = &hostedCaptureCache{db: control, metrics: s.metrics, clock: s.clock, dsn: c.Shared.DatabaseURL}
 	if err := h.capture.refresh(ctx); err != nil {
 		return nil, fmt.Errorf("load hosted capture authority: %w", err)
 	}
@@ -231,7 +231,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	s.acceptance = h.buffer
 	s.startDeletionRecovery()
 	s.startHostedRecovery(lakeConfig.MaintenanceInterval)
-	h.maintenance = s.startHostedMaintenance(lakeConfig.MaintenanceInterval)
+	h.maintenance = s.startHostedMaintenance(max(lakeConfig.MaintenanceInterval, buffer.FlushInterval))
 	s.pipelines.Start()
 	s.exports.Start()
 	s.startUsage()

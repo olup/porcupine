@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -35,7 +34,6 @@ func ParsePostHog(raw []byte, kind string) (Row, error) {
 	if json.Unmarshal(raw, &input) != nil || input == nil {
 		return row, ErrRow
 	}
-	object := func(key string) (json.RawMessage, error) { return importProperties(input[key]) }
 	text := func(key string, limit int) (string, error) {
 		var value string
 		if json.Unmarshal(input[key], &value) != nil || strings.TrimSpace(value) == "" || len(value) > limit {
@@ -58,15 +56,18 @@ func ParsePostHog(raw []byte, kind string) (Row, error) {
 		if e.DistinctID == ingest.CookielessSentinel {
 			return row, ErrRow
 		} // A request sentinel cannot reconstruct an old daily ID.
-		if e.Properties, err = object("properties"); err != nil {
+		properties, err := importPropertiesFromValidatedRow(input["properties"])
+		if err != nil {
 			return row, err
 		}
 		var timestamp string
 		if json.Unmarshal(input["timestamp"], &timestamp) != nil {
+			e.Properties, _ = json.Marshal(properties)
 			return row, ErrRow
 		}
 		parsed, err := parseImportTimestamp(timestamp)
 		if err != nil {
+			e.Properties, _ = json.Marshal(properties)
 			return row, err
 		}
 		e.Timestamp = parsed.UTC().Format(time.RFC3339Nano)
@@ -74,19 +75,15 @@ func ParsePostHog(raw []byte, kind string) (Row, error) {
 		if chain, ok := input["elements_chain"]; ok && string(chain) != "null" {
 			var value string
 			if json.Unmarshal(chain, &value) != nil {
+				e.Properties, _ = json.Marshal(properties)
 				return row, ErrRow
 			}
 			if value != "" {
-				var properties map[string]json.RawMessage
-				json.Unmarshal(e.Properties, &properties)
 				if _, exists := properties["$elements_chain"]; !exists {
 					properties["$elements_chain"] = chain
-					e.Properties, _ = json.Marshal(properties)
 				}
 			}
 		}
-		var properties map[string]json.RawMessage
-		json.Unmarshal(e.Properties, &properties)
 		for _, key := range []string{"token", "api_key", "$ip", "ip", "ip_address", "client_ip", "remote_addr", "x-forwarded-for"} {
 			delete(properties, key)
 		}
@@ -126,8 +123,12 @@ func ParsePostHog(raw []byte, kind string) (Row, error) {
 	p.DistinctIDs = []string{distinct}
 	if p.Deleted && (len(input["properties"]) == 0 || string(input["properties"]) == "null") {
 		p.Properties = json.RawMessage(`{}`)
-	} else if p.Properties, err = object("properties"); err != nil {
-		return row, err
+	} else {
+		properties, err := importPropertiesFromValidatedRow(input["properties"])
+		if err != nil {
+			return row, err
+		}
+		p.Properties, _ = json.Marshal(properties)
 	}
 	var objectProperties map[string]any
 	decoder := json.NewDecoder(bytes.NewReader(p.Properties))
@@ -160,40 +161,28 @@ func ParsePostHog(raw []byte, kind string) (Row, error) {
 	row.Event.Event, row.Event.DistinctID, row.Event.Properties = "$set", p.IdentifiedID, json.RawMessage(`{}`)
 	return row, nil
 }
-func importProperties(raw json.RawMessage) (json.RawMessage, error) {
+
+// The parent row has already passed DecodeObject, including nested object
+// validation. Encoded properties are opaque to that pass and need their own.
+func importPropertiesFromValidatedRow(raw json.RawMessage) (map[string]json.RawMessage, error) {
 	if len(raw) == 0 {
-		return json.RawMessage(`{}`), nil
+		return map[string]json.RawMessage{}, nil
 	}
-	if len(raw) > 0 && raw[0] == '"' {
+	if raw[0] == '"' {
 		var value string
 		if json.Unmarshal(raw, &value) != nil {
 			return nil, ErrRow
 		}
 		raw = json.RawMessage(value)
-	}
-	if _, err := ingest.DecodeObject(raw); err != nil {
-		return nil, ErrRow
+		if _, err := ingest.DecodeObject(raw); err != nil {
+			return nil, ErrRow
+		}
 	}
 	var object map[string]json.RawMessage
 	if json.Unmarshal(raw, &object) != nil || object == nil {
 		return nil, ErrRow
 	}
-	for _, value := range object {
-		decoder := json.NewDecoder(bytes.NewReader(value))
-		decoder.UseNumber()
-		var anyValue any
-		if decoder.Decode(&anyValue) != nil {
-			return nil, ErrRow
-		}
-		if decoder.Decode(&anyValue) != io.EOF {
-			return nil, ErrRow
-		}
-	}
-	encoded, err := json.Marshal(object)
-	if err != nil {
-		return nil, ErrRow
-	}
-	return encoded, nil
+	return object, nil
 }
 func importVersion(raw json.RawMessage) (uint64, error) {
 	if len(raw) == 0 || string(raw) == "null" {
