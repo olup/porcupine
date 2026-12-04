@@ -165,7 +165,7 @@ FROM pc_native_hosted_proofs WHERE source_id=$1 AND project_id=$2 AND stream_id=
 		t.Fatal(err)
 	}
 	const publicSQL = `SELECT * FROM events ORDER BY id`
-	readPublic := func(scope HostedProjectScope) AnalyticsResult {
+	readPublic := func(ctx context.Context, scope HostedProjectScope) AnalyticsResult {
 		t.Helper()
 		got, err := reader.Query(ctx, scope.Key.ProjectID, publicSQL, nil, DefaultQueryExecutionLimits())
 		if err != nil || got.Rows != 3 {
@@ -181,7 +181,7 @@ FROM pc_native_hosted_proofs WHERE source_id=$1 AND project_id=$2 AND stream_id=
 		got.Statistics = AnalyticsStatistics{}
 		return got
 	}
-	want, got := readPublic(native), readPublic(direct)
+	want, got := readPublic(ctx, native), readPublic(ctx, direct)
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("public SQL result differs: got %+v, want %+v", got, want)
 	}
@@ -210,7 +210,8 @@ FROM pc_native_hosted_proofs WHERE source_id=$1 AND project_id=$2 AND stream_id=
 	if len(newFiles) != 2 {
 		t.Fatalf("native compaction left %d event files, want 2", len(newFiles))
 	}
-	if current := readPublic(direct); !reflect.DeepEqual(current, got) {
+	// Verify the compacted generation before accelerating the history floor.
+	if current := readPublic(WithFreshHostedCatalog(ctx), direct); !reflect.DeepEqual(current, got) {
 		t.Fatal("compaction changed public query results")
 	}
 	var priorRows int
@@ -252,7 +253,7 @@ FROM pc_native_hosted_proofs WHERE source_id=$1 AND project_id=$2 AND stream_id=
 			t.Fatalf("retired Go file still exists or cleanup could not be verified: %v", err)
 		}
 	}
-	if current := readPublic(direct); !reflect.DeepEqual(current, got) {
+	if current := readPublic(ctx, direct); !reflect.DeepEqual(current, got) {
 		t.Fatal("history cleanup changed public query results")
 	}
 	t.Logf("DuckDB merged %d Go event files and reclaimed both after snapshot expiry", len(retired))

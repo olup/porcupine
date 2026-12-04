@@ -235,7 +235,7 @@ WHERE source_id=$1 AND project_id=$2 AND stream_id=$3`, scopes[0].Key.SourceID, 
 	if remaining := directLiveTestParquetKeys(t, reader, keys[0].ProjectID); len(remaining) != 0 {
 		t.Fatalf("project deletion left direct files: %v", remaining)
 	}
-	if result, err := query.Query(ctx, keys[1].ProjectID, `SELECT uuid FROM events ORDER BY id`, nil, DefaultQueryExecutionLimits()); err != nil || result.Rows != 3 {
+	if result, err := query.Query(WithFreshHostedCatalog(ctx), keys[1].ProjectID, `SELECT uuid FROM events ORDER BY id`, nil, DefaultQueryExecutionLimits()); err != nil || result.Rows != 3 {
 		t.Fatalf("deleted project changed its peer: %+v, %v", result.Data, err)
 	}
 
