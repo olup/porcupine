@@ -82,7 +82,7 @@ func runDirectCompactionPITR(t *testing.T, bin, restorePoint string, before bool
 		t.Helper()
 		var files, merged int
 		err := s.control.QueryRowContext(ctx, `
-SELECT count(*), count(*) FILTER(WHERE d.path LIKE '%-compact-1.parquet')
+SELECT count(*), count(*) FILTER(WHERE right(d.path,18) IN ('-compact-1.parquet','-compact-2.parquet'))
 FROM `+schema+`.ducklake_data_file d
 JOIN `+schema+`.ducklake_table t USING(table_id)
 WHERE t.table_name='current_events' AND t.end_snapshot IS NULL AND d.end_snapshot IS NULL`).Scan(&files, &merged)
