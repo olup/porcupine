@@ -3,11 +3,14 @@ package lake
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"testing/fstest"
+	"time"
 
+	"github.com/olup/porcupine/internal/workermemory"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -91,34 +94,117 @@ func TestHostedQueryLeasesShareOneReservationAndPromoteForWrites(t *testing.T) {
 	checkLimit(p, queryLimit)
 }
 
-func TestHostedQueryMemoryLeavesSpaceForFullEngine(t *testing.T) {
+func TestHostedQueryBurstRespectsTwoGiBWorkerBudget(t *testing.T) {
 	t.Parallel()
-	store, err := NewDuckLake(DuckLakeConfig{Hosted: true, Directory: t.TempDir(), MemoryLimitMB: 256})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	queryLimit := store.hostedMemoryLimit(hostedEngineQuery)
-	if store.hostedQueryBudget(hostedMemoryCharge(queryLimit))+hostedMemoryCharge(store.Config.MemoryLimitMB) > store.memoryBudget.EngineBytes() {
-		t.Skip("worker cgroup fits only one engine")
-	}
-	if err := store.Mu.Lock(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	defer store.Mu.Unlock()
-	defer clear(store.opening)
-	for i := range store.HostedQueryCapacity() {
-		id := fmt.Sprint(i)
-		if err := store.reserveHostedEngineForLocked(id, nil, queryLimit, true); err != nil {
-			t.Fatalf("open %d rejected before budget was filled: %v", i, err)
-		}
-		store.opening[id] = &projectOpening{memoryLimitMB: queryLimit, query: true}
-	}
-	if err := store.reserveHostedEngineForLocked("overflow", nil, queryLimit, true); !errors.Is(err, ErrHostedEngineMemory) {
-		t.Fatalf("read entered native work reserve: %v", err)
-	}
-	if err := store.reserveHostedEngineLocked(nil); err != nil {
-		t.Fatalf("full non-query engine could not use its reserve: %v", err)
+	const workerBytes int64 = 2 << 30
+	const queryBytes = 64 << 20
+	const captureBytes = 272 << 20
+	for _, test := range []struct{ requests, admitted int }{{8, 8}, {24, 11}} {
+		t.Run(strconv.Itoa(test.requests), func(t *testing.T) {
+			t.Parallel()
+			current := &fstest.MapFile{Data: []byte(strconv.Itoa(512 << 20))}
+			budget := workermemory.DetectFrom(fstest.MapFS{
+				"proc/self/cgroup":                    {Data: []byte("0::/worker\n")},
+				"sys/fs/cgroup/worker/memory.max":     {Data: []byte(strconv.FormatInt(workerBytes, 10))},
+				"sys/fs/cgroup/worker/memory.current": current,
+			})
+			store := &DuckLakeStore{
+				Config:  DuckLakeConfig{Hosted: true, MemoryLimitMB: 256, MaxOpenProjects: DefaultHostedDuckLakeMaxOpenProjects},
+				opening: make(map[string]*projectOpening), memoryBudget: budget,
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			finish := make(chan struct{})
+			stop := sync.OnceFunc(func() { close(finish) })
+			defer stop()
+			admissions := make(chan error, test.requests+1)
+			completed := make(chan error, test.requests+1)
+			await := func(results <-chan error) error {
+				select {
+				case err := <-results:
+					return err
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			open := func(project string, demand hostedEngineDemand) {
+				go func() {
+					// Pause each admitted open after the store charges it. The
+					// missing catalog ends the open before DuckDB is initialized.
+					admitted := false
+					ctx := WithHostedQueryTrace(ctx, func(phase string, _ uint64) {
+						if phase == "engine_open" {
+							admitted = true
+							admissions <- nil
+							<-finish
+						}
+					})
+					if err := store.Mu.Lock(ctx); err != nil {
+						admissions <- err
+						return
+					}
+					_, _, err := store.openResidentProjectLocked(ctx, project, true, demand)
+					store.Mu.Unlock()
+					if admitted {
+						completed <- err
+					} else {
+						admissions <- err
+					}
+				}()
+			}
+			for i := range test.requests {
+				open(strconv.Itoa(i), hostedEngineQuery)
+			}
+			admitted := 0
+			for range test.requests {
+				err := await(admissions)
+				if err == nil {
+					admitted++
+				} else if !errors.Is(err, ErrHostedEngineMemory) {
+					t.Fatalf("query admission = %v", err)
+				}
+			}
+			if admitted != test.admitted {
+				t.Fatalf("admitted %d requests, want %d", admitted, test.admitted)
+			}
+			open("capture", hostedEngineWrite)
+			if err := await(admissions); err != nil {
+				t.Fatalf("capture could not use its reserved memory: %v", err)
+			}
+			stats, err := store.HostedQueryMemoryStats(ctx)
+			wantBytes := int64(admitted)*queryBytes + captureBytes
+			if err != nil || stats.Opening != admitted+1 || stats.ReservedBytes != wantBytes || stats.ReservedBytes > workerBytes/2 {
+				t.Fatalf("active wave charged %+v, want %d openings and %d bytes within 1 GiB, error = %v", stats, admitted+1, wantBytes, err)
+			}
+			stop()
+			for range admitted + 1 {
+				if err := await(completed); !errors.Is(err, ErrHostedProjectNotReady) {
+					t.Fatalf("cold open returned %v", err)
+				}
+			}
+			stats, err = store.HostedQueryMemoryStats(ctx)
+			if err != nil || stats != (HostedQueryMemoryStats{}) {
+				t.Fatalf("opening charges survived the failed opens: %+v, error = %v", stats, err)
+			}
+
+			guard := workerBytes*4/5 - queryBytes
+			current.Data = []byte(strconv.FormatInt(guard-1, 10))
+			if !store.CanAdmitHostedQuery("next") {
+				t.Fatal("worker refused a new query below the projected cgroup guard")
+			}
+			current.Data = []byte(strconv.FormatInt(guard, 10))
+			if store.CanAdmitHostedQuery("next") {
+				t.Fatal("worker admitted a new query at the projected cgroup guard")
+			}
+			if err := store.Mu.Lock(ctx); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err = store.openResidentProjectLocked(ctx, "next", true, hostedEngineQuery)
+			store.Mu.Unlock()
+			if !errors.Is(err, ErrHostedEngineMemory) {
+				t.Fatalf("engine reservation bypassed the cgroup guard: %v", err)
+			}
+		})
 	}
 }
 

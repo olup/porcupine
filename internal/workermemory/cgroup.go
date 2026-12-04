@@ -13,16 +13,18 @@ import (
 const defaultWorkerLimit = 2 << 30
 
 type Budget struct {
+	root    fs.FS
 	limit   int64
 	group   string
 	current string
 }
 
 func Detect() Budget {
-	return detect(os.DirFS("/"))
+	return DetectFrom(os.DirFS("/"))
 }
 
-func detect(root fs.FS) Budget {
+// DetectFrom reads the worker's cgroup limits and usage relative to root.
+func DetectFrom(root fs.FS) Budget {
 	budget := Budget{limit: defaultWorkerLimit}
 	groups, _ := fs.ReadFile(root, "proc/self/cgroup")
 	for line := range strings.SplitSeq(string(groups), "\n") {
@@ -45,7 +47,7 @@ func detect(root fs.FS) Budget {
 			bytes := readBytes(root, path.Join(group, limit))
 			// cgroup v1 uses a page-aligned value near MaxInt64 for unlimited.
 			if bytes > 0 && bytes < 1<<60 && (budget.group == "" || bytes < budget.limit) {
-				budget = Budget{limit: bytes, group: group, current: current}
+				budget = Budget{root: root, limit: bytes, group: group, current: current}
 			}
 			if group == mount {
 				break
@@ -80,19 +82,15 @@ func (b Budget) UnderPressure() bool {
 
 // UnderPressureFor checks whether new resident bytes would reach the guard.
 func (b Budget) UnderPressureFor(additional int64) bool {
-	return b.underPressureFor(os.DirFS("/"), additional)
-}
-
-func (b Budget) underPressureFor(root fs.FS, additional int64) bool {
 	if b.group == "" {
 		return false
 	}
 	threshold := b.limit*4/5 - additional
-	current := readBytes(root, path.Join(b.group, b.current))
+	current := readBytes(b.root, path.Join(b.group, b.current))
 	if current < threshold {
 		return false
 	}
-	stats, _ := fs.ReadFile(root, path.Join(b.group, "memory.stat"))
+	stats, _ := fs.ReadFile(b.root, path.Join(b.group, "memory.stat"))
 	for line := range strings.SplitSeq(string(stats), "\n") {
 		key, value, _ := strings.Cut(line, " ")
 		if key == "inactive_file" && b.current == "memory.current" ||
