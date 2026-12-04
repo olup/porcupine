@@ -55,6 +55,117 @@ func commitNativeImport(t *testing.T, s *DuckLakeStore, session *ProjectWriteSes
 	}
 	return result
 }
+
+func TestDuckLakeS3SharedPostgresNativeImportBatchWrites(t *testing.T) {
+	t.Parallel()
+	skipInShort(t)
+	ctx, store, other, config := sharedNativeStores(t)
+	control, coordinator := nativeFenceControl(t)
+	if _, err := control.ExecContext(ctx, `CREATE SEQUENCE shared_event_id_sequence AS BIGINT INCREMENT BY 1024 MINVALUE 1 CACHE 1 NO CYCLE`); err != nil {
+		t.Fatal(err)
+	}
+	key := ProjectWriteKey{SourceID: config.SharedSourceID, ProjectID: "import-batch"}
+	scope, err := store.InitializeHostedProject(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := acquireFenceSession(t, coordinator, key)
+	fence := owner.Fence(scope.StreamID)
+	if err = store.AdvanceWriteFence(ctx, fence); err != nil {
+		t.Fatal(err)
+	}
+	const accepted = 64
+	rows := make([]importer.Row, accepted)
+	for i := range rows {
+		rows[i] = nativeImportRow(key.ProjectID, event.NewID(), "page", "browser")
+	}
+	rows[0].Kind = "persons"
+	rows[0].Person = importer.Person{InternalID: "internal", IdentifiedID: "person", PersonVersion: 1, MappingVersion: 1, Properties: json.RawMessage(`{"archived":true}`), Timestamp: time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC)}
+	rows[1].Event.Event = "$exception"
+	// Invalid and ignored predecessors must not claim their UUIDs. Only accepted
+	// canonical rows participate in transaction-local deduplication.
+	invalid, ignored, duplicate := rows[2], rows[3], rows[2]
+	ignored.Kind = "persons"
+	rows = append([]importer.Row{invalid, ignored}, rows...)
+	rows = append(rows, duplicate)
+	input := nativeImportInput(t, store, scope, "job", "events", ImportFileCheckpoint{}, "bytes", rows...)
+	input.Candidates[0].InvalidReason = "invalid_row"
+	ids, err := owner.ReserveEventIDs(ctx, scope.StreamID, input.Key.ID(), len(rows))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejected := errors.New("reject exception quota")
+	err = owner.RunNative(ctx, func(ctx context.Context) error {
+		_, err := store.CommitImportChunk(ctx, fence, input, ids, func(_ context.Context, count int64) error {
+			if count != 1 {
+				t.Errorf("exception count = %d, want 1", count)
+			}
+			return rejected
+		})
+		return err
+	})
+	if !errors.Is(err, rejected) {
+		t.Fatal("expected rejection after canonical writes", err)
+	}
+	p, release, err := store.LeaseProject(ctx, key.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	for _, table := range []string{"heads", "current_events", "identity_profiles", "import_person_state", "import_file_heads"} {
+		var count int
+		if err := p.DB.QueryRowContext(ctx, `SELECT count(*) FROM lake.`+table).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("rollback left %d rows in %s: %v", count, table, err)
+		}
+	}
+	if _, found, err := store.FindImportChunk(ctx, fence, input); err != nil || found {
+		t.Fatal("rollback published an import proof", found, err)
+	}
+	started := time.Now()
+	var proof NativeCommitEvidence
+	err = owner.RunNative(ctx, func(ctx context.Context) error {
+		var err error
+		proof, err = store.CommitImportChunk(ctx, fence, input, ids, nil)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("committed %d canonical import rows in %s", accepted, time.Since(started))
+	if proof.Sequence != 1 || proof.Import.Delta != (importer.ImportCounts{Rows: accepted + 3, Accepted: accepted, Duplicates: 1, Invalid: 1, Ignored: 1, Unresolved: 2}) {
+		t.Fatal("unexpected sequence or classifications", proof.Sequence, proof.Import.Delta)
+	}
+	for i, row := range proof.Import.Rows[2 : accepted+2] {
+		if row.EventID != ids.ids[i+2] || row.UUID != rows[i+2].Event.UUID {
+			t.Fatalf("row %d lost its reserved ID or input order: %+v", i, row)
+		}
+	}
+	if proof.Import.Rows[len(rows)-1].EventID != proof.Import.Rows[4].EventID {
+		t.Fatal("duplicate did not reuse the accepted predecessor ID", proof.Import.Rows)
+	}
+	for _, table := range []string{"heads", "current_events"} {
+		var count int
+		if err := p.DB.QueryRowContext(ctx, `SELECT count(*) FROM lake.`+table).Scan(&count); err != nil || count != accepted {
+			t.Fatalf("%s has %d canonical rows, want %d: %v", table, count, accepted, err)
+		}
+		var files, records int64
+		schema := SharedNativeSchema(scope.CatalogID)
+		if err := store.SharedCatalog.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(d.record_count),0)
+FROM `+schema+`.ducklake_data_file d JOIN `+schema+`.ducklake_table t USING(table_id)
+WHERE t.table_name=$1 AND t.end_snapshot IS NULL AND d.end_snapshot IS NULL
+AND d.begin_snapshot=(SELECT max(snapshot_id) FROM `+schema+`.ducklake_snapshot)`, table).Scan(&files, &records); err != nil || files != 1 || records != accepted {
+			t.Fatalf("%s snapshot has %d files for %d rows, want 1 file for %d rows: %v", table, files, records, accepted, err)
+		}
+	}
+	var traits string
+	if err := p.DB.QueryRowContext(ctx, `SELECT traits FROM lake.identity_profiles WHERE identified_id='person'`).Scan(&traits); err != nil || traits != `{"archived":true}` {
+		t.Fatal("retry lost the rolled-back identity update", traits, err)
+	}
+	if replay := commitNativeImport(t, other, owner, input); !reflect.DeepEqual(replay, proof) {
+		t.Fatal("retry changed the committed batch outcome", replay, proof)
+	}
+}
+
 func TestDuckLakeS3SharedPostgresNativeImportOutcomes(t *testing.T) {
 	t.Parallel()
 	ctx, a, b, config := sharedNativeStores(t)

@@ -209,10 +209,17 @@ func (s *DuckLakeStore) CommitImportChunk(ctx context.Context, fence ProjectWrit
 		outcome := ImportChunkOutcome{Key: input.Key, ManifestSHA256: input.ManifestSHA256, SourceID: input.SourceID, Format: input.Format, InputSHA256: input.InputSHA256, Previous: input.Previous, AccountedAt: at, Delta: input.Parsed, Rows: []ImportRowOutcome{}, Samples: append([]importer.ImportRowSample(nil), input.Samples...)}
 		outcome.Next = ImportFileCheckpoint{Generation: input.Previous.Generation + 1, Offset: input.Key.ExpectedEnd, LineNumber: input.LineNumber, Completed: input.Key.Phase == "finalize", Parser: input.Parser, Samples: append([]importer.ImportRowSample(nil), input.Previous.Samples...)}
 		var exceptions int64
+		accepted := make([]PreparedLakeProjection, 0, len(input.Candidates))
+		acceptedIDs := make(map[string]int64, len(input.Candidates))
 		for position, c := range input.Candidates {
 			rowResult := ImportRowOutcome{Position: c.Position, UUID: c.Row.Event.UUID, ReceivedAt: at, Counts: importer.ImportCounts{Rows: 1}}
-			var existing int64
-			err = tx.QueryRowContext(ctx, `SELECT event_id FROM lake.heads WHERE uuid=?`, c.Row.Event.UUID).Scan(&existing)
+			// Canonical writes are deferred, but later rows still deduplicate against
+			// accepted predecessors in this transaction.
+			existing, found := acceptedIDs[c.Row.Event.UUID]
+			err = nil
+			if !found {
+				err = tx.QueryRowContext(ctx, `SELECT event_id FROM lake.heads WHERE uuid=?`, c.Row.Event.UUID).Scan(&existing)
+			}
 			switch {
 			case err == nil:
 				rowResult.EventID = existing
@@ -259,9 +266,8 @@ func (s *DuckLakeStore) CommitImportChunk(ctx context.Context, fence ProjectWrit
 					if e != nil {
 						return e
 					}
-					if err = insertCanonicalEvents(ctx, tx, []PreparedLakeProjection{prepared}); err != nil {
-						return err
-					}
+					accepted = append(accepted, prepared)
+					acceptedIDs[canonical.UUID] = canonical.ID
 					if canonical.Event == "$exception" {
 						exceptions++
 					}
@@ -287,6 +293,9 @@ func (s *DuckLakeStore) CommitImportChunk(ctx context.Context, fence ProjectWrit
 				return err
 			}
 			outcome.Rows = append(outcome.Rows, rowResult)
+		}
+		if err = insertCanonicalEvents(ctx, tx, accepted); err != nil {
+			return err
 		}
 		if exceptions > 0 && checkExceptions != nil {
 			if err := checkExceptions(ctx, exceptions); err != nil {
