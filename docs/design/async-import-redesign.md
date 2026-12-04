@@ -54,7 +54,7 @@ Hosted accepted events are already durable in the analytical store at native com
 
 ## Alternatives and decision
 
-1. **Opaque original file upload followed by background parsing.** This is the smallest HTTP change and transfers the existing gzip bytes unchanged. But arbitrary gzip offsets are not restartable decoder states. A worker restart either decompresses from file start or needs a new indexing/normalization subsystem and a second durable copy. Worse, keeping `ParseChunk` and native commit at 256 KiB leaves roughly 208,000–224,000 analytical commits for this source. Merely moving the loop into a goroutine fails the measured objective. Rejected.
+1. **Opaque original file upload followed by background parsing.** This is the smallest HTTP change and transfers the existing gzip bytes unchanged. But arbitrary gzip offsets are not restartable decoder states. A worker restart either decompresses from file start or needs a new indexing/normalization subsystem and a second durable copy. Worse, keeping `ParseChunk` and native commit at 256 KiB leaves at least 208,161 byte-limited analytical commits for this source. Merely moving the loop into a goroutine fails the measured objective. Rejected.
 2. **Independently compressed source blocks, server-owned native batches.** A sealed source manifest is the durable queue input. HTTP source storage and native publication are separate; an 8 MiB gzip block can be reopened independently, and batches may cross blocks or end inside one. Existing parser checkpoints, recovery coordinator, proof publication and journal admission remain the acceptance machinery. Selected: one source framing rule removes unbounded gzip replay and avoids a server normalization phase, broker or new service.
 3. **Direct client-generated Parquet/native bulk loading.** Potentially high throughput, but it moves canonicalization and historical identity semantics into clients and requires a separate deduplication/replay protocol. It is not the smallest coherent change and would make untrusted client decisions authoritative. Rejected.
 
@@ -72,7 +72,7 @@ Source ownership cannot depend on a pre-existing analytical stream: uploads prec
 
 ## Modules and signatures
 
-These are implementation contracts, not a request for speculative public interfaces. Reuse concrete existing owners. Only source storage needs a provider boundary because both local durable files and S3 are required.
+The exact worker-start contracts are frozen in [async-import-contracts.md](async-import-contracts.md); that handoff supersedes the illustrative signatures below where they differ. These are implementation contracts, not a request for speculative public interfaces. Reuse concrete existing owners. Only source storage needs a provider boundary because both local durable files and S3 are required.
 
 ```go
 // internal/importer: pure Go, shared deterministic framing and parser rules.
@@ -202,7 +202,9 @@ Cutover is coordinated, not rolling dual-protocol support: stop new old-protocol
 
 ## Resource and throughput evidence required
 
-The pilot had 1,367 events and 8.39 MB decoded, roughly 32–33 native commits at about 1.607 seconds per 256 KiB. On 54.57 GB decoded this is approximately 208,000 commits using decimal GB, or 223,500 if the reported total was GiB. At 16 MiB it is about 3,253–3,493 byte-limited batches plus per-file tails/finalization, approximately 64 times fewer commits; 8 MiB yields about 6,505–6,985, and 32 MiB about 1,627–1,747. Row/retained-budget caps may increase the count. At this source's mean size (~5.35 KB/event) 8,192 rows is not the expected binding cap. The old 1,000-row cap would still require at least 10,200 commits and must be independently replaced. These are transaction-count estimates, not an ETA or a demonstrated throughput claim.
+The pilot had 1,367 events and 8.39 MB decoded, roughly 32–33 native commits at about 1.607 seconds per 256 KiB. The exact full source is **54,567,900,347 decoded bytes**: aggregate byte-count lower bounds (ceil(total / batch limit)) are **208,161 at 256 KiB; 6,506 at 8 MiB; 3,253 at 16 MiB; 1,627 at 32 MiB**. Per-file tails and row/identity/retained-budget caps increase these lower bounds. The 16 MiB setting removes approximately 64 times the byte-driven commit overhead. At this source's mean size (~5.35 KB/event) 8,192 rows is not the expected binding cap. The old 1,000-row cap would still require at least 10,200 commits and must be independently replaced. These are transaction-count estimates, not an ETA or a demonstrated throughput claim.
+
+The last nonempty native batch **marks its file complete in the same commit** when its consumed decoded offset equals the sealed manifest's file length and EOF/parser-tail handling has finished. `Final=true` is independent of whether start equals end. No mandatory empty finalize transaction follows it. A genuinely empty file needs a terminal checkpoint/metadata transition, and an older checkpoint with pending EOF tail may need a final batch; neither justifies adding an empty native commit to every ordinary file. Native input, outcome and predecessor validators must implement this same rule.
 
 Memory envelope under the 2 GiB pod and 512 MiB DuckDB setting:
 
