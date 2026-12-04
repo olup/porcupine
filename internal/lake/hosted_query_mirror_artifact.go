@@ -18,9 +18,14 @@ import (
 
 const hostedQueryMirrorMaxImageBytes = 32 << 20
 
+func (metadata *hostedQueryMetadata) files() [3]string {
+	return [3]string{metadata.path, metadata.path + ".wal", metadata.path + ".checkpoint.wal"}
+}
+
 func (metadata *hostedQueryMetadata) remove() {
-	_ = os.Remove(metadata.path)
-	_ = os.Remove(metadata.path + ".wal")
+	for _, path := range metadata.files() {
+		_ = os.Remove(path)
+	}
 }
 
 var errHostedQueryMirrorWrite = errors.New("hosted query metadata update could not be published")
@@ -132,8 +137,11 @@ func (m *hostedQueryMirror) measure(ctx context.Context, local *sql.Conn, metada
 		return err
 	}
 	metadata.sizes, _ = hostedQueryParquetSizes(ctx, local, metadata.head.snapshot)
-	if _, err := os.Lstat(metadata.path + ".wal"); !errors.Is(err, os.ErrNotExist) {
-		return errHostedQueryCatalog
+	files := metadata.files()
+	for _, path := range files[1:] {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			return errHostedQueryCatalog
+		}
 	}
 	if err := os.Chmod(metadata.path, 0600); err != nil {
 		return err

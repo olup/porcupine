@@ -412,7 +412,10 @@ func (s *DuckLakeStore) attachHostedQueryEngine(ctx context.Context, p *ProjectL
 	if err := os.MkdirAll(p.directory, 0700); err != nil {
 		return err
 	}
-	var allowedPaths = []string{LakeLiteral(metadata.path), LakeLiteral(metadata.path + ".wal")}
+	allowedPaths := make([]string, 0, 4)
+	for _, path := range metadata.files() {
+		allowedPaths = append(allowedPaths, LakeLiteral(path))
+	}
 	if s.queryParquet == nil || !metadata.relativePaths {
 		caFile, err := s.Remote.Configure(ctx, db, project)
 		if err != nil {
