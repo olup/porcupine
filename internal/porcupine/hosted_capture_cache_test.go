@@ -195,6 +195,15 @@ VALUES($1,'capture-parent',$2,'events:write','["a"]',$3,$4)`, hash(oauthToken), 
 UPDATE tenants SET ingestion_monthly_events=1 WHERE id='one';
 UPDATE access_keys SET revoked_at='now' WHERE id='capture-parent';
 INSERT INTO hosted_recovery_pending(project_id,quarantine_code) VALUES('a','native_evidence_gap')`)
+	// A cold credential can observe the new policy before the periodic
+	// refresh has obtained the quota counters for it.
+	cold, coldLease, err := resolve(ca, "", legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ca.admit(cold.project, &coldLease, 0); !errors.Is(err, auth.ErrUnavailable) {
+		t.Fatalf("admission without the new quota sample returned %v", err)
+	}
 	refresh(cb)
 	if cb.version != ca.version+1 {
 		t.Fatal("an authority transaction did not advance the capture version exactly once")
@@ -215,7 +224,8 @@ INSERT INTO hosted_recovery_pending(project_id,quarantine_code) VALUES('a','nati
 	exec(`INSERT INTO tenant_usage(tenant_id,period_start,accepted_events,accepted_exceptions) VALUES('one',$1,1,0)`, cb.usageMonth.Format(time.RFC3339))
 	cb.usageAt = time.Now().Add(-hostedPolicyRefreshInterval)
 	refresh(cb)
-	if err := cb.admit(got.project, &lease, 0); err == nil || ca.version+1 != cb.version {
+	var denied *tenantIngestionError
+	if err := cb.admit(got.project, &lease, 0); !errors.As(err, &denied) || denied.code != "ingestion_budget_exceeded" || ca.version+1 != cb.version {
 		t.Fatalf("quota refresh did not observe usage without invalidating authority: %v", err)
 	}
 
