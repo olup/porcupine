@@ -109,3 +109,25 @@ func TestKeeperConcurrentRecoveryAdmissionAndDrain(t *testing.T) {
 		t.Fatalf("incorrect state after concurrent recovery and drain: %+v", status)
 	}
 }
+
+func TestKeeperDrainTracksEngineRetirement(t *testing.T) {
+	t.Parallel()
+	entered, resume := make(chan struct{}), make(chan struct{})
+	r := &Runtime{worker: "worker", hosted: &hostedQueries{
+		recycleEngine: func(context.Context, string) bool {
+			close(entered)
+			<-resume
+			return true
+		},
+	}}
+	done := make(chan bool, 1)
+	go func() { done <- r.recycleHostedEngine(t.Context(), "project") }()
+	<-entered
+	r.Drain()
+	retiring := r.RetiringEngines()
+	startedAfterDrain := r.recycleHostedEngine(t.Context(), "another-project")
+	close(resume)
+	if retiring != 1 || startedAfterDrain || !<-done || r.RetiringEngines() != 0 {
+		t.Fatal("drain must join an ongoing retirement and refuse new ones")
+	}
+}

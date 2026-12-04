@@ -143,7 +143,7 @@ func (r *Runtime) recoverProject(project string, pending []*permit) {
 		for len(pending) > 0 && r.cleanupPermit(ctx, pending[0]) == nil {
 			pending = pending[1:]
 		}
-		recovered := len(pending) == 0 && (r.hosted == nil || r.hosted.recycleEngine(ctx, project))
+		recovered := len(pending) == 0 && (r.hosted == nil || r.recycleHostedEngine(ctx, project))
 		cancel()
 		if recovered {
 			r.keeper.recovered(project)

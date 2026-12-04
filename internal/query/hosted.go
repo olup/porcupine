@@ -38,6 +38,23 @@ func (r *Runtime) UseHostedActivity(register func(context.Context, *sql.Tx, stri
 	return nil
 }
 
+func (r *Runtime) recycleHostedEngine(ctx context.Context, project string) bool {
+	m := &r.keeper
+	m.mu.Lock()
+	if m.draining {
+		m.mu.Unlock()
+		return false
+	}
+	m.retiring++
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.retiring--
+		m.mu.Unlock()
+	}()
+	return r.hosted.recycleEngine(ctx, project)
+}
+
 func (h *hostedQueries) registerPermit(ctx context.Context, tx *sql.Tx, p *permit) error {
 	h.mu.Lock()
 	if h.inFlight+len(h.returned) >= completionLimit {

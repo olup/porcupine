@@ -59,6 +59,7 @@ type keeper struct {
 	active    map[string]*sharedExecution
 	unhealthy map[string]*queryQuarantine
 	draining  bool
+	retiring  int
 	running   bool
 	wake      chan struct{}
 	drain     chan struct{}
@@ -340,6 +341,14 @@ func (s QueryExecutionStatus) Unavailable() bool {
 
 func (r *Runtime) Status() QueryExecutionStatus {
 	return r.keeper.status()
+}
+
+// RetiringEngines counts native engine closes started by project recovery.
+func (r *Runtime) RetiringEngines() int {
+	m := &r.keeper
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.retiring
 }
 
 // Drain cancels the shared executions while retaining their keeper and permits.
