@@ -71,7 +71,7 @@ func (s *Service) beginHostedCompactionActivity(ctx context.Context, key lakeapi
 	finish := func() error { return f.finishProjectActivity(ctx, key.ProjectID, ticket) }
 	// Return the acknowledgement even on a failed begin. PostgreSQL may have
 	// committed the ticket before the connection lost the reply.
-	return finish, f.incarnation.beginActivity(ctx, f.publisher.control, key.ProjectID, ticket)
+	return finish, f.beginNativeActivity(ctx, key, ticket)
 }
 
 func (s *Service) compactHostedProject(ctx context.Context, session *lakeapi.ProjectWriteSession) (stats lakeapi.DuckLakeMaintenanceStats, err error) {
