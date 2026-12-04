@@ -190,6 +190,8 @@ DuckDB query errors can also include `code`, `hint` and a safe `field`. HTTP, MC
 | `type_mismatch`, `invalid_value`, `invalid_query`, `unresolved_parameter_type` | Check argument types and property values; use explicit casts or `TRY_CAST` |
 | `division_by_zero` | Use `nullif(denominator,0)` |
 | `result_row_limit`, `result_byte_limit` | Reduce the result or call `create-event-export` |
+| `analytics_engine_unhealthy` | HTTP 503. This worker has quarantined the project's interactive engine. Retry after the `Retry-After` delay or send the request to another healthy worker. The quarantine clears after scope return and cleanup. |
+| `query_permit_uncertain` | HTTP 503. This execution lost confirmation of its shared PostgreSQL reservation. Retry after shared control recovers. |
 
 Native engine errors are classified without returning their raw text, candidate lists, stored values, filesystem paths or internal SQL. Other errors may return only `error`; clients must keep that fallback.
 

@@ -63,6 +63,7 @@ type ProjectLake struct {
 	shared             bool
 	sharedStore        *DuckLakeStore
 	projectID          string
+	engineID           uint64
 }
 
 type projectLease struct{ started time.Time }
@@ -284,6 +285,7 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 		return nil, nil, err
 	}
 	if existingOnly {
+		HostedQueryPhase(ctx, "engine_registry_lookup", 0)
 		if _, err := s.existingHostedRecord(ctx, project); err != nil {
 			return nil, nil, err
 		}
@@ -300,6 +302,7 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 		return nil, nil, errors.New("DuckLake project deletion is in progress")
 	}
 	if pending := s.opening[project]; pending != nil {
+		HostedQueryPhase(ctx, "engine_open_wait", 0)
 		s.Mu.Unlock()
 		select {
 		case <-ctx.Done():
@@ -315,6 +318,7 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 		return s.leaseProjectModeLocked(ctx, project, existingOnly)
 	}
 	if p := s.Projects[project]; p != nil {
+		HostedQueryPhase(ctx, "engine_reservation", p.engineID)
 		if s.SharedCatalog == nil {
 			info, err := os.Stat(filepath.Join(p.directory, "catalog.ducklake"))
 			if err != nil || !os.SameFile(info, p.catalogInfo) {
@@ -345,7 +349,11 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 	pending := &projectOpening{done: make(chan struct{})}
 	s.opening[project] = pending
 	s.Mu.Unlock()
+	HostedQueryPhase(ctx, "engine_open", 0)
 	p, err := s.openProjectMode(ctx, project, nil, existingOnly)
+	if p != nil {
+		HostedQueryPhase(ctx, "engine_publish", p.engineID)
+	}
 	_ = s.Mu.Lock(context.Background())
 	delete(s.opening, project)
 	pending.err = err
@@ -440,6 +448,11 @@ func (s *DuckLakeStore) openProjectMode(ctx context.Context, project string, ini
 }
 
 func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, initialize func(context.Context, *sql.DB) error, existingOnly, maintenanceOnly bool, extraExtensions ...string) (*ProjectLake, error) {
+	var engineID uint64
+	if s.SharedCatalog != nil {
+		engineID = hostedQueryEngineIDs.Add(1)
+		HostedQueryPhase(ctx, "engine_open", engineID)
+	}
 	directory := s.ProjectDirectory(project)
 	var catalogID string
 	var ready bool
@@ -674,7 +687,7 @@ func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, i
 		}
 	}
 	if s.SharedCatalog != nil {
-		return &ProjectLake{DB: db, directory: directory, leases: make(map[*projectLease]struct{}), lastUsed: time.Now(), shared: true, sharedStore: s, projectID: project}, nil
+		return &ProjectLake{DB: db, directory: directory, leases: make(map[*projectLease]struct{}), lastUsed: time.Now(), shared: true, sharedStore: s, projectID: project, engineID: engineID}, nil
 	}
 	info, err := os.Stat(catalog)
 	if err != nil {

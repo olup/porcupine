@@ -52,6 +52,7 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 			return nativequery.PrepareQueryWithInternalParameter(ctx, db, raw, params, limits.InternalParameter)
 		}
 	}
+	HostedQueryPhase(ctx, "prepare_sql", p.engineID)
 	canonical, args, statement, err := prepare(ctx, p.DB, rawSQL, parameters)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -66,11 +67,15 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 		prefix = eventQueryCTE("events", limits.TimeRange)
 	}
 	start := time.Now()
+	HostedQueryPhase(ctx, "native_connection", p.engineID)
 	conn, err := p.DB.Conn(ctx)
 	if err != nil {
 		return AnalyticsResult{}, DuckLakeQueryError(ctx, err)
 	}
-	defer conn.Close()
+	defer func() {
+		HostedQueryPhase(ctx, "native_connection_close", p.engineID)
+		_ = conn.Close()
+	}()
 	var columns []AnalyticsResultColumn
 	var types []duckdb.TypeInfo
 	columnAliases := ""
@@ -85,6 +90,7 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 		// Apply output names outside the selector so WHERE only sees event columns.
 		columnAliases = "(uuid,revision,new_properties)"
 	} else {
+		HostedQueryPhase(ctx, "bind_result_columns", p.engineID)
 		columns, types, err = duckLakeResultColumns(ctx, conn, prefix, canonical, args)
 		if err != nil {
 			return AnalyticsResult{}, DuckLakeQueryError(ctx, err)
@@ -110,11 +116,16 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 	if bytes > limits.MaxResultBytes {
 		return AnalyticsResult{}, apierr.Detailed(429, "result_byte_limit", "analytics result byte limit reached", "Select fewer columns or use create-event-export for a larger result.", "")
 	}
+	HostedQueryPhase(ctx, "native_execute", p.engineID)
 	rows, err := conn.QueryContext(ctx, prefix+"SELECT CAST(to_json("+alias+") AS VARCHAR) FROM ("+canonical+") AS "+alias+columnAliases+" LIMIT "+strconv.Itoa(maxRows+1), args...)
 	if err != nil {
 		return AnalyticsResult{}, DuckLakeQueryError(ctx, err)
 	}
-	defer rows.Close()
+	defer func() {
+		HostedQueryPhase(ctx, "native_rows_close", p.engineID)
+		_ = rows.Close()
+	}()
+	HostedQueryPhase(ctx, "native_result_read", p.engineID)
 	for rows.Next() {
 		if selection != nil && len(result.Data) >= selection.MaxMatches {
 			if correction {
@@ -296,11 +307,15 @@ func catalogProject(ctx context.Context, lease analyticalProjectLease, input Eve
 		return EventCatalog{}, duckLakeProjectError(ctx, err)
 	}
 	defer release()
+	HostedQueryPhase(ctx, "begin_native_transaction", p.engineID)
 	tx, err := p.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return EventCatalog{}, DuckLakeQueryError(ctx, err)
 	}
-	defer tx.Rollback()
+	defer func() {
+		HostedQueryPhase(ctx, "native_transaction_close", p.engineID)
+		_ = tx.Rollback()
+	}()
 	query := duckLakeCatalogAggregateSQL
 	args := []any{limit + 1, offset}
 	if event != "" {
@@ -308,11 +323,16 @@ func catalogProject(ctx context.Context, lease analyticalProjectLease, input Eve
 		args = []any{event, limit + 1, offset}
 	}
 	query += " GROUP BY event ORDER BY max(id) DESC LIMIT ? OFFSET ?"
+	HostedQueryPhase(ctx, "native_execute", p.engineID)
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return EventCatalog{}, DuckLakeQueryError(ctx, err)
 	}
-	defer rows.Close()
+	defer func(rows *sql.Rows) {
+		HostedQueryPhase(ctx, "native_rows_close", p.engineID)
+		_ = rows.Close()
+	}(rows)
+	HostedQueryPhase(ctx, "native_result_read", p.engineID)
 	result := EventCatalog{Events: []EventCatalogEvent{}, Properties: []EventCatalogProperty{}, Sampling: EventCatalogSampling{
 		PropertiesRequested: event != "", SampleEventLimit: 1000, KeysPerEventLimit: 200, MaxPropertyNameBytes: 200, PropertyLimit: input.PropertyLimit,
 	}}
@@ -332,11 +352,16 @@ func catalogProject(ctx context.Context, lease analyticalProjectLease, input Eve
 		return EventCatalog{}, DuckLakeQueryError(ctx, err)
 	}
 	if len(ids) > 0 {
+		HostedQueryPhase(ctx, "native_execute", p.engineID)
 		rows, err = tx.QueryContext(ctx, duckLakeCatalogDetailsSQL+strings.Repeat(",?", len(ids)-1)+") GROUP BY event", ids...)
 		if err != nil {
 			return EventCatalog{}, DuckLakeQueryError(ctx, err)
 		}
-		defer rows.Close()
+		defer func(rows *sql.Rows) {
+			HostedQueryPhase(ctx, "native_rows_close", p.engineID)
+			_ = rows.Close()
+		}(rows)
+		HostedQueryPhase(ctx, "native_result_read", p.engineID)
 		for rows.Next() {
 			var item EventCatalogEvent
 			if err := rows.Scan(&item.Event, &item.FirstReceivedAt, &item.LastReceivedAt, &item.LatestEventUUID, &item.LatestEventTimestamp); err != nil {
@@ -364,6 +389,7 @@ func catalogProject(ctx context.Context, lease analyticalProjectLease, input Eve
 		return result, nil
 	}
 	var firstID, lastID int64
+	HostedQueryPhase(ctx, "native_execute", p.engineID)
 	if err := tx.QueryRowContext(ctx, duckLakeCatalogSampleBoundsSQL, event).Scan(&firstID, &lastID); err != nil {
 		return EventCatalog{}, DuckLakeQueryError(ctx, err)
 	}
@@ -372,7 +398,11 @@ func catalogProject(ctx context.Context, lease analyticalProjectLease, input Eve
 	if err != nil {
 		return EventCatalog{}, DuckLakeQueryError(ctx, err)
 	}
-	defer rows.Close()
+	defer func(rows *sql.Rows) {
+		HostedQueryPhase(ctx, "native_rows_close", p.engineID)
+		_ = rows.Close()
+	}(rows)
+	HostedQueryPhase(ctx, "native_result_read", p.engineID)
 	type propertySample struct {
 		count int
 		types map[string]bool

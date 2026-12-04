@@ -32,7 +32,7 @@ INSERT INTO projects VALUES ('project', 'tenant');`)
 	}
 	runtime := New(limits, time.Now, nil)
 	runtime.Bind(control, "", 0)
-	native, _, reservation, err := runtime.admit(t.Context(), "project")
+	native, _, reservation, err := runtime.admit(t.Context(), "project", opSQL)
 	if err != nil {
 		t.Fatal(err)
 	}

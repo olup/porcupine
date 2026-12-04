@@ -57,13 +57,18 @@ func profileProject(ctx context.Context, lease analyticalProjectLease, project s
 		return EventProfileRead{}, duckLakeProjectError(ctx, err)
 	}
 	defer release()
+	HostedQueryPhase(ctx, "begin_native_transaction", p.engineID)
 	tx, err := p.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return EventProfileRead{}, DuckLakeQueryError(ctx, err)
 	}
-	defer tx.Rollback()
+	defer func() {
+		HostedQueryPhase(ctx, "native_transaction_close", p.engineID)
+		_ = tx.Rollback()
+	}()
 	result := EventProfileRead{Rows: []EventProfileRow{}}
 	activity := &result.activity
+	HostedQueryPhase(ctx, "native_execute", p.engineID)
 	err = tx.QueryRowContext(ctx, duckLakeProfileActivitySQL,
 		asOf.Add(-24*time.Hour).UnixMilli(), asOf.UnixMilli(),
 		asOf.Add(-7*24*time.Hour).UnixMilli(), asOf.UnixMilli(), asOf.UnixMilli(), options.event,
@@ -90,7 +95,11 @@ func profileProject(ctx context.Context, lease analyticalProjectLease, project s
 	if err != nil {
 		return EventProfileRead{}, DuckLakeQueryError(ctx, err)
 	}
-	defer rows.Close()
+	defer func() {
+		HostedQueryPhase(ctx, "native_rows_close", p.engineID)
+		_ = rows.Close()
+	}()
+	HostedQueryPhase(ctx, "native_result_read", p.engineID)
 	for rows.Next() {
 		var row EventProfileRow
 		if err = rows.Scan(&row.ID, &row.UUID, &row.Timestamp, &row.TimestampMS, &row.ReceivedAt,
@@ -102,9 +111,11 @@ func profileProject(ctx context.Context, lease analyticalProjectLease, project s
 	if err = rows.Err(); err != nil {
 		return EventProfileRead{}, DuckLakeQueryError(ctx, err)
 	}
+	HostedQueryPhase(ctx, "native_rows_close", p.engineID)
 	if err = rows.Close(); err != nil {
 		return EventProfileRead{}, DuckLakeQueryError(ctx, err)
 	}
+	HostedQueryPhase(ctx, "native_commit", p.engineID)
 	if err = tx.Commit(); err != nil {
 		return EventProfileRead{}, DuckLakeQueryError(ctx, err)
 	}

@@ -13,7 +13,7 @@ func (s *Service) initializeHostedQueries(store *lake.DuckLakeStore, register fu
 	if err != nil {
 		return err
 	}
-	if err := s.queries.UseHostedActivity(register, finish); err != nil {
+	if err := s.queries.UseHostedActivity(register, finish, reader.RecycleEngine); err != nil {
 		return err
 	}
 	s.hostedReader = reader

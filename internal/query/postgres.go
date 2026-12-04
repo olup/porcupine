@@ -117,12 +117,44 @@ func admissionError(ctx context.Context, err error) error {
 	return apierr.New(503, "shared query admission unavailable")
 }
 
-func (r *Runtime) releasePermit(p *permit) {
+func (r *Runtime) releasePermit(p *permit) error {
 	cleanup, cancel := context.WithTimeout(context.Background(), controlTimeout)
 	defer cancel()
+	return r.cleanupPermit(cleanup, p)
+}
+
+func (r *Runtime) cleanupPermit(ctx context.Context, p *permit) error {
 	// A failed release leaves the reservation in place until expiry.
-	_, _ = r.control.ExecContext(cleanup, `DELETE FROM shared_query_permits WHERE permit_id=$1 AND worker_id=$2`, p.id, r.worker)
+	_, err := r.control.ExecContext(ctx, `DELETE FROM shared_query_permits WHERE permit_id=$1 AND worker_id=$2`, p.id, r.worker)
 	if r.hosted != nil {
-		_ = r.hosted.acknowledgeReturn(cleanup, r.control, p)
+		err = errors.Join(err, r.hosted.acknowledgeReturn(ctx, r.control, p))
+	}
+	return err
+}
+
+func (r *Runtime) recoverProject(project string, pending []*permit) {
+	for {
+		select {
+		case <-r.keeper.drain:
+			return
+		default:
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), controlTimeout)
+		for len(pending) > 0 && r.cleanupPermit(ctx, pending[0]) == nil {
+			pending = pending[1:]
+		}
+		recovered := len(pending) == 0 && (r.hosted == nil || r.recycleHostedEngine(ctx, project))
+		cancel()
+		if recovered {
+			r.keeper.recovered(project)
+			return
+		}
+		timer := time.NewTimer(renewInterval)
+		select {
+		case <-timer.C:
+		case <-r.keeper.drain:
+			timer.Stop()
+			return
+		}
 	}
 }
