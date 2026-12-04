@@ -188,12 +188,12 @@ func TestDuckLakeS3SharedPostgresDirectCompactionSweep(t *testing.T) {
 	coordinator := directLiveTestCoordinator(t, writer.SharedCatalog)
 	scope := newCompactionTestProject(t, writer, config.SharedSourceID, "aged-files")
 	var checkpoint NativeEffectCheckpoint
-	for i := range 2 {
+	for i := range 3 {
 		checkpoint = appendCompactionTestEvents(t, writer, coordinator, scope, checkpoint, i, 1)
 	}
 	plan := compactionTestPlan(t, writer, scope, "current_events", "1")
 	plan.units[0].tier = 2
-	assertCompactionTestSuccess(t, writer.compactHostedGroup(ctx, coordinator, nil, []hostedCompactionPlan{plan})[0], 2)
+	assertCompactionTestSuccess(t, writer.compactHostedGroup(ctx, coordinator, nil, []hostedCompactionPlan{plan})[0], 3)
 	oldSnapshot := compactionTestSnapshot(t, writer, scope)
 	rowsAt := func(snapshot int64) []string {
 		t.Helper()
@@ -201,7 +201,7 @@ func TestDuckLakeS3SharedPostgresDirectCompactionSweep(t *testing.T) {
 (SELECT rowid, * FROM lake.current_events AT (VERSION => %d)) e ORDER BY id`, snapshot))
 	}
 	oldRows := rowsAt(oldSnapshot)
-	appendCompactionTestEvents(t, writer, coordinator, scope, checkpoint, 2, 1)
+	appendCompactionTestEvents(t, writer, coordinator, scope, checkpoint, 3, 1)
 	tip := compactionTestSnapshot(t, writer, scope)
 	rows := rowsAt(tip)
 
@@ -212,7 +212,7 @@ func TestDuckLakeS3SharedPostgresDirectCompactionSweep(t *testing.T) {
 	if got := compactionTestSnapshot(t, writer, scope); got != tip+1 {
 		t.Fatalf("sweep advanced snapshot from %d to %d", tip, got)
 	}
-	if len(oldRows) != 4 || len(rows) != 6 || !slices.Equal(rowsAt(oldSnapshot), oldRows) || !slices.Equal(rowsAt(tip+1), rows) {
+	if len(oldRows) != 6 || len(rows) != 8 || !slices.Equal(rowsAt(oldSnapshot), oldRows) || !slices.Equal(rowsAt(tip+1), rows) {
 		t.Fatal("sweep changed current or historical rows and row IDs")
 	}
 	p, release, err := reader.LeaseProject(ctx, scope.Key.ProjectID)
@@ -224,7 +224,7 @@ func TestDuckLakeS3SharedPostgresDirectCompactionSweep(t *testing.T) {
 	if len(files) != 1 || !strings.HasSuffix(files[0], "-compact-2.parquet") {
 		t.Fatalf("sweep wrote unexpected event files: %v", files)
 	}
-	if got := directLiveTestRows(t, p.DB, `SELECT uuid FROM read_parquet(?,file_row_number=true) ORDER BY file_row_number`, files[0]); len(got) != 6 || got[0] != "batch-2-second" || got[5] != "batch-0-first" {
+	if got := directLiveTestRows(t, p.DB, `SELECT uuid FROM read_parquet(?,file_row_number=true) ORDER BY file_row_number`, files[0]); len(got) != 8 || got[0] != "batch-3-second" || got[7] != "batch-0-first" {
 		t.Fatalf("sweep did not sort rows by event time: %v", got)
 	}
 }
