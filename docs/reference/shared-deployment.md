@@ -38,8 +38,8 @@ Each worker processes up to 32 capture requests at a time. When all slots are oc
 
 | Buffer setting | Default |
 | --- | --- |
-| Dispatch trigger | 30 seconds in durable mode or 2 seconds in buffered mode, or 5 MiB for one project |
-| Per worker | 64 MiB, 100,000 rows, and 1,024 active projects |
+| Flush interval | 30 seconds in durable mode or 2 seconds in buffered mode |
+| Per worker | 64 MiB and 100,000 rows. The DuckDB writer also limits admission to 1,024 active projects. |
 | Per project | 8 MiB and 10,000 rows |
 | Concurrent flushes per worker | 8 |
 
@@ -57,13 +57,13 @@ Scope the journal directory to the server user and protect the disk as event dat
 
 ### Tune the hosted flush timer
 
-In the hosted profile, set `acceptance.flush_interval` or `PORCUPINE_ACCEPTANCE_FLUSH_INTERVAL` to a duration from `1s` through `30s`. For example, use `"acceptance": {"mode": "buffered", "flush_interval": "10s"}`. When the setting is omitted, durable mode uses a 30-second timer and buffered mode uses a 2-second timer. A project can trigger an earlier flush when its pending work reaches 5 MiB or one-third of its nominal event capacity (3,333 events by default). The `duckdb` writer runs a timer for each project based on its oldest pending event. Requests stay atomic and traffic bursts can still fill the buffer.
-
-With the hosted durable direct writer, set `acceptance.adaptive_flush` to `true` or `PORCUPINE_ACCEPTANCE_ADAPTIVE_FLUSH=1` to vary the timer from 10 to 30 seconds. Omit the fixed `flush_interval` when using this setting. The worker starts at 10 seconds and lengthens the timer when recent groups take longer to complete. Quick groups or frequent pressure departures shorten it again. When a project reaches its threshold, all eligible projects can join the early departure within the group limits.
+In the hosted profile, set `acceptance.flush_interval` or `PORCUPINE_ACCEPTANCE_FLUSH_INTERVAL` to a duration from `1s` through `30s`. For example, use `"acceptance": {"mode": "buffered", "flush_interval": "10s"}`. When the setting is omitted, durable mode uses a 30-second timer and buffered mode uses a 2-second timer. The `duckdb` writer uses a timer for each project based on its oldest pending event and can flush sooner at 5 MiB or one-third of its nominal event capacity. Requests stay atomic and traffic bursts can still fill the buffer.
 
 ### Choose the hosted live writer
 
-`acceptance.live_writer` defaults to `direct` in hosted mode. Set it to `duckdb` to use the DuckDB writer for all live flushes. `PORCUPINE_HOSTED_LIVE_WRITER` overrides the file. On each worker the direct writer groups waiting projects when the timer expires, a project reaches its flush threshold, or the worker queue reaches 75% of its event or byte capacity. Each group seals up to 32 projects by default, with a 32 MiB cap and a 25-second deadline. Set `acceptance.train_max_projects` or `PORCUPINE_ACCEPTANCE_TRAIN_MAX_PROJECTS` to change the project limit to a value from 1 through 64. Requests admitted during a flush wait for a later group. The next group takes the oldest eligible project first and gives the rest of the space to projects under pressure before other eligible work. Retries honor backoff and retain the original batch ID.
+`acceptance.live_writer` defaults to `direct` in hosted mode. Set it to `duckdb` to use the DuckDB writer for all live flushes. `PORCUPINE_HOSTED_LIVE_WRITER` overrides the file.
+
+The direct writer on each worker groups all ready projects once per flush interval. Groups have a 64 MiB charge limit and a 25-second deadline. If the ready work exceeds 64 MiB, the excess can depart in a separate group without waiting for the next tick. A worker can also flush early when its queue reaches 90% of its event or byte capacity, or a project reaches 75% of its nominal capacity. The oldest eligible project gets first choice, then projects under pressure. Retries honor backoff and retain the original batch ID. Monitor early and capacity-driven departures with `porcupine_flush_train_departures_total`.
 
 A direct-writer project can use up to twice its nominal queue limits of 10,000 events and 8 MiB. Borrowing requires the whole worker queue, including the new request and in-flight work, to fit within half of both its event and byte capacity. The worker always enforces the full queue limits.
 
@@ -119,7 +119,7 @@ At startup, a hosted worker uses the smallest finite Linux memory cgroup limit i
 
 An opening or leased engine charges its configured DuckDB memory limit and 16 MiB for native overhead. An idle engine charges its last reported DuckDB memory use, including cached remote Parquet blocks, plus the same overhead. When the total would exceed the engine share, the worker closes idle engines in least-recently-used order. If active work still occupies the budget, queries return HTTP 429 with `worker_limited` and live flushes retry. The worker can also close idle engines or refuse new engine leases when cgroup usage excluding inactive file pages reaches 80% of the limit.
 
-The Go runtime includes journal data, HTTP handlers, and direct Parquet work. Direct compaction divides the Go space outside the queue and staging limits between its preparation workers. A 2 GiB worker prepares up to two compactions at once and uses up to 38 MiB per unit for each of the input, decoded-row, and Arrow limits. Lower `queue.max_bytes` and `GOMEMLIMIT` settings still apply. The live admission limit takes effect for new requests. A worker can replay a journal that exceeds a newly lowered limit. Direct flushes and compaction share a staged Parquet buffer budget and can run up to 64 PUTs across the worker. A direct PUT starts its [object-request timeout](ducklake-s3.md) after getting a slot, within the group deadline. A successful PUT keeps its result while peers finish. A timed-out PUT leaves the object's state for the upload ledger to reconcile and the sealed batch retries with its original ID. The worker keeps accepting requests within the same project and worker queue limits. Those requests wait behind the sealed batch.
+The Go runtime includes journal data, HTTP handlers, and direct Parquet work. Direct compaction divides the Go space outside the queue and staging limits between its preparation workers. A 2 GiB worker prepares up to two compactions at once and uses up to 38 MiB per unit for each of the input, decoded-row, and Arrow limits. Lower `queue.max_bytes` and `GOMEMLIMIT` settings still apply. The live admission limit takes effect for new requests. A worker can replay a journal that exceeds a newly lowered limit. Direct flushes and compaction share a staged Parquet buffer budget and can run up to 64 PUTs across the worker. A direct PUT starts its [object-request timeout](ducklake-s3.md) after getting a slot, within the group deadline. A successful PUT keeps its result while peers finish. A timed-out PUT leaves the object's state for the upload ledger to reconcile and the sealed batch retries with its original ID.
 
 DuckDB's memory limit covers its buffer manager. The 16 MiB charge and cgroup headroom account for other memory approximately, so measure total process and cgroup usage with your workload. DuckDB can spill up to 256 MiB to each engine's temporary directory.
 

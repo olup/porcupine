@@ -25,7 +25,18 @@ const (
 func (f *hostedLiveFlusher) FlushLiveGroup(ctx context.Context, batches []acceptance.FlushBatch) []error {
 	results := make([]error, len(batches))
 	fallbacks := make([]string, len(batches))
-	f.flushDirectLive(ctx, batches, results, fallbacks)
+	existing := f.flushDirectTrain(ctx, batches, results, fallbacks)
+	if len(existing) > 0 {
+		selected := make([]acceptance.FlushBatch, len(existing))
+		for i, index := range existing {
+			selected[i] = batches[index]
+		}
+		existingResults, existingFallbacks := make([]error, len(existing)), make([]string, len(existing))
+		f.flushDirectLive(ctx, selected, existingResults, existingFallbacks)
+		for i, index := range existing {
+			results[index], fallbacks[index] = existingResults[i], existingFallbacks[i]
+		}
+	}
 	if len(batches) > 1 {
 		// A definite pre-COMMIT publication failure aborted the shared
 		// transaction. Retry only its affected projects individually so an
@@ -246,10 +257,6 @@ func (f *hostedLiveFlusher) flushDirectLive(ctx context.Context, batches []accep
 		}
 		if fallbacks[index] == "" && (len(batches) == 1 || !errors.Is(results[index], lakeapi.ErrDirectLivePublication)) {
 			results[index] = f.finishLiveFlush(ctx, member.session, member.activity.project, member.quarantined, results[index])
-			if activityErr == nil && ctx.Err() == nil && member.session.Context().Err() == nil &&
-				errors.Is(results[index], lakeapi.ErrDirectLiveUploadTimeout) {
-				results[index] = errors.Join(acceptance.ErrFlushUploadTimeout, results[index])
-			}
 		}
 	}
 }

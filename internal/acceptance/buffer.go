@@ -37,10 +37,6 @@ var ErrBatchTooLarge = errors.New("hosted live batch exceeds output limits")
 // outcome before trying smaller batches.
 var ErrNativeFlushTimeout = errors.New("hosted live native write timed out")
 
-// ErrFlushUploadTimeout means an immutable Parquet PUT timed out before the
-// batch could commit. Retry the sealed batch after backoff with admission open.
-var ErrFlushUploadTimeout = errors.New("hosted live Parquet upload timed out")
-
 // ErrSplitLiveBatch confirms that a successor fence and native history ruled
 // out any commit for the original batch.
 var ErrSplitLiveBatch = errors.New("hosted live batch can be split after recovery")
@@ -89,14 +85,16 @@ func (b FlushBatch) RecoverBeforeSplit() bool { return b.recoverFirst }
 type DailyKeyFunc func(context.Context, string) ([]byte, error)
 
 type BufferConfig struct {
-	MaxBytes, ProjectMaxBytes, FlushBytes                int64
-	MaxEvents, ProjectMaxEvents, MaxProjects, MaxFlushes int
-	FlushEvents, FlushIdentityCommands                   int
-	FlushInterval, RetryMin, RetryMax                    time.Duration
-	Clock                                                func() time.Time
-	Metrics                                              *observability.Registry
-	TraceFlushes                                         bool
-	// FlushGroup coalesces age and pressure triggers across the worker.
+	MaxBytes, ProjectMaxBytes, FlushBytes   int64
+	MaxEvents, ProjectMaxEvents, MaxFlushes int
+	FlushEvents, FlushIdentityCommands      int
+	FlushInterval, RetryMin, RetryMax       time.Duration
+	Clock                                   func() time.Time
+	Metrics                                 *observability.Registry
+	TraceFlushes                            bool
+	// MaxProjects limits admission for the single-project writer.
+	MaxProjects int
+	// FlushGroup runs the hosted direct writer at a fixed worker cadence.
 	FlushGroup *FlushGroupConfig
 	// ClassifyFlushError returns a quarantine code or a code for a request rejected before commit.
 	ClassifyFlushError func(error) (projectCode, requestCode string)
@@ -117,8 +115,8 @@ func (c BufferConfig) validate() error {
 	if c.ProjectMaxBytes > c.MaxBytes || c.ProjectMaxEvents > c.MaxEvents || c.FlushBytes > c.ProjectMaxBytes {
 		return errors.New("project buffer limits and flush threshold exceed their enclosing capacity")
 	}
-	if g := c.FlushGroup; g != nil && (g.Writer == nil || g.MaxProjects <= 0 || g.MaxBytes <= 0 || g.MaxDuration <= 0) {
-		return errors.New("grouped flush writer, project limit, byte limit and duration must be configured")
+	if g := c.FlushGroup; g != nil && (g.Writer == nil || g.MaxBytes <= 0 || g.MaxDuration <= 0) {
+		return errors.New("grouped flush writer, byte limit and duration must be configured")
 	}
 	return nil
 }
@@ -133,7 +131,6 @@ type bufferedProject struct {
 	running          bool
 	retryDelay       time.Duration
 	retryAt          time.Time
-	retryUpload      bool
 	admissionBlocked bool
 	quarantine       string
 }
@@ -460,6 +457,9 @@ func (b *Buffer) pendingFlushWork(p *bufferedProject) (flushWork, int) {
 			continue
 		}
 		fits := work.fits(b.config)
+		if group := b.config.FlushGroup; group != nil {
+			fits = work.bytes <= group.MaxBytes
+		}
 		if requests != 0 && !fits {
 			break
 		}
@@ -511,7 +511,7 @@ func (b *Buffer) run() {
 	flushEvents := min(b.config.FlushEvents, max(1, b.config.ProjectMaxEvents/3))
 	var groups groupedSchedule
 	if b.config.FlushGroup != nil {
-		groups = newGroupedSchedule(b.config.Clock(), b.config)
+		groups.nextTick = b.config.Clock().Add(b.config.FlushInterval)
 	}
 	for {
 		b.mu.Lock()
@@ -525,7 +525,7 @@ func (b *Buffer) run() {
 			if b.config.FlushGroup == nil {
 				b.scheduleSingles(now, flushEvents, &wait)
 			} else {
-				b.scheduleGrouped(now, &groups, flushEvents, &wait)
+				b.scheduleGrouped(now, &groups, &wait)
 				if now.Before(groups.nextTick) {
 					wait = min(wait, groups.nextTick.Sub(now))
 				}
@@ -550,9 +550,6 @@ func (b *Buffer) run() {
 			timer.Stop()
 		case completion := <-b.completed:
 			timer.Stop()
-			if completion.grouped && b.groupRunning == 1 {
-				groups.observe(b.config, completion.elapsed)
-			}
 			b.complete(completion)
 		case <-timer.C:
 		}
@@ -627,7 +624,6 @@ func (b *Buffer) complete(result flushCompletion) {
 		return
 	}
 	p.running = false
-	p.retryUpload = false
 	b.running--
 	if result.grouped {
 		b.groupRunning--
@@ -699,8 +695,7 @@ func (b *Buffer) complete(result flushCompletion) {
 		p.quarantine = ""
 		observe("ok")
 	default:
-		p.retryUpload = projectCode == "" && errors.Is(result.err, ErrFlushUploadTimeout)
-		if !p.retryUpload && !errors.Is(result.err, ErrFlushDeferred) {
+		if !errors.Is(result.err, ErrFlushDeferred) {
 			p.admissionBlocked = true
 		}
 		if errors.Is(result.err, ErrNativeFlushTimeout) && p.ready[0].CanSplit() {
@@ -811,7 +806,7 @@ func (b *Buffer) checkCapacityLocked(projectID string, size int64, count int) (*
 	}
 	projectSize, overhead, projectEvents := int64(0), int64(0), 0
 	if p == nil {
-		if len(b.projects) >= b.config.MaxProjects {
+		if b.config.FlushGroup == nil && len(b.projects) >= b.config.MaxProjects {
 			return nil, 0, &Failure{Message: "buffer is full", Retry: true, Pressure: true}
 		}
 		overhead = bufferedProjectOverhead + int64(len(projectID))

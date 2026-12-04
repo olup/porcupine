@@ -27,14 +27,11 @@ func (h *hostedRuntime) wakeMaintenance() {
 	}
 }
 
-// Each wake can run one bounded compaction group and one history cleanup pass.
-func (s *Service) startHostedMaintenance(interval time.Duration) *hostedMaintenance {
+// A departure can wake maintenance once per scheduled interval. The timer
+// keeps compaction and cleanup running when there are no departures.
+func (s *Service) startHostedMaintenance(spacing time.Duration) *hostedMaintenance {
 	h := s.hosted
-	spacing := max(interval, 5*time.Second)
-	idleInterval := spacing
-	if h.maintenanceWake != nil && interval == 0 {
-		idleInterval = 30 * time.Second
-	}
+	spacing = max(spacing, 5*time.Second)
 	ctx, stop := context.WithCancel(context.Background())
 	worker := &hostedMaintenance{stop: stop, done: make(chan struct{})}
 	go func() {
@@ -46,7 +43,7 @@ func (s *Service) startHostedMaintenance(interval time.Duration) *hostedMaintena
 			h.native.WatchHostedMaintenance(ctx, wake)
 		}()
 		defer func() { <-listenerDone }()
-		idle := time.NewTimer(idleInterval)
+		idle := time.NewTimer(spacing)
 		defer idle.Stop()
 		var nextPass time.Time
 		var nextProbe, nextRetiredSweep time.Time
@@ -72,7 +69,7 @@ func (s *Service) startHostedMaintenance(interval time.Duration) *hostedMaintena
 			default:
 			}
 			nextPass = time.Now().Add(spacing)
-			idle.Reset(idleInterval)
+			idle.Reset(spacing)
 			now := s.clock()
 			if !now.Before(nextProbe) {
 				if s.metrics != nil {

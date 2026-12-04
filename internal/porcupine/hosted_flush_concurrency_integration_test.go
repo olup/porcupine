@@ -39,7 +39,7 @@ func checkHostedFlushConcurrency(t *testing.T, writer HostedLiveWriter) {
 	wantConcurrent := concurrency
 	if writer == "" {
 		// Trigger a direct cycle immediately and hold it while other projects queue.
-		buffer.FlushEvents = 1
+		buffer.ProjectMaxEvents = 1
 		wantConcurrent = 1
 	}
 	worker, err := open(config, buffer)

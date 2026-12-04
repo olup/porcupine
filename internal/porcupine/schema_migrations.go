@@ -168,6 +168,9 @@ var hostedDirectActivitySchemaV36 string
 //go:embed hosted_capture_notify_v37.sql
 var hostedCaptureNotifyV37 string
 
+//go:embed hosted_direct_train_v38.sql
+var hostedDirectTrainV38 string
+
 // sharedControlSteps follow the same rules for shared PostgreSQL control.
 // Version 1 is idempotent because workers of that build reapplied it on start.
 // 6: usage. 7: globally ordered native write epochs on the dedicated session.
@@ -245,6 +248,7 @@ FOR EACH ROW WHEN (OLD.generation IS DISTINCT FROM NEW.generation) EXECUTE FUNCT
 	hostedCaptureSchema,
 	hostedDirectActivitySchemaV36,
 	hostedCaptureNotifyV37,
+	hostedDirectTrainV38,
 }
 
 // sqliteMetadataHas reports whether metadata holds key, and value when one is given.

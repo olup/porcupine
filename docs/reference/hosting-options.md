@@ -61,8 +61,6 @@ Native resource settings are deployment controls. The configuration file uses `d
 | `PORCUPINE_DUCKLAKE_MAX_OPEN_PROJECTS` | 4 | 64 | 1 through 64 resident engines |
 | `PORCUPINE_DUCKLAKE_MAINTENANCE_INTERVAL` | 2 seconds | [Hosted maintenance](ducklake-cleanup.md#hosted-profile) | 1 second through 24 hours |
 | `PORCUPINE_ACCEPTANCE_FLUSH_INTERVAL` | Hosted only | 30 seconds durable, 2 seconds buffered | 1 through 30 seconds |
-| `PORCUPINE_ACCEPTANCE_ADAPTIVE_FLUSH` | Hosted durable direct only | Disabled | Boolean |
-| `PORCUPINE_ACCEPTANCE_TRAIN_MAX_PROJECTS` | Hosted direct only | 32 projects | 1 through 64 |
 | `PORCUPINE_HOSTED_FLUSH_CONCURRENCY` | Hosted only | 8 per worker | 1 through 16 |
 
 These ranges validate configuration; they are not safe combined sizing recommendations. Keep the total engine budgets below the host's available memory with room for other allocations.

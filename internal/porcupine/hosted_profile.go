@@ -18,8 +18,6 @@ import (
 	"github.com/olup/porcupine/internal/workermemory"
 )
 
-const hostedDirectMaxProjects = 32
-
 type hostedRuntime struct {
 	maintenance     *hostedMaintenance
 	maintenanceWake chan struct{}
@@ -156,9 +154,8 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 			h.flusher.directDedupWindow = 48 * time.Hour
 		}
 		buffer.FlushGroup = &acceptance.FlushGroupConfig{
-			Writer: h.flusher.FlushLiveGroup, MaxProjects: cmp.Or(c.HostedTrainMaxProjects, hostedDirectMaxProjects),
-			MaxBytes: 32 << 20, MaxDuration: 25 * time.Second, BorrowProjectCapacity: true,
-			Adaptive: c.HostedAdaptiveFlush, OnDeparture: h.wakeMaintenance,
+			Writer: h.flusher.FlushLiveGroup, MaxBytes: 64 << 20, MaxDuration: 25 * time.Second,
+			BorrowProjectCapacity: true, OnDeparture: h.wakeMaintenance,
 		}
 		buffer.TraceFlushes = os.Getenv("BENCH_TRACE_LIVE_FLUSHES") == "1"
 	}
@@ -219,7 +216,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	s.acceptance = h.buffer
 	s.startDeletionRecovery()
 	s.startHostedRecovery(lakeConfig.MaintenanceInterval)
-	h.maintenance = s.startHostedMaintenance(lakeConfig.MaintenanceInterval)
+	h.maintenance = s.startHostedMaintenance(max(lakeConfig.MaintenanceInterval, buffer.FlushInterval))
 	s.pipelines.Start()
 	s.exports.Start()
 	s.startUsage()

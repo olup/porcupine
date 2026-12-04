@@ -44,6 +44,8 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 	service.stopUsage()
 	service.eventCatalogRefresh.Stop()
 	<-service.eventCatalogRefresh.Done()
+	service.hosted.stopRecovery()
+	<-service.hosted.recoveryDone
 	projectIDs := make([]string, projects)
 	keys := make([]string, projects)
 	warmUUIDs := make([]string, projects)
@@ -86,6 +88,8 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 	for _, key := range keys[1:] {
 		capture(key)
 	}
+	// Idle past pgx's default liveness-ping threshold before taking the trace.
+	time.Sleep(1100 * time.Millisecond)
 	wire.take()
 
 	if err := service.hosted.buffer.Drain(t.Context()); err != nil {
@@ -93,21 +97,21 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 	}
 	flush := wire.take()
 	t.Logf("%d-project drain: %d PostgreSQL exchanges and %d statements", projects, len(flush.exchanges), flush.statements)
-	var preparationExchanges int
+	var train []string
 	for _, query := range flush.exchanges {
-		if strings.Contains(query, "WITH bookkeeping(registry_catalog,ready,deleted,catalog_id,stream_id)") {
-			preparationExchanges++
+		switch {
+		case strings.Contains(query, "CALL reserve_hosted_direct_train("):
+			train = append(train, "reserve")
+		case strings.Contains(query, "SELECT commit_hosted_direct_train("):
+			train = append(train, "commit")
 		}
 	}
-	if preparationExchanges != 1 {
-		t.Errorf("warm preparation made %d PostgreSQL exchanges, want one for %d projects", preparationExchanges, projects)
+	if strings.Join(train, ",") != "reserve,commit" {
+		t.Errorf("warm %d-project train sent %v, want [reserve commit]", projects, train)
 	}
-	// Both warmed paths use 15 statements. An idle pooled connection may
-	// send a liveness probe, which is an exchange without a SQL command.
-	const exchangeBudget, statementBudget = 18, 15
-	if len(flush.exchanges) == 0 || len(flush.exchanges) > exchangeBudget || flush.statements > statementBudget {
-		t.Errorf("drain made %d PostgreSQL exchanges and %d statements, want at most %d and %d: %q",
-			len(flush.exchanges), flush.statements, exchangeBudget, statementBudget, flush.exchanges)
+	if len(flush.exchanges) != 2 || flush.statements != 2 {
+		t.Errorf("drain made %d PostgreSQL exchanges and %d statements, want two of each: %q",
+			len(flush.exchanges), flush.statements, flush.exchanges)
 	}
 	if projects == 2 {
 		at := time.Now().UTC()

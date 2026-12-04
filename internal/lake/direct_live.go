@@ -53,8 +53,10 @@ type DirectLiveAuthorization struct {
 // Authorize returns an error per request and can fail the group separately.
 // Publish receives only successful, fresh commits before the transaction commits.
 type DirectLiveGroupHooks struct {
-	Authorize func(context.Context, *sql.Tx, []DirectLiveAuthorization) ([]error, error)
-	Publish   func(context.Context, *sql.Tx, []NativeCommitEvidence) error
+	Authorize    func(context.Context, *sql.Tx, []DirectLiveAuthorization) ([]error, error)
+	Publish      func(context.Context, *sql.Tx, []NativeCommitEvidence) error
+	TrainPublish func(NativeCommitEvidence) (DirectLivePublication, error)
+	TrainError   *error
 }
 
 type DirectLiveOutcome struct {
@@ -90,6 +92,7 @@ type directPreparedLive struct {
 	member               DirectLiveMember
 	fence                ProjectWriteFence
 	prefetch             *directLiveBookkeepingPrefetch
+	trainUpload          *directGroupUpload
 	catalog              *directCatalog
 	stream               hostedStreamState
 	bookkeepingChange    string
@@ -128,6 +131,7 @@ func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *Projec
 	workDeadline := deadline.Add(-commitReserve)
 
 	var stats DirectLiveCycleStats
+	train := group != nil && group.train != nil
 	outcomes := make([]DirectLiveOutcome, len(members))
 	prepared := make([]*directPreparedLive, 0, len(members))
 	byKey := make(map[ProjectWriteKey]*directPreparedLive, len(members))
@@ -157,6 +161,9 @@ func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *Projec
 			cancelMember(err)
 		}
 		item := &directPreparedLive{ctx: memberCtx, member: member, fence: member.Session.Fence(member.Batch.Scope.StreamID)}
+		if train {
+			item.prefetch = group.train.members[key].prefetch
+		}
 		item.stats.timing = member.Timing
 		byKey[key] = item
 		prepared = append(prepared, item)
@@ -167,10 +174,12 @@ func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *Projec
 
 	var catchupBytes atomic.Int64
 	prepareStarted := time.Now()
-	s.prefetchDirectLiveBookkeeping(ctx, prepared, workDeadline, groupHooks.Authorize != nil, &stats)
+	if !train {
+		s.prefetchDirectLiveBookkeeping(ctx, prepared, workDeadline, groupHooks.Authorize != nil, &stats)
+	}
 	runDirectLivePhase(prepared, DirectLivePrepareWorkers, workDeadline, "prepare", func(ctx context.Context, p *directPreparedLive) {
 		catchup := directLiveCatchupReservation{total: &catchupBytes}
-		p.outcome.Result, p.outcome.Err = s.prepareDirectLive(ctx, p, &catchup, groupHooks.Authorize != nil)
+		p.outcome.Result, p.outcome.Err = s.prepareDirectLive(ctx, p, &catchup, groupHooks.Authorize != nil || train)
 		if p.outcome.Err != nil {
 			p.outcome.FallbackReason = DirectLiveFallbackReason(p.outcome.Err)
 			p.effective = nil
@@ -187,7 +196,11 @@ func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *Projec
 	stats.StageDuration = runDirectLivePhase(uploads, directLiveStageWorkers, workDeadline, "stage", func(ctx context.Context, p *directPreparedLive) {
 		p.outcome.Err = s.stageDirectLiveProof(ctx, p)
 	})
-	stats.UploadDuration = s.uploadDirectLiveGroup(ctx, uploads, workDeadline, &stats)
+	if !train {
+		stats.UploadDuration = s.uploadDirectLiveGroup(ctx, uploads, workDeadline, &stats)
+	} else {
+		stats.UploadDuration = s.uploadDirectLiveTrain(group, uploads, workDeadline, &stats)
+	}
 	for _, p := range prepared {
 		for i := range p.files {
 			p.files[i].data = nil
@@ -199,7 +212,17 @@ func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *Projec
 	}
 
 	started := time.Now()
-	s.commitPreparedDirectLive(ctx, group, prepared, &stats, groupHooks)
+	if !train {
+		s.commitPreparedDirectLive(ctx, group, prepared, &stats, groupHooks)
+	} else if err := s.commitDirectLiveTrain(ctx, group, prepared, &stats, groupHooks.TrainPublish); err != nil {
+		if groupHooks.TrainError != nil {
+			*groupHooks.TrainError = err
+		}
+		for _, p := range prepared {
+			p.outcome.Err = errors.Join(p.outcome.Err, err)
+			p.outcome.FallbackReason = ""
+		}
+	}
 	stats.CommitDuration = time.Since(started)
 	for _, p := range prepared {
 		stats.AttemptedPGStatements += p.stats.AttemptedPGStatements
@@ -415,6 +438,7 @@ func (s *DuckLakeStore) readDirectLivePreparation(ctx context.Context, p *direct
 		if err != nil {
 			return directLiveBookkeeping{}, nil, nil, err
 		}
+		prefetched := p.prefetch != nil
 		state, result, err := p.readDirectLiveBatch(ctx, s.SharedCatalog, fingerprint, c)
 		if !directLiveNeedsSeparateCatalog(err) {
 			if err != nil || result != nil {
@@ -429,6 +453,9 @@ func (s *DuckLakeStore) readDirectLivePreparation(ctx context.Context, p *direct
 			if state.window.snapshot >= c.snapshot.id {
 				c.preparedLiveStats = state.stats
 				return state, c, nil, nil
+			}
+			if prefetched && p.member.Session.group.train != nil {
+				return state, nil, nil, ErrDirectLiveTrainFallback
 			}
 		}
 	}

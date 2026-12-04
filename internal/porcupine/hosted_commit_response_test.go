@@ -70,7 +70,21 @@ func (c *hostedLostCommitConn) QueryContext(ctx context.Context, q string, a []d
 	if c.reservationReads != nil && strings.HasPrefix(q, "SELECT tenant_id,batch_id,artifact_prefix,") {
 		c.reservationReads.Add(1)
 	}
-	return c.Conn.(driver.QueryerContext).QueryContext(ctx, q, a)
+	rows, err := c.Conn.(driver.QueryerContext).QueryContext(ctx, q, a)
+	if err != nil || !strings.HasPrefix(q, "SELECT commit_hosted_direct_train(") || !c.lose.CompareAndSwap(true, false) {
+		return rows, err
+	}
+	// Drain the real implicit transaction before losing its result. The
+	// production client must recover the proof even if no reply reached it.
+	values := make([]driver.Value, len(rows.Columns()))
+	for err == nil {
+		err = rows.Next(values)
+	}
+	closeErr := rows.Close()
+	if err != io.EOF || closeErr != nil {
+		return nil, errors.Join(err, closeErr)
+	}
+	return nil, errors.New("injected lost actual PG commit response")
 }
 
 type hostedLostCommitTx struct {

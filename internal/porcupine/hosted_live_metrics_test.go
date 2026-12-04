@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/olup/porcupine/internal/acceptance"
 	lakeapi "github.com/olup/porcupine/internal/lake"
 	"github.com/olup/porcupine/internal/observability"
 	"github.com/olup/porcupine/internal/query"
@@ -36,7 +35,6 @@ func TestHostedFlushRetryReason(t *testing.T) {
 		{lakeapi.ErrProjectWriteBusy, "coordinator_busy"},
 		{errors.Join(context.Canceled, lakeapi.ErrProjectWriteSessionLost), "write_session_lost"},
 		{lakeapi.ErrAnalyticalS3Unavailable, "object_storage"},
-		{errors.Join(acceptance.ErrFlushUploadTimeout, context.DeadlineExceeded), "upload_timeout"},
 		{context.DeadlineExceeded, "timeout"},
 		{errors.New("private storage error"), "other"},
 	} {

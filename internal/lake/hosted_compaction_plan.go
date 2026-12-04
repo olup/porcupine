@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	hostedCompactionGroupProjects = 8
+	hostedCompactionGroupProjects = 16
 	hostedCompactionGroupBytes    = 64 << 20
 	hostedCompactionGroupFiles    = 256
 	hostedCompactionUnitBytes     = 32 << 20
@@ -50,6 +50,7 @@ type hostedCompactionInventory struct {
 	raw          hostedCompactionRawSchedule
 	fileIDs      []byte
 	pair, single sql.NullTime
+	native       sql.NullBool
 }
 
 func (i *hostedCompactionInventory) fields() []any {
@@ -95,26 +96,33 @@ func (r *postgresNativeRegistry) planHostedCompaction(ctx context.Context, catal
 	return inventory.unit, inventory.raw, err
 }
 
-// Every member reads its own catalog in one snapshot. Keep the individual
-// path for unexpected layouts so one member cannot stop the remaining plans.
+// Read the plans and check for due native work in one snapshot. Keep the
+// individual path for unexpected layouts so one member cannot stop the group.
 func (r *postgresNativeRegistry) prefetchHostedCompaction(ctx context.Context, claims []hostedGroupedCompactionClaim, at time.Time) map[int]hostedCompactionInventory {
 	queries := make([]string, 0, len(claims))
 	sweeps := make([]bool, len(claims))
+	thresholds := make([]bool, len(claims))
 	for i, claim := range claims {
 		if claim.nativePending || claim.catalogID != SharedNativeCatalogID(r.source, claim.ProjectID) {
 			continue
 		}
 		sweeps[i] = !claim.sweep.After(at)
+		thresholds[i] = claim.threshold
+		ordinal := strconv.Itoa(i + 1)
+		sweep := "($8::boolean[])[" + ordinal + "]"
+		threshold := "($10::boolean[])[" + ordinal + "]"
 		schema := `"` + SharedNativeSchema(claim.catalogID) + `".`
-		query := strings.NewReplacer("meta.", schema, "$8", "($8::boolean[])["+strconv.Itoa(i+1)+"]").Replace(hostedCompactionPlanSQL)
-		queries = append(queries, "SELECT "+strconv.Itoa(i)+",plan.* FROM ("+query+") plan")
+		query := strings.NewReplacer("meta.", schema, "$8", sweep).Replace(hostedCompactionPlanSQL)
+		native := strings.NewReplacer("meta.", schema, "$1", "false", "$2", "$11").Replace(hostedCompactionNeedsNativeSQL)
+		queries = append(queries, "SELECT "+strconv.Itoa(i)+",plan.*, CASE WHEN plan.file_ids IS NULL AND ("+sweep+" OR "+threshold+") THEN ("+native+") END FROM ("+query+") plan")
 	}
-	if len(queries) < 2 {
+	if len(queries) == 0 {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, hostedCompactionPrefetchTime)
 	defer cancel()
-	rows, err := r.db.QueryContext(ctx, strings.Join(queries, " UNION ALL "), directCatalogArgs(hostedCompactionPlanArgs(at, sweeps))...)
+	args := append(hostedCompactionPlanArgs(at, sweeps), thresholds, hostedMergeFileSize)
+	rows, err := r.db.QueryContext(ctx, strings.Join(queries, " UNION ALL "), directCatalogArgs(args)...)
 	if err != nil {
 		return nil
 	}
@@ -123,7 +131,8 @@ func (r *postgresNativeRegistry) prefetchHostedCompaction(ctx context.Context, c
 	for rows.Next() {
 		var ordinal int
 		var inventory hostedCompactionInventory
-		if err := rows.Scan(append([]any{&ordinal}, inventory.fields()...)...); err != nil || inventory.decode() != nil {
+		fields := append([]any{&ordinal}, inventory.fields()...)
+		if err := rows.Scan(append(fields, &inventory.native)...); err != nil || inventory.decode() != nil {
 			return nil
 		}
 		inventories[ordinal] = inventory
@@ -141,7 +150,11 @@ func (r *postgresNativeRegistry) hostedCompactionNeedsNative(ctx context.Context
 	defer cancel()
 	schema := `"` + SharedNativeSchema(catalogID) + `"`
 	var needed bool
-	err := r.db.QueryRowContext(ctx, strings.ReplaceAll(`
+	err := r.db.QueryRowContext(ctx, strings.ReplaceAll(hostedCompactionNeedsNativeSQL, "meta.", schema+"."), directCatalogArgs([]any{encrypted, hostedMergeFileSize})...).Scan(&needed)
+	return needed, hostedCompactionInventoryError(err)
+}
+
+const hostedCompactionNeedsNativeSQL = `
 WITH tables AS (
  SELECT table_id,table_name FROM meta.ducklake_table
  WHERE end_snapshot IS NULL AND table_name NOT IN(
@@ -171,9 +184,7 @@ SELECT EXISTS(SELECT 1 FROM meta.ducklake_delete_file x JOIN tables USING(table_
      SELECT 1 FROM meta.ducklake_partition_info i
      WHERE i.table_id=d.table_id AND i.partition_id=d.partition_id AND i.end_snapshot IS NULL))
    OR EXISTS(SELECT 1 FROM meta.ducklake_delete_file x WHERE x.table_id=d.table_id AND x.data_file_id=d.data_file_id))
- )`, "meta.", schema+"."), directCatalogArgs([]any{encrypted, hostedMergeFileSize})...).Scan(&needed)
-	return needed, hostedCompactionInventoryError(err)
-}
+ )`
 
 func hostedCompactionInventoryError(err error) error {
 	var pgErr *pgconn.PgError

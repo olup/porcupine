@@ -8,9 +8,7 @@ import (
 )
 
 const (
-	DirectLiveMaxGroupedProjects   = 64
-	directLiveGroupedReadMaxInputs = 16_384
-	directLiveGroupedReadTimeout   = 250 * time.Millisecond
+	directLiveGroupedReadTimeout = 250 * time.Millisecond
 )
 
 type directLiveBookkeepingPrefetch struct {
@@ -24,17 +22,16 @@ type directLiveBookkeepingPrefetch struct {
 // so an unavailable or legacy catalog cannot fail another project's read.
 func (s *DuckLakeStore) prefetchDirectLiveBookkeeping(ctx context.Context, prepared []*directPreparedLive, deadline time.Time,
 	groupAuthorize bool, stats *DirectLiveCycleStats) {
-	if len(prepared) < 2 || len(prepared) > DirectLiveMaxGroupedProjects {
+	if len(prepared) < 2 {
 		return
 	}
 	var members []*directPreparedLive
 	var catalogs []*directCatalog
-	remainingInputs := directLiveGroupedReadMaxInputs
 	for _, p := range prepared {
 		member, batch := p.member, p.member.Batch
 		if p.outcome.Err != nil || p.ctx.Err() != nil || member.Checkpoint.Sequence <= 0 ||
 			member.Stager == nil || member.Authorize == nil && !groupAuthorize ||
-			batch.ID == "" || len(batch.ID) > 200 || len(batch.Inputs) == 0 || len(batch.Inputs) > remainingInputs ||
+			batch.ID == "" || len(batch.ID) > 200 || len(batch.Inputs) == 0 ||
 			!member.Reservation.matches(p.fence, batch.ID, len(batch.Inputs)) {
 			continue
 		}
@@ -47,7 +44,6 @@ func (s *DuckLakeStore) prefetchDirectLiveBookkeeping(ctx context.Context, prepa
 		}
 		members = append(members, p)
 		catalogs = append(catalogs, catalog)
-		remainingInputs -= len(batch.Inputs)
 	}
 	if len(members) < 2 {
 		return
