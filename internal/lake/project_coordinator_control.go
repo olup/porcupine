@@ -12,7 +12,7 @@ func (s *ProjectWriteSession) RunControlTx(ctx context.Context, work func(contex
 	if work == nil {
 		return ErrProjectWriteFenceStale
 	}
-	return s.RunNative(ctx, func(ctx context.Context) error {
+	return s.run(ctx, func(ctx context.Context) error {
 		s.operations.Lock()
 		defer s.operations.Unlock()
 		// A caller can expire while waiting for the shared group connection.
@@ -25,11 +25,14 @@ func (s *ProjectWriteSession) RunControlTx(ctx context.Context, work func(contex
 			return err
 		}
 		defer tx.Rollback()
-		var pid int
-		if err := tx.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
-			return err
-		}
-		if pid != s.pid {
+		// Check the lock within the transaction. A probe before BEGIN cannot
+		// protect against a pooler that reassigns the backend on BEGIN.
+		var owned bool
+		high, low := s.lockParts()
+		bounded, cancel := context.WithTimeout(ctx, s.owner.config.ProbeTimeout)
+		err = tx.QueryRowContext(bounded, `SELECT `+projectWriteOwnsLockSQL, s.pid, high, low).Scan(&owned)
+		cancel()
+		if err != nil || !owned {
 			s.cancel(ErrProjectWriteSessionLost)
 			return ErrProjectWriteSessionLost
 		}

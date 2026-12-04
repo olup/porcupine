@@ -57,7 +57,7 @@ INSERT INTO ` + schema + `.ducklake_partition_info VALUES(1,1,NULL);`)
 	}
 	plan := func(sweep bool, tier, firstID, count int) hostedCompactionRawSchedule {
 		t.Helper()
-		unit, raw, err := registry.planHostedCompaction(ctx, key, at, sweep)
+		unit, raw, err := registry.planHostedCompaction(ctx, catalog.CatalogID, at, sweep)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -89,7 +89,7 @@ INSERT INTO ` + schema + `.ducklake_partition_info VALUES(1,1,NULL);`)
 	plan(false, 1, 1, hostedCompactionTierOneFiles)
 	exec(`INSERT INTO ` + schema + `.ducklake_delete_file VALUES(1,1,1)`)
 	plan(false, 0, 0, 0)
-	if native, err := registry.hostedCompactionNeedsNative(ctx, key.ProjectID, false); err != nil || !native {
+	if native, err := registry.hostedCompactionNeedsNative(ctx, catalog.CatalogID, false); err != nil || !native {
 		t.Fatal("historical attached deletes were not reserved for native compaction", native, err)
 	}
 
@@ -125,6 +125,9 @@ func TestSharedPostgresHostedCompactionThresholdWake(t *testing.T) {
 	_, attempts, err := registry.claimHostedCompactionGroup(ctx, at)
 	if err != nil || len(attempts) != 1 {
 		t.Fatal(attempts, err)
+	}
+	if got, want := attempts[0].catalogID, SharedNativeCatalogID(registry.source, project); got != want {
+		t.Fatalf("claimed catalog ID = %q, want %q", got, want)
 	}
 	attempts[0].sweep = at.Add(time.Hour)
 	finish := func(a hostedGroupedCompactionClaim) {

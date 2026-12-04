@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/jackc/pgx/v5"
 	"github.com/olup/porcupine/internal/event"
 	"github.com/olup/porcupine/internal/s3client"
 )
@@ -151,7 +152,7 @@ func (r *postgresNativeRegistry) writeDirectUploadGroup(ctx context.Context, que
 	}
 	ctx, cancel := r.metadataContext(ctx)
 	defer cancel()
-	rows, err := r.db.QueryContext(ctx, query, r.source, string(input))
+	rows, err := r.db.QueryContext(ctx, query, pgx.QueryExecModeExec, r.source, string(input))
 	if err != nil {
 		return nil, err
 	}
@@ -179,19 +180,6 @@ func lockDirectUploadProject(ctx context.Context, tx *sql.Tx, scope HostedProjec
 
 const directUploadAttemptFilter = `source_id=$1 AND project_id=$2 AND catalog_id=$3 AND stream_id=$4 AND fence_epoch=$5 AND fence_nonce=$6
 AND attempt_id=$7 AND NOT retired`
-
-func (s *DuckLakeStore) finishDirectUploadIntent(ctx context.Context, tx *sql.Tx, scope HostedProjectScope, fence ProjectWriteFence, attempt string, count int) error {
-	if _, err := s.directUploadRegistry(scope, fence); err != nil {
-		return err
-	}
-	if attempt == "" && count == 0 {
-		return nil
-	}
-	result, err := tx.ExecContext(ctx, `DELETE FROM pc_native_direct_uploads
-WHERE `+directUploadAttemptFilter+` AND state='uploaded'`, scope.Key.SourceID, scope.Key.ProjectID,
-		scope.CatalogID, scope.StreamID, fence.Epoch, fence.AcquisitionID, attempt)
-	return directUploadRowCount(result, err, count)
-}
 
 func directUploadRowCount(result sql.Result, err error, want int) error {
 	if err != nil {

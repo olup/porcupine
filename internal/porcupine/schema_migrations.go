@@ -159,6 +159,12 @@ var localControlSchema = schemaStore{name: "control", steps: []string{controlSch
 //go:embed hosted_import_schema.sql
 var hostedImportSchema string
 
+//go:embed hosted_capture_schema.sql
+var hostedCaptureSchema string
+
+//go:embed hosted_direct_activity_v36.sql
+var hostedDirectActivitySchemaV36 string
+
 // sharedControlSteps follow the same rules for shared PostgreSQL control.
 // Version 1 is idempotent because workers of that build reapplied it on start.
 // 6: usage. 7: globally ordered native write epochs on the dedicated session.
@@ -182,6 +188,9 @@ var hostedImportSchema string
 // 31: monthly exception usage.
 // 32: SQL event corrections.
 // 33: per-project feature flag definitions.
+// 34: detached immutable sources and durable import execution metadata.
+// 35: cross-worker invalidation of hosted capture authority.
+// 36: grouped hosted direct flush activity registration and commit authorization.
 var sharedControlSteps = []string{
 	controlSchema + sharedControlSchema,
 	tenantDeletionSchema,
@@ -229,8 +238,9 @@ FOR EACH ROW WHEN (OLD.generation IS DISTINCT FROM NEW.generation) EXECUTE FUNCT
 	tenantExceptionControlSchema,
 	hostedEventCorrectionSchema,
 	featureflags.Schema,
-	// 34: detached immutable sources and durable import execution metadata.
 	sharedImportSourcesV34,
+	hostedCaptureSchema,
+	hostedDirectActivitySchemaV36,
 }
 
 // sqliteMetadataHas reports whether metadata holds key, and value when one is given.

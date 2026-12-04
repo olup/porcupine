@@ -136,10 +136,7 @@ func (f directCompactionInput) matches(other directCompactionInput) bool {
 		f.partialMax == other.partialMax && f.partitionID == other.partitionID && slices.Equal(f.partitions, other.partitions)
 }
 
-func (s *DuckLakeStore) writeDirectCompaction(ctx context.Context, group *ProjectWriteGroup, tx *sql.Tx, prepared *directCatalog, stream hostedStreamState, fence ProjectWriteFence, units []directCompactionReplacement, attemptID string) error {
-	if err := group.OwnsFence(ctx, tx, fence); err != nil {
-		return err
-	}
+func (s *DuckLakeStore) writeDirectCompaction(ctx context.Context, tx *sql.Tx, prepared *directCatalog, stream hostedStreamState, fence ProjectWriteFence, units []directCompactionReplacement, attemptID string) error {
 	if prepared.meta != SharedNativeSchema(stream.Scope.CatalogID) || len(units) == 0 || attemptID == "" {
 		return ErrProjectWriteFenceStale
 	}
@@ -304,7 +301,7 @@ WITH files AS (
  SELECT data_file_id,table_id,begin_snapshot,path,true,'parquet',record_count,file_size_bytes,footer_size,
    row_id_start,partition_id,row_group_count,partial_max FROM files
  RETURNING data_file_id,table_id
-)`+directWriteFileStatsSQL), string(data))
+)`+directFilePartitionCTE+directWriteFileStatsSQL), string(data))
 	if err != nil {
 		return err
 	}

@@ -179,9 +179,41 @@ func TestDuckLakeS3SharedPostgresDirectLiveGroup(t *testing.T) {
 		if outcome.Err != nil || !ok || !commit.Fresh || commit.Evidence.Sequence != 2 || snapshot(scopes[i]) != before[i]+1 {
 			t.Fatalf("fresh group member %d = %+v", i, outcome)
 		}
+		members[i].Checkpoint = NativeEffectCheckpoint{Sequence: commit.Evidence.Sequence, Fingerprint: commit.Evidence.ProofFingerprint}
 	}
 	if commits != 1 {
 		t.Fatalf("group with two successful members committed %d PostgreSQL transactions", commits)
+	}
+
+	// A parse failure in the shared read must not stop another project from
+	// committing. The legacy member still receives its format-specific reason.
+	legacySchema := SharedNativeSchema(scopes[0].CatalogID)
+	setLegacyFormat := func(version, oldColumn, newColumn string) {
+		t.Helper()
+		if _, err := control.ExecContext(ctx, `UPDATE `+legacySchema+`.ducklake_metadata
+SET value=$1 WHERE scope IS NULL AND key='version'`, version); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := control.ExecContext(ctx, `ALTER TABLE `+legacySchema+`.ducklake_schema RENAME COLUMN `+oldColumn+` TO `+newColumn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setLegacyFormat("1.0", "parent_schema_id", "old_parent_schema_id")
+	for i := range members {
+		member := &members[i]
+		member.Batch.ID = "legacy-peer"
+		member.Batch.Inputs = []LiveCommitInput{newLiveInput(t, keys[i].ProjectID, "page", "legacy-peer-uuid", "person", `{}`)}
+		member.Batch.Inputs[0].AdmittedAt = writer.liveCommitTime()
+		member.Reservation = reserveDirectLiveTestIDs(t, member.Session, member.Batch)
+	}
+	outcomes, _ = writer.CommitDirectLiveGroup(ctx, retry, members)
+	setLegacyFormat("1.1", "old_parent_schema_id", "parent_schema_id")
+	if outcomes[0].Result != nil || !errors.Is(outcomes[0].Err, ErrDirectLiveUnsupported) || outcomes[0].FallbackReason != directFallbackVersion {
+		t.Fatalf("legacy member outcome = %+v", outcomes[0])
+	}
+	peerCommit, ok := outcomes[1].Result.(CommittedLiveBatch)
+	if outcomes[1].Err != nil || !ok || !peerCommit.Fresh || peerCommit.Evidence.Sequence != 3 {
+		t.Fatalf("healthy peer outcome = %+v", outcomes[1])
 	}
 	releaseDirectLiveTestGroup(t, retry)
 
@@ -197,13 +229,13 @@ WHERE source_id=$1 AND project_id=$2 AND stream_id=$3`, scopes[0].Key.SourceID, 
  (SELECT count(*) FROM pc_native_direct_live_uuids WHERE scope_id=$1),
  (SELECT count(*) FROM pc_native_direct_live_uuids u JOIN pc_native_direct_live_positions p USING(scope_id)
   WHERE p.source_id=$2 AND p.project_id=$3 AND p.stream_id=$4)`, deletedUUIDScope,
-		scopes[1].Key.SourceID, scopes[1].Key.ProjectID, scopes[1].StreamID).Scan(&deletedRows, &peerRows); err != nil || deletedRows != 0 || peerRows != 2 {
+		scopes[1].Key.SourceID, scopes[1].Key.ProjectID, scopes[1].StreamID).Scan(&deletedRows, &peerRows); err != nil || deletedRows != 0 || peerRows != 3 {
 		t.Fatalf("dedup index rows after deletion: deleted project=%d, peer=%d, err=%v", deletedRows, peerRows, err)
 	}
 	if remaining := directLiveTestParquetKeys(t, reader, keys[0].ProjectID); len(remaining) != 0 {
 		t.Fatalf("project deletion left direct files: %v", remaining)
 	}
-	if result, err := query.Query(ctx, keys[1].ProjectID, `SELECT uuid FROM events ORDER BY id`, nil, DefaultQueryExecutionLimits()); err != nil || result.Rows != 2 {
+	if result, err := query.Query(ctx, keys[1].ProjectID, `SELECT uuid FROM events ORDER BY id`, nil, DefaultQueryExecutionLimits()); err != nil || result.Rows != 3 {
 		t.Fatalf("deleted project changed its peer: %+v, %v", result.Data, err)
 	}
 

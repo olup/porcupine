@@ -55,12 +55,18 @@ func (c *hostedLostCommitConn) BeginTx(ctx context.Context, o driver.TxOptions) 
 	return hostedLostCommitTx{Tx: t, c: c}, nil
 }
 func (c *hostedLostCommitConn) ExecContext(ctx context.Context, q string, a []driver.NamedValue) (driver.Result, error) {
-	if strings.HasPrefix(q, "UPDATE pipeline_effect_streams SET sequence=") {
+	if strings.HasPrefix(strings.TrimSpace(q), "UPDATE pipeline_effect_streams SET sequence=") {
 		c.publishing = true
 	}
 	return c.Conn.(driver.ExecerContext).ExecContext(ctx, q, a)
 }
+func (c *hostedLostCommitConn) CheckNamedValue(v *driver.NamedValue) error {
+	return c.Conn.(driver.NamedValueChecker).CheckNamedValue(v)
+}
 func (c *hostedLostCommitConn) QueryContext(ctx context.Context, q string, a []driver.NamedValue) (driver.Rows, error) {
+	if q == publishDirectLiveSQL {
+		c.publishing = true
+	}
 	if c.reservationReads != nil && strings.HasPrefix(q, "SELECT tenant_id,batch_id,artifact_prefix,") {
 		c.reservationReads.Add(1)
 	}
@@ -82,10 +88,7 @@ func (t hostedLostCommitTx) Commit() error {
 	return nil
 }
 func installLostHostedCommit(dbURL string, p *hostedEffectPublisher, lose *atomic.Bool, reservationReads *atomic.Int64) (*sql.DB, error) {
-	name := "hosted_lost_commit_" + eventapi.NewID()
-	// Every fixture gets a separate registry entry without storing its DSN there.
-	sql.Register(name, hostedLostCommitDriver{lose: lose, reservationReads: reservationReads})
-	db, err := sql.Open(name, dbURL)
+	db, err := openLostHostedCommitDB(dbURL, lose, reservationReads)
 	if err != nil {
 		return nil, err
 	}
@@ -94,6 +97,13 @@ func installLostHostedCommit(dbURL string, p *hostedEffectPublisher, lose *atomi
 	p.control = db
 	p.usage = &meter
 	return db, nil
+}
+
+func openLostHostedCommitDB(dbURL string, lose *atomic.Bool, reservationReads *atomic.Int64) (*sql.DB, error) {
+	name := "hosted_lost_commit_" + eventapi.NewID()
+	// Every fixture gets a separate registry entry without storing its DSN there.
+	sql.Register(name, hostedLostCommitDriver{lose: lose, reservationReads: reservationReads})
+	return sql.Open(name, dbURL)
 }
 
 // This bridge delegates every native statement to the already-open DuckDB

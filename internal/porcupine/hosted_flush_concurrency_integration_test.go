@@ -36,10 +36,11 @@ func checkHostedFlushConcurrency(t *testing.T, writer HostedLiveWriter) {
 	config.HostedFlushInterval = time.Second
 	config.DuckLake.MaxOpenProjects = concurrency
 	buffer := defaultBufferConfig(config)
+	wantConcurrent := concurrency
 	if writer == "" {
-		// A direct age tick coalesces projects onto one coordinator session.
-		// A threshold crossing starts a separate cycle for each due project.
+		// Trigger a direct cycle immediately and hold it while other projects queue.
 		buffer.FlushEvents = 1
+		wantConcurrent = 1
 	}
 	worker, err := open(config, buffer)
 	if err != nil {
@@ -75,21 +76,34 @@ func checkHostedFlushConcurrency(t *testing.T, writer HostedLiveWriter) {
 		id, token := sharedJourneyProject(t, host.URL, defaultTenantID, name)
 		projects[i] = testProject{id: id, token: token, event: name}
 	}
-	for _, project := range projects {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	enteredCount := 0
+	for i, project := range projects {
 		body := fmt.Sprintf(`{"type":"track","message_id":"one","name":%q,"actor_id":"test"}`, project.event)
 		ack := sharedJourneyNative(t, host.URL, project.token, body, http.StatusOK)
 		if ack["durability"] != "buffered" || ack["received"] != float64(1) {
 			t.Fatalf("expected one buffered event for project %s, got %v", project.id, ack)
 		}
+		if writer == "" && i == 0 {
+			select {
+			case <-entered:
+				enteredCount++
+			case <-ctx.Done():
+				t.Fatal("first project did not start its direct flush")
+			}
+		}
 	}
-
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
-	for n := range concurrency {
+	for ; enteredCount < wantConcurrent; enteredCount++ {
 		select {
 		case <-entered:
 		case <-ctx.Done():
-			t.Fatalf("%d of %d live flushes acquired a project session together", n, concurrency)
+			t.Fatalf("%d of %d live flushes acquired a project session together", enteredCount, wantConcurrent)
+		}
+	}
+	if writer == "" {
+		if snapshot := worker.hosted.buffer.Snapshot(); snapshot.Events != concurrency || snapshot.Inflight != 1 {
+			t.Fatalf("direct flush did not leave the later projects queued: %+v", snapshot)
 		}
 	}
 	release()

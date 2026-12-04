@@ -693,6 +693,7 @@ func (s *Service) managementRevokeKey(ctx context.Context, input *AccessKeyDelet
 	if err = tx.Commit(); err != nil {
 		return nil, apierr.New(500, "storage error")
 	}
+	s.invalidateHostedCapture()
 	return nil, nil
 }
 

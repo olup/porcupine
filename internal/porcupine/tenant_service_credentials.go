@@ -117,13 +117,8 @@ func constrainTenantCredentialActor(ctx context.Context, query oauthQueryer, a a
 	if err := requireTenantActive(ctx, query, tenant); err != nil {
 		return auth.Principal{}, err
 	}
-	if a.Admin() || slices.Contains(a.Permissions, "tenant:admin") || len(a.Permissions) == 0 || len(a.Projects) != 1 || a.Projects[0] == "" || a.Projects[0] == "*" {
-		return auth.Principal{}, errors.New("invalid tenant machine authority")
-	}
-	for _, permission := range a.Permissions {
-		if !slices.Contains(auth.ProjectPermissions(), permission) {
-			return auth.Principal{}, errors.New("invalid tenant machine permission")
-		}
+	if err := validateTenantMachineAuthority(a); err != nil {
+		return auth.Principal{}, err
 	}
 	var owner string
 	err = query.QueryRowContext(ctx, `SELECT p.tenant_id FROM projects p WHERE p.id=$1
@@ -136,6 +131,18 @@ AND NOT EXISTS(SELECT 1 FROM project_deletions d WHERE d.project_id=p.id)`, a.Pr
 	}
 	a.TenantIDs = []string{tenant}
 	return a, nil
+}
+
+func validateTenantMachineAuthority(a auth.Principal) error {
+	if a.Admin() || slices.Contains(a.Permissions, "tenant:admin") || len(a.Permissions) == 0 || len(a.Projects) != 1 || a.Projects[0] == "" || a.Projects[0] == "*" {
+		return errors.New("invalid tenant machine authority")
+	}
+	for _, permission := range a.Permissions {
+		if !slices.Contains(auth.ProjectPermissions(), permission) {
+			return errors.New("invalid tenant machine permission")
+		}
+	}
+	return nil
 }
 
 func (s *Service) tenantMachineTransaction(ctx context.Context, tenant string) (*sql.Tx, error) {
@@ -344,6 +351,7 @@ func (s *Service) updateTenantServiceAccount(ctx context.Context, input *TenantS
 	if err := tx.Commit(); err != nil {
 		return nil, apierr.New(503, "team credential storage unavailable")
 	}
+	s.invalidateHostedCapture()
 	return &OAuthClientCreateOutput{CacheControl: "no-store", Body: OAuthClientCreated{TenantID: input.TenantID, ClientID: client.ID, Name: spec.Name, CreatedAt: created, SourceID: spec.SourceID, Permissions: spec.Permissions, Projects: spec.Projects, GrantTypes: client.GrantTypes, RedirectURIs: client.RedirectURIs, TokenEndpointAuthMethod: client.AuthMethod}}, nil
 }
 
@@ -362,6 +370,7 @@ func (s *Service) revokeTenantServiceAccount(ctx context.Context, input *TenantS
 	if err := tx.Commit(); err != nil {
 		return nil, apierr.New(503, "team credential storage unavailable")
 	}
+	s.invalidateHostedCapture()
 	return nil, nil
 }
 
@@ -478,5 +487,6 @@ func (s *Service) revokeTenantServiceKey(ctx context.Context, input *TenantServi
 	if err := tx.Commit(); err != nil {
 		return nil, apierr.New(503, "team credential storage unavailable")
 	}
+	s.invalidateHostedCapture()
 	return nil, nil
 }

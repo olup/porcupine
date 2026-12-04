@@ -60,7 +60,11 @@ func openSharedControl(ctx context.Context, config SharedConfig) (*sql.DB, error
 	if err != nil {
 		return nil, errors.New("invalid shared PostgreSQL connection configuration")
 	}
-	db := sql.OpenDB(sharedPostgresConnector{Connector: stdlib.GetConnector(*connection)})
+	connector := stdlib.GetConnector(*connection, stdlib.OptionShouldPing(func(ctx context.Context, p stdlib.ShouldPingParams) bool {
+		// The capture probe or lookup already tests this connection in one exchange.
+		return ctx.Value(hostedCaptureQueryKey{}) == nil && p.IdleDuration > time.Second
+	}))
+	db := sql.OpenDB(sharedPostgresConnector{Connector: connector})
 	db.SetMaxOpenConns(sharedControlMaxOpenConns)
 	db.SetMaxIdleConns(4)
 	db.SetConnMaxIdleTime(5 * time.Minute)

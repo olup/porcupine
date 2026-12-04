@@ -139,9 +139,9 @@ porcupine delete-tenant --tenant-id TENANT_ID
 porcupine get-tenant-deletion --tenant-id TENANT_ID
 ```
 
-`delete-tenant` returns HTTP `202` after a durable transaction blocks ingestion and project access, revokes credentials owned by the tenant, and records each project for cleanup. Repeat the same ID after a timeout. Status survives removal of the tenant row. An ID that never existed returns `404`. There is no cancellation or restoration operation.
+`delete-tenant` returns HTTP `202` after a durable transaction fences the tenant and its projects, revokes credentials owned by the tenant, and records each project for cleanup. The fence blocks resource access and authorization of new hosted live flushes. Hosted capture admission can take up to three seconds to observe the change. Repeat the same ID after a timeout. Status survives removal of the tenant row. An ID that never existed returns `404`. There is no cancellation or restoration operation.
 
-New resource admission stops when the fence commits. Cleanup cancels and drains already admitted project work before removing its managed state.
+The authoritative fence blocks new reads, management requests, and native write authorizations when it commits. Cleanup cancels and drains already admitted project work before removing its managed state.
 
 Standalone cleanup uses the existing project deletion paths for analytical data, Porcupine-managed exports, unpublished pipeline artifacts, imports, jobs, and local state. It removes tenant memberships and owned machine credentials while preserving global humans and their access to other tenants. A tool connection that spans A and B loses A and keeps B. Global identity records may retain inert opaque old project IDs; public grants, consent, and resource access exclude deleted projects.
 

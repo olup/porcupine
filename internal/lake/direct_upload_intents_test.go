@@ -91,7 +91,11 @@ func TestSharedNativeDirectUploadIntents(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer tx.Rollback()
-		if err := store.finishDirectUploadIntent(ctx, tx, a, fence, aAttempt.AttemptID, 1); err != nil {
+		prepared := directPreparedLive{
+			member: DirectLiveMember{Batch: LiveCommitBatch{Scope: a}}, fence: fence, attemptID: aAttempt.AttemptID,
+			window: defaultDirectLiveDedupWindow, now: time.Now(),
+		}
+		if _, err := store.writeDirectLiveIndex(ctx, tx, &prepared, 1, 1); err != nil {
 			t.Fatal("persisted upload no longer available to final transaction", err)
 		}
 		if commit {

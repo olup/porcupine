@@ -111,6 +111,9 @@ func TestSharedHostedLeaseRecoversAfterPostgresOutage(t *testing.T) {
 	outage := time.NewTimer(90 * time.Second)
 	defer outage.Stop()
 	sharedJourneyHTTP(t, host.URL, "GET", "/readyz", "", nil, nil, 503)
+	waitHostedLeaseCondition(t, "capture authority deadline", 2*hostedCaptureFreshness, func(context.Context) bool {
+		return !worker.hosted.capture.fresh()
+	})
 	sharedJourneyNative(t, host.URL, ingest, track, 503)
 	select {
 	case <-previousWork.Done():
@@ -133,7 +136,7 @@ func TestSharedHostedLeaseRecoversAfterPostgresOutage(t *testing.T) {
 	var newID string
 	waitHostedLeaseCondition(t, "new worker incarnation and drained buffer", 40*time.Second, func(ctx context.Context) bool {
 		err := control.QueryRowContext(ctx, `SELECT incarnation_id FROM hosted_worker_incarnations WHERE expires_at>clock_timestamp()`).Scan(&newID)
-		return err == nil && newID != priorID && snapshot().Events == 0
+		return err == nil && newID != priorID && snapshot().Events == 0 && worker.hosted.capture.fresh()
 	})
 	t.Logf("90-second outage retained %d acknowledged events, drained %s after PostgreSQL restart began", len(ids), time.Since(restoring).Round(time.Millisecond))
 	sharedJourneyHTTP(t, host.URL, "GET", "/readyz", "", nil, nil, 200)
