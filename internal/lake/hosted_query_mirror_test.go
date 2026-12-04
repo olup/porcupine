@@ -187,3 +187,35 @@ func TestHostedQueryMirrorPathScope(t *testing.T) {
 		}
 	}
 }
+
+func TestHostedQueryMirrorBoundsPendingDeltasAcrossProjects(t *testing.T) {
+	t.Parallel()
+	m := &hostedQueryMirror{maxBytes: 12, entries: make(map[string]*hostedQueryMirrorEntry)}
+	for _, project := range []string{"a", "b"} {
+		image := &hostedQueryMetadata{bytes: 1}
+		image.head.scope.Key.ProjectID = project
+		if !m.publishLocked(image, time.Now()) {
+			t.Fatal("could not cache initial catalog")
+		}
+	}
+	queue := func(project string, files string) {
+		entry := m.entries[project]
+		m.applyLocked(hostedQueryDelta{
+			scope: entry.metadata.head.scope,
+			to:    directSnapshot{id: 1},
+			files: files,
+		})
+	}
+	queue("a", "12345678")
+	queue("b", "12345678")
+	if m.queuedBytes != 8 || len(m.entries["a"].deltas) != 1 {
+		t.Fatalf("queued bytes = %d, want 8 on project a", m.queuedBytes)
+	}
+	if b := m.entries["b"]; !b.blocked || !b.needsPG || len(b.deltas) != 0 {
+		t.Fatal("an overflowing project must wait for an authoritative refresh")
+	}
+	m.removeLocked(m.entries["a"])
+	if m.queuedBytes != 0 {
+		t.Fatalf("eviction retained %d pending bytes", m.queuedBytes)
+	}
+}

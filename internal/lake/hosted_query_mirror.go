@@ -106,6 +106,7 @@ type hostedQueryMirror struct {
 	commits             map[string]*hostedQueryCommitFence
 	lru                 list.List
 	usedBytes           int64
+	queuedBytes         int
 	work                sync.WaitGroup
 }
 
@@ -363,6 +364,7 @@ func (m *hostedQueryMirror) discardLocked(metadata *hostedQueryMetadata) {
 func (m *hostedQueryMirror) removeLocked(entry *hostedQueryMirrorEntry) {
 	metadata := entry.metadata
 	delete(m.entries, metadata.head.scope.Key.ProjectID)
+	m.clearDeltasLocked(&entry.deltas, &entry.deltaBytes)
 	m.lru.Remove(entry.lru)
 	metadata.cached = false
 	m.discardLocked(metadata)
@@ -385,6 +387,12 @@ func (m *hostedQueryMirror) publishLocked(metadata *hostedQueryMetadata, verifie
 		// Publish the new generation at the project's existing access position.
 		entry.lru = previous.lru
 		entry.lru.Value = entry
+		if previous.metadata.head.scope == metadata.head.scope {
+			entry.deltas, entry.deltaBytes = previous.deltas, previous.deltaBytes
+			previous.deltas, previous.deltaBytes = nil, 0
+		} else {
+			m.clearDeltasLocked(&previous.deltas, &previous.deltaBytes)
+		}
 		previous.metadata.cached = false
 		m.discardLocked(previous.metadata)
 	}
@@ -467,6 +475,7 @@ func (m *hostedQueryMirror) finish(_ context.Context, job *hostedQueryMirrorJob,
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	defer m.unpinLocked(job.previous)
+	defer m.clearDeltasLocked(&job.deltas, &job.deltaBytes)
 	current := m.entries[job.project]
 	if job.invalidated || m.closed {
 		err = errHostedQueryMirrorStale
@@ -488,12 +497,11 @@ func (m *hostedQueryMirror) finish(_ context.Context, job *hostedQueryMirrorJob,
 			if !m.publishLocked(update, verified) {
 				err = errHostedQueryMirrorCapacity
 			} else {
-				deltas, bytes := job.deltas, job.deltaBytes
-				if current != nil {
-					deltas, bytes = current.deltas, current.deltaBytes
-				}
 				current = m.entries[job.project]
-				current.deltas, current.deltaBytes = deltas, bytes
+				if job.previous == nil {
+					current.deltas, current.deltaBytes = job.deltas, job.deltaBytes
+					job.deltas, job.deltaBytes = nil, 0
+				}
 			}
 		}
 	}
@@ -502,7 +510,7 @@ func (m *hostedQueryMirror) finish(_ context.Context, job *hostedQueryMirrorJob,
 			current.verified = verified
 			current.needsPG = false
 		}
-		dropAppliedHostedQueryDeltas(current)
+		m.dropAppliedDeltasLocked(current)
 		current.needsPG = current.needsPG || job.dirty
 		current.blocked = current.needsPG || len(current.deltas) != 0
 	}
@@ -551,26 +559,19 @@ func hostedQueryDeltaBytes(delta hostedQueryDelta) int {
 	return len(delta.files) + len(delta.columnStats) + len(delta.deleteFiles) + 8*(len(delta.retiredDataIDs)+len(delta.retiredDeleteIDs))
 }
 
-func dropAppliedHostedQueryDeltas(entry *hostedQueryMirrorEntry) {
+func (m *hostedQueryMirror) dropAppliedDeltasLocked(entry *hostedQueryMirrorEntry) {
 	head := entry.metadata.head
 	for len(entry.deltas) > 0 {
 		delta := entry.deltas[0]
 		if !hostedQueryHeadCoversDelta(head, delta) {
 			return
 		}
-		entry.deltaBytes -= hostedQueryDeltaBytes(delta)
+		bytes := hostedQueryDeltaBytes(delta)
+		entry.deltaBytes -= bytes
+		m.queuedBytes -= bytes
 		entry.deltas[0] = hostedQueryDelta{}
 		entry.deltas = entry.deltas[1:]
 	}
-}
-
-func (m *hostedQueryMirror) apply(delta hostedQueryDelta) {
-	if m == nil || delta.scope.Key.SourceID != m.source {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.applyLocked(delta)
 }
 
 func (m *hostedQueryMirror) applyLocked(delta hostedQueryDelta) {
@@ -581,31 +582,43 @@ func (m *hostedQueryMirror) applyLocked(delta hostedQueryDelta) {
 	entry, job := m.entries[project], m.jobs[project]
 	switch {
 	case entry != nil:
+		if entry.metadata.head.scope != delta.scope {
+			m.requirePGLocked(project)
+			return
+		}
 		if hostedQueryHeadCoversDelta(entry.metadata.head, delta) {
 			return
 		}
 		entry.blocked = true
-		if !appendHostedQueryDelta(&entry.deltas, &entry.deltaBytes, delta) {
+		if !m.appendDeltaLocked(&entry.deltas, &entry.deltaBytes, delta) {
 			m.requirePGLocked(project)
 		}
 	case job != nil:
-		if !appendHostedQueryDelta(&job.deltas, &job.deltaBytes, delta) {
+		if !m.appendDeltaLocked(&job.deltas, &job.deltaBytes, delta) {
 			m.requirePGLocked(project)
 		}
 	}
 }
 
-func appendHostedQueryDelta(pending *[]hostedQueryDelta, bytes *int, delta hostedQueryDelta) bool {
+func (m *hostedQueryMirror) appendDeltaLocked(pending *[]hostedQueryDelta, bytes *int, delta hostedQueryDelta) bool {
 	size := hostedQueryDeltaBytes(delta)
-	if size > hostedQueryMaxMetadataBytes-*bytes || len(*pending) >= 16 {
-		*pending = nil
-		*bytes = 0
+	// Queues can remain idle for many train cycles. Bound their payloads
+	// across the worker as well as within a project.
+	limit := min(m.maxBytes, hostedQueryMaxMetadataBytes)
+	if int64(size) > limit-int64(m.queuedBytes) || len(*pending) >= 16 {
+		m.clearDeltasLocked(pending, bytes)
 		return false
 	}
 	*bytes += size
+	m.queuedBytes += size
 	*pending = append(*pending, delta)
 	slices.SortStableFunc(*pending, func(a, b hostedQueryDelta) int { return cmp.Compare(a.to.id, b.to.id) })
 	return true
+}
+
+func (m *hostedQueryMirror) clearDeltasLocked(deltas *[]hostedQueryDelta, bytes *int) {
+	m.queuedBytes -= *bytes
+	*deltas, *bytes = nil, 0
 }
 
 func (m *hostedQueryMirror) requirePGLocked(project string) {
