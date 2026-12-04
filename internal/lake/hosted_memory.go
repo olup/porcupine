@@ -26,7 +26,7 @@ const (
 )
 
 // ErrHostedEngineMemory indicates that active analytical work owns the engine budget.
-var ErrHostedEngineMemory = apierr.WorkerLimited()
+var ErrHostedEngineMemory = apierr.WorkerLimited(1)
 
 func (s *DuckLakeStore) hostedMemoryLimit(demand hostedEngineDemand) int {
 	if s.Config.Hosted && demand == hostedEngineQuery {

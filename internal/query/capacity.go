@@ -39,12 +39,12 @@ func (c *capacity) tryAcquire(tenant string, limit int) (func(), error) {
 // none to run could starve outputs and exports indefinitely.
 func (r *Runtime) TryBackground(ctx context.Context) (func(), bool) {
 	c := &r.capacity
-	if c.capturePressured() {
-		return nil, false
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if ctx.Err() != nil || c.active != 0 || c.waiting.size != 0 || c.hostedLimitReason("", false) != "" {
+	if ctx.Err() != nil || c.active != 0 || c.waiting.size != 0 {
+		return nil, false
+	}
+	if reason, _ := c.hostedPressure(); reason != "" || c.hosted.cpuPressured || c.hostedSlotReason("") != "" {
 		return nil, false
 	}
 	return c.reserve(""), true

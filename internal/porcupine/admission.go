@@ -29,9 +29,10 @@ const (
 	hostedCaptureMaxWait    = 350 * time.Millisecond
 )
 
-func limitHostedCapture(slots, waiters chan struct{}, next http.HandlerFunc) http.HandlerFunc {
+func limitHostedCapture(slots chan struct{}, pressure *hostedCapturePressure, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !acquireCaptureSlot(r.Context(), slots, waiters) {
+		if !acquireCaptureSlot(r.Context(), slots, pressure.waiters) {
+			pressure.recordPressure()
 			writeConcurrencyUnavailable(w)
 			return
 		}

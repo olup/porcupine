@@ -122,7 +122,7 @@ type Service struct {
 	standaloneReader      query.Reader
 	hostedReader          query.HostedReader
 	captureSlots          chan struct{}
-	captureWaiters        chan struct{}
+	capturePressure       *hostedCapturePressure
 	flagSlots             chan struct{}
 	featureFlags          featureflags.Store
 	importSlots           chan struct{}
@@ -191,7 +191,7 @@ func newServiceRuntime(c Config, interactiveConfig query.InteractiveQueryConfig)
 	s.queries = query.New(interactiveConfig, func() time.Time { return s.clock() }, registry)
 	s.captureSlots = make(chan struct{}, 32)
 	if c.Profile == ProfileHosted {
-		s.captureWaiters = make(chan struct{}, hostedCaptureMaxWaiters)
+		s.capturePressure = &hostedCapturePressure{waiters: make(chan struct{}, hostedCaptureMaxWaiters)}
 	}
 	s.flagSlots = make(chan struct{}, 32)
 	s.deliveryMaxEvents = 100
@@ -600,8 +600,8 @@ func (s *Service) registerCaptureRoutes(m *http.ServeMux) map[string][]string {
 	captureHeaders := make(map[string][]string)
 	register := func(path string, headers []string, handler http.HandlerFunc) {
 		admit := limitConcurrent(s.captureSlots, handler)
-		if s.captureWaiters != nil {
-			admit = limitHostedCapture(s.captureSlots, s.captureWaiters, handler)
+		if s.capturePressure != nil {
+			admit = limitHostedCapture(s.captureSlots, s.capturePressure, handler)
 		}
 		m.HandleFunc("POST "+path, func(w http.ResponseWriter, r *http.Request) {
 			// Exact paths pass the origin check before routing. ServeMux also matches legacy subpaths.
@@ -986,6 +986,9 @@ func (s *Service) captureNormalized(w http.ResponseWriter, r *http.Request, root
 	result, err := s.acceptance.Accept(ctx, prepared, peer, nativeResponse)
 	s.observeAcceptance(ctx, result, err)
 	if err != nil {
+		if s.capturePressure != nil && errors.Is(err, acceptance.ErrSharedBufferFull) {
+			s.capturePressure.recordPressure()
+		}
 		if writeTenantIngestionError(w, err, nativeResponse, mixed) {
 			return
 		}

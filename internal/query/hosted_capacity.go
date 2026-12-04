@@ -21,6 +21,7 @@ const (
 )
 
 const (
+	refuseSlot     = "slot"
 	refuseMemory   = "memory"
 	refuseCPU      = "cpu_pressure"
 	refuseCapture  = "capture_pressure"
@@ -28,14 +29,12 @@ const (
 	refuseFairness = "fairness"
 )
 
-var errHostedWorkerFull = apierr.WorkerLimited()
-
 type hostedResources struct {
 	cpus, tenantDefault        int
 	cpu                        func() (pressured, available bool)
 	cpuChecked                 time.Time
 	cpuPressured, cpuAvailable bool
-	capture                    func() bool
+	capture                    func() time.Duration
 	memory                     func(project string) bool
 	metrics                    *observability.Registry
 }
@@ -76,9 +75,10 @@ func (r *Runtime) TenantDefaults() InteractiveQueryConfig {
 }
 
 // SetHostedCapturePressure binds the live buffer after it is initialized and
-// before the service starts background and request processing.
-func (r *Runtime) SetHostedCapturePressure(pressured func() bool) {
-	r.capacity.hosted.capture = pressured
+// before the service starts background and request processing. A positive
+// duration blocks admission and gives callers a retry interval.
+func (r *Runtime) SetHostedCapturePressure(retryAfter func() time.Duration) {
+	r.capacity.hosted.capture = retryAfter
 }
 
 // BeginLiveFlush leaves capacity for ingestion without waiting for active reads.
@@ -113,24 +113,27 @@ func (c *capacity) acquireHosted(ctx context.Context, project string, queueDeadl
 	if maxWait := started.Add(hostedQueryMaxWait); maxWait.Before(queueDeadline) {
 		queueDeadline = maxWait
 	}
-	capture := c.capturePressured()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if !time.Now().Before(queueDeadline) {
-		return nil, c.refuseHosted(refuseDeadline)
+		return nil, c.refuseHosted(refuseDeadline, time.Second)
 	}
-	if c.waiting.size == 0 && c.hostedLimitReason(project, capture) == "" {
+	if reason, retryAfter := c.hostedPressure(); reason != "" {
+		return nil, c.refuseHosted(reason, retryAfter)
+	}
+	if c.waiting.size == 0 && c.hostedSlotReason(project) == "" {
 		return c.reserve(""), nil
 	}
 	group, entry := c.queueHosted(project)
 	if entry == nil {
-		return nil, c.refuseHosted(refuseFairness)
+		return nil, c.refuseHosted(refuseFairness, time.Second)
 	}
 	if c.hosted.metrics != nil {
+		queuedAt := time.Now()
 		c.hosted.metrics.Add("porcupine_query_queued_total", 1)
 		defer func() {
-			c.hosted.metrics.ObserveDuration("porcupine_query_queue_wait_seconds", time.Since(started))
+			c.hosted.metrics.ObserveDuration("porcupine_query_queue_wait_seconds", time.Since(queuedAt))
 		}()
 	}
 	waiter := entry.Value.(*hostedWaiter)
@@ -155,17 +158,20 @@ func (c *capacity) acquireHosted(ctx context.Context, project string, queueDeadl
 			return nil, err
 		}
 		if waiter.displaced {
-			return nil, c.refuseHosted(refuseFairness)
+			return nil, c.refuseHosted(refuseFairness, time.Second)
+		}
+		if reason, retryAfter := c.hostedPressure(); reason != "" {
+			return nil, c.refuseHosted(reason, retryAfter)
 		}
 		expired := !time.Now().Before(queueDeadline) || ctx.Err() != nil
 		next := c.waiting.projects.Front() == group && queue.waiters.Front() == entry
 		if expired || next {
-			reason := c.hostedLimitReason(project, capture)
+			reason := c.hostedSlotReason(project)
 			if expired {
 				if reason == "" {
 					reason = refuseDeadline
 				}
-				return nil, c.refuseHosted(reason)
+				return nil, c.refuseHosted(reason, time.Second)
 			}
 			if reason == "" {
 				c.waiting.projects.MoveToBack(group)
@@ -183,45 +189,79 @@ func (c *capacity) acquireHosted(ctx context.Context, project string, queueDeadl
 		case <-poll.C:
 		case <-changed:
 		}
-		capture = c.capturePressured()
 		c.mu.Lock()
 	}
 }
 
-func (c *capacity) capturePressured() bool {
-	return c.hosted.capture != nil && c.hosted.capture()
+func (c *capacity) refuseIfHostedPressured() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if reason, retryAfter := c.hostedPressure(); reason != "" {
+		return c.refuseHosted(reason, retryAfter)
+	}
+	return nil
 }
 
-func (c *capacity) hostedLimitReason(project string, capture bool) string {
-	if capture || c.liveFlushes > 0 && c.active >= c.max-1 {
-		return refuseCapture
-	}
-	if c.hosted.cpu != nil {
-		if time.Since(c.hosted.cpuChecked) >= hostedCPUSampleInterval {
-			c.hosted.cpuPressured, c.hosted.cpuAvailable = c.hosted.cpu()
-			c.hosted.cpuChecked = time.Now()
+// hostedPressure is checked with c.mu held, before taking or queuing for a slot.
+func (c *capacity) hostedPressure() (string, time.Duration) {
+	if c.hosted.capture != nil {
+		if retry := c.hosted.capture(); retry > 0 {
+			return refuseCapture, retry
 		}
-		// On platforms without PSI, allow limited I/O overlap while
-		// leaving the live writer its share of scheduler time.
-		fallback := 2 * c.hosted.cpus
+	}
+	if c.hosted.cpu == nil {
+		return "", 0
+	}
+	if time.Since(c.hosted.cpuChecked) >= hostedCPUSampleInterval {
+		c.hosted.cpuPressured, c.hosted.cpuAvailable = c.hosted.cpu()
+		c.hosted.cpuChecked = time.Now()
+	}
+	var limit int
+	switch {
+	case c.hosted.cpuPressured:
+		// Leave scheduler capacity for capture even when the worker can
+		// afford more resident query engines.
+		limit = c.hosted.cpus - 1
+	case !c.hosted.cpuAvailable:
+		// Allow limited I/O overlap when PSI is unavailable.
+		limit = 2 * c.hosted.cpus
 		if c.liveFlushes > 0 {
-			fallback--
+			limit--
 		}
-		if c.hosted.cpuPressured || !c.hosted.cpuAvailable && c.active >= max(1, fallback) {
-			return refuseCPU
-		}
+	default:
+		return "", 0
 	}
-	if c.active >= c.max || project != "" && c.hosted.memory != nil && !c.hosted.memory(project) {
+	limit = max(1, limit)
+	if limit < c.hostedSlots() && c.active >= limit {
+		return refuseCPU, time.Until(c.hosted.cpuChecked.Add(hostedCPUSampleInterval))
+	}
+	return "", 0
+}
+
+func (c *capacity) hostedSlotReason(project string) string {
+	if c.active >= c.hostedSlots() {
+		return refuseSlot
+	}
+	if project != "" && c.hosted.memory != nil && !c.hosted.memory(project) {
 		return refuseMemory
 	}
 	return ""
 }
 
-func (c *capacity) refuseHosted(reason string) error {
+func (c *capacity) hostedSlots() int {
+	if c.liveFlushes > 0 {
+		return c.max - 1
+	}
+	return c.max
+}
+
+func (c *capacity) refuseHosted(reason string, retryAfter time.Duration) error {
 	if c.hosted.metrics != nil {
 		c.hosted.metrics.Add("porcupine_query_refused_total", 1, observability.Label{Name: "reason", Value: reason})
 	}
-	return errHostedWorkerFull
+	retryAfter = min(3*time.Second, max(time.Second, retryAfter))
+	seconds := int((retryAfter + time.Second - 1) / time.Second)
+	return apierr.WorkerLimited(seconds)
 }
 
 func (c *capacity) queueHosted(project string) (group, entry *list.Element) {

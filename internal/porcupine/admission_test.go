@@ -11,6 +11,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/olup/porcupine/internal/acceptance"
 )
 
 type slowUpload struct {
@@ -56,7 +58,9 @@ func TestCapturePressureLeavesTokenExchangeAvailable(t *testing.T) {
 func TestHostedCaptureWaitsBeforeDecoding(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		s := &Service{captureSlots: make(chan struct{}, 1), captureWaiters: make(chan struct{}, 1)}
+		buffer := newTestBuffer(t, testBufferConfig(), func(context.Context, acceptance.FlushBatch) error { return nil })
+		pressure := &hostedCapturePressure{buffer: buffer, waiters: make(chan struct{}, 1)}
+		s := &Service{captureSlots: make(chan struct{}, 1), capturePressure: pressure}
 		mux := http.NewServeMux()
 		handler := s.ingestionCORS(s.registerCaptureRoutes(mux), mux)
 		s.captureSlots <- struct{}{}
@@ -64,8 +68,11 @@ func TestHostedCaptureWaitsBeforeDecoding(t *testing.T) {
 		waiting := httptest.NewRecorder()
 		go handler.ServeHTTP(waiting, httptest.NewRequest(http.MethodPost, "/batch/", waitingBody))
 		synctest.Wait()
-		if len(s.captureWaiters) != 1 {
+		if len(pressure.waiters) != 1 {
 			t.Fatal("capture did not queue at the active request limit")
+		}
+		if got := pressure.retryAfter(); got != hostedCaptureCooldown {
+			t.Fatalf("first capture waiter left %s of pressure, want %s", got, hostedCaptureCooldown)
 		}
 		select {
 		case <-waitingBody.started:
@@ -73,6 +80,7 @@ func TestHostedCaptureWaitsBeforeDecoding(t *testing.T) {
 		default:
 		}
 
+		time.Sleep(hostedCaptureMaxWait / 2)
 		overflowBody := &slowUpload{started: make(chan struct{}), Reader: strings.NewReader("invalid")}
 		overflow := httptest.NewRequest(http.MethodPost, "/capture/", overflowBody)
 		overflow.Header.Set("Origin", "https://app.example.test")
@@ -93,8 +101,15 @@ func TestHostedCaptureWaitsBeforeDecoding(t *testing.T) {
 		if waiting.Code != http.StatusBadRequest || !strings.Contains(waiting.Body.String(), "invalid event JSON") {
 			t.Fatalf("queued capture did not run after slot release: %d %s", waiting.Code, waiting.Body)
 		}
-		if len(s.captureWaiters) != 0 || len(s.captureSlots) != 0 {
+		if len(pressure.waiters) != 0 || len(s.captureSlots) != 0 {
 			t.Fatal("processed capture retained an admission slot")
+		}
+		if got := pressure.retryAfter(); got != hostedCaptureCooldown {
+			t.Fatalf("guard overflow left %s of capture pressure, want %s", got, hostedCaptureCooldown)
+		}
+		time.Sleep(hostedCaptureCooldown)
+		if got := pressure.retryAfter(); got != 0 {
+			t.Fatalf("guard overflow pressure lingered past cooldown: %s", got)
 		}
 	})
 }
@@ -107,7 +122,8 @@ func TestHostedCaptureAbandonsWait(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				slots, waiters := make(chan struct{}, 1), make(chan struct{}, 1)
 				slots <- struct{}{}
-				handler := limitHostedCapture(slots, waiters, func(w http.ResponseWriter, _ *http.Request) {
+				pressure := &hostedCapturePressure{waiters: waiters}
+				handler := limitHostedCapture(slots, pressure, func(w http.ResponseWriter, _ *http.Request) {
 					w.WriteHeader(http.StatusNoContent)
 				})
 				ctx, cancel := context.WithCancel(t.Context())

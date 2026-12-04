@@ -44,6 +44,11 @@ var ErrSplitLiveBatch = errors.New("hosted live batch can be split after recover
 // ErrProjectFenced marks a durable deletion fence for hosted writes.
 var ErrProjectFenced = errors.New("hosted project is fenced")
 
+// ErrSharedBufferFull signals that the worker's shared buffer capacity cannot admit a request.
+var ErrSharedBufferFull = &Failure{Message: "buffer is full", Retry: true, Pressure: true}
+
+var errBufferFull = &Failure{Message: "buffer is full", Retry: true, Pressure: true}
+
 // ErrProjectQuarantined signals project-scoped backpressure during hosted recovery.
 var ErrProjectQuarantined = &Failure{Message: "project ingestion is quarantined", Retry: true, Pressure: true}
 
@@ -264,7 +269,7 @@ func (b *Buffer) Accept(ctx context.Context, batch Batch, peer Peer, withReceipt
 		}
 		charge := bufferedInputBytes(input)
 		if charge > b.config.MaxBytes-size {
-			return nil, &Failure{Message: "buffer is full", Retry: true, Pressure: true}
+			return nil, errBufferFull
 		}
 		size += charge
 		if input.Identity != nil {
@@ -793,22 +798,29 @@ func (b *Buffer) checkCapacityLocked(projectID string, size int64, count int) (*
 	if err != nil {
 		return nil, 0, err
 	}
-	projectSize, overhead, projectEvents := int64(0), int64(0), 0
+	projectOverhead := bufferedProjectOverhead + int64(len(projectID))
+	if size > min(b.config.MaxBytes-projectOverhead, b.config.ProjectMaxBytes) || count > b.config.ProjectMaxEvents {
+		return nil, 0, errBufferFull
+	}
+	var overhead int64
 	if p == nil {
 		if len(b.projects) >= b.config.MaxProjects {
-			return nil, 0, &Failure{Message: "buffer is full", Retry: true, Pressure: true}
+			return nil, 0, ErrSharedBufferFull
 		}
-		overhead = bufferedProjectOverhead + int64(len(projectID))
-	} else {
-		projectSize = p.pendingBytes
-		projectEvents = len(p.pending)
+		overhead = projectOverhead
+	}
+	if size > b.config.MaxBytes-b.bytes-overhead || count > b.config.MaxEvents-b.events {
+		return nil, 0, ErrSharedBufferFull
+	}
+	if p != nil {
+		projectSize, projectEvents := p.pendingBytes, len(p.pending)
 		for _, batch := range p.ready {
 			projectSize += batch.bytes
 			projectEvents += len(batch.Events)
 		}
-	}
-	if size > b.config.MaxBytes-b.bytes-overhead || count > b.config.MaxEvents-b.events || size > b.config.ProjectMaxBytes-projectSize || count > b.config.ProjectMaxEvents-projectEvents {
-		return nil, 0, &Failure{Message: "buffer is full", Retry: true, Pressure: true}
+		if size > b.config.ProjectMaxBytes-projectSize || count > b.config.ProjectMaxEvents-projectEvents {
+			return nil, 0, errBufferFull
+		}
 	}
 	return p, overhead, nil
 }

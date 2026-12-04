@@ -72,13 +72,16 @@ func admissionOutcome(contextErr, err error) string {
 		return "admitted"
 	case "error":
 		switch {
-		case errors.Is(err, errWorkerFull), errors.Is(err, errHostedWorkerFull):
+		case errors.Is(err, errWorkerFull):
 			return "worker_limited"
 		case errors.Is(err, errTenantFull):
 			return "tenant_limited"
 		}
 		var managed *apierr.Error
 		if errors.As(err, &managed) && managed.GetStatus() == 429 {
+			if managed.Code == "worker_limited" {
+				return "worker_limited"
+			}
 			return "limited"
 		}
 	}

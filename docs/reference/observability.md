@@ -226,7 +226,9 @@ the number of quarantined projects on this worker.
 Hosted workers expose `porcupine_query_waiters`, `porcupine_query_queued_total`,
 and the `porcupine_query_queue_wait_seconds` histogram. The
 `porcupine_query_refused_total{reason}` counter separates `capture_pressure`,
-`cpu_pressure`, `memory`, `deadline`, and `fairness` refusals. The
+`cpu_pressure`, `slot`, `memory`, `deadline`, and `fairness` refusals.
+Capture and CPU pressure can refuse a query before it enters the queue.
+The queue wait histogram measures only requests that entered the queue. The
 `porcupine_hosted_query_engines_total{outcome}` counter tracks warm leases,
 cold opens, evictions, and full-memory retries. Divide warm leases by warm plus
 cold leases to monitor the warm hit rate. `porcupine_query_coalesced_total`

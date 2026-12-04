@@ -43,7 +43,7 @@ func Retryable(code, message, hint string, seconds int) error {
 }
 
 // WorkerLimited is the public refusal used for hosted worker resource limits.
-func WorkerLimited() *Error {
+func WorkerLimited(seconds int) *Error {
 	return &Error{status: http.StatusTooManyRequests, Code: "worker_limited", Message: "analytics query concurrency limit reached",
-		Hint: "Retry after active analytical work finishes.", retryAfter: 1}
+		Hint: "Retry after active analytical work finishes.", retryAfter: seconds}
 }

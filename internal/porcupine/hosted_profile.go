@@ -199,8 +199,8 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		return nil, err
 	}
 	s.acceptance = h.buffer
-	capturePressure := &hostedCapturePressure{buffer: h.buffer, waiters: s.captureWaiters}
-	s.queries.SetHostedCapturePressure(capturePressure.underPressure)
+	s.capturePressure.buffer = h.buffer
+	s.queries.SetHostedCapturePressure(s.capturePressure.retryAfter)
 	s.startDeletionRecovery()
 	s.startHostedRecovery(lakeConfig.MaintenanceInterval)
 	h.maintenance = s.startHostedMaintenance(lakeConfig.MaintenanceInterval)

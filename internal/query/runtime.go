@@ -125,6 +125,11 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 		return nil, InteractiveQueryConfig{}, reservation{}, lake.DuckLakeQueryError(ctx, err)
 	}
 	started := time.Now()
+	if r.hosted != nil {
+		if err := r.capacity.refuseIfHostedPressured(); err != nil {
+			return nil, InteractiveQueryConfig{}, reservation{}, err
+		}
+	}
 	lookup, stopLookup := context.WithTimeout(ctx, r.limits.timeout())
 	tenant, limits, err := projectPolicy(lookup, r.control, project)
 	stopLookup()
@@ -152,7 +157,7 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 		releaseSlot, err = r.capacity.tryAcquire(localTenant, limits.MaxConcurrent)
 	}
 	if err != nil {
-		if ctx.Err() != nil && !errors.Is(err, errHostedWorkerFull) {
+		if ctx.Err() != nil && (r.hosted == nil || errors.Is(err, ctx.Err())) {
 			err = lake.DuckLakeQueryError(ctx, err)
 		}
 		return nil, InteractiveQueryConfig{}, reservation{}, err
@@ -169,7 +174,7 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 		if err != nil {
 			releaseSlot()
 			if r.hosted != nil && errors.Is(permitContext.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-				err = r.capacity.refuseHosted(refuseDeadline)
+				err = r.capacity.refuseHosted(refuseDeadline, time.Second)
 			}
 			return nil, InteractiveQueryConfig{}, reservation{}, err
 		}
