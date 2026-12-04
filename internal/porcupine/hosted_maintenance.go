@@ -24,6 +24,7 @@ func (s *Service) startHostedMaintenance(interval time.Duration) *hostedMaintena
 		defer close(worker.done)
 		ticker := time.NewTicker(max(interval, 5*time.Second))
 		defer ticker.Stop()
+		var nextRetiredSweep time.Time
 		for {
 			select {
 			case <-ctx.Done():
@@ -39,10 +40,16 @@ func (s *Service) startHostedMaintenance(interval time.Duration) *hostedMaintena
 				if err := h.native.CleanupHostedDue(ctx, now, h.flusher.coordinator, s.cleanupHostedHistory); err != nil && ctx.Err() == nil {
 					slog.Warn("hosted history cleanup deferred")
 				}
-				if h.recoveryFloor != nil && !h.native.Config.DisableCleanup {
+				if h.recoveryFloor != nil && !h.native.Config.DisableCleanup && !now.Before(nextRetiredSweep) {
+					var more bool
 					floor, err := h.recoveryFloor(ctx)
 					if err == nil {
-						err = h.native.CleanupHostedRetiredDirectUploads(ctx, now, floor)
+						more, err = h.native.CleanupHostedRetiredDirectUploads(ctx, now, floor)
+					}
+					// Claimed uploads already wait a minute before rechecking.
+					// After a partial sweep, check for peer work on that cadence.
+					if err == nil && !more || errors.Is(err, lakeapi.ErrHostedCleanupGuard) {
+						nextRetiredSweep = now.Add(time.Minute)
 					}
 					if err != nil && !errors.Is(err, lakeapi.ErrHostedCleanupGuard) && ctx.Err() == nil {
 						slog.Warn("hosted direct upload cleanup deferred")

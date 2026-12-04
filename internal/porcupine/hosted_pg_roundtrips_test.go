@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/url"
@@ -20,6 +21,15 @@ import (
 func TestDuckLakeS3SharedPostgresHostedRoundTrips(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)
+	for _, projects := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d projects", projects), func(t *testing.T) {
+			testHostedRoundTripBudget(t, projects)
+		})
+	}
+}
+
+func testHostedRoundTripBudget(t *testing.T, projects int) {
+	t.Helper()
 	fixture := nativeS3Fixture(t)
 	dsn, wire := recordHostedPostgresWire(t, sharedPostgresDSN(t))
 	config := hostedJourneyConfig(t, dsn, fixture)
@@ -34,14 +44,18 @@ func TestDuckLakeS3SharedPostgresHostedRoundTrips(t *testing.T) {
 	service.stopUsage()
 	service.eventCatalogRefresh.Stop()
 	<-service.eventCatalogRefresh.Done()
-	project, key := sharedJourneyProject(t, host.URL, defaultTenantID, "wire count")
-	hostedCleanupWrite(t, service, project, "warm direct writer")
+	projectIDs := make([]string, projects)
+	keys := make([]string, projects)
+	for i := range projects {
+		projectIDs[i], keys[i] = sharedJourneyProject(t, host.URL, defaultTenantID, fmt.Sprintf("wire count %d", i))
+		hostedCleanupWrite(t, service, projectIDs[i], "warm direct writer")
+	}
 	// Observe the version that includes project creation before the cold lookup.
 	if err := service.hosted.capture.refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 
-	capture := func() {
+	capture := func(key string) {
 		t.Helper()
 		payload, err := json.Marshal(map[string]any{
 			"api_key": key, "event": "postgres wire count", "uuid": eventapi.NewID(),
@@ -56,34 +70,45 @@ func TestDuckLakeS3SharedPostgresHostedRoundTrips(t *testing.T) {
 		}
 	}
 	wire.take()
-	capture()
+	capture(keys[0])
 	cold := wire.take()
 	if len(cold.exchanges) != 1 || cold.statements != 1 {
 		t.Errorf("first capture made %d PostgreSQL exchanges and %d statements, want one of each: %q", len(cold.exchanges), cold.statements, cold.exchanges)
 	}
-	capture()
+	capture(keys[0])
 	warm := wire.take()
 	if len(warm.exchanges) != 0 || warm.statements != 0 {
 		t.Errorf("warm capture made %d PostgreSQL exchanges and %d statements: %q", len(warm.exchanges), warm.statements, warm.exchanges)
 	}
 	t.Logf("capture exchanges: %d cold, %d warm", len(cold.exchanges), len(warm.exchanges))
 
+	for _, key := range keys[1:] {
+		capture(key)
+	}
+	wire.take()
+
 	if err := service.hosted.buffer.Drain(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	flush := wire.take()
-	t.Logf("one-project drain: %d PostgreSQL exchanges and %d statements", len(flush.exchanges), flush.statements)
-	// This flush used 96 exchanges and 95 statements at 6928465. It now
-	// uses 30 and 27. A different pooled connection can prepare more statements.
-	const flushExchangeBudget = 35
-	const flushStatementBudget = 28
-	if len(flush.exchanges) == 0 || len(flush.exchanges) > flushExchangeBudget || flush.statements > flushStatementBudget {
+	t.Logf("%d-project drain: %d PostgreSQL exchanges and %d statements", projects, len(flush.exchanges), flush.statements)
+	// At 0ea6ed5 one project used 30 exchanges and two used 40. Allow a
+	// cold pooled connection to prepare a statement during the flush.
+	exchangeBudget := 17 + 3*(projects-1)
+	statementBudget := 16 + 2*(projects-1)
+	if len(flush.exchanges) == 0 || len(flush.exchanges) > exchangeBudget || flush.statements > statementBudget {
 		t.Errorf("drain made %d PostgreSQL exchanges and %d statements, want at most %d and %d: %q",
-			len(flush.exchanges), flush.statements, flushExchangeBudget, flushStatementBudget, flush.exchanges)
+			len(flush.exchanges), flush.statements, exchangeBudget, statementBudget, flush.exchanges)
 	}
-	var published int
-	if err := service.control.QueryRowContext(t.Context(), `SELECT coalesce(sum(live_events),0) FROM usage_rollups WHERE project_id=$1`, project).Scan(&published); err != nil || published != 3 {
-		t.Fatalf("usage after warmup and drain = %d, want 3 events: %v", published, err)
+	for i, project := range projectIDs {
+		want := 2
+		if i == 0 {
+			want = 3
+		}
+		var published int
+		if err := service.control.QueryRowContext(t.Context(), `SELECT coalesce(sum(live_events),0) FROM usage_rollups WHERE project_id=$1`, project).Scan(&published); err != nil || published != want {
+			t.Fatalf("usage after warmup and drain = %d, want %d events: %v", published, want, err)
+		}
 	}
 }
 

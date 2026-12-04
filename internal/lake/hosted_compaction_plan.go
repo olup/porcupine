@@ -47,17 +47,10 @@ type hostedCompactionRawSchedule struct {
 // oldest input, so a busy month cannot keep an older eligible group waiting.
 // Tier-2 outputs are final. Native compaction outputs can join tier 2 when
 // DuckLake identifies them by their partial snapshot metadata.
-func (r *postgresNativeRegistry) planHostedCompaction(ctx context.Context, key ProjectWriteKey, at time.Time, sweep bool) (unit hostedCompactionUnit, raw hostedCompactionRawSchedule, err error) {
+func (r *postgresNativeRegistry) planHostedCompaction(ctx context.Context, catalogID string, at time.Time, sweep bool) (unit hostedCompactionUnit, raw hostedCompactionRawSchedule, err error) {
 	ctx, cancel := r.metadataContext(ctx)
 	defer cancel()
-	p, err := r.lookup(ctx, key.ProjectID)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && (!p.Ready || p.Deleted)) {
-		return unit, raw, nil
-	}
-	if err != nil {
-		return unit, raw, err
-	}
-	schema := `"` + SharedNativeSchema(p.CatalogID) + `"`
+	schema := `"` + SharedNativeSchema(catalogID) + `"`
 	var fileIDs []byte
 	var pairTime, singletonTime sql.NullTime
 	err = r.db.QueryRowContext(ctx, strings.ReplaceAll(hostedCompactionPlanSQL, "meta.", schema+"."), directCatalogArgs([]any{
@@ -82,19 +75,12 @@ func (r *postgresNativeRegistry) planHostedCompaction(ctx context.Context, key P
 
 // Engine work is reserved for catalog features outside the Go writer contract.
 // Check it when no direct unit is ready on a threshold or daily sweep.
-func (r *postgresNativeRegistry) hostedCompactionNeedsNative(ctx context.Context, project string, encrypted bool) (bool, error) {
+func (r *postgresNativeRegistry) hostedCompactionNeedsNative(ctx context.Context, catalogID string, encrypted bool) (bool, error) {
 	ctx, cancel := r.metadataContext(ctx)
 	defer cancel()
-	p, err := r.lookup(ctx, project)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && (!p.Ready || p.Deleted)) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	schema := `"` + SharedNativeSchema(p.CatalogID) + `"`
+	schema := `"` + SharedNativeSchema(catalogID) + `"`
 	var needed bool
-	err = r.db.QueryRowContext(ctx, strings.ReplaceAll(`
+	err := r.db.QueryRowContext(ctx, strings.ReplaceAll(`
 WITH tables AS (
  SELECT table_id,table_name FROM meta.ducklake_table
  WHERE end_snapshot IS NULL AND table_name NOT IN(

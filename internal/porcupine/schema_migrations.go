@@ -151,6 +151,9 @@ var hostedImportSchema string
 //go:embed hosted_capture_schema.sql
 var hostedCaptureSchema string
 
+//go:embed hosted_direct_activity_v35.sql
+var hostedDirectActivitySchemaV35 string
+
 // sharedControlSteps follow the same rules for shared PostgreSQL control.
 // Version 1 is idempotent because workers of that build reapplied it on start.
 // 6: usage. 7: globally ordered native write epochs on the dedicated session.
@@ -175,6 +178,7 @@ var hostedCaptureSchema string
 // 32: SQL event corrections.
 // 33: per-project feature flag definitions.
 // 34: cross-worker invalidation of hosted capture authority.
+// 35: grouped hosted direct flush activity registration and commit authorization.
 var sharedControlSteps = []string{
 	controlSchema + sharedControlSchema,
 	tenantDeletionSchema,
@@ -223,6 +227,7 @@ FOR EACH ROW WHEN (OLD.generation IS DISTINCT FROM NEW.generation) EXECUTE FUNCT
 	hostedEventCorrectionSchema,
 	featureflags.Schema,
 	hostedCaptureSchema,
+	hostedDirectActivitySchemaV35,
 }
 
 // sqliteMetadataHas reports whether metadata holds key, and value when one is given.

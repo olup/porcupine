@@ -224,7 +224,7 @@ func TestDuckLakeS3SharedPostgresHostedDeletionInventoryAndDrop(t *testing.T) {
 	if passes != 1 {
 		t.Fatalf("scheduled history cleanup ran %d passes for the remaining project", passes)
 	}
-	if err := b.CleanupHostedRetiredDirectUploads(ctx, now, now); err != nil {
+	if _, err := b.CleanupHostedRetiredDirectUploads(ctx, now, now); err != nil {
 		t.Fatal("retired intent should wait for the missing object", err)
 	}
 	if _, err := b.Remote.client.PutObject(ctx, &s3.PutObjectInput{
@@ -234,7 +234,7 @@ func TestDuckLakeS3SharedPostgresHostedDeletionInventoryAndDrop(t *testing.T) {
 	}
 	later := now.Add(time.Hour)
 	for _, floor := range []time.Time{now, now, later} {
-		if err := b.CleanupHostedRetiredDirectUploads(ctx, later, floor); err != nil {
+		if _, err := b.CleanupHostedRetiredDirectUploads(ctx, later, floor); err != nil {
 			t.Fatal("reconcile deleted project", err)
 		}
 		appeared, err := b.Remote.directUploadAppeared(ctx, late)

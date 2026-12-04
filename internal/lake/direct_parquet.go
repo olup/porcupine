@@ -101,7 +101,14 @@ func (c *directCatalog) stageParquet(ctx context.Context, table *directTable, co
 	}
 	buf := directParquetBuffer{budget: c.bufferBudget, limit: int(limit - c.stagedCapacity)}
 	defer buf.release()
+	var started time.Time
+	if c.stats != nil && c.stats.timing != nil {
+		started = time.Now()
+	}
 	f, err := encodeDirectParquet(ctx, columns, rows, &buf)
+	if !started.IsZero() {
+		c.stats.timing.Encode += time.Since(started)
+	}
 	if err != nil {
 		return directFile{}, fmt.Errorf("encode %s Parquet: %w", table.name, err)
 	}

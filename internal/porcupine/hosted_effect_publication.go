@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/olup/porcupine/internal/acceptance"
 	"github.com/olup/porcupine/internal/delivery"
 	lakeapi "github.com/olup/porcupine/internal/lake"
@@ -339,6 +340,32 @@ func nativeUsageReports(e lakeapi.NativeCommitEvidence) ([]usage.SourceTotals, e
 	return reports, nil
 }
 
+// Projects can share a tenant. Aggregate their deltas and lock ledger rows in
+// a consistent order across group commits.
+const directLiveLedgerUpsert = `
+INSERT INTO tenant_usage(tenant_id,period_start,accepted_events,accepted_exceptions)
+SELECT tenant,period,sum(events)::bigint,sum(exceptions)::bigint
+FROM event_deltas GROUP BY tenant,period ORDER BY tenant,period
+ON CONFLICT(tenant_id,period_start) DO UPDATE SET
+ accepted_events=tenant_usage.accepted_events+excluded.accepted_events,
+ accepted_exceptions=tenant_usage.accepted_exceptions+excluded.accepted_exceptions`
+
+var publishDirectLiveSQL = `WITH advanced AS (` + output.DirectLiveCheckpointUpdateSQL + ` RETURNING 1),
+checkpoint_count AS (SELECT count(*) AS n FROM advanced),
+rollups AS (` + usage.SourceTotalsUpsertSQL(`
+ SELECT source_id,tenant_id,project_id,day_start,revision,live_events,import_events,0,0,0,0,0,0,''
+ FROM json_to_recordset($3::json) AS r(source_id text,tenant_id text,project_id text,day_start text,
+   revision bigint,live_events bigint,import_events bigint)
+ WHERE (SELECT n FROM checkpoint_count)=$2::bigint
+ ORDER BY source_id,tenant_id,project_id,day_start`) + ` RETURNING 1),
+rollup_count AS (SELECT count(*) AS n FROM rollups),
+event_deltas AS (
+ SELECT * FROM unnest($5::text[],$6::text[],$7::bigint[],$8::bigint[]) AS d(tenant,period,events,exceptions)
+ WHERE (SELECT n FROM checkpoint_count)=$2::bigint AND (SELECT n FROM rollup_count)=$4::bigint
+),
+ledger AS (` + directLiveLedgerUpsert + `)
+SELECT checkpoint_count.n,rollup_count.n FROM checkpoint_count CROSS JOIN rollup_count`
+
 func (p *hostedEffectPublisher) publishWithNativeLiveTx(ctx context.Context, tx *sql.Tx, publishing map[string]*preparedHostedLiveCommit, evidence []lakeapi.NativeCommitEvidence) error {
 	if len(publishing) == 0 {
 		return nil
@@ -374,22 +401,51 @@ func (p *hostedEffectPublisher) publishWithNativeLiveTx(ctx context.Context, tx 
 	if len(checkpoints) == 0 {
 		return nil
 	}
-	if err := p.effects.AdvanceDirectLiveCheckpointsTx(ctx, tx, checkpoints); err != nil {
+	checkpointInput, err := output.EncodeDirectLiveCheckpoints(checkpoints)
+	if err != nil {
 		return err
 	}
+	retained, err := p.usage.RetainedSourceTotals(reports)
+	if err != nil {
+		return err
+	}
+	type eventTotals struct {
+		SourceID     string `json:"source_id"`
+		TenantID     string `json:"tenant_id"`
+		ProjectID    string `json:"project_id"`
+		Day          string `json:"day_start"`
+		Revision     int64  `json:"revision"`
+		LiveEvents   int64  `json:"live_events"`
+		ImportEvents int64  `json:"import_events"`
+	}
+	rollupInput := make([]eventTotals, 0, len(retained))
+	for _, r := range retained {
+		rollupInput = append(rollupInput, eventTotals{r.SourceID, r.TenantID, r.ProjectID, r.Day, r.Revision, r.Counters.Live, r.Counters.Import})
+	}
+	raw, err := json.Marshal(rollupInput)
+	if err != nil {
+		return err
+	}
+	var advanced, published int
+	if err := tx.QueryRowContext(ctx, publishDirectLiveSQL, pgx.QueryExecModeExec, checkpointInput, len(checkpoints),
+		string(raw), len(rollupInput), tenants, periods, counts, exceptions).Scan(&advanced, &published); err != nil {
+		return err
+	}
+	if advanced != len(checkpoints) {
+		return output.ErrPipelineConflict
+	}
+	if published == len(rollupInput) {
+		return nil
+	}
+	// An upsert can skip a stale or equal revision. The standard publisher
+	// distinguishes a safe no-op from a conflict in a fresh statement snapshot.
+	// The combined statement left the ledger untouched in this case.
 	if err := p.usage.PublishSourceTotalsTx(ctx, tx, reports); err != nil {
 		return err
 	}
-	// Groups can include multiple projects of the same tenant. Aggregate and
-	// acquire monthly ledger rows in a consistent order across group commits.
-	_, err := tx.ExecContext(ctx, `
-INSERT INTO tenant_usage(tenant_id,period_start,accepted_events,accepted_exceptions)
-SELECT tenant,period,sum(events)::bigint,sum(exceptions)::bigint
-FROM unnest($1::text[],$2::text[],$3::bigint[],$4::bigint[]) AS i(tenant,period,events,exceptions)
-GROUP BY tenant,period ORDER BY tenant,period
-ON CONFLICT(tenant_id,period_start) DO UPDATE SET
- accepted_events=tenant_usage.accepted_events+excluded.accepted_events,
- accepted_exceptions=tenant_usage.accepted_exceptions+excluded.accepted_exceptions`, tenants, periods, counts, exceptions)
+	_, err = tx.ExecContext(ctx, `WITH event_deltas AS (
+ SELECT * FROM unnest($1::text[],$2::text[],$3::bigint[],$4::bigint[]) AS d(tenant,period,events,exceptions)
+)`+directLiveLedgerUpsert, pgx.QueryExecModeExec, tenants, periods, counts, exceptions)
 	return err
 }
 

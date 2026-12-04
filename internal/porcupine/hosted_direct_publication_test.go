@@ -1,6 +1,7 @@
 package porcupine
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"sync/atomic"
@@ -10,21 +11,31 @@ import (
 	"github.com/olup/porcupine/internal/acceptance"
 	eventapi "github.com/olup/porcupine/internal/event"
 	lakeapi "github.com/olup/porcupine/internal/lake"
+	"github.com/olup/porcupine/internal/output"
 	"github.com/olup/porcupine/internal/query"
 )
 
 func TestSharedDirectLiveAuthorizationSkipsLockedAndFencedProjects(t *testing.T) {
 	t.Parallel()
 	db, _ := sharedControlFixture(t)
-	ctx := t.Context()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
 	config, _ := query.Normalize(nil)
 	if err := initializeSharedControl(ctx, db, adminToken, config, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `
 INSERT INTO projects(id,tenant_id,name,created_at)
-VALUES ('busy','default','busy',''),('available','default','available',''),('deleting','default','deleting','');
-INSERT INTO project_deletions(project_id,tenant_id,completed) VALUES ('deleting','default',0)`); err != nil {
+VALUES ('busy','default','busy',''),('available','default','available',''),('deleting','default','deleting',''),('racing','default','racing','');
+INSERT INTO project_deletions(project_id,tenant_id,completed) VALUES ('deleting','default',0);
+ALTER FUNCTION lock_hosted_direct_projects(text[]) RENAME TO test_lock_direct_projects;
+CREATE FUNCTION lock_hosted_direct_projects(project_ids text[]) RETURNS text[] LANGUAGE plpgsql VOLATILE AS $$
+DECLARE locked_projects text[];
+BEGIN
+ locked_projects := test_lock_direct_projects(project_ids);
+ PERFORM pg_advisory_xact_lock(45958914);
+ RETURN locked_projects;
+END $$`); err != nil {
 		t.Fatal(err)
 	}
 	busy, err := db.BeginTx(ctx, nil)
@@ -32,26 +43,67 @@ INSERT INTO project_deletions(project_id,tenant_id,completed) VALUES ('deleting'
 		t.Fatal(err)
 	}
 	defer busy.Rollback()
-	if _, err := busy.ExecContext(ctx, `SELECT id FROM projects WHERE id='busy' FOR UPDATE`); err != nil {
+	if _, err := busy.ExecContext(ctx, `SELECT id FROM projects WHERE id IN ('busy','racing') FOR UPDATE;
+INSERT INTO project_deletions(project_id,tenant_id,completed) VALUES ('racing','default',0);
+SELECT pg_advisory_xact_lock(45958914)`); err != nil {
+		t.Fatal(err)
+	}
+	var blockingPID int
+	if err := busy.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&blockingPID); err != nil {
 		t.Fatal(err)
 	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback()
+	defer func() {
+		cancel()
+		_ = tx.Rollback()
+	}()
 	var inputs []lakeapi.DirectLiveAuthorization
-	for _, project := range []string{"busy", "available", "deleting", "missing"} {
+	for _, project := range []string{"busy", "available", "deleting", "missing", "racing"} {
 		inputs = append(inputs, lakeapi.DirectLiveAuthorization{
 			Scope: lakeapi.HostedProjectScope{Key: lakeapi.ProjectWriteKey{ProjectID: project}}, TenantID: defaultTenantID,
 		})
 	}
-	got, err := authorizeDirectLiveProjects(ctx, tx, inputs)
-	if err != nil || len(got) != 4 {
+	type authorizationResult struct {
+		results []error
+		err     error
+	}
+	done := make(chan authorizationResult, 1)
+	go func() {
+		results, err := authorizeDirectLiveProjects(ctx, tx, inputs)
+		done <- authorizationResult{results, err}
+	}()
+	// Commit the racing fence after the authorization query has taken its row locks.
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		var waiting bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND locktype='advisory' AND $1=ANY(pg_blocking_pids(pid)))`, blockingPID).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case early := <-done:
+			t.Fatalf("authorization returned before the racing fence committed: %v, %v", early.results, early.err)
+		case <-tick.C:
+		case <-ctx.Done():
+			t.Fatal("authorization did not reach the post-lock fence check")
+		}
+	}
+	if err := busy.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	result := <-done
+	got, err := result.results, result.err
+	if err != nil || len(got) != len(inputs) {
 		t.Fatalf("group authorization = %v, %v", got, err)
 	}
 	if !errors.Is(got[0], acceptance.ErrFlushDeferred) || got[1] != nil ||
-		!errors.Is(got[2], errHostedProjectFenced) || !errors.Is(got[3], errHostedProjectFenced) {
+		!errors.Is(got[2], errHostedProjectFenced) || !errors.Is(got[3], errHostedProjectFenced) || !errors.Is(got[4], errHostedProjectFenced) {
 		t.Fatalf("group authorization = %v", got)
 	}
 }
@@ -138,10 +190,11 @@ FOR EACH ROW EXECUTE FUNCTION reject_direct_test_usage()`); err != nil {
 		t.Fatal(err)
 	}
 
-	// A failure confined to one project must leave its peer free to progress.
+	// A missing checkpoint update must abort publication for its project and
+	// leave its peer free to progress.
 	if _, err := service.control.ExecContext(ctx, `
 CREATE FUNCTION reject_direct_test_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN RAISE EXCEPTION 'injected project checkpoint rejection'; END;
+BEGIN RETURN NULL; END;
 $$;
 CREATE TRIGGER reject_direct_test_checkpoint BEFORE UPDATE ON pipeline_effect_streams
 FOR EACH ROW WHEN (NEW.project_id=`+lakeapi.LakeLiteral(projects[1])+`)
@@ -149,7 +202,7 @@ EXECUTE FUNCTION reject_direct_test_checkpoint()`); err != nil {
 		t.Fatal(err)
 	}
 	results := flusher.FlushLiveGroup(ctx, batches)
-	if results[0] != nil || results[1] == nil || !strings.Contains(results[1].Error(), "injected project checkpoint rejection") {
+	if results[0] != nil || !errors.Is(results[1], output.ErrPipelineConflict) {
 		t.Fatalf("isolated publication returned %v", results)
 	}
 	assertPublished(service, [2]int64{2, 1}, 3, 1)

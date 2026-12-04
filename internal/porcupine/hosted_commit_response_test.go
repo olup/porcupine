@@ -55,9 +55,7 @@ func (c *hostedLostCommitConn) BeginTx(ctx context.Context, o driver.TxOptions) 
 	return hostedLostCommitTx{Tx: t, c: c}, nil
 }
 func (c *hostedLostCommitConn) ExecContext(ctx context.Context, q string, a []driver.NamedValue) (driver.Result, error) {
-	query := strings.TrimSpace(q)
-	if strings.HasPrefix(query, "UPDATE pipeline_effect_streams SET sequence=") ||
-		strings.HasPrefix(query, "UPDATE pipeline_effect_streams s SET sequence=") {
+	if strings.HasPrefix(strings.TrimSpace(q), "UPDATE pipeline_effect_streams SET sequence=") {
 		c.publishing = true
 	}
 	return c.Conn.(driver.ExecerContext).ExecContext(ctx, q, a)
@@ -66,6 +64,9 @@ func (c *hostedLostCommitConn) CheckNamedValue(v *driver.NamedValue) error {
 	return c.Conn.(driver.NamedValueChecker).CheckNamedValue(v)
 }
 func (c *hostedLostCommitConn) QueryContext(ctx context.Context, q string, a []driver.NamedValue) (driver.Rows, error) {
+	if q == publishDirectLiveSQL {
+		c.publishing = true
+	}
 	if c.reservationReads != nil && strings.HasPrefix(q, "SELECT tenant_id,batch_id,artifact_prefix,") {
 		c.reservationReads.Add(1)
 	}
