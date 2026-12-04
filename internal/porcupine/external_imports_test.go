@@ -66,6 +66,19 @@ func TestExternalImportsFiniteDelegationAndFreshRenewal(t *testing.T) {
 		t.Fatal(err)
 	}
 	config := s.resources.external.Config()
+	config.JWKSURL += "/rotated"
+	rotated, err := auth.NewExternalVerifier(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.resources.external = rotated
+	if err := s.imports.checkImportExecution(t.Context(), stored); err == nil {
+		t.Fatal("changed issuer policy retained an old delegation")
+	}
+	importTestRequest(t, s, "POST", importTestBase(id, job.ID)+"/authorize", refreshed, renewal, nil, 200)
+	if err := s.imports.checkImportExecution(t.Context(), stored); err != nil {
+		t.Fatal("fresh same-issuer token could not renew under current policy", err)
+	}
 	config.Issuer += "/changed"
 	replacement, err := auth.NewExternalVerifier(config)
 	if err != nil {

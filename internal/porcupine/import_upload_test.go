@@ -384,3 +384,16 @@ func TestImportSourceSlowTCPBodyStopsAtDurableDeadline(t *testing.T) {
 		t.Fatal("slow source registered", status)
 	}
 }
+
+func (s *importLostPutResponseStore) Close() error {
+	if closer, ok := s.Store.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
+}
+func (s *importDeadlineStore) Close() error {
+	if closer, ok := s.Store.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
+}
