@@ -16,6 +16,7 @@ import (
 
 	"github.com/olup/porcupine/internal/acceptance"
 	eventapi "github.com/olup/porcupine/internal/event"
+	lakeapi "github.com/olup/porcupine/internal/lake"
 )
 
 func TestDuckLakeS3SharedPostgresHostedRoundTrips(t *testing.T) {
@@ -46,12 +47,28 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 	<-service.eventCatalogRefresh.Done()
 	service.hosted.stopRecovery()
 	<-service.hosted.recoveryDone
+	service.hosted.maintenance.stop()
+	<-service.hosted.maintenance.done
+	reader, err := lakeapi.NewHostedReader(service.hosted.native)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits := lakeapi.DefaultQueryExecutionLimits()
+	limits.Timeout = 15 * time.Second
+	readCaptures := func(project string, want uint64) {
+		t.Helper()
+		result, err := reader.Query(t.Context(), project, `SELECT uuid FROM events WHERE event='postgres wire count'`, nil, limits)
+		if err != nil || result.Rows != want {
+			t.Fatalf("mirror for project %s returned %d captures, want %d: %v", project, result.Rows, want, err)
+		}
+	}
 	projectIDs := make([]string, projects)
 	keys := make([]string, projects)
 	warmUUIDs := make([]string, projects)
 	for i := range projects {
 		projectIDs[i], keys[i] = sharedJourneyProject(t, host.URL, defaultTenantID, fmt.Sprintf("wire count %d", i))
 		warmUUIDs[i] = hostedCleanupWrite(t, service, projectIDs[i], "warm direct writer")
+		readCaptures(projectIDs[i], 0)
 	}
 	// Observe the version that includes project creation before the cold lookup.
 	if err := service.hosted.capture.refresh(t.Context()); err != nil {
@@ -121,6 +138,16 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 	if trainExchanges != 2 || flush.statements != 2 {
 		t.Errorf("drain made %d train exchanges and %d statements, want two of each: %v",
 			trainExchanges, flush.statements, flush.exchanges)
+	}
+	for i, project := range projectIDs {
+		want := uint64(1)
+		if i == 0 {
+			want = 2
+		}
+		readCaptures(project, want)
+	}
+	if reads := wire.take(); reads.statements != 0 {
+		t.Errorf("reads after the local train ran %d PostgreSQL statements: %v", reads.statements, reads.exchanges)
 	}
 	if projects == 2 {
 		at := time.Now().UTC()

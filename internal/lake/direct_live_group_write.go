@@ -46,7 +46,7 @@ func (s *DuckLakeStore) writeDirectLiveGroupAppends(ctx context.Context, tx *sql
 		if s.queryMirror != nil {
 			p.captureQueryDelta(mutation, count)
 		}
-		query := directLiveMutationSQL(p, p.catalog.snapshot.id+1, &mutation)
+		query := directLiveMutationSQL(p, p.catalog.snapshot.id+1, &mutation, "clock_timestamp()")
 		suffix := "_" + strconv.Itoa(len(ctes))
 		offset := len(args)
 		rename := func(token string) string {

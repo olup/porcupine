@@ -41,14 +41,15 @@ type hostedCompactionOutcome struct {
 }
 
 type preparedHostedCompaction struct {
-	catalog      *directCatalog
-	scope        HostedProjectScope
-	replacements []directCompactionReplacement
-	session      *ProjectWriteSession
-	fence        ProjectWriteFence
-	upload       *directGroupUpload
-	queryDelta   hostedQueryDelta
-	finish       func() error
+	catalog           *directCatalog
+	scope             HostedProjectScope
+	replacements      []directCompactionReplacement
+	session           *ProjectWriteSession
+	fence             ProjectWriteFence
+	upload            *directGroupUpload
+	queryDelta        hostedQueryDelta
+	finishQueryCommit func(*hostedQueryDelta, bool)
+	finish            func() error
 }
 
 func (s *DuckLakeStore) compactHostedGroup(ctx context.Context, coordinator *PostgresProjectCoordinator, activity HostedCompactionActivity, plans []hostedCompactionPlan) []hostedCompactionOutcome {
@@ -258,6 +259,14 @@ func (s *DuckLakeStore) installHostedCompactionGroup(ctx context.Context, group 
 					return err
 				}
 			}
+			if s.queryMirror != nil {
+				for _, i := range ready {
+					if outcomes[i].err == nil {
+						p := &prepared[i]
+						p.finishQueryCommit = s.queryMirror.beginCommit(p.scope)
+					}
+				}
+			}
 			return nil
 		})
 		if memberFailed {
@@ -271,11 +280,15 @@ func (s *DuckLakeStore) installHostedCompactionGroup(ctx context.Context, group 
 				continue
 			}
 			outcomes[i].err = err
-			if err == nil {
-				p := &prepared[i]
-				if s.queryMirror != nil {
-					s.queryMirror.apply(p.queryDelta)
+			p := &prepared[i]
+			if p.finishQueryCommit != nil {
+				var delta *hostedQueryDelta
+				if err == nil {
+					delta = &p.queryDelta
 				}
+				p.finishQueryCommit(delta, false)
+			}
+			if err == nil {
 				for _, r := range p.replacements {
 					outcomes[i].stats.FilesProcessed += int64(len(r.inputs))
 					outcomes[i].stats.FilesCreated++

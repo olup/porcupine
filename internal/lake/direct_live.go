@@ -109,6 +109,7 @@ type directPreparedLive struct {
 	stats                DirectLiveCycleStats
 	outcome              DirectLiveOutcome
 	queryDelta           hostedQueryDelta
+	finishQueryCommit    func(*hostedQueryDelta, bool)
 	timeout              string
 }
 
@@ -643,18 +644,25 @@ func (s *DuckLakeStore) commitPreparedDirectLive(ctx context.Context, group *Pro
 				}
 			}
 		}
+		if s.queryMirror != nil {
+			for _, p := range ready {
+				if p.outcome.Err == nil && p.duplicateFingerprint == "" {
+					p.finishQueryCommit = s.queryMirror.beginCommit(p.member.Batch.Scope)
+				}
+			}
+		}
 		return nil
 	})
 	elapsed := time.Since(started)
 	phaseErr := directLivePhaseError(ctx, err)
-	if err == nil && s.queryMirror != nil {
-		for _, p := range ready {
-			if p.outcome.Err == nil && !p.queryDelta.to.time.IsZero() {
-				s.queryMirror.apply(p.queryDelta)
-			}
-		}
-	}
 	for _, p := range ready {
+		if p.finishQueryCommit != nil {
+			var delta *hostedQueryDelta
+			if err == nil && !p.queryDelta.to.time.IsZero() {
+				delta = &p.queryDelta
+			}
+			p.finishQueryCommit(delta, false)
+		}
 		if p.member.Timing != nil {
 			p.member.Timing.Commit = elapsed
 		}

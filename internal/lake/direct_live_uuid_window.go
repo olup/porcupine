@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -64,7 +65,7 @@ type directLiveFileMutation struct {
 // so a successful claim makes the prepared merge current.
 const directLiveCommitClaimCTEs = directSnapshotHeadCTE + `, claimed AS (
  INSERT INTO meta.ducklake_snapshot(snapshot_id,snapshot_time,schema_version,next_catalog_id,next_file_id)
- SELECT snapshot_id+1,clock_timestamp(),schema_version,next_catalog_id,$23 FROM latest
+ SELECT snapshot_id+1,%s,schema_version,next_catalog_id,$23 FROM latest
  WHERE snapshot_id=$4::bigint-1 AND schema_version=$19 AND next_catalog_id=$20 AND next_file_id=$21 AND snapshot_time=$22
  RETURNING snapshot_id,snapshot_time
 ), changed AS (
@@ -82,7 +83,7 @@ func (s *DuckLakeStore) writeDirectLiveIndex(ctx context.Context, tx *sql.Tx, p 
 
 func (s *DuckLakeStore) writeDirectLiveMetadata(ctx context.Context, tx *sql.Tx, p *directPreparedLive, snapshot int64,
 	completedUploads int, mutation *directLiveFileMutation) (int64, error) {
-	mutationSQL := directLiveMutationSQL(p, snapshot, mutation)
+	mutationSQL := directLiveMutationSQL(p, snapshot, mutation, "clock_timestamp()")
 	if completedUploads > 0 {
 		if _, err := s.directUploadRegistry(p.member.Batch.Scope, p.fence); err != nil {
 			return 0, err
@@ -123,7 +124,7 @@ type directLiveMutationQuery struct {
 	args         []any
 }
 
-func directLiveMutationSQL(p *directPreparedLive, snapshot int64, mutation *directLiveFileMutation) directLiveMutationQuery {
+func directLiveMutationSQL(p *directPreparedLive, snapshot int64, mutation *directLiveFileMutation, snapshotClock string) directLiveMutationQuery {
 	scope := p.member.Batch.Scope
 	cutoff := p.now.Add(-p.window)
 	uuids := make([][]byte, 0, len(p.effective))
@@ -155,7 +156,7 @@ func directLiveMutationSQL(p *directPreparedLive, snapshot int64, mutation *dire
 	prefix, guard, claimed, snapshotTime := "", "", "true", "NULL::timestamptz"
 	files, retired, statistics := "$16", "$17", "$18"
 	if mutation != nil && len(mutation.claimArgs) > 0 {
-		prefix = p.catalog.sql(directLiveCommitClaimCTEs)
+		prefix = p.catalog.sql(fmt.Sprintf(directLiveCommitClaimCTEs, snapshotClock))
 		claimed = "EXISTS (SELECT FROM changed)"
 		snapshotTime = "(SELECT snapshot_time FROM claimed)"
 		guard = " WHERE " + claimed

@@ -19,6 +19,10 @@ var (
 	ErrDirectLiveTrainFenced = errors.New("hosted direct train project fenced")
 )
 
+// The train statement and the mutations it executes share this clock. The
+// outer query returns the exact snapshot time without another exchange.
+const directLiveTrainSnapshotClock = "statement_timestamp()"
+
 type directLiveTrainCommit struct {
 	Project         string                 `json:"project"`
 	Ticket          string                 `json:"ticket"`
@@ -73,11 +77,14 @@ func (s *DuckLakeStore) commitDirectLiveTrain(ctx context.Context, group *Projec
 								err = ErrDirectLiveTrainFallback
 							}
 							if err == nil {
-								query := directLiveMutationSQL(p, p.catalog.snapshot.id+1, &mutation)
+								query := directLiveMutationSQL(p, p.catalog.snapshot.id+1, &mutation, directLiveTrainSnapshotClock)
 								commit.MutationSQL = "WITH " + query.ctes + " SELECT * FROM (SELECT " + query.result +
-									") result(scope_id,uploaded,claimed)"
+									") result(scope_id,uploaded,claimed,snapshot_time)"
 								commit.MutationArgs, commit.ExpectedObjects = query.args, int(count)
 								commit.Publication = &publication
+								if s.queryMirror != nil {
+									p.captureQueryDelta(mutation, count)
+								}
 								writing[key.ProjectID] = p
 							}
 						}
@@ -93,32 +100,40 @@ func (s *DuckLakeStore) commitDirectLiveTrain(ctx context.Context, group *Projec
 		return err
 	}
 	var raw []byte
+	var committedAt time.Time
 	group.operations.Lock()
+	for _, p := range writing {
+		p.finishQueryCommit = s.queryMirror.beginCommit(p.member.Batch.Scope)
+	}
 	stats.AttemptedPGStatements++
-	err = group.conn.QueryRowContext(ctx, `SELECT commit_hosted_direct_train($1::jsonb,$2::integer,$3::bigint[],$4::jsonb,$5::text,$6::text)`,
-		pgx.QueryExecModeExec, string(payload), group.pid, group.locks, string(group.train.socket), s.Config.SharedSourceID, settleDirectUploadGroupSQL).Scan(&raw)
+	err = group.conn.QueryRowContext(ctx, `SELECT commit_hosted_direct_train($1::jsonb,$2::integer,$3::bigint[],$4::jsonb,$5::text,$6::text),`+directLiveTrainSnapshotClock,
+		pgx.QueryExecModeExec, string(payload), group.pid, group.locks, string(group.train.socket), s.Config.SharedSourceID, settleDirectUploadGroupSQL).Scan(&raw, &committedAt)
 	if err == nil {
 		group.train.released = true
 	}
 	group.operations.Unlock()
-	if err != nil {
-		return directLivePhaseError(ctx, err)
-	}
 	var results map[string]string
-	if err := json.Unmarshal(raw, &results); err != nil {
-		return err
+	if err != nil {
+		err = directLivePhaseError(ctx, err)
+	} else {
+		err = json.Unmarshal(raw, &results)
 	}
 	elapsed := time.Since(started)
 	for project, p := range writing {
-		if p.member.Timing != nil {
-			p.member.Timing.Commit = elapsed
+		if err != nil {
+			p.finishQueryCommit(nil, false)
+			continue
 		}
-		p.member.Observe.since(LiveCommitTransaction, started)
 		outcome, ok := results[project]
+		var delta *hostedQueryDelta
 		switch {
 		case !ok:
 			p.outcome.Err = ErrProjectWriteSessionLost
 		case outcome == "":
+			if s.queryMirror != nil {
+				p.queryDelta.to.time = committedAt.UTC()
+				delta = &p.queryDelta
+			}
 			p.outcome.Result = CommittedLiveBatch{Evidence: p.evidence, Fresh: true}
 		case outcome == "fenced":
 			p.outcome.Err = ErrDirectLiveTrainFenced
@@ -129,8 +144,13 @@ func (s *DuckLakeStore) commitDirectLiveTrain(ctx context.Context, group *Projec
 		default:
 			p.outcome.Err = errors.Join(ErrDirectLivePublication, errors.New(outcome))
 		}
+		p.finishQueryCommit(delta, ok && outcome != "")
+		if p.member.Timing != nil {
+			p.member.Timing.Commit = elapsed
+		}
+		p.member.Observe.since(LiveCommitTransaction, started)
 	}
-	return nil
+	return err
 }
 
 func (s *DuckLakeStore) prepareDirectLiveTrainUpload(p *directPreparedLive, m DirectLiveTrainMember) (*directGroupUpload, error) {
