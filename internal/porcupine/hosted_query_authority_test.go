@@ -69,10 +69,11 @@ func TestSharedHostedQueryAuthorityCache(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	exec(`INSERT INTO projects(id,tenant_id,name,created_at) VALUES('d','one','D','now')`)
 	exec(`INSERT INTO access_keys(id,name,token_hash,permissions,projects,created_at)
-VALUES('query-reader','reader','query-client-hash','["events:read"]','["a"]','now')`)
+VALUES('query-reader','reader','query-client-hash','["events:read"]','["a","b","d"]','now')`)
 	exec(`INSERT INTO oauth_tokens(token_hash,client_id,resource,scope,projects_json,issued_at_ms,expires_at_ms)
-VALUES($1,'query-reader',$2,'events:read','["a"]',$5,$6),($3,'query-reader',$4,'events:read','["a"]',$5,$6)`,
+VALUES($1,'query-reader',$2,'events:read','["a","b","d"]',$5,$6),($3,'query-reader',$4,'events:read','["a","b","d"]',$5,$6)`,
 		hash(apiToken), b.resources.apiResource, hash(mcpToken), b.resources.mcpResource, time.Now().UnixMilli(), time.Now().Add(time.Hour).UnixMilli())
 	refresh()
 	mux := http.NewServeMux()
@@ -110,11 +111,11 @@ VALUES($1,'query-reader',$2,'events:read','["a"]',$5,$6),($3,'query-reader',$4,'
 	call(http.MethodPost, "/api/v1/projects/c/query", apiToken, false, 403)
 	exec(`UPDATE tenants SET hot_query_max_rows=7 WHERE id='one'`)
 	schemaRows(1000)
+	refresh()
 	call(http.MethodPost, queryPath, apiToken, false, 200)
 	if limits.MaxRows != 7 {
-		t.Fatalf("the permit used the cached row budget: %+v", limits)
+		t.Fatalf("the lease used the previous row budget after refresh: %+v", limits)
 	}
-	refresh()
 	schemaRows(7)
 	onRegister = func(ctx context.Context, _ *sql.Tx) error {
 		if _, err := a.control.ExecContext(ctx, `UPDATE tenants SET hot_query_max_rows=12 WHERE id='two'`); err != nil {
@@ -122,23 +123,24 @@ VALUES($1,'query-reader',$2,'events:read','["a"]',$5,$6),($3,'query-reader',$4,'
 		}
 		return cache.refresh(ctx)
 	}
-	call(http.MethodPost, queryPath, apiToken, false, 200)
+	call(http.MethodPost, "/api/v1/projects/b/query", apiToken, false, 200)
 	onRegister = func(ctx context.Context, tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `DELETE FROM oauth_tokens WHERE token_hash=$1`, hash(mcpToken))
 		b.invalidateHostedCapture()
 		return err
 	}
-	call(http.MethodPost, queryPath, mcpToken, true, 401)
+	call(http.MethodPost, "/api/v1/projects/d/query", mcpToken, true, 401)
 	onRegister = nil
 	var permits, activities int
-	err := a.control.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM shared_query_permits), (SELECT count(*) FROM hosted_project_activity)`).Scan(&permits, &activities)
+	err := a.control.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM shared_query_permits), (SELECT count(*) FROM hosted_project_activity WHERE project_id='d')`).Scan(&permits, &activities)
 	if err != nil || permits != 0 || activities != 0 {
 		t.Fatalf("canceled dispatch left permits=%d activities=%d: %v", permits, activities, err)
 	}
 	schemaRows(7)
 
-	// The authoritative permit still fences SQL before a remote poll.
+	// A refreshed deletion fence overrides a retained lifetime ticket.
 	exec(`INSERT INTO project_deletions(project_id,tenant_id,completed) VALUES('a','one',0)`)
+	refresh()
 	call(http.MethodPost, queryPath, apiToken, false, 404)
 	if reads != 4 {
 		t.Fatalf("a denied request executed native work: reads=%d", reads)
@@ -151,6 +153,10 @@ VALUES($1,'query-reader',$2,'events:read','["a"]',$5,$6),($3,'query-reader',$4,'
 	call(http.MethodPost, queryPath, mcpToken, true, 401)
 	cache.checked = time.Now().Add(-hostedCaptureFreshness)
 	call(http.MethodPost, queryPath, apiToken, false, 503)
+	b.queries.Drain()
+	if err := b.queries.ObserveHostedUsage(ctx); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestSharedHostedQueryAuthorityExternalBinding(t *testing.T) {

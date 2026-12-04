@@ -32,7 +32,7 @@ A cursor reads the same stored numerical snapshot, including from another worker
 | --- | --- |
 | `accepted_live_events` | Newly retained canonical live rows. Standalone counts the SQLite journal commit. Hosted counts published DuckLake commit evidence. Stable-ID retries add nothing. |
 | `accepted_import_events` | Newly retained historical rows, counted at chunk acceptance time, separately from live traffic. Original event dates remain unchanged. |
-| `interactive_query_count` | Durably admitted backend attempts for SQL, catalogue discovery and event profiles, including failures and cancellations. |
+| `interactive_query_count` | Backend attempts recorded in the usage ledger for SQL, catalogue discovery and event profiles, including failures and cancellations. |
 | `interactive_query_seconds` | Observed wall time of those backend invocations, with six fractional digits. It is not CPU time or response serialization time. |
 | `published_export_bytes` | Encoded, compressed data-object bytes of successfully published export jobs. Failed/cancelled attempts and repeat downloads add nothing. |
 | `published_pipeline_bytes` | Encoded data-file bytes committed by an S3 pipeline's successful cursor publication. Excludes its manifest and failed uploads. |
@@ -45,7 +45,9 @@ Accepted-event accounting matches the existing ingestion quota: every newly reta
 
 The response labels the accounting boundary `acceptance_basis: durable_commit`. Standalone counts inside its committed SQLite acceptance transaction. In hosted mode, HTTP acknowledgment confirms memory admission. Usage increases when the system publishes durable DuckLake commit evidence. Both hosted budget enforcement and `get-tenant-usage` read the same monthly counter. The admission cache can briefly lag the current count or budget.
 
-Query counts commit before dispatch. A query that never returns remains `lower_bound`, with `unresolved_executions` and `last_observed_at`. Its duration is observed cumulatively every 10 seconds and after actual backend return through the common maintenance loop. A process crash may lose an unobserved tail, including the complete duration of a short query, but not its durable admitted count. A crash between admission and dispatch may leave a counted attempt with no backend work. HTTP timeout and permit expiry do not fabricate a final duration. Porcupine marks a hosted execution lost after five minutes without an observation. It preserves the last observed lower bound and clears the lost flag if a real observation resumes.
+Standalone query counts commit before dispatch. Hosted workers publish query starts and duration observations in batches, normally on the ten-second observation loop or when usage is requested. Each worker tracks up to 256 executions awaiting publication or final observation and refuses new queries while that queue is full. A crash can lose up to 256 unpublished query counts per worker and the unobserved duration of tracked executions. Duration has no fixed wall-time loss bound when publication is delayed. Reported query counts include committed observations.
+
+A durably recorded query that has yet to return remains `lower_bound`, with `unresolved_executions` and `last_observed_at`. HTTP timeout and permit expiry do not end native duration measurement. Porcupine marks a hosted execution lost after five minutes without an observation, retains its last observed lower bound, and clears the flag if observations resume.
 
 Query time belongs to its start bucket, even if it finishes after midnight. Other counters use durable acceptance/publication time, not the event's historical date. Past buckets can still increase when pending outcomes are published. `publication_status: unknown` means there is no global sealed-through-time guarantee across journals and the control store; callers must replay recent periods and replace previous totals, not add every polling response together.
 

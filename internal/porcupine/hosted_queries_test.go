@@ -65,28 +65,12 @@ func TestDuckLakeS3SharedPostgresHostedQueryRoutesAndMetering(t *testing.T) {
 	if len(rows) != 1 || rows[0].(map[string]any)["total"] != "0" {
 		t.Fatal("unexpected hosted analytical result", rows)
 	}
-	var admitted, unresolved int64
-	if err := control.QueryRowContext(ctx, `SELECT query_count,unresolved_queries FROM usage_rollups WHERE source_id=$1 AND project_id=$2`, query.HostedUsageSource, project).Scan(&admitted, &unresolved); err != nil || admitted != 3 || unresolved != 3 {
-		t.Fatal("admission must be visible in PostgreSQL before observation", admitted, unresolved, err)
+	var executed int
+	if err := control.QueryRowContext(ctx, `SELECT count(*) FROM usage_executions WHERE project_id=$1`, project).Scan(&executed); err != nil || executed != 0 {
+		t.Fatal("usage was written before batch observation", executed, err)
 	}
 	if a.service.db != nil || b.service.db != nil {
 		t.Fatal("hosted query workers opened a local journal")
-	}
-	var permits, activities int
-	if err := control.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM shared_query_permits WHERE project_id=$1), (SELECT count(*) FROM hosted_query_test_activity WHERE project=$1)`, project).Scan(&permits, &activities); err != nil || permits != 0 || activities != 3 {
-		t.Fatal("permit release and failed activity acknowledgement were conflated", permits, activities, err)
-	}
-	failFinish.Store(false)
-	for _, node := range []*sharedJourneyNode{a, b} {
-		for range 2 {
-			if err := node.service.synchronizeUsage(ctx); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	var micros int64
-	if err := control.QueryRowContext(ctx, `SELECT query_count,query_micros,unresolved_queries,(SELECT count(*) FROM hosted_query_test_activity) FROM usage_rollups WHERE source_id=$1 AND project_id=$2`, query.HostedUsageSource, project).Scan(&admitted, &micros, &unresolved, &activities); err != nil || admitted != 3 || micros < 1 || unresolved != 0 || activities != 0 {
-		t.Fatal("observations must converge without double counting", admitted, micros, unresolved, activities, err)
 	}
 
 	sharedJourneyQuery(t, b.host.URL, project, other, "SELECT count(*) FROM events", http.StatusForbidden)
@@ -97,5 +81,27 @@ func TestDuckLakeS3SharedPostgresHostedQueryRoutesAndMetering(t *testing.T) {
 	var registered int
 	if err := sb.SharedCatalog.QueryRowContext(ctx, `SELECT count(*) FROM pc_native_projects WHERE source_id=$1 AND project_id=$2`, sb.Config.SharedSourceID, uninitialized).Scan(&registered); err != nil || registered != 0 {
 		t.Fatal("read registered an uninitialized catalog", registered, err)
+	}
+	for _, node := range []*sharedJourneyNode{a, b} {
+		node.service.queries.Drain()
+		if err := node.service.synchronizeUsage(ctx); err == nil {
+			t.Fatal("expected the injected activity acknowledgment failure")
+		}
+	}
+	var permits, activities int
+	if err := control.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM shared_query_permits), (SELECT count(*) FROM hosted_query_test_activity WHERE project=$1)`, project).Scan(&permits, &activities); err != nil || permits != 0 || activities < 2 || activities > 3 {
+		t.Fatal("permit release and failed activity acknowledgment were conflated", permits, activities, err)
+	}
+	failFinish.Store(false)
+	for _, node := range []*sharedJourneyNode{a, b} {
+		for range 2 {
+			if err := node.service.synchronizeUsage(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var admitted, micros, unresolved int64
+	if err := control.QueryRowContext(ctx, `SELECT query_count,query_micros,unresolved_queries,(SELECT count(*) FROM hosted_query_test_activity) FROM usage_rollups WHERE source_id=$1 AND project_id=$2`, query.HostedUsageSource, project).Scan(&admitted, &micros, &unresolved, &activities); err != nil || admitted != 3 || micros < 1 || unresolved != 0 || activities != 0 {
+		t.Fatal("observations must converge without double counting", admitted, micros, unresolved, activities, err)
 	}
 }

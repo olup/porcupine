@@ -60,7 +60,7 @@ func main() {
 		if *pattern != "" {
 			selection = *pattern
 		}
-		return run(ctx, *useTLS, selection, *race, *timeout)
+		return run(ctx, *useTLS, *suite, selection, *race, *timeout)
 	}
 	if err := execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -71,7 +71,7 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, useTLS bool, pattern string, race bool, timeout time.Duration) error {
+func run(ctx context.Context, useTLS bool, suite, pattern string, race bool, timeout time.Duration) error {
 	suffix, err := randomHex(8)
 	if err != nil {
 		return err
@@ -179,7 +179,11 @@ func run(ctx context.Context, useTLS bool, pattern string, race bool, timeout ti
 	if err := os.WriteFile(awsConfigFile, nil, 0600); err != nil {
 		return err
 	}
-	arguments = []string{"test", "./internal/porcupine", "./internal/catalog", "./internal/lake", "./internal/auth", "./internal/output", "-run", pattern, "-count=1", "-timeout=" + timeout.String(), "-v"}
+	arguments = []string{"test", "./internal/porcupine", "./internal/catalog", "./internal/lake", "./internal/auth", "./internal/output"}
+	if suite == testfixtures.Shared {
+		arguments = append(arguments, "./internal/usage")
+	}
+	arguments = append(arguments, "-run", pattern, "-count=1", "-timeout="+timeout.String(), "-v")
 	if race {
 		arguments = append(arguments, "-race")
 	}

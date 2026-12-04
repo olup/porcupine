@@ -201,6 +201,7 @@ EXECUTE FUNCTION invalidate_hosted_capture();`
 // 35: cross-worker invalidation of hosted capture authority.
 // 36: grouped hosted direct flush activity registration and commit authorization.
 // 37: invalidate worker query authority on tenant query budget changes.
+// 38: support worker tenant query leases with separate project activity tickets.
 var sharedControlSteps = []string{
 	controlSchema + sharedControlSchema,
 	tenantDeletionSchema,
@@ -252,6 +253,7 @@ FOR EACH ROW WHEN (OLD.generation IS DISTINCT FROM NEW.generation) EXECUTE FUNCT
 	hostedCaptureSchema,
 	hostedDirectActivitySchemaV36,
 	hostedQueryAuthoritySchemaV37,
+	`ALTER TABLE shared_query_permits ALTER COLUMN project_id DROP NOT NULL`,
 }
 
 // sqliteMetadataHas reports whether metadata holds key, and value when one is given.

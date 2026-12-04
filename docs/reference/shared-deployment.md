@@ -145,6 +145,14 @@ For a fleet-wide upgrade, pause producers, wait for expected events to become qu
 
 Hosted live admission checks a short-lived snapshot of policy and usage before buffering. Workers can admit events ahead of the published usage ledger and exceed the shared event or exception allowance. Exception counts reflect unique rows from published native commits. [Hosted usage accounting](../design/hosted-architecture.md#usage) · [Interactive query limits](tenants.md#interactive-query-limits)
 
+## Hosted query admission
+
+Interactive SQL, catalog, and profile calls reserve a worker slot and a tenant slot. PostgreSQL counts granted slots across workers against the effective tenant concurrency limit. A worker can reuse a granted slot for up to five seconds from its original grant, with at most two idle seconds between queries. A slot serves one query at a time and stays reserved while the native call runs. Another worker can receive a capacity refusal while a slot is idle.
+
+Each project has its own activity ticket. Creating a ticket checks the project and tenant fences in PostgreSQL. The worker can share a ticket among requests in the same project and worker incarnation for up to 30 seconds, with at most eight idle seconds between queries. Project cleanup waits for outstanding tickets, including queries that have received cancellation but still have a live native call. A query with both a current tenant slot and a current project ticket uses worker-local admission. A cold or expired slot or ticket requires PostgreSQL.
+
+Requests recheck project and credential authority before dispatch. Workers apply a changed tenant policy when the authority cache refreshes and stop reusing slots granted with different limits. A worker stops admitting on an authority sample once it reaches three seconds old. With a stable policy and working PostgreSQL leases, grants cannot exceed the tenant's configured concurrency. After a decrease, outstanding grants can admit up to their earlier tenant ceiling during the authority cache window, up to 64 per tenant. Already-running native calls keep their slots until return, with the expiry behavior below.
+
 ## Native timeouts and worker supervision
 
 The SQL deadline normally interrupts CPU execution. Native database and network calls are a separate boundary: a blocking PostgreSQL/libpq call or an in-flight object read can outlast context cancellation. Metadata connection, statement, lock, and TCP settings reduce those waits but do not make all native I/O immediately interruptible. A SQL timeout does not guarantee a prompt HTTP error response in every network failure.

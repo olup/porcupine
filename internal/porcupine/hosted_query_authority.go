@@ -95,8 +95,25 @@ func (s *Service) hostedQueryContext(ctx context.Context, cache *hostedCaptureCa
 	if err != nil {
 		return nil, err
 	}
+	var inc *hostedIncarnation
+	if s.hosted != nil {
+		inc = s.hosted.incarnation
+	}
+	incarnation, err := inc.current()
+	if err != nil {
+		return nil, apierr.New(503, "query worker activity unavailable")
+	}
+	checkIncarnation := func() error {
+		if current, err := inc.current(); err != nil || current != incarnation {
+			return apierr.New(503, "query worker activity unavailable")
+		}
+		return nil
+	}
 	policy := &hostedQueryPolicy{project: project, tenant: tenant}
 	policy.check = func(ctx context.Context) error {
+		if err := checkIncarnation(); err != nil {
+			return err
+		}
 		if current, err := cache.hostedQueryCurrent(credential, generation); current || err != nil {
 			return err
 		}
@@ -129,7 +146,7 @@ func (s *Service) hostedQueryContext(ctx context.Context, cache *hostedCaptureCa
 					return apierr.New(503, "project authority unavailable")
 				}
 				credential, generation, policy.tenant = currentCredential, currentGeneration, currentTenant
-				return nil
+				return checkIncarnation()
 			}
 		}
 		return apierr.New(503, "project authority unavailable")
@@ -137,11 +154,16 @@ func (s *Service) hostedQueryContext(ctx context.Context, cache *hostedCaptureCa
 	if err := policy.check(ctx); err != nil {
 		return nil, err
 	}
-	tenant = policy.tenant
-	limits := query.InteractiveQueryConfig{
+	ctx = context.WithValue(ctx, hostedQueryPolicyKey{}, policy)
+	return query.WithHostedAuthority(ctx, project, policy.tenant.ID, incarnation, hostedQueryLimits(policy.tenant), func(ctx context.Context) (query.InteractiveQueryConfig, error) {
+		err := policy.check(ctx)
+		return hostedQueryLimits(policy.tenant), err
+	}), nil
+}
+
+func hostedQueryLimits(tenant Tenant) query.InteractiveQueryConfig {
+	return query.InteractiveQueryConfig{
 		MaxConcurrent: tenant.Budgets.HotQueryMaxConcurrent, TimeoutMS: tenant.Budgets.HotQueryTimeoutMS,
 		MaxRows: tenant.Budgets.HotQueryMaxRows, MaxResultBytes: tenant.Budgets.HotQueryMaxResultBytes,
 	}
-	ctx = context.WithValue(ctx, hostedQueryPolicyKey{}, policy)
-	return query.WithHostedAuthority(ctx, project, tenant.ID, limits, policy.check), nil
 }

@@ -16,21 +16,23 @@ import (
 var columns = []string{"live_events", "import_events", "query_count", "query_micros", "export_bytes", "pipeline_bytes", "webhook_success"}
 
 type Recorder struct {
-	DB       *sql.DB
-	SourceID string
-	Clock    func() time.Time
-	mu       sync.Mutex
-	observe  sync.Mutex
-	active   map[string]*Execution
+	DB         *sql.DB
+	SourceID   string
+	Clock      func() time.Time
+	mu         sync.Mutex
+	observe    sync.Mutex
+	active     map[string]*Execution
+	batchLimit int
 }
 
 type Execution struct {
-	recorder *Recorder
-	id       string
-	started  time.Time
-	mu       sync.Mutex
-	ended    bool
-	elapsed  int64
+	recorder                        *Recorder
+	id                              string
+	tenant, project, day, operation string
+	started                         time.Time
+	mu                              sync.Mutex
+	ended                           bool
+	elapsed                         int64
 }
 
 func NewID() string {
@@ -119,22 +121,28 @@ func (r *Recorder) addTx(ctx context.Context, tx *sql.Tx, tenant, project string
 	return nil
 }
 
-// StartExecution commits the admitted count before any backend call. A crash
-// before its final observation leaves an unresolved record and a duration floor.
+// StartExecution records an admission before the backend call. The standalone
+// recorder commits it immediately. Hosted recorders publish it at observation.
 func (r *Recorder) StartExecution(ctx context.Context, tenant, project, operation string) (*Execution, error) {
 	if operation != "sql" && operation != "catalog" && operation != "profile" {
 		return nil, errors.New("invalid usage operation")
 	}
+	if !validID(tenant) || !validID(project) {
+		return nil, errors.New("invalid usage execution scope")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	at := r.Clock().UTC()
 	id := NewID()
+	if r.batchLimit > 0 {
+		return r.startBatchedExecution(id, tenant, project, Day(at), operation)
+	}
 	tx, err := r.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	if !validID(tenant) || !validID(project) {
-		return nil, errors.New("invalid usage execution scope")
-	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO usage_executions(id,tenant_id,project_id,day_start,operation,last_observed_at) VALUES($1,$2,$3,$4,$5,$6)`, id, tenant, project, Day(at), operation, Stamp(at))
 	if err != nil {
 		return nil, err
@@ -187,6 +195,9 @@ func (r *Recorder) Observe(ctx context.Context) error {
 		active = append(active, e)
 	}
 	r.mu.Unlock()
+	if r.batchLimit > 0 {
+		return r.observeBatch(ctx, active)
+	}
 	for _, e := range active {
 		if err := r.observeExecution(ctx, e); err != nil {
 			return err

@@ -53,15 +53,15 @@ type ResponseBounds struct {
 type hostedAuthorityKey struct{}
 
 type hostedAuthority struct {
-	project, tenant string
-	limits          InteractiveQueryConfig
-	check           func(context.Context) error
+	project, tenant, incarnation string
+	limits                       InteractiveQueryConfig
+	check                        func(context.Context) (InteractiveQueryConfig, error)
 }
 
-// WithHostedAuthority supplies the pre-queue policy and a request guard.
-// PostgreSQL still decides the effective budgets and grants the shared permit.
-func WithHostedAuthority(ctx context.Context, project, tenant string, limits InteractiveQueryConfig, check func(context.Context) error) context.Context {
-	return context.WithValue(ctx, hostedAuthorityKey{}, hostedAuthority{project: project, tenant: tenant, limits: limits, check: check})
+// WithHostedAuthority supplies the pre-queue policy and a guard that returns
+// the current tenant policy. New leases are granted by PostgreSQL.
+func WithHostedAuthority(ctx context.Context, project, tenant, incarnation string, limits InteractiveQueryConfig, check func(context.Context) (InteractiveQueryConfig, error)) context.Context {
+	return context.WithValue(ctx, hostedAuthorityKey{}, hostedAuthority{project: project, tenant: tenant, incarnation: incarnation, limits: limits, check: check})
 }
 
 func (r *Runtime) authority(ctx context.Context, project string) (hostedAuthority, bool) {
@@ -133,8 +133,14 @@ func (r *Runtime) run(ctx context.Context, project string, operation operation, 
 	}()
 	deadline, _ := native.Deadline()
 	if authority, ok := r.authority(ctx, project); ok {
-		if err := authority.check(native); err != nil {
+		current, err := authority.check(native)
+		if err != nil {
+			release.permit.reuseUntil = time.Time{}
 			return ResponseBounds{}, err
+		}
+		if limits.Effective(current) != limits {
+			release.permit.reuseUntil = time.Time{}
+			return ResponseBounds{}, apierr.New(503, "query limits changed during admission")
 		}
 	}
 	started = time.Now()
@@ -148,6 +154,7 @@ func (r *Runtime) run(ctx context.Context, project string, operation operation, 
 }
 
 type reservation struct {
+	permit   *permit
 	tenant   string
 	returned func() error
 	finish   func() error
@@ -202,15 +209,41 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 		return nil, InteractiveQueryConfig{}, reservation{}, err
 	}
 	if cached {
-		if err := authority.check(ctx); err != nil {
+		current, err := authority.check(ctx)
+		if err != nil {
 			releaseSlot()
 			return nil, InteractiveQueryConfig{}, reservation{}, err
 		}
+		limits = r.limits.Effective(current)
 	}
 	var permit *permit
 	if r.worker != "" {
 		phases.enter(phaseSharedPermit)
-		limits, permit, err = r.acquirePermit(ctx, project, tenant)
+		var ticket *projectTicket
+		if cached {
+			ticket = r.hosted.takeProject(project, tenant, authority.incarnation)
+			permit = r.hosted.takeIdle(project, tenant, limits)
+		}
+		if permit == nil {
+			var granted InteractiveQueryConfig
+			granted, permit, err = r.acquirePermit(ctx, project, tenant, cached, ticket, authority.incarnation)
+			if cached {
+				limits = limits.Effective(granted)
+			} else {
+				limits = granted
+			}
+			if err != nil && ticket != nil {
+				r.returnProject(ticket, true)
+			}
+		} else if ticket != nil {
+			permit.ticket = ticket
+		} else {
+			permit.ticket, err = r.acquireProject(ctx, project, tenant, authority.incarnation)
+			if err != nil {
+				r.hosted.noteReturn(permit)
+				_ = r.releasePermit(permit)
+			}
+		}
 		if err != nil {
 			if phases != nil && errors.Is(err, errTenantFull) {
 				phases.refuse("tenant")
@@ -236,10 +269,23 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 		}
 		stopped := returned()
 		cancel()
-		if r.hosted != nil {
-			r.hosted.noteReturn(permit)
+		var cleanupErr error
+		healthy := cached && stopped == nil && !permit.reuseUntil.IsZero() && r.keeper.allow(project) == nil
+		if permit.ticket != nil && r.returnProject(permit.ticket, healthy) {
+			permit.retiredTicket = permit.ticket
 		}
-		cleanupErr := r.releasePermit(permit)
+		if !healthy || !r.keepIdle(permit) {
+			if r.hosted != nil {
+				r.hosted.noteReturn(permit)
+			}
+			if healthy {
+				go r.releasePermit(permit)
+			} else {
+				cleanupErr = r.releasePermit(permit)
+			}
+		} else if permit.retiredTicket != nil {
+			go r.releaseProject(permit.retiredTicket)
+		}
 		releaseSlot()
 		if q := r.keeper.complete(permit, cleanupErr); q != nil {
 			go r.recoverProject(permit.project, q.pending)
@@ -258,7 +304,7 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 		return lake.WithHostedQueryTrace(native, func(phase string, engineID uint64) {
 			phases.trace(phase)
 			r.keeper.phase(permit, phase, engineID)
-		}), limits, reservation{tenant: tenant, returned: returned, finish: finish}, nil
+		}), limits, reservation{permit: permit, tenant: tenant, returned: returned, finish: finish}, nil
 	}
 	if phases != nil {
 		native = lake.WithHostedQueryTrace(native, func(phase string, _ uint64) { phases.trace(phase) })
