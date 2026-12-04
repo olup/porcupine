@@ -46,7 +46,7 @@ func (b *Buffer) scheduleGrouped(now, cutoff time.Time, flushEvents int, wait *t
 		if len(p.ready) > 0 {
 			batch := p.ready[0]
 			oldest, size = batch.oldest, batch.bytes
-			immediate = immediate || batch.recoverFirst || p.retryUpload
+			immediate = immediate || batch.recoverFirst
 			// A deferred flush leaves admission open, and its sealed batches
 			// still count toward the project's row and byte limits.
 			if !immediate && !p.retryAt.IsZero() && !p.admissionBlocked {
