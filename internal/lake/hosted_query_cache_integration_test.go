@@ -117,10 +117,23 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 		t.Fatalf("projects did not get separate engines: selected=%d sibling=%d", engineID, siblingEngine)
 	}
 
+	olderHead, err := store.lookupHostedQueryHead(ctx, project)
+	if err != nil {
+		t.Fatal(err)
+	}
 	appendCompactionTestEvents(t, otherWriter, coordinator, selected, checkpoint, 2, 1)
 	want = append(want, "batch-2-first", "batch-2-second")
 	if phases := read(project, want...); phases["catalog_cache_refresh"] != engineID || phases["native_execute"] != engineID {
 		t.Fatalf("append did not refresh engine %d: %v", engineID, phases)
+	}
+	leased, release, err := store.leaseHostedQueryEngine(ctx, olderHead)
+	if err != nil {
+		t.Fatal("lease using the pre-append catalog head", err)
+	}
+	leasedID, leasedSnapshot := leased.engineID, leased.query.head.snapshot
+	release()
+	if leasedID != engineID || leasedSnapshot != olderHead.snapshot+1 {
+		t.Fatalf("lease using pre-append snapshot %d used engine %d at snapshot %d, want engine %d at snapshot %d", olderHead.snapshot, leasedID, leasedSnapshot, engineID, olderHead.snapshot+1)
 	}
 	preCompact := compactionTestSnapshot(t, writer, selected)
 	beforeRewrite := objectGets.Load()
@@ -136,16 +149,56 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 		t.Fatal("query did not fetch the replacement Parquet after compaction")
 	}
 
-	owner := acquireFenceSession(t, coordinator, selected.Key)
-	fence := owner.Fence(selected.StreamID)
-	if err := writer.AdvanceWriteFence(ctx, fence); err != nil {
-		t.Fatal(err)
+	readCount := func(want string) {
+		t.Helper()
+		result, err := reader.Query(ctx, project, `SELECT count(*) AS event_count FROM events`, nil, limits)
+		if err != nil || len(result.Data) != 1 || string(result.Data[0]["event_count"]) != `"`+want+`"` {
+			t.Fatalf("event count = %+v, %v, want %s", result, err, want)
+		}
 	}
+	readCount("6")
+	snapshot := func() (id, nextFile, schemaVersion, activeFiles int64) {
+		t.Helper()
+		err := writer.SharedCatalog.QueryRowContext(ctx, compactionTestSQL(selected, `SELECT snapshot_id,next_file_id,schema_version,
+ (SELECT count(*) FROM meta.ducklake_data_file d JOIN meta.ducklake_table t USING(table_id)
+  WHERE t.table_name='current_events' AND d.end_snapshot IS NULL)
+FROM meta.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1`)).Scan(&id, &nextFile, &schemaVersion, &activeFiles)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id, nextFile, schemaVersion, activeFiles
+	}
+	beforeDelete, nextFile, schemaVersion, files := snapshot()
+	if files != 1 {
+		t.Fatalf("compaction left %d active event files, want one", files)
+	}
+	owner := acquireFenceSession(t, coordinator, selected.Key)
+	// Retire the compacted file as a unit, without writing the additional
+	// tombstones produced by the event mutation API.
+	err = writer.runHostedMaintenance(ctx, owner, func(ctx context.Context, fence ProjectWriteFence, _ HostedProjectScope, open func() (*ProjectLake, error)) error {
+		p, err := open()
+		if err != nil {
+			return err
+		}
+		return p.hostedMaintenanceStatement(ctx, owner, fence, `DELETE FROM lake.current_events`, false, &DuckLakeMaintenanceStats{})
+	})
+	if err != nil {
+		t.Fatal("retire compacted event file", err)
+	}
+	if id, file, version, active := snapshot(); id != beforeDelete+1 || file != nextFile || version != schemaVersion || active != 0 {
+		t.Fatalf("after retirement got snapshot %d, next file ID %d, schema version %d and %d active files, want %d, %d, %d and 0", id, file, version, active, beforeDelete+1, nextFile, schemaVersion)
+	}
+	if phases := read(project); phases["engine_publish"] == 0 || phases["engine_publish"] == engineID || phases["native_execute"] != phases["engine_publish"] {
+		t.Fatalf("file retirement did not replace engine %d: %v", engineID, phases)
+	}
+	readCount("0")
+
+	fence := owner.Fence(selected.StreamID)
 	seal, err := writer.SealHostedProject(ctx, fence)
 	if err != nil {
 		t.Fatal(err)
 	}
-	requireDenied := func(state string) {
+	requireDenied := func(project, state string) {
 		t.Helper()
 		var phases []string
 		traced := WithHostedQueryTrace(ctx, func(phase string, _ uint64) { phases = append(phases, phase) })
@@ -154,7 +207,7 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 			t.Fatalf("%s project query returned %+v, %v with phases %v", state, result, err, phases)
 		}
 	}
-	requireDenied("sealed")
+	requireDenied(project, "sealed")
 	if err := writer.AcknowledgeNativeEffects(ctx, fence, selected, seal.FinalSequence); err != nil {
 		t.Fatal(err)
 	}
@@ -164,10 +217,21 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 	if err := writer.DropSealedHostedProject(ctx, seal); err != nil {
 		t.Fatal(err)
 	}
-	requireDenied("deleted")
+	requireDenied(project, "deleted")
 	if phases := read(sibling.Key.ProjectID, "batch-9-first", "batch-9-second"); phases["catalog_cache_hit"] != siblingEngine {
 		t.Fatalf("selected project removal disturbed sibling engine %d: %v", siblingEngine, phases)
 	}
+	const updateFingerprint = `UPDATE pc_native_sources SET fingerprint=$1 WHERE source_id=$2`
+	fingerprint := store.registry.(*postgresNativeRegistry).fingerprint
+	if _, err := writer.SharedCatalog.ExecContext(ctx, updateFingerprint, "changed fixture fingerprint", config.SharedSourceID); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := writer.SharedCatalog.ExecContext(ctx, updateFingerprint, fingerprint, config.SharedSourceID); err != nil {
+			t.Error(err)
+		}
+	}()
+	requireDenied(sibling.Key.ProjectID, "changed source fingerprint")
 }
 
 type hostedQueryCacheHTTPClient func(*http.Request) (*http.Response, error)

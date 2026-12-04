@@ -81,12 +81,14 @@ SELECT p.ready<>0,p.deleted<>0,h.stream_id,h.state IS NOT DISTINCT FROM 'open',
        coalesce(h.identity_ready,false),latest.snapshot_id,latest.snapshot_time,
        latest.schema_version,latest.next_catalog_id,latest.next_file_id,`+hostedQuerySettingsSQL(schema)+`
 FROM pc_native_projects p
+JOIN pc_native_sources n USING(source_id)
 LEFT JOIN pc_native_hosted_streams h USING(source_id,project_id,catalog_id)
 LEFT JOIN LATERAL (
  SELECT snapshot_id,snapshot_time,schema_version,next_catalog_id,next_file_id
  FROM `+schema+`.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1
 ) latest ON true
-WHERE p.source_id=$1 AND p.project_id=$2 AND p.catalog_id=$3`, pgx.QueryExecModeExec, key.SourceID, project, catalogID).Scan(
+WHERE p.source_id=$1 AND p.project_id=$2 AND p.catalog_id=$3 AND n.fingerprint=$4 AND n.encrypted=$5`,
+		pgx.QueryExecModeExec, key.SourceID, project, catalogID, registry.fingerprint, s.Config.Encrypted).Scan(
 		&ready, &deleted, &stream, &open, &identityReady, &snapshot, &snapshotTime,
 		&schemaVersion, &nextCatalogID, &nextFileID, &head.settings)
 	if err != nil {
@@ -158,6 +160,7 @@ func (s *DuckLakeStore) evictIdleHostedQuery(ctx context.Context, project string
 
 func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, head hostedQueryHead) (*ProjectLake, func(), error) {
 	key := hostedQueryEngineKey(head.scope.Key.ProjectID)
+	var recheckedAgainst hostedQueryHead
 	for {
 		if err := s.Mu.Lock(ctx); err != nil {
 			return nil, nil, err
@@ -171,7 +174,7 @@ func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, head hostedQ
 			if err := waitHostedQueryEngine(ctx, pending.done); err != nil {
 				return nil, nil, err
 			}
-			if pending.err != nil {
+			if pending.err != nil && !errors.Is(pending.err, context.Canceled) && !errors.Is(pending.err, context.DeadlineExceeded) {
 				return nil, nil, pending.err
 			}
 			continue
@@ -186,6 +189,18 @@ func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, head hostedQ
 				return nil, nil, err
 			}
 			return p, release, nil
+		}
+		if p != nil && p.query.head.scope == head.scope && p.query.head.snapshot > head.snapshot && p.query.head != recheckedAgainst {
+			// Another reader may have published a newer head while we waited.
+			// Recheck before closing its engine or accepting a restored head.
+			recheckedAgainst = p.query.head
+			s.Mu.Unlock()
+			current, err := s.lookupHostedQueryHead(ctx, head.scope.Key.ProjectID)
+			if err != nil {
+				return nil, nil, err
+			}
+			head = current
+			continue
 		}
 		if p != nil && len(p.leases) != 0 {
 			if p.query.idle == nil {
@@ -245,12 +260,17 @@ func waitHostedQueryEngine(ctx context.Context, done <-chan struct{}) error {
 func (s *DuckLakeStore) refreshHostedQueryEngine(ctx context.Context, p *ProjectLake, head hostedQueryHead) (*ProjectLake, error) {
 	if p != nil {
 		previous := p.query.head
+		// DuckLake caches table statistics by the next file ID. A whole-file
+		// delete can change those statistics without advancing that ID.
 		if previous.scope == head.scope && previous.settings == head.settings && previous.snapshot < head.snapshot &&
-			previous.witness.schemaVersion == head.witness.schemaVersion && previous.witness.nextFileID <= head.witness.nextFileID &&
+			previous.witness.schemaVersion == head.witness.schemaVersion && previous.witness.nextFileID < head.witness.nextFileID &&
 			previous.witness.time.Before(head.witness.time) {
 			HostedQueryPhase(ctx, "catalog_cache_refresh", p.engineID)
 			if err := p.query.catalog.refresh(ctx, p.DB, head); err != nil {
 				_ = p.close()
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				return nil, errHostedQueryCacheUnavailable
 			}
 			p.query.head = head
