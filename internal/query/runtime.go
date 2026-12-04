@@ -55,12 +55,12 @@ type hostedAuthorityKey struct{}
 type hostedAuthority struct {
 	project, tenant string
 	limits          InteractiveQueryConfig
-	check           func() error
+	check           func(context.Context) error
 }
 
 // WithHostedAuthority supplies the pre-queue policy and a request guard.
 // PostgreSQL still decides the effective budgets and grants the shared permit.
-func WithHostedAuthority(ctx context.Context, project, tenant string, limits InteractiveQueryConfig, check func() error) context.Context {
+func WithHostedAuthority(ctx context.Context, project, tenant string, limits InteractiveQueryConfig, check func(context.Context) error) context.Context {
 	return context.WithValue(ctx, hostedAuthorityKey{}, hostedAuthority{project: project, tenant: tenant, limits: limits, check: check})
 }
 
@@ -133,7 +133,7 @@ func (r *Runtime) run(ctx context.Context, project string, operation operation, 
 	}()
 	deadline, _ := native.Deadline()
 	if authority, ok := r.authority(ctx, project); ok {
-		if err := authority.check(); err != nil {
+		if err := authority.check(native); err != nil {
 			return ResponseBounds{}, err
 		}
 	}
@@ -202,7 +202,7 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 		return nil, InteractiveQueryConfig{}, reservation{}, err
 	}
 	if cached {
-		if err := authority.check(); err != nil {
+		if err := authority.check(ctx); err != nil {
 			releaseSlot()
 			return nil, InteractiveQueryConfig{}, reservation{}, err
 		}

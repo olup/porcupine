@@ -34,14 +34,17 @@ func TestSharedHostedQueryAuthorityCache(t *testing.T) {
 	b.oauth = &oauthRuntime{}
 	cache := &hostedCaptureCache{db: b.control, clock: b.clock}
 	b.hosted = &hostedRuntime{capture: cache}
+	mcpToken := "pc_at_" + strings.Repeat("m", 43)
 	var inc *hostedIncarnation
-	invalidateOnRegister := false
+	var onRegister func(context.Context, *sql.Tx) error
 	register := func(ctx context.Context, tx *sql.Tx, project, id string) error {
-		err := inc.registerTx(ctx, tx, project, id)
-		if invalidateOnRegister {
-			b.invalidateHostedCapture()
+		if err := inc.registerTx(ctx, tx, project, id); err != nil {
+			return err
 		}
-		return err
+		if onRegister != nil {
+			return onRegister(ctx, tx)
+		}
+		return nil
 	}
 	if err := b.queries.UseHostedActivity(register, finishHostedProjectActivity, func(context.Context, string) bool { return true }); err != nil {
 		t.Fatal(err)
@@ -54,7 +57,6 @@ func TestSharedHostedQueryAuthorityCache(t *testing.T) {
 		return nil
 	}}}
 	apiToken := "pc_at_" + strings.Repeat("a", 43)
-	mcpToken := "pc_at_" + strings.Repeat("m", 43)
 	exec := func(statement string, args ...any) {
 		t.Helper()
 		if _, err := a.control.ExecContext(ctx, statement, args...); err != nil {
@@ -91,7 +93,7 @@ VALUES($1,'query-reader',$2,'events:read','["a"]',$5,$6),($3,'query-reader',$4,'
 		return w
 	}
 	const schema = "/api/v1/projects/a/schema"
-	const sql = "/api/v1/projects/a/query"
+	const queryPath = "/api/v1/projects/a/query"
 	schemaRows := func(want int) {
 		t.Helper()
 		w := call(http.MethodGet, schema, apiToken, false, 200)
@@ -101,22 +103,33 @@ VALUES($1,'query-reader',$2,'events:read','["a"]',$5,$6),($3,'query-reader',$4,'
 		}
 	}
 	schemaRows(1000)
-	call(http.MethodPost, sql, apiToken, false, 200)
-	call(http.MethodPost, sql, apiToken, true, 401)
-	call(http.MethodPost, sql, mcpToken, true, 200)
-	call(http.MethodPost, sql, mcpToken, false, 401)
+	call(http.MethodPost, queryPath, apiToken, false, 200)
+	call(http.MethodPost, queryPath, apiToken, true, 401)
+	call(http.MethodPost, queryPath, mcpToken, true, 200)
+	call(http.MethodPost, queryPath, mcpToken, false, 401)
 	call(http.MethodPost, "/api/v1/projects/c/query", apiToken, false, 403)
 	exec(`UPDATE tenants SET hot_query_max_rows=7 WHERE id='one'`)
 	schemaRows(1000)
-	call(http.MethodPost, sql, apiToken, false, 200)
+	call(http.MethodPost, queryPath, apiToken, false, 200)
 	if limits.MaxRows != 7 {
 		t.Fatalf("the permit used the cached row budget: %+v", limits)
 	}
 	refresh()
 	schemaRows(7)
-	invalidateOnRegister = true
-	call(http.MethodPost, sql, apiToken, false, 503)
-	invalidateOnRegister = false
+	onRegister = func(ctx context.Context, _ *sql.Tx) error {
+		if _, err := a.control.ExecContext(ctx, `UPDATE tenants SET hot_query_max_rows=12 WHERE id='two'`); err != nil {
+			return err
+		}
+		return cache.refresh(ctx)
+	}
+	call(http.MethodPost, queryPath, apiToken, false, 200)
+	onRegister = func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM oauth_tokens WHERE token_hash=$1`, hash(mcpToken))
+		b.invalidateHostedCapture()
+		return err
+	}
+	call(http.MethodPost, queryPath, mcpToken, true, 401)
+	onRegister = nil
 	var permits, activities int
 	err := a.control.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM shared_query_permits), (SELECT count(*) FROM hosted_project_activity)`).Scan(&permits, &activities)
 	if err != nil || permits != 0 || activities != 0 {
@@ -126,18 +139,18 @@ VALUES($1,'query-reader',$2,'events:read','["a"]',$5,$6),($3,'query-reader',$4,'
 
 	// The authoritative permit still fences SQL before a remote poll.
 	exec(`INSERT INTO project_deletions(project_id,tenant_id,completed) VALUES('a','one',0)`)
-	call(http.MethodPost, sql, apiToken, false, 404)
-	if reads != 3 {
+	call(http.MethodPost, queryPath, apiToken, false, 404)
+	if reads != 4 {
 		t.Fatalf("a denied request executed native work: reads=%d", reads)
 	}
 	refresh()
 	call(http.MethodGet, schema, apiToken, false, 404)
 	exec(`UPDATE access_keys SET revoked_at='now' WHERE id='query-reader'`)
 	refresh()
-	call(http.MethodPost, sql, apiToken, false, 401)
-	call(http.MethodPost, sql, mcpToken, true, 401)
+	call(http.MethodPost, queryPath, apiToken, false, 401)
+	call(http.MethodPost, queryPath, mcpToken, true, 401)
 	cache.checked = time.Now().Add(-hostedCaptureFreshness)
-	call(http.MethodPost, sql, apiToken, false, 503)
+	call(http.MethodPost, queryPath, apiToken, false, 503)
 }
 
 func TestSharedHostedQueryAuthorityExternalBinding(t *testing.T) {
@@ -153,16 +166,17 @@ func TestSharedHostedQueryAuthorityExternalBinding(t *testing.T) {
 	}
 	resource := b.resources.apiResource
 	token := f.token(t, "reader", "one", "events:read", resource, "a")
-	v, lease, err := b.authenticateHostedQuery(ctx, cache, token, resource)
+	v, err := b.authenticateHostedQuery(ctx, cache, token, resource)
 	if err != nil || !auth.Authorize(v.actor, "events:read", "a") || auth.Authorize(v.actor, "events:read", "c") {
 		t.Fatalf("unexpected signed authority: %+v, %v", v.actor, err)
 	}
-	work, err := b.hostedQueryContext(ctx, cache, "a", v, lease)
+	access := auth.OperationAccess{Permission: "events:read", ProjectParameter: "id"}
+	work, err := b.hostedQueryContext(ctx, cache, "a", v, access)
 	if err != nil {
 		t.Fatal(err)
 	}
 	policy, _ := cachedHostedQueryPolicy(work, "a")
-	if _, _, err = b.authenticateHostedQuery(ctx, cache, token, b.resources.mcpResource); err == nil {
+	if _, err = b.authenticateHostedQuery(ctx, cache, token, b.resources.mcpResource); err == nil {
 		t.Fatal("an API grant authenticated the MCP resource")
 	}
 	if _, err = a.control.ExecContext(ctx, `UPDATE projects SET tenant_id='two' WHERE id='a'`); err != nil {
@@ -171,16 +185,16 @@ func TestSharedHostedQueryAuthorityExternalBinding(t *testing.T) {
 	if err = cache.refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err = policy.check(); queryStatus(err) != 503 {
+	if err = policy.check(work); queryStatus(err) != 401 {
 		t.Fatalf("queued authority survived a change of ownership: %v", err)
 	}
-	if _, _, err = b.authenticateHostedQuery(ctx, cache, token, resource); queryStatus(err) != 403 {
+	if _, err = b.authenticateHostedQuery(ctx, cache, token, resource); queryStatus(err) != 403 {
 		t.Fatalf("the signed grant followed a project into another tenant: %v", err)
 	}
 	f.broken.Store(true)
 	f.now.Store(f.clock.Add(2 * time.Hour).UnixMilli())
 	fresh := f.token(t, "reader", "two", "events:read", resource, "a")
-	if _, _, err = b.authenticateHostedQuery(ctx, cache, fresh, resource); !errors.Is(err, auth.ErrExternalKeysUnavailable) {
+	if _, err = b.authenticateHostedQuery(ctx, cache, fresh, resource); !errors.Is(err, auth.ErrExternalKeysUnavailable) {
 		t.Fatalf("expected the issuer key error, got %v", err)
 	}
 }

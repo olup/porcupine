@@ -16,11 +16,11 @@ type hostedQueryPolicyKey struct{}
 type hostedQueryPolicy struct {
 	project string
 	tenant  Tenant
-	check   func() error
+	check   func(context.Context) error
 }
 
-func cachedHostedQueryPolicy(ctx context.Context, project string) (hostedQueryPolicy, bool) {
-	policy, ok := ctx.Value(hostedQueryPolicyKey{}).(hostedQueryPolicy)
+func cachedHostedQueryPolicy(ctx context.Context, project string) (*hostedQueryPolicy, bool) {
+	policy, ok := ctx.Value(hostedQueryPolicyKey{}).(*hostedQueryPolicy)
 	return policy, ok && policy.project == project
 }
 
@@ -32,17 +32,24 @@ func hostedQueryAuthorityOperation(op string) bool {
 	return false
 }
 
-func (s *Service) authenticateHostedQuery(ctx context.Context, cache *hostedCaptureCache, raw, resource string) (hostedCaptureAuthority, hostedCaptureLease, error) {
+type hostedQueryCredential struct {
+	raw, resource string
+	actor         auth.Principal
+	expires       time.Time
+	generation    uint64
+}
+
+func (s *Service) authenticateHostedQuery(ctx context.Context, cache *hostedCaptureCache, raw, resource string) (hostedQueryCredential, error) {
 	var external *auth.ExternalGrant
 	if s.externalAuthEnabled() && !strings.HasPrefix(raw, serviceKeyPrefix) {
 		// Signing keys can change independently of the PostgreSQL authority version.
 		var err error
 		external, err = s.verifyExternalResource(ctx, raw, resource)
 		if err != nil {
-			return hostedCaptureAuthority{}, hostedCaptureLease{}, err
+			return hostedQueryCredential{}, err
 		}
 	}
-	return cache.resolveAuthority(ctx, hostedAuthorityKey(hostedQueryCredentialKind, raw, resource), func(ctx context.Context) (v hostedCaptureAuthority, err error) {
+	v, lease, err := cache.resolveAuthority(ctx, hostedAuthorityKey(hostedQueryCredentialKind, raw, resource), func(ctx context.Context) (v hostedCaptureAuthority, err error) {
 		switch {
 		case external != nil:
 			v.actor, err = externalPrincipal(ctx, s.control, external, s.clock())
@@ -57,36 +64,84 @@ func (s *Service) authenticateHostedQuery(ctx context.Context, cache *hostedCapt
 		}
 		return v, err
 	})
+	return hostedQueryCredential{raw: raw, resource: resource, actor: v.actor, expires: v.expires, generation: lease.generation}, err
 }
 
-func (s *Service) hostedQueryContext(ctx context.Context, cache *hostedCaptureCache, project string, credential hostedCaptureAuthority, authentication hostedCaptureLease) (context.Context, error) {
+func (s *Service) hostedQueryTenant(ctx context.Context, cache *hostedCaptureCache, project string) (Tenant, uint64, error) {
 	v, policyLease, err := cache.resolveAuthority(ctx, hostedAuthorityKey(hostedQueryProjectKind, project, ""), func(ctx context.Context) (hostedCaptureAuthority, error) {
 		tenant, err := scanTenant(s.control.QueryRowContext(ctx, `SELECT `+tenantColumns+` FROM tenants WHERE id=(SELECT t.id `+activeProjectByID+`)`, pgx.QueryExecModeExec, project))
 		return hostedCaptureAuthority{queryTenant: tenant}, hostedCaptureProjectError(err)
 	})
+	if err == auth.ErrUnavailable {
+		err = apierr.New(503, "project authority unavailable")
+	}
+	return v.queryTenant, policyLease.generation, err
+}
+
+func (c *hostedCaptureCache) hostedQueryCurrent(credential hostedQueryCredential, policyGeneration uint64) (bool, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if time.Since(c.checked) >= hostedCaptureFreshness {
+		return false, apierr.New(503, "project authority unavailable")
+	}
+	if !credential.expires.IsZero() && !c.clock().Before(credential.expires) {
+		return false, apierr.New(401, "invalid access credential")
+	}
+	return credential.generation == c.generation && policyGeneration == c.generation, nil
+}
+
+func (s *Service) hostedQueryContext(ctx context.Context, cache *hostedCaptureCache, project string, credential hostedQueryCredential, access auth.OperationAccess) (context.Context, error) {
+	tenant, generation, err := s.hostedQueryTenant(ctx, cache, project)
 	if err != nil {
-		if err == auth.ErrUnavailable {
-			err = apierr.New(503, "project authority unavailable")
-		}
 		return nil, err
 	}
-	check := func() error {
-		cache.mu.RLock()
-		defer cache.mu.RUnlock()
-		if authentication.generation != cache.generation || policyLease.generation != cache.generation ||
-			time.Since(cache.checked) >= hostedCaptureFreshness || !credential.expires.IsZero() && !cache.clock().Before(credential.expires) {
-			return apierr.New(503, "project authority unavailable")
+	policy := &hostedQueryPolicy{project: project, tenant: tenant}
+	policy.check = func(ctx context.Context) error {
+		if current, err := cache.hostedQueryCurrent(credential, generation); current || err != nil {
+			return err
 		}
-		return nil
+		// A change can affect another project or capture policy only. Read the
+		// request's authority again before letting it use the new generation.
+		work, cancel := context.WithTimeout(ctx, hostedCaptureFreshness)
+		defer cancel()
+		for work.Err() == nil {
+			currentCredential, err := s.authenticateHostedQuery(work, cache, credential.raw, credential.resource)
+			if err != nil {
+				if authenticationUnavailable(err) {
+					return apierr.New(503, "authentication temporarily unavailable")
+				}
+				return apierr.New(401, "invalid access credential")
+			}
+			if !access.Allows(currentCredential.actor, project, "") {
+				return apierr.New(403, "required permission and project access missing")
+			}
+			currentTenant, currentGeneration, err := s.hostedQueryTenant(work, cache, project)
+			if err != nil {
+				return err
+			}
+			current, err := cache.hostedQueryCurrent(currentCredential, currentGeneration)
+			if err != nil {
+				return err
+			}
+			if current {
+				// An existing permit and usage record belong to this tenant.
+				if currentTenant.ID != tenant.ID {
+					return apierr.New(503, "project authority unavailable")
+				}
+				credential, generation, policy.tenant = currentCredential, currentGeneration, currentTenant
+				return nil
+			}
+		}
+		return apierr.New(503, "project authority unavailable")
 	}
-	if err := check(); err != nil {
+	if err := policy.check(ctx); err != nil {
 		return nil, err
 	}
-	tenant := v.queryTenant
+	tenant = policy.tenant
 	limits := query.InteractiveQueryConfig{
 		MaxConcurrent: tenant.Budgets.HotQueryMaxConcurrent, TimeoutMS: tenant.Budgets.HotQueryTimeoutMS,
 		MaxRows: tenant.Budgets.HotQueryMaxRows, MaxResultBytes: tenant.Budgets.HotQueryMaxResultBytes,
 	}
-	ctx = context.WithValue(ctx, hostedQueryPolicyKey{}, hostedQueryPolicy{project: project, tenant: tenant, check: check})
-	return query.WithHostedAuthority(ctx, project, tenant.ID, limits, check), nil
+	ctx = context.WithValue(ctx, hostedQueryPolicyKey{}, policy)
+	return query.WithHostedAuthority(ctx, project, tenant.ID, limits, policy.check), nil
 }

@@ -219,8 +219,7 @@ func (s *Service) registerManagement(m *http.ServeMux) huma.API {
 			}
 		}
 		var a auth.Principal
-		var queryCredential hostedCaptureAuthority
-		var queryLease hostedCaptureLease
+		var queryCredential hostedQueryCredential
 		var queryCache *hostedCaptureCache
 		if s.hosted != nil && hostedQueryAuthorityOperation(ctx.Operation().OperationID) {
 			queryCache = s.hosted.capture
@@ -229,7 +228,7 @@ func (s *Service) registerManagement(m *http.ServeMux) huma.API {
 			if queryCache == nil {
 				a, err = s.authenticateResource(ctx.Context(), raw, resource)
 			} else {
-				queryCredential, queryLease, err = s.authenticateHostedQuery(ctx.Context(), queryCache, raw, resource)
+				queryCredential, err = s.authenticateHostedQuery(ctx.Context(), queryCache, raw, resource)
 				a = queryCredential.actor
 			}
 		}
@@ -263,7 +262,7 @@ func (s *Service) registerManagement(m *http.ServeMux) huma.API {
 			project := ctx.Param(access.ProjectParameter)
 			if queryCache != nil {
 				var child context.Context
-				child, err = s.hostedQueryContext(ctx.Context(), queryCache, project, queryCredential, queryLease)
+				child, err = s.hostedQueryContext(ctx.Context(), queryCache, project, queryCredential, access)
 				if err == nil {
 					ctx = huma.WithContext(ctx, child)
 				}

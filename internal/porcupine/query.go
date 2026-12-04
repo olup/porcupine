@@ -105,7 +105,7 @@ type AnalyticsQueryOutput struct{ Body AnalyticsQuery }
 
 func (s *Service) analyticsProject(ctx context.Context, id string) error {
 	if policy, ok := cachedHostedQueryPolicy(ctx, id); ok {
-		return policy.check()
+		return policy.check(ctx)
 	}
 	var exists int
 	if err := s.control.QueryRowContext(ctx, `SELECT count(*) FROM projects WHERE id=$1 AND NOT EXISTS(SELECT 1 FROM project_deletions WHERE project_id=$1)`, id).Scan(&exists); err != nil {
@@ -148,8 +148,10 @@ func (s *Service) analyticsSchema(ctx context.Context, input *AnalyticsSchemaInp
 		{"is_imported", "UTINYINT", "1 for historical imports; 0 for live ingestion."},
 	}
 	policy, cached := cachedHostedQueryPolicy(ctx, project)
-	tenant := policy.tenant
-	if !cached {
+	var tenant Tenant
+	if cached {
+		tenant = policy.tenant
+	} else {
 		tenant, err = s.projectTenant(ctx, project)
 		if err != nil {
 			return nil, err
