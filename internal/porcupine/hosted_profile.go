@@ -125,6 +125,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	if err := s.initializeHostedQueries(h.native, inc.registerTx, finishHostedProjectActivity); err != nil {
 		return nil, err
 	}
+	s.queries.UseHostedAdmission()
 	coordinator, err := lakeapi.NewPostgresProjectCoordinator(control, coordinatorConfig)
 	if err != nil {
 		return nil, err

@@ -226,7 +226,7 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 		}
 		if permit == nil {
 			var granted InteractiveQueryConfig
-			granted, permit, err = r.acquirePermit(ctx, project, tenant, cached, ticket, authority.incarnation)
+			granted, permit, err = r.acquirePermit(ctx, project, tenant, cached, ticket, authority.incarnation, limits)
 			if cached {
 				limits = limits.Effective(granted)
 			} else {
@@ -279,12 +279,12 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 				r.hosted.noteReturn(permit)
 			}
 			if healthy {
-				go r.releasePermit(permit)
+				r.scheduleHostedReturns()
 			} else {
 				cleanupErr = r.releasePermit(permit)
 			}
 		} else if permit.retiredTicket != nil {
-			go r.releaseProject(permit.retiredTicket)
+			r.scheduleHostedReturns()
 		}
 		releaseSlot()
 		if q := r.keeper.complete(permit, cleanupErr); q != nil {

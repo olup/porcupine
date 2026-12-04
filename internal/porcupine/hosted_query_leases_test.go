@@ -17,6 +17,7 @@ func configureTestQueryLeases(t *testing.T, services ...*Service) {
 		if err := s.queries.UseHostedActivity(inc.registerTx, finishHostedProjectActivity, func(context.Context, string) bool { return true }); err != nil {
 			t.Fatal(err)
 		}
+		s.queries.UseHostedAdmission()
 		t.Cleanup(func() {
 			s.queries.Drain()
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -90,6 +91,44 @@ func TestSharedHostedQueryLeasesReuseTenantSlotAndProjectFence(t *testing.T) {
 	var queries int
 	if err := a.control.QueryRowContext(ctx, `SELECT sum(query_count) FROM usage_rollups WHERE tenant_id='one'`).Scan(&queries); err != nil || queries != 3 {
 		t.Fatalf("published %d queries, want 3, error %v", queries, err)
+	}
+	a.queries.Drain()
+	if err := a.queries.ObserveHostedUsage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	err = a.control.QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM shared_query_permits WHERE tenant_id='one'),
+		(SELECT count(*) FROM hosted_project_activity WHERE project_id IN ('a','b'))`).Scan(&slots, &tickets)
+	if err != nil || slots != 0 || tickets != 0 {
+		t.Fatalf("after drain, tenant slots=%d project tickets=%d error=%v", slots, tickets, err)
+	}
+}
+
+func TestSharedHostedQueryAdmissionRollsBackOnExpiredIncarnation(t *testing.T) {
+	t.Parallel()
+	_, a, b := sharedQueryTestFixture(t)
+	configureTestQueryLeases(t, a, b)
+	ctx := t.Context()
+	if _, err := a.control.ExecContext(ctx, `INSERT INTO hosted_worker_incarnations(incarnation_id,expires_at,reclaim_after)
+VALUES('expired',clock_timestamp()-interval '1 second',clock_timestamp()+interval '1 minute')`); err != nil {
+		t.Fatal(err)
+	}
+	limits := query.InteractiveQueryConfig{MaxConcurrent: 1, TimeoutMS: 5000, MaxRows: 1000, MaxResultBytes: 1048576}
+	stale := query.WithHostedAuthority(ctx, "a", "one", "expired", limits, func(context.Context) (query.InteractiveQueryConfig, error) {
+		return limits, nil
+	})
+	if err := runLeasedQuery(stale, a, "a"); queryStatus(err) != http.StatusServiceUnavailable {
+		t.Fatalf("expired worker dispatched a query: %v", err)
+	}
+	var slots, tickets int
+	err := a.control.QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM shared_query_permits WHERE tenant_id='one'),
+		(SELECT count(*) FROM hosted_project_activity WHERE project_id='a')`).Scan(&slots, &tickets)
+	if err != nil || slots != 0 || tickets != 0 {
+		t.Fatalf("after failed admission, tenant slots=%d project tickets=%d error=%v", slots, tickets, err)
+	}
+	if err := runLeasedQuery(testQueryLeaseAuthority(ctx, "b", "one", 1), b, "b"); err != nil {
+		t.Fatalf("another worker could not take the tenant slot: %v", err)
 	}
 }
 

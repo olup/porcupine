@@ -61,7 +61,7 @@ func projectPolicy(ctx context.Context, db *sql.DB, project string) (string, Int
 
 // Shared admission serializes concurrent grants and policy changes on the
 // tenant row and locks the project against deletion.
-func (r *Runtime) acquirePermit(ctx context.Context, project, tenant string, reusable bool, ticket *projectTicket, incarnation string) (_ InteractiveQueryConfig, _ *permit, resultErr error) {
+func (r *Runtime) acquirePermit(ctx context.Context, project, tenant string, reusable bool, ticket *projectTicket, incarnation string, expected InteractiveQueryConfig) (_ InteractiveQueryConfig, _ *permit, resultErr error) {
 	started := time.Now()
 	// Leave enough lease lifetime for the first renewal after commit.
 	ctx, cancel := context.WithTimeout(ctx, min(r.limits.timeout(), admissionTimeout))
@@ -72,7 +72,18 @@ func (r *Runtime) acquirePermit(ctx context.Context, project, tenant string, reu
 				observability.Label{Name: "outcome", Value: admissionOutcome(ctx.Err(), resultErr)})
 		}()
 	}
-	tx, err := r.control.BeginTx(ctx, nil)
+	var options *sql.TxOptions
+	if reusable && r.hosted.singleAdmission {
+		p := &permit{id: event.NewID(), project: project, tenant: tenant, tenantLease: true, limits: expected,
+			reuseUntil: started.Add(hostedPermitReuseWindow)}
+		if _, err := r.acquireHostedResources(ctx, project, tenant, incarnation, p, ticket); err == nil {
+			return p.limits, p, nil
+		} else if !errors.Is(err, errHostedQueryIsolation) {
+			return InteractiveQueryConfig{}, nil, err
+		}
+		options = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
+	tx, err := r.control.BeginTx(ctx, options)
 	if err != nil {
 		return InteractiveQueryConfig{}, nil, admissionError(ctx, err)
 	}

@@ -7,8 +7,8 @@ import (
 )
 
 const (
-	hostedPermitReuseWindow = 5 * time.Second
-	hostedPermitIdleGrace   = 2 * time.Second
+	hostedPermitReuseWindow = 12 * time.Second
+	hostedPermitIdleGrace   = 4 * time.Second
 )
 
 type idlePermit struct {
@@ -48,7 +48,7 @@ func (r *Runtime) keepIdle(p *permit) bool {
 	if h.draining || !now.Before(p.reuseUntil) {
 		return false
 	}
-	idle := &idlePermit{permit: p, expires: earliest(p.reuseUntil, now.Add(hostedPermitIdleGrace))}
+	idle := &idlePermit{permit: p, expires: earliest(p.reuseUntil, now.Add(hostedPermitIdleGrace-hostedReturnDelay))}
 	idle.timer = time.AfterFunc(time.Until(idle.expires), func() {
 		h.mu.Lock()
 		if h.idle[p.id] != idle {
@@ -56,8 +56,8 @@ func (r *Runtime) keepIdle(p *permit) bool {
 			return
 		}
 		h.retireIdleLocked(idle)
+		r.scheduleHostedReturnsLocked()
 		h.mu.Unlock()
-		_ = r.releasePermit(p)
 	})
 	h.idle[p.id] = idle
 	return true
@@ -94,6 +94,9 @@ func (h *hostedQueries) drainIdle() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.draining = true
+	if h.returnTimer != nil {
+		h.returnTimer.Stop()
+	}
 	for _, idle := range h.idle {
 		h.retireIdleLocked(idle)
 	}

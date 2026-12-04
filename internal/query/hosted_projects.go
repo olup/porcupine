@@ -3,6 +3,7 @@ package query
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 
 	"github.com/olup/porcupine/internal/apierr"
@@ -10,7 +11,7 @@ import (
 )
 
 const (
-	hostedProjectReuseWindow = 30 * time.Second
+	hostedProjectReuseWindow = 60 * time.Second
 	hostedProjectIdleGrace   = 8 * time.Second
 )
 
@@ -46,21 +47,31 @@ func (h *hostedQueries) takeProject(project, tenant, incarnation string) *projec
 }
 
 func (h *hostedQueries) registerProject(ctx context.Context, tx *sql.Tx, project, tenant, incarnation string) (*projectTicket, error) {
-	h.mu.Lock()
-	if h.projectCount >= completionLimit || h.draining {
-		h.mu.Unlock()
-		return nil, apierr.New(503, "hosted project activity admission unavailable")
+	ticket, err := h.reserveProject(project, tenant, incarnation)
+	if err != nil {
+		return nil, err
 	}
-	h.projectCount++
-	h.mu.Unlock()
-	ticket := &projectTicket{id: event.NewID(), project: project, tenant: tenant, incarnation: incarnation, reuseUntil: time.Now().Add(hostedProjectReuseWindow), users: 1}
 	if err := h.register(ctx, tx, project, ticket.id); err != nil {
-		h.mu.Lock()
-		h.projectCount--
-		h.mu.Unlock()
+		h.discardUncommittedProject()
 		return nil, err
 	}
 	return ticket, nil
+}
+
+func (h *hostedQueries) reserveProject(project, tenant, incarnation string) (*projectTicket, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.projectCount >= completionLimit || h.draining {
+		return nil, apierr.New(503, "hosted project activity admission unavailable")
+	}
+	h.projectCount++
+	return &projectTicket{id: event.NewID(), project: project, tenant: tenant, incarnation: incarnation, reuseUntil: time.Now().Add(hostedProjectReuseWindow), users: 1}, nil
+}
+
+func (h *hostedQueries) discardUncommittedProject() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.projectCount--
 }
 
 func (h *hostedQueries) registeredProject(ticket *projectTicket, committed bool) {
@@ -83,7 +94,15 @@ func (h *hostedQueries) registeredProject(ticket *projectTicket, committed bool)
 func (r *Runtime) acquireProject(ctx context.Context, project, tenant, incarnation string) (*projectTicket, error) {
 	ctx, cancel := context.WithTimeout(ctx, min(r.limits.timeout(), admissionTimeout))
 	defer cancel()
-	tx, err := r.control.BeginTx(ctx, nil)
+	var options *sql.TxOptions
+	if r.hosted.singleAdmission {
+		ticket, err := r.acquireHostedResources(ctx, project, tenant, incarnation, nil, nil)
+		if !errors.Is(err, errHostedQueryIsolation) {
+			return ticket, err
+		}
+		options = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
+	tx, err := r.control.BeginTx(ctx, options)
 	if err != nil {
 		return nil, admissionError(ctx, err)
 	}
@@ -121,7 +140,7 @@ func (r *Runtime) returnProject(ticket *projectTicket, reusable bool) bool {
 		h.retireProjectLocked(ticket)
 		return true
 	}
-	ticket.idleUntil = earliest(ticket.reuseUntil, now.Add(hostedProjectIdleGrace))
+	ticket.idleUntil = earliest(ticket.reuseUntil, now.Add(hostedProjectIdleGrace-hostedReturnDelay))
 	idleUntil := ticket.idleUntil
 	ticket.idle = time.AfterFunc(time.Until(idleUntil), func() {
 		h.mu.Lock()
@@ -130,8 +149,8 @@ func (r *Runtime) returnProject(ticket *projectTicket, reusable bool) bool {
 			return
 		}
 		h.retireProjectLocked(ticket)
+		r.scheduleHostedReturnsLocked()
 		h.mu.Unlock()
-		r.releaseProject(ticket)
 	})
 	return false
 }
@@ -149,12 +168,6 @@ func (h *hostedQueries) retireProjectLocked(ticket *projectTicket) {
 	h.returnedProjects[ticket.id] = ticket
 }
 
-func (r *Runtime) releaseProject(ticket *projectTicket) {
-	ctx, cancel := context.WithTimeout(context.Background(), controlTimeout)
-	defer cancel()
-	_ = r.cleanupProject(ctx, ticket)
-}
-
 func (r *Runtime) cleanupProject(ctx context.Context, ticket *projectTicket) error {
 	h := r.hosted
 	if err := h.finish(ctx, r.control, ticket.project, ticket.id); err != nil {
@@ -162,9 +175,13 @@ func (r *Runtime) cleanupProject(ctx context.Context, ticket *projectTicket) err
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.acknowledgeProjectLocked(ticket)
+	return nil
+}
+
+func (h *hostedQueries) acknowledgeProjectLocked(ticket *projectTicket) {
 	if h.returnedProjects[ticket.id] != nil {
 		delete(h.returnedProjects, ticket.id)
 		h.projectCount--
 	}
-	return nil
 }

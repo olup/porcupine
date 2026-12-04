@@ -9,7 +9,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/olup/porcupine/internal/apierr"
+	"github.com/olup/porcupine/internal/syncx"
 	"github.com/olup/porcupine/internal/usage"
 )
 
@@ -17,11 +19,13 @@ const HostedUsageSource = "hosted_query_executions"
 const completionLimit = 256
 const hostedQueryLostAfter = 5 * time.Minute
 const hostedQueryRecoverBatch = 1000
+const hostedReturnDelay = 500 * time.Millisecond
 
 type hostedQueries struct {
 	register         func(context.Context, *sql.Tx, string, string) error
 	finish           func(context.Context, *sql.DB, string, string) error
 	recycleEngine    func(context.Context, string) bool
+	singleAdmission  bool
 	mu               sync.Mutex
 	returned         map[string]*permit
 	idle             map[string]*idlePermit
@@ -30,6 +34,9 @@ type hostedQueries struct {
 	projectCount     int
 	inFlight         int
 	draining         bool
+	returnTimer      *time.Timer
+	moreReturns      bool
+	flushingReturns  syncx.ContextMutex
 }
 
 // UseHostedActivity installs the lifecycle callbacks for hosted query work.
@@ -46,6 +53,12 @@ func (r *Runtime) UseHostedActivity(register func(context.Context, *sql.Tx, stri
 	}
 	r.recorder = usage.NewBatchRecorder(r.control, HostedUsageSource, r.clock, completionLimit)
 	return nil
+}
+
+// UseHostedAdmission uses the shared control schema to grant a cached
+// authority's cold permit and activity ticket in one statement.
+func (r *Runtime) UseHostedAdmission() {
+	r.hosted.singleAdmission = true
 }
 
 func (r *Runtime) recycleHostedEngine(ctx context.Context, project string) bool {
@@ -66,19 +79,25 @@ func (r *Runtime) recycleHostedEngine(ctx context.Context, project string) bool 
 }
 
 func (h *hostedQueries) registerPermit(ctx context.Context, tx *sql.Tx, p *permit) error {
-	h.mu.Lock()
-	if h.inFlight+len(h.returned) >= completionLimit {
-		h.mu.Unlock()
-		return apierr.New(503, "hosted query completion backlog unavailable")
+	if err := h.reservePermit(); err != nil {
+		return err
 	}
-	h.inFlight++
-	h.mu.Unlock()
 	if !p.tenantLease {
 		if err := h.register(ctx, tx, p.project, p.id); err != nil {
 			h.discardUncommittedPermit()
 			return err
 		}
 	}
+	return nil
+}
+
+func (h *hostedQueries) reservePermit() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.inFlight+len(h.returned) >= completionLimit {
+		return apierr.New(503, "hosted query completion backlog unavailable")
+	}
+	h.inFlight++
 	return nil
 }
 
@@ -112,13 +131,94 @@ func (h *hostedQueries) acknowledgeReturn(ctx context.Context, db *sql.DB, p *pe
 }
 
 func (r *Runtime) ObserveHostedUsage(ctx context.Context) error {
+	return errors.Join(r.flushPendingHostedReturns(ctx), r.recorder.Observe(ctx))
+}
+
+func (r *Runtime) scheduleHostedReturns() {
 	h := r.hosted
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r.scheduleHostedReturnsLocked()
+}
+
+func (r *Runtime) scheduleHostedReturnsLocked() {
+	h := r.hosted
+	if h.draining || (len(h.returned) == 0 && len(h.returnedProjects) == 0) {
+		return
+	}
+	h.moreReturns = true
+	if h.returnTimer != nil {
+		return
+	}
+	h.returnTimer = time.AfterFunc(hostedReturnDelay, func() {
+		h.mu.Lock()
+		h.moreReturns = false
+		h.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), controlTimeout)
+		_ = r.flushPendingHostedReturns(ctx)
+		cancel()
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.returnTimer = nil
+		if h.moreReturns {
+			r.scheduleHostedReturnsLocked()
+		}
+	})
+}
+
+func (r *Runtime) flushPendingHostedReturns(ctx context.Context) error {
+	h := r.hosted
+	if err := h.flushingReturns.Lock(ctx); err != nil {
+		return err
+	}
+	defer h.flushingReturns.Unlock()
 	h.mu.Lock()
 	pending := slices.Collect(maps.Values(h.returned))
 	projects := slices.Collect(maps.Values(h.returnedProjects))
 	h.mu.Unlock()
 
-	return errors.Join(r.flushHostedReturns(ctx, pending), r.flushProjectReturns(ctx, projects), r.recorder.Observe(ctx))
+	if h.singleAdmission {
+		return r.flushSharedControlReturns(ctx, pending, projects)
+	}
+	return errors.Join(r.flushHostedReturns(ctx, pending), r.flushProjectReturns(ctx, projects))
+}
+
+func (r *Runtime) flushSharedControlReturns(ctx context.Context, pending []*permit, projects []*projectTicket) error {
+	if len(pending) == 0 && len(projects) == 0 {
+		return nil
+	}
+	permitIDs := make([]string, 0, len(pending))
+	projectIDs := make([]string, 0, len(projects))
+	ticketIDs := make([]string, 0, len(projects))
+	for _, p := range pending {
+		permitIDs = append(permitIDs, p.id)
+		if !p.tenantLease {
+			projectIDs = append(projectIDs, p.project)
+			ticketIDs = append(ticketIDs, p.id)
+		}
+	}
+	for _, ticket := range projects {
+		projectIDs = append(projectIDs, ticket.project)
+		ticketIDs = append(ticketIDs, ticket.id)
+	}
+	if _, err := r.control.ExecContext(ctx, `WITH permits AS (
+ DELETE FROM shared_query_permits WHERE worker_id=$1 AND permit_id=ANY($2::text[])
+)
+DELETE FROM hosted_project_activity WHERE (project_id,activity_id) IN (
+ SELECT * FROM unnest($3::text[],$4::text[])
+)`, pgx.QueryExecModeExec, r.worker, permitIDs, projectIDs, ticketIDs); err != nil {
+		return err
+	}
+	h := r.hosted
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, p := range pending {
+		delete(h.returned, p.id)
+	}
+	for _, ticket := range projects {
+		h.acknowledgeProjectLocked(ticket)
+	}
+	return nil
 }
 
 func (r *Runtime) flushHostedReturns(ctx context.Context, pending []*permit) error {

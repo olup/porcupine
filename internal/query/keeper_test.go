@@ -12,6 +12,9 @@ func TestPermitTiming(t *testing.T) {
 	if admissionTimeout+renewInterval+controlTimeout >= permitLifetime {
 		t.Fatal("an initial acknowledgement can outlive its first renewal opportunity")
 	}
+	if hostedPermitReuseWindow+admissionTimeout+renewInterval+controlTimeout >= permitLifetime {
+		t.Fatal("a reused permit can expire while registering a cold project and waiting for renewal")
+	}
 }
 
 func TestKeeperIgnoresLateQuarantineAfterReturn(t *testing.T) {

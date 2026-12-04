@@ -171,6 +171,9 @@ var hostedCaptureNotifyV37 string
 //go:embed hosted_direct_train_v38.sql
 var hostedDirectTrainV38 string
 
+//go:embed hosted_query_admission_v41.sql
+var hostedQueryAdmissionV41 string
+
 const hostedQueryAuthoritySchemaV39 = `CREATE CONSTRAINT TRIGGER hosted_query_tenant_policy
 AFTER UPDATE OF hot_query_max_concurrent,hot_query_timeout_ms,hot_query_max_rows,hot_query_max_result_bytes ON tenants
 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
@@ -264,6 +267,7 @@ FOR EACH ROW WHEN (OLD.generation IS DISTINCT FROM NEW.generation) EXECUTE FUNCT
 	hostedDirectTrainV38,
 	hostedQueryAuthoritySchemaV39,
 	`ALTER TABLE shared_query_permits ALTER COLUMN project_id DROP NOT NULL`,
+	hostedQueryAdmissionV41,
 }
 
 // sqliteMetadataHas reports whether metadata holds key, and value when one is given.
