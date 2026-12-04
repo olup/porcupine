@@ -71,28 +71,31 @@ FROM durations
 
 ## Ordered conversion funnel
 
-This definition starts at each person's first observed page view. It counts their earliest later signup within ten minutes, then a purchase after that signup and within ten minutes of the first view. A later visit does not restart this funnel. Choose different rules when your question needs different semantics.
+Each person's first observed page view starts their only ten-minute conversion window. A signup qualifies at or after the first page view. A purchase qualifies at or after the earliest qualifying signup. Both steps can occur at the ten-minute deadline. The query reads events once. The latest purchase in the window determines whether any purchase reached the final step.
 
 ```sql
 -- recipe: ordered-funnel
 -- parameters: {"start_event":"page_viewed","middle_event":"signup","end_event":"purchase"}
-WITH starts AS (
-  SELECT person_id,min(event_time) AS t FROM events
-  WHERE event=$start_event AND nullif(person_id,'') IS NOT NULL GROUP BY person_id
-), signups AS (
-  SELECT e.person_id,min(e.event_time) AS t,s.t AS start_time
-  FROM events e JOIN starts s ON e.person_id=s.person_id
-  WHERE e.event=$middle_event AND e.event_time>=s.t
-    AND e.event_time<=s.t+INTERVAL '10 minutes'
-  GROUP BY e.person_id,s.t
-), conversions AS (
-  SELECT DISTINCT e.person_id FROM events e JOIN signups s ON e.person_id=s.person_id
-  WHERE e.event=$end_event AND e.event_time>=s.t
-    AND e.event_time<=s.start_time+INTERVAL '10 minutes'
+WITH event_starts AS (
+  SELECT person_id,event,event_time,
+         min(event_time) FILTER (WHERE event=$start_event)
+           OVER (PARTITION BY person_id) AS start_time
+  FROM events
+  WHERE event IN ($start_event,$middle_event,$end_event)
+    AND nullif(person_id,'') IS NOT NULL
+), people AS (
+  SELECT person_id,
+         min(event_time) FILTER (WHERE event=$middle_event) AS signup_time,
+         max(event_time) FILTER (WHERE event=$end_event) AS purchase_time
+  FROM event_starts
+  WHERE event_time BETWEEN start_time AND start_time+INTERVAL '10 minutes'
+     OR (start_time IS NULL AND event=$start_event)
+  GROUP BY person_id
 )
-SELECT (SELECT count(*) FROM starts) AS entered,
-       (SELECT count(*) FROM signups) AS signed_up,
-       (SELECT count(*) FROM conversions) AS converted
+SELECT count(*) AS entered,
+       count(signup_time) AS signed_up,
+       count(*) FILTER (WHERE purchase_time>=signup_time) AS converted
+FROM people
 ```
 
 ## Daily retention cohorts

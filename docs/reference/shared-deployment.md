@@ -125,7 +125,7 @@ Budget a PostgreSQL metadata connection for each resident engine that attaches t
 
 ### Hosted query caches
 
-Interactive queries check the project's current catalog head in PostgreSQL at admission. A resident engine can use its local metadata copy when the head matches. The worker can also reuse a validated copy after engine eviction if the same source, project and stream still have the same head. A changed head refreshes or rebuilds the copy. A query falls back to the authoritative DuckLake attachment if the copy fails. With spare engine capacity, the worker can start DuckDB and load its extensions for an authorized read while it waits for admission. Once admitted, the query checks the catalog head and attaches the project. Preparation never evicts a resident engine.
+Interactive queries check the project's current catalog head in PostgreSQL at admission. A resident engine can use its local metadata copy when the head matches. The worker can also reuse a validated copy after engine eviction if the same source, project and stream still have the same head. A changed head refreshes or rebuilds the copy. A query falls back to the authoritative DuckLake attachment if the copy fails. With spare engine capacity, the worker can start DuckDB and load its extensions for an authorized read while it waits for admission. Once admitted, the query checks the catalog head and attaches the project.
 
 The worker keeps up to 64 detached catalog copies, with a 32 MiB limit per copy and a 128 MiB total limit. Detached copies live in private worker scratch space and older copies make room for newer ones. Copies of encrypted catalogs use a worker-local encryption key. The worker discards the copies on restart.
 
