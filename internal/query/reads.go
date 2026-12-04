@@ -60,11 +60,12 @@ func (r *Runtime) Catalog(ctx context.Context, project string, read func(context
 // RefreshCatalog shares analytical capacity and shutdown tracking without
 // recording background maintenance as an interactive customer query.
 func (r *Runtime) RefreshCatalog(ctx context.Context, project string, read func(context.Context) error) (err error) {
-	native, _, reserved, err := r.admit(ctx, project)
+	native, _, reserved, err := r.admit(ctx, project, opCatalog)
 	if err != nil {
 		return err
 	}
 	defer func() { err = resultError(native, reserved.finish(), err) }()
+	lake.HostedQueryPhase(native, "read", 0)
 	return read(native)
 }
 

@@ -218,7 +218,17 @@ the tenant and project policy read that takes exclusive row locks. This
 statement can contend with the ingestion admission guard's shared locks.
 Both lock measurements include the database round trips.
 
+`porcupine_query_watchdog_firings_total{operation}` counts execution scopes
+that reach their watchdog deadline. `porcupine_query_project_recoveries_total`
+counts quarantines that clear. `porcupine_query_unhealthy_projects` reports
+the number of quarantined projects on this worker.
+
 ## Collect server logs
+
+Watchdog entries include `project_id`, `operation`, the last recorded `phase`,
+`elapsed_ms` since the keeper registered the scope, and `engine_id`. An
+`engine_id` of zero means the scope had yet to identify a resident engine.
+Engine IDs are local to the serving process.
 
 Collect stderr from each serving process with a JSON log parser. Filter by
 `level` or `msg`. Request failure entries include safe fields such as

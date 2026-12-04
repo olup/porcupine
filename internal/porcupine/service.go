@@ -699,8 +699,8 @@ func (s *Service) Handler() http.Handler {
 	m := http.NewServeMux()
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { write(w, 200, map[string]string{"status": "ok"}) })
 	m.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
-		if s.shared != nil && s.queries.Status().Unavailable() {
-			problem(w, 503, "analytics execution unavailable")
+		if s.shared != nil && s.queries.Status().Draining {
+			problem(w, 503, "worker is draining")
 			return
 		}
 		if s.hosted != nil {

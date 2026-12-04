@@ -4437,7 +4437,7 @@
             "type": "integer"
           },
           "unhealthy_projects": {
-            "description": "Worker-local query quarantine, retained until worker restart. These projects receive no new interactive SQL, catalog, or profile executions on this worker.",
+            "description": "Worker-local query quarantine. New interactive executions are refused until affected scopes return and recovery completes.",
             "items": {
               "$ref": "#/components/schemas/QueryExecutionFailure"
             },

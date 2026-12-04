@@ -29,6 +29,7 @@ type Runtime struct {
 
 func New(limits InteractiveQueryConfig, clock func() time.Time, registry *observability.Registry) *Runtime {
 	return &Runtime{limits: limits, clock: clock, metrics: metrics{Registry: registry},
+		keeper:   keeper{metrics: registry},
 		capacity: capacity{max: limits.MaxConcurrent, byTenant: make(map[string]int)}}
 }
 
@@ -53,7 +54,7 @@ type ResponseBounds struct {
 // context may be canceled much earlier when an operation ignores interruption.
 func (r *Runtime) run(ctx context.Context, project string, operation operation, read func(context.Context, InteractiveQueryConfig) error) (bounds ResponseBounds, resultErr error) {
 	started := time.Now()
-	native, limits, release, err := r.admit(ctx, project)
+	native, limits, release, err := r.admit(ctx, project, operation)
 	var execution *usage.Execution
 	if err == nil && r.recorder != nil {
 		execution, err = r.recorder.StartExecution(native, release.tenant, project, operation.name())
@@ -76,6 +77,9 @@ func (r *Runtime) run(ctx context.Context, project string, operation operation, 
 	}
 	returned := false
 	defer func() {
+		if release.returned != nil {
+			release.returned()
+		}
 		elapsed, contextErr := time.Since(started), native.Err()
 		if report {
 			r.metrics.active[operation].Add(-1)
@@ -99,17 +103,19 @@ func (r *Runtime) run(ctx context.Context, project string, operation operation, 
 	if execution != nil {
 		execution.Begin()
 	}
+	lake.HostedQueryPhase(native, "read", 0)
 	resultErr = read(native, limits)
 	returned = true
 	return ResponseBounds{Deadline: deadline, MaxBytes: limits.MaxResultBytes}, resultErr
 }
 
 type reservation struct {
-	tenant string
-	finish func() error
+	tenant   string
+	returned func() error
+	finish   func() error
 }
 
-func (r *Runtime) admit(ctx context.Context, project string) (context.Context, InteractiveQueryConfig, reservation, error) {
+func (r *Runtime) admit(ctx context.Context, project string, op operation) (context.Context, InteractiveQueryConfig, reservation, error) {
 	if r.worker != "" {
 		if err := r.keeper.allow(project); err != nil {
 			return nil, InteractiveQueryConfig{}, reservation{}, err
@@ -158,16 +164,27 @@ func (r *Runtime) admit(ctx context.Context, project string) (context.Context, I
 	// Shared admission uses part of the execution budget.
 	deadline := started.Add(limits.timeout())
 	native, cancel := context.WithDeadline(ctx, deadline)
+	var returned func() error
+	if permit != nil {
+		returned = sync.OnceValue(func() error { return r.keeper.returned(native, permit) })
+	}
 	finish := sync.OnceValue(func() error {
-		defer releaseSlot()
 		if permit == nil {
 			stopped := native.Err()
 			cancel()
+			releaseSlot()
 			return stopped
 		}
-		stopped := r.keeper.returned(native, permit, r.hosted)
+		stopped := returned()
 		cancel()
-		r.releasePermit(permit)
+		if r.hosted != nil {
+			r.hosted.noteReturn(permit)
+		}
+		cleanupErr := r.releasePermit(permit)
+		releaseSlot()
+		if q := r.keeper.complete(permit, cleanupErr); q != nil {
+			go r.recoverProject(permit.project, q.pending)
+		}
 		return stopped
 	})
 	if err := native.Err(); err != nil {
@@ -175,10 +192,13 @@ func (r *Runtime) admit(ctx context.Context, project string) (context.Context, I
 		return nil, InteractiveQueryConfig{}, reservation{}, lake.DuckLakeQueryError(native, err)
 	}
 	if permit != nil {
-		if err := r.keeper.start(permit, cancel, deadline.Add(r.ioGrace+unresponsiveGrace), r.control, r.worker); err != nil {
+		if err := r.keeper.start(permit, cancel, deadline.Add(r.ioGrace+unresponsiveGrace), r.control, r.worker, op); err != nil {
 			finish()
 			return nil, InteractiveQueryConfig{}, reservation{}, err
 		}
+		return lake.WithHostedQueryTrace(native, func(phase string, engineID uint64) {
+			r.keeper.phase(permit, phase, engineID)
+		}), limits, reservation{tenant: tenant, returned: returned, finish: finish}, nil
 	}
 	return native, limits, reservation{tenant: tenant, finish: finish}, nil
 }

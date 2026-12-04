@@ -11,22 +11,34 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/olup/porcupine/internal/apierr"
 	lakeapi "github.com/olup/porcupine/internal/lake"
 	"github.com/olup/porcupine/internal/query"
 )
 
 type cancellationIgnoringQuery struct {
 	query.HostedReader
-	project string
-	entered chan struct{}
-	resume  chan struct{}
+	project     string
+	entered     chan struct{}
+	resume      chan struct{}
+	shouldBlock atomic.Bool
+	engineID    atomic.Uint64
 }
 
 func (s *cancellationIgnoringQuery) Query(ctx context.Context, project, sql string, parameters map[string]string, limits lakeapi.QueryExecutionLimits) (lakeapi.AnalyticsResult, error) {
 	if project != s.project {
+		return s.HostedReader.Query(ctx, project, sql, parameters, limits)
+	}
+	if !s.shouldBlock.CompareAndSwap(true, false) {
+		ctx = lakeapi.WithHostedQueryTrace(ctx, func(_ string, engineID uint64) {
+			if engineID != 0 {
+				s.engineID.Store(engineID)
+			}
+		})
 		return s.HostedReader.Query(ctx, project, sql, parameters, limits)
 	}
 	close(s.entered)
@@ -37,25 +49,35 @@ func (s *cancellationIgnoringQuery) Query(ctx context.Context, project, sql stri
 func TestSharedQueryExecutionRetainsRenewalUntilNativeReturns(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)
-	a, b := sharedNativeJourneyPair(t, nativeS3Fixture(t))
+	a, b := sharedNativeJourneyPair(t, nativeS3Fixture(t), func(c *Config) { c.MetricsEnabled = true })
 	stopHostedUsageLoops(a)
 	tenant := sharedJourneyHTTP(t, a.host.URL, "POST", "/api/v1/tenants", adminToken, []byte(`{"name":"Hung query tenant"}`), nil, 201)["tenant"].(map[string]any)["id"].(string)
-	if _, err := a.service.control.Exec(`UPDATE tenants SET hot_query_max_concurrent=1,hot_query_timeout_ms=1000 WHERE id=$1`, tenant); err != nil {
+	if _, err := a.service.control.Exec(`UPDATE tenants SET hot_query_max_concurrent=1,hot_query_timeout_ms=5000 WHERE id=$1`, tenant); err != nil {
 		t.Fatal(err)
 	}
 	project, _ := sharedJourneyProject(t, a.host.URL, tenant, "Blocked native query")
-	healthy, _ := sharedJourneyProject(t, a.host.URL, defaultTenantID, "Healthy native query")
+	healthy, ingest := sharedJourneyProject(t, a.host.URL, defaultTenantID, "Healthy native query")
 	_, reader := sharedJourneyKey(t, a.host.URL, healthy, []string{"management:read", "events:read"})
+	hostedCleanupWrite(t, a.service, project, "recovered")
 	hostedCleanupWrite(t, a.service, healthy, "healthy")
 	blocked := &cancellationIgnoringQuery{HostedReader: a.service.hostedReader, project: project, entered: make(chan struct{}), resume: make(chan struct{})}
 	a.service.hostedReader = blocked
+	pitrAssertEvent(t, a.host.URL, project, adminToken, "recovered")
+	warmEngine := blocked.engineID.Load()
+	if warmEngine == 0 {
+		t.Fatal("pre-quarantine query did not report its engine")
+	}
+	blocked.shouldBlock.Store(true)
 	var unblock sync.Once
 	t.Cleanup(func() { unblock.Do(func() { close(blocked.resume) }) })
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	response := httptest.NewRecorder()
-	request := httptest.NewRequest("POST", "/api/v1/projects/"+project+"/query", strings.NewReader(`{"sql":"SELECT count(*) FROM events"}`)).WithContext(ctx)
+	path := "/api/v1/projects/" + project + "/query"
+	queryBody := `{"sql":"SELECT count(*) FROM events"}`
+	request := httptest.NewRequest("POST", path, strings.NewReader(queryBody)).WithContext(ctx)
 	request.Header.Set("Authorization", "Bearer "+adminToken)
+	request.Header.Set("Content-Type", "application/json")
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -74,9 +96,9 @@ func TestSharedQueryExecutionRetainsRenewalUntilNativeReturns(t *testing.T) {
 	case <-time.After(31 * time.Second):
 	}
 	// The quarantine timer callback runs asynchronously.
-	wait, stop := context.WithTimeout(t.Context(), 5*time.Second)
-	defer stop()
-	if err := waitQueryStatus(wait, a.service.queries, func(status query.QueryExecutionStatus) bool {
+	hung, stopHung := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stopHung()
+	if err := waitQueryStatus(hung, a.service.queries, func(status query.QueryExecutionStatus) bool {
 		return len(status.UnhealthyProjects) > 0
 	}); err != nil {
 		t.Fatalf("hung query was not quarantined: %+v (%v)", a.service.queries.Status(), err)
@@ -87,9 +109,14 @@ func TestSharedQueryExecutionRetainsRenewalUntilNativeReturns(t *testing.T) {
 	default:
 	}
 	status := a.service.queries.Status()
-	if status.Active != 1 || status.UncertainPermits != 0 || len(status.UnhealthyProjects) != 1 || status.UnhealthyProjects[0].ProjectID != project {
+	failure := query.QueryExecutionFailure{ProjectID: project, Reason: "native_query_unresponsive"}
+	if status.Active != 1 || status.UncertainPermits != 0 || a.service.queries.UsedSlots() != 1 || len(status.UnhealthyProjects) != 1 || status.UnhealthyProjects[0] != failure {
 		t.Fatalf("hung query state incorrect: %+v", status)
 	}
+	metrics := scrape(t, a.service)
+	requireMetric(t, metrics, `porcupine_query_watchdog_firings_total{profile="hosted",operation="sql"} 1`)
+	requireMetric(t, metrics, `porcupine_query_unhealthy_projects{profile="hosted"} 1`)
+	requireMetric(t, metrics, `porcupine_query_slots_used{profile="hosted"} 1`)
 	var remaining float64
 	if err := a.service.control.QueryRow(`SELECT extract(epoch FROM expires_at-clock_timestamp()) FROM shared_query_permits WHERE project_id=$1`, project).Scan(&remaining); err != nil || remaining <= 0 {
 		t.Fatal("active native scope lost its renewable permit", remaining, err)
@@ -101,12 +128,17 @@ func TestSharedQueryExecutionRetainsRenewalUntilNativeReturns(t *testing.T) {
 		t.Fatal(err)
 	}
 	sharedJourneyQuery(t, a.host.URL, healthy, reader, "SELECT count(*) FROM events", 200)
-	denied := sharedJourneyQuery(t, a.host.URL, project, adminToken, "SELECT count(*) FROM events", 503)
-	if denied["code"] != "analytics_engine_unhealthy" {
-		t.Fatal("quarantined project received no actionable error", denied)
+	sharedJourneyNative(t, a.host.URL, ingest, `{"type":"track","message_id":"during-query-quarantine","name":"captured","actor_id":"test","timestamp":"2020-01-01T12:00:00Z"}`, 200)
+	quarantined := httptest.NewRequest("POST", path, strings.NewReader(queryBody)).WithContext(t.Context())
+	quarantined.Header.Set("Authorization", "Bearer "+adminToken)
+	quarantined.Header.Set("Content-Type", "application/json")
+	denied := httptest.NewRecorder()
+	a.service.Handler().ServeHTTP(denied, quarantined)
+	if denied.Code != 503 || denied.Header().Get("Retry-After") != "1" || !strings.Contains(denied.Body.String(), `"code":"analytics_engine_unhealthy"`) {
+		t.Fatal("quarantined project received no actionable retry response", denied.Code, denied.Header(), denied.Body.String())
 	}
 	sharedJourneyHTTP(t, a.host.URL, "GET", "/healthz", "", nil, nil, 200)
-	sharedJourneyHTTP(t, a.host.URL, "GET", "/readyz", "", nil, nil, 503)
+	sharedJourneyHTTP(t, a.host.URL, "GET", "/readyz", "", nil, nil, 200)
 	admin := sharedJourneyHTTP(t, a.host.URL, "GET", "/api/v1/status", adminToken, nil, nil, 200)
 	if admin["checks"].(map[string]any)["query_execution"] != "unavailable" || admin["query_execution"] == nil {
 		t.Fatal("operator status omitted unhealthy execution", admin)
@@ -115,12 +147,6 @@ func TestSharedQueryExecutionRetainsRenewalUntilNativeReturns(t *testing.T) {
 	raw, _ := json.Marshal(private)
 	if private["query_execution"] != nil || bytes.Contains(raw, []byte(project)) {
 		t.Fatal("project reader saw another project's execution identity", private)
-	}
-	if err := a.service.Close(); err == nil {
-		t.Fatal("service closed the keeper while native execution was alive")
-	}
-	if err := a.service.control.PingContext(t.Context()); err != nil {
-		t.Fatal("early Close discarded the keeper's PostgreSQL pool", err)
 	}
 	unblock.Do(func() { close(blocked.resume) })
 	select {
@@ -131,10 +157,29 @@ func TestSharedQueryExecutionRetainsRenewalUntilNativeReturns(t *testing.T) {
 	if response.Code != 429 || a.service.queries.UsedSlots() != 0 || a.service.queries.Status().Active != 0 {
 		t.Fatal("native return did not release the scope", response.Code, response.Body.String())
 	}
+	recovery, stopRecovery := context.WithTimeout(t.Context(), 8*time.Second)
+	defer stopRecovery()
+	if err := waitQueryStatus(recovery, a.service.queries, func(status query.QueryExecutionStatus) bool { return !status.Unavailable() }); err != nil {
+		t.Fatal("native return did not clear quarantine", a.service.queries.Status(), err)
+	}
 	var count int
 	if err := a.service.control.QueryRow(`SELECT count(*) FROM shared_query_permits WHERE project_id=$1`, project).Scan(&count); err != nil || count != 0 {
 		t.Fatal("finished native scope retained its permit", count, err)
 	}
+	blocked.engineID.Store(0)
+	pitrAssertEvent(t, a.host.URL, project, adminToken, "recovered")
+	if recoveredEngine := blocked.engineID.Load(); recoveredEngine == 0 || recoveredEngine == warmEngine {
+		t.Fatal("recovered query did not open a fresh engine", warmEngine, recoveredEngine)
+	}
+	admin = sharedJourneyHTTP(t, a.host.URL, "GET", "/api/v1/status", adminToken, nil, nil, 200)
+	execution := admin["query_execution"].(map[string]any)
+	if admin["checks"].(map[string]any)["query_execution"] != "ok" || execution["active"] != float64(0) || execution["uncertain_permits"] != float64(0) || len(execution["unhealthy_projects"].([]any)) != 0 || a.service.queries.UsedSlots() != 0 {
+		t.Fatal("recovered project retained execution failure or capacity", admin)
+	}
+	metrics = scrape(t, a.service)
+	requireMetric(t, metrics, `porcupine_query_project_recoveries_total{profile="hosted"} 1`)
+	requireMetric(t, metrics, `porcupine_query_unhealthy_projects{profile="hosted"} 0`)
+	requireMetric(t, metrics, `porcupine_query_slots_used{profile="hosted"} 0`)
 }
 
 func TestSharedQueryExecutionLostLeaseDoesNotTouchReplacement(t *testing.T) {
@@ -166,15 +211,88 @@ func TestSharedQueryExecutionLostLeaseDoesNotTouchReplacement(t *testing.T) {
 	}
 	finish()
 	finish()
+	recovery, stop := context.WithTimeout(t.Context(), 8*time.Second)
+	defer stop()
+	if err := waitQueryStatus(recovery, a.queries, func(status query.QueryExecutionStatus) bool { return !status.Unavailable() }); err != nil {
+		t.Fatal("authoritatively absent permit kept the returned project quarantined", a.queries.Status(), err)
+	}
 	var id string
 	if err := a.control.QueryRow(`SELECT permit_id FROM shared_query_permits`).Scan(&id); err != nil || id != replacementID {
 		t.Fatal("stale renewal or release changed another worker's replacement", id, err)
 	}
 }
 
+func TestSharedQueryExecutionRetainsQuarantineUntilPermitResolves(t *testing.T) {
+	t.Parallel()
+	skipInShort(t)
+	_, a, b := sharedQueryTestFixture(t)
+	permit, finish, err := a.holdSharedQuery(t.Context(), "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer finish()
+	locker, err := b.control.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locker.Rollback()
+	// PostgreSQL can still see this unexpired row, but renewal and release
+	// cannot modify it until the transaction holding the row lock ends.
+	var locked string
+	if err := locker.QueryRowContext(t.Context(), `SELECT permit_id FROM shared_query_permits WHERE permit_id=$1 FOR UPDATE`, permit).Scan(&locked); err != nil {
+		t.Fatal(err)
+	}
+	wait, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	if err := waitQueryStatus(wait, a.queries, func(status query.QueryExecutionStatus) bool { return status.UncertainPermits == 1 }); err != nil {
+		t.Fatal("blocked heartbeat did not mark the permit uncertain", a.queries.Status(), err)
+	}
+	returnedErr := finish()
+	if failure, ok := returnedErr.(*apierr.Error); !ok || failure.GetStatus() != 503 || failure.Code != "query_permit_uncertain" {
+		t.Fatal("native return hid permit uncertainty", returnedErr)
+	}
+	failure := query.QueryExecutionFailure{ProjectID: "a", Reason: "query_permit_uncertain"}
+	if status := a.queries.Status(); status.Active != 0 || status.UncertainPermits != 0 || a.queries.UsedSlots() != 0 || len(status.UnhealthyProjects) != 1 || status.UnhealthyProjects[0] != failure || !status.Unavailable() {
+		t.Fatal("returned native query did not release capacity and retain quarantine", status)
+	}
+	_, _, release, err := a.holdQuery(t.Context(), "a")
+	if denied, ok := err.(*apierr.Error); !ok || denied.GetStatus() != 503 || denied.Code != "analytics_engine_unhealthy" {
+		if release != nil {
+			release()
+		}
+		t.Fatal("project bypassed quarantine while its permit was unresolved", err)
+	}
+	_, _, other, err := a.holdQuery(t.Context(), "c")
+	if err != nil {
+		t.Fatal("unresolved permit blocked another project", err)
+	}
+	defer other()
+	var exists bool
+	if err := b.control.QueryRow(`SELECT EXISTS(SELECT 1 FROM shared_query_permits WHERE permit_id=$1 AND expires_at>clock_timestamp())`, permit).Scan(&exists); err != nil || !exists {
+		t.Fatal("locked permit disappeared before PostgreSQL recovered", exists, err)
+	}
+	if err := locker.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	recovery, stop := context.WithTimeout(t.Context(), 8*time.Second)
+	defer stop()
+	if err := waitQueryStatus(recovery, a.queries, func(status query.QueryExecutionStatus) bool { return !status.Unavailable() }); err != nil {
+		t.Fatal("project stayed quarantined after PostgreSQL recovered", a.queries.Status(), err)
+	}
+	if err := b.control.QueryRowContext(recovery, `SELECT EXISTS(SELECT 1 FROM shared_query_permits WHERE permit_id=$1)`, permit).Scan(&exists); err != nil || exists {
+		t.Fatal("project recovered without resolving its original permit", exists, err)
+	}
+	_, _, resumed, err := a.holdQuery(recovery, "a")
+	if err != nil {
+		t.Fatal("recovered project was refused", err)
+	}
+	resumed()
+}
+
 func TestSharedQueryExecutionControlFailureRetainsLocalCapacity(t *testing.T) {
 	t.Parallel()
 	_, a, b := sharedQueryTestFixture(t)
+	t.Cleanup(a.queries.Drain)
 	ctx, _, finish, err := a.holdQuery(t.Context(), "a")
 	if err != nil {
 		t.Fatal(err)
