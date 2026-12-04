@@ -174,6 +174,7 @@ func (s *Service) analyticsSchema(ctx context.Context, input *AnalyticsSchemaInp
 }
 
 func (s *Service) analyticsQuery(ctx context.Context, input *AnalyticsQueryInput) (*AnalyticsQueryOutput, error) {
+	query.MarkQueryPhase(ctx, query.PhaseControl)
 	if err := s.analyticsProject(ctx, input.ID); err != nil {
 		return nil, err
 	}
@@ -192,6 +193,7 @@ func (s *Service) analyticsQuery(ctx context.Context, input *AnalyticsQueryInput
 	if err != nil {
 		return nil, err
 	}
+	query.MarkQueryPhase(ctx, query.PhaseControl)
 	ctx, cancel := context.WithDeadline(ctx, bounds.Deadline)
 	defer cancel()
 	delivery, err := s.deliveryStatus(ctx, input.ID)
@@ -199,6 +201,7 @@ func (s *Service) analyticsQuery(ctx context.Context, input *AnalyticsQueryInput
 		return nil, apierr.New(503, "delivery status unavailable")
 	}
 	output := AnalyticsQuery{Result: result, Delivery: delivery}
+	query.MarkQueryPhase(ctx, query.PhaseResultEncoding)
 	encoded, err := json.Marshal(output)
 	if err != nil || len(encoded) > bounds.MaxBytes {
 		return nil, apierr.Detailed(429, "result_byte_limit", "analytics result byte limit reached", "Select fewer columns or use create-event-export for a larger result.", "")

@@ -162,6 +162,7 @@ func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, head hostedQ
 	key := hostedQueryEngineKey(head.scope.Key.ProjectID)
 	var recheckedAgainst hostedQueryHead
 	for {
+		HostedQueryPhase(ctx, "engine_registry_lookup", 0)
 		if err := s.Mu.Lock(ctx); err != nil {
 			return nil, nil, err
 		}
@@ -171,6 +172,7 @@ func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, head hostedQ
 		}
 		if pending := s.opening[key]; pending != nil {
 			s.Mu.Unlock()
+			HostedQueryPhase(ctx, "engine_open_wait", 0)
 			if err := waitHostedQueryEngine(ctx, pending.done); err != nil {
 				return nil, nil, err
 			}
@@ -188,6 +190,7 @@ func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, head hostedQ
 			if err != nil {
 				return nil, nil, err
 			}
+			s.observeHostedEngine(hostedEngineWarm)
 			return p, release, nil
 		}
 		if p != nil && p.query.head.scope == head.scope && p.query.head.snapshot > head.snapshot && p.query.head != recheckedAgainst {
@@ -195,6 +198,7 @@ func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, head hostedQ
 			// Recheck before closing its engine or accepting a restored head.
 			recheckedAgainst = p.query.head
 			s.Mu.Unlock()
+			HostedQueryPhase(ctx, "project_scope_lookup", 0)
 			current, err := s.lookupHostedQueryHead(ctx, head.scope.Key.ProjectID)
 			if err != nil {
 				return nil, nil, err
@@ -208,6 +212,7 @@ func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, head hostedQ
 			}
 			idle := p.query.idle
 			s.Mu.Unlock()
+			HostedQueryPhase(ctx, "catalog_cache_wait", p.engineID)
 			if err := waitHostedQueryEngine(ctx, idle); err != nil {
 				return nil, nil, err
 			}
@@ -233,7 +238,11 @@ func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, head hostedQ
 		delete(s.Projects, key)
 		s.Mu.Unlock()
 
+		previous := p
 		p, err := s.refreshHostedQueryEngine(ctx, p, head)
+		if err == nil {
+			HostedQueryPhase(ctx, "engine_publish", p.engineID)
+		}
 		_ = s.Mu.Lock(context.Background())
 		delete(s.opening, key)
 		pending.err = err
@@ -245,6 +254,11 @@ func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, head hostedQ
 		s.Projects[key] = p
 		release := s.addProjectLease(p)
 		s.Mu.Unlock()
+		if p == previous {
+			s.observeHostedEngine(hostedEngineWarm)
+		} else {
+			s.observeHostedEngine(hostedEngineCold)
+		}
 		return p, release, nil
 	}
 }
@@ -355,10 +369,12 @@ func (s *DuckLakeStore) openHostedQueryEngine(ctx context.Context, head hostedQu
 			return fail(err)
 		}
 	}
+	HostedQueryPhase(ctx, "catalog_cache_fill", p.engineID)
 	p.query.catalog, err = newHostedQueryCatalog(ctx, db, s, head, dataPath)
 	if err != nil {
 		return fail(err)
 	}
+	HostedQueryPhase(ctx, "engine_open", p.engineID)
 	if _, err := lakeCatalogVersion(ctx, db, false); err != nil {
 		return fail(err)
 	}
@@ -380,6 +396,5 @@ func (s *DuckLakeStore) openHostedQueryEngine(ctx context.Context, head hostedQu
 			return fail(err)
 		}
 	}
-	HostedQueryPhase(ctx, "engine_publish", p.engineID)
 	return p, nil
 }

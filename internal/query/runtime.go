@@ -54,18 +54,31 @@ type ResponseBounds struct {
 // context may be canceled much earlier when an operation ignores interruption.
 func (r *Runtime) run(ctx context.Context, project string, operation operation, read func(context.Context, InteractiveQueryConfig) error) (bounds ResponseBounds, resultErr error) {
 	started := time.Now()
+	report := r.metrics.Registry != nil
+	var phases *phaseTiming
+	if r.hosted != nil && report {
+		phases = activeQueryPhases(ctx)
+		if phases == nil {
+			phases = newPhaseTiming(defaultPhaseOperations[operation], phaseAdmission, started)
+			ctx = context.WithValue(ctx, activePhasesKey{}, phases)
+			defer func() { phases.finish(&r.metrics, time.Now()) }()
+		} else {
+			phases.transition(phaseAdmission, started)
+		}
+	}
 	native, limits, release, err := r.admit(ctx, project, operation)
 	var execution *usage.Execution
 	if err == nil && r.recorder != nil {
+		phases.enter(phaseUsageAdmission)
 		execution, err = r.recorder.StartExecution(native, release.tenant, project, operation.name())
 		if err != nil {
 			err = apierr.New(503, "usage admission unavailable; query was not executed")
+			phases.enter(phaseRelease)
 			if stopped := release.finish(); stopped != nil {
 				err = resultError(native, stopped, nil)
 			}
 		}
 	}
-	report := r.metrics.Registry != nil
 	if report {
 		r.metrics.admission(ctx.Err(), err, operation, time.Since(started))
 	}
@@ -77,6 +90,7 @@ func (r *Runtime) run(ctx context.Context, project string, operation operation, 
 	}
 	returned := false
 	defer func() {
+		phases.enter(phaseRelease)
 		if release.returned != nil {
 			release.returned()
 		}
@@ -116,6 +130,10 @@ type reservation struct {
 }
 
 func (r *Runtime) admit(ctx context.Context, project string, op operation) (context.Context, InteractiveQueryConfig, reservation, error) {
+	var phases *phaseTiming
+	if r.hosted != nil && r.metrics.Registry != nil {
+		phases = activeQueryPhases(ctx)
+	}
 	if r.worker != "" {
 		if err := r.keeper.allow(project); err != nil {
 			return nil, InteractiveQueryConfig{}, reservation{}, err
@@ -124,6 +142,7 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 	if err := ctx.Err(); err != nil {
 		return nil, InteractiveQueryConfig{}, reservation{}, lake.DuckLakeQueryError(ctx, err)
 	}
+	phases.enter(PhaseControl)
 	lookup, stopLookup := context.WithTimeout(ctx, r.limits.timeout())
 	tenant, limits, err := projectPolicy(lookup, r.control, project)
 	stopLookup()
@@ -142,6 +161,7 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 	var releaseSlot func()
 	if r.hosted != nil {
 		// Queue before acquiring the shared permit and project activity blocker.
+		phases.enter(phaseAdmissionQueueWait)
 		releaseSlot, err = r.capacity.acquireHosted(ctx, min(hostedQueryMaxWait, limits.timeout()))
 	} else {
 		releaseSlot, err = r.capacity.tryAcquire(localTenant, limits.MaxConcurrent)
@@ -154,8 +174,12 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 	}
 	var permit *permit
 	if r.worker != "" {
+		phases.enter(phaseSharedPermit)
 		limits, permit, err = r.acquirePermit(ctx, project, tenant)
 		if err != nil {
+			if phases != nil && errors.Is(err, errTenantFull) {
+				phases.refuse("tenant")
+			}
 			releaseSlot()
 			return nil, InteractiveQueryConfig{}, reservation{}, err
 		}
@@ -197,8 +221,12 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 			return nil, InteractiveQueryConfig{}, reservation{}, err
 		}
 		return lake.WithHostedQueryTrace(native, func(phase string, engineID uint64) {
+			phases.trace(phase)
 			r.keeper.phase(permit, phase, engineID)
 		}), limits, reservation{tenant: tenant, returned: returned, finish: finish}, nil
+	}
+	if phases != nil {
+		native = lake.WithHostedQueryTrace(native, func(phase string, _ uint64) { phases.trace(phase) })
 	}
 	return native, limits, reservation{tenant: tenant, finish: finish}, nil
 }

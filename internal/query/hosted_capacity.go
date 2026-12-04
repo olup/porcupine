@@ -35,6 +35,7 @@ func (c *capacity) acquireHosted(ctx context.Context, maxWait time.Duration) (fu
 		return c.reserve(""), nil
 	}
 	if c.waiting.Len() >= 2*c.max {
+		activeQueryPhases(ctx).refuse("slot")
 		return nil, errWorkerFull
 	}
 
@@ -60,6 +61,7 @@ func (c *capacity) acquireHosted(ctx context.Context, maxWait time.Duration) (fu
 			return nil, err
 		}
 		if wait.Err() != nil {
+			activeQueryPhases(ctx).refuse("deadline")
 			return nil, errWorkerFull
 		}
 		if c.waiting.Front() == waiter && c.hostedSlotAvailable() {

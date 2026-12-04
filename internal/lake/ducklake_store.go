@@ -45,6 +45,7 @@ type DuckLakeStore struct {
 	directBuffers    *semaphore.Weighted
 	directPUTSlots   chan struct{}
 	queryParquet     *hostedQueryParquetCache
+	engineMetrics    atomic.Pointer[hostedEngineMetrics]
 	// cacheBudget bounds the external file cache bytes that resident engines
 	// last reported together. Zero disables the check.
 	cacheBudget int64
@@ -338,6 +339,9 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 		if err != nil {
 			return nil, nil, err
 		}
+		if existingOnly {
+			s.observeHostedEngine(hostedEngineWarm)
+		}
 		return p, release, nil
 	}
 	if err := s.reserveHostedEngineLocked(nil); err != nil {
@@ -376,6 +380,9 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 		return nil, nil, err
 	}
 	s.Projects[project] = p
+	if existingOnly {
+		s.observeHostedEngine(hostedEngineCold)
+	}
 	return p, s.addProjectLease(p), nil
 }
 

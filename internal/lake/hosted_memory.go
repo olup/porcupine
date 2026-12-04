@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/olup/porcupine/internal/apierr"
+	"github.com/olup/porcupine/internal/observability"
 )
 
 const hostedEngineOverhead = 16 << 20
@@ -100,7 +101,39 @@ func (s *DuckLakeStore) oldestIdleProjectLocked(exclude *ProjectLake) string {
 func (s *DuckLakeStore) closeIdleProjectLocked(project string) error {
 	err := s.Projects[project].close()
 	delete(s.Projects, project)
+	s.observeHostedEngine(hostedEngineEvicted)
 	return err
+}
+
+type hostedEngineOutcome uint8
+
+const (
+	hostedEngineWarm hostedEngineOutcome = iota
+	hostedEngineCold
+	hostedEngineEvicted
+)
+
+var hostedEngineOutcomes = [...]string{"warm", "cold", "evicted"}
+
+type hostedEngineMetrics struct {
+	registry *observability.Registry
+	counters [len(hostedEngineOutcomes)]observability.CounterMetric
+}
+
+// SetHostedEngineMetrics connects the engine pool to the worker registry.
+func (s *DuckLakeStore) SetHostedEngineMetrics(registry *observability.Registry) {
+	m := &hostedEngineMetrics{registry: registry}
+	for i, outcome := range hostedEngineOutcomes {
+		m.counters[i] = registry.BindCounter("porcupine_hosted_query_engines_total",
+			observability.Label{Name: "outcome", Value: outcome})
+	}
+	s.engineMetrics.Store(m)
+}
+
+func (s *DuckLakeStore) observeHostedEngine(outcome hostedEngineOutcome) {
+	if m := s.engineMetrics.Load(); m != nil {
+		m.registry.AddCounter(m.counters[outcome], 1)
+	}
 }
 
 func hostedEngineMemory(db *sql.DB) int64 {

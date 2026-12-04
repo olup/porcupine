@@ -218,6 +218,26 @@ the tenant and project policy read that takes exclusive row locks. This
 statement can contend with the ingestion admission guard's shared locks.
 Both lock measurements include the database round trips.
 
+For hosted queries, `porcupine_query_phase_duration_seconds{operation,engine,phase}`
+measures elapsed time for each phase the request reaches. The `total` sample
+equals the sum of its phases. Requests that fail still report the phases they
+reached. Compare phase sums over the same scrape window.
+
+| Phase | Measured work |
+| --- | --- |
+| `control_auth`, `control`, `shared_permit` | HTTP authentication, project query policy, and the shared PostgreSQL permit, respectively. |
+| `admission_queue_wait` | Time to acquire a worker slot, including time spent waiting before a refusal. |
+| `engine_open`, `engine_open_wait` | Time to open an analytical engine or wait for another request to open it. |
+| `catalog_cache_fill`, `catalog_cache_refresh` | Time to build or refresh the local DuckLake catalog copy. |
+| `native_execute` | DuckDB execution, including storage reads and any catalog I/O DuckDB performs during execution. |
+| `result_encoding` | Result size checks and HTTP response serialization. |
+
+The `engine` label is `warm`, `cold`, `open_wait`, or `none`. For example,
+a request refused before it reaches an engine reports `engine="none"`.
+The SQL endpoint accepts the optional `X-Porcupine-Query-Operation` header
+for labeling. Recognized values are `trends`, `funnel`, `retention`, and
+`visibility`. Other requests to the SQL endpoint report `operation="sql"`.
+
 `porcupine_query_watchdog_firings_total{operation}` counts execution scopes
 that reach their watchdog deadline. `porcupine_query_project_recoveries_total`
 counts quarantines that clear. `porcupine_query_unhealthy_projects` reports

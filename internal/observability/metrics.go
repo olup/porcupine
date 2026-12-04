@@ -38,23 +38,59 @@ func NewRegistry(profile string) *Registry {
 }
 
 func (r *Registry) Add(name string, count uint64, labels ...Label) {
-	key := series{name, r.labels(labels)}
+	r.AddCounter(r.BindCounter(name, labels...), count)
+}
+
+// CounterMetric holds the labels for a counter series in a registry.
+type CounterMetric struct{ key series }
+
+func (r *Registry) BindCounter(name string, labels ...Label) CounterMetric {
+	return CounterMetric{key: series{name, r.labels(labels)}}
+}
+
+func (r *Registry) AddCounter(metric CounterMetric, count uint64) {
 	r.mu.Lock()
-	r.counters[key] += count
+	r.counters[metric.key] += count
 	r.mu.Unlock()
 }
 
 func (r *Registry) ObserveDuration(name string, elapsed time.Duration, labels ...Label) {
 	key := series{name, r.labels(labels)}
+	r.mu.Lock()
+	r.observeDuration(key, elapsed)
+	r.mu.Unlock()
+}
+
+// DurationMetric holds the labels for a duration series in a registry.
+type DurationMetric struct{ key series }
+
+func (r *Registry) BindDuration(name string, labels ...Label) DurationMetric {
+	return DurationMetric{key: series{name, r.labels(labels)}}
+}
+
+type DurationObservation struct {
+	Metric  DurationMetric
+	Elapsed time.Duration
+}
+
+// ObserveDurations records related samples under one lock so scrapes see the
+// entire batch. Bind the series once and reuse them across observations.
+func (r *Registry) ObserveDurations(observations []DurationObservation) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, observation := range observations {
+		r.observeDuration(observation.Metric.key, observation.Elapsed)
+	}
+}
+
+func (r *Registry) observeDuration(key series, elapsed time.Duration) {
 	seconds := max(0, elapsed.Seconds())
 	index, _ := slices.BinarySearch(durationBuckets[:], seconds)
-	r.mu.Lock()
 	value := r.durations[key]
 	value.bins[index]++
 	value.count++
 	value.sum += seconds
 	r.durations[key] = value
-	r.mu.Unlock()
 }
 
 // ObserveFlush records one standalone delivery or hosted flush attempt.
