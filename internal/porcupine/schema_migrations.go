@@ -165,6 +165,15 @@ var hostedCaptureSchema string
 //go:embed hosted_direct_activity_v36.sql
 var hostedDirectActivitySchemaV36 string
 
+const hostedQueryAuthoritySchemaV37 = `CREATE CONSTRAINT TRIGGER hosted_query_tenant_policy
+AFTER UPDATE OF hot_query_max_concurrent,hot_query_timeout_ms,hot_query_max_rows,hot_query_max_result_bytes ON tenants
+DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+WHEN (OLD.hot_query_max_concurrent IS DISTINCT FROM NEW.hot_query_max_concurrent
+ OR OLD.hot_query_timeout_ms IS DISTINCT FROM NEW.hot_query_timeout_ms
+ OR OLD.hot_query_max_rows IS DISTINCT FROM NEW.hot_query_max_rows
+ OR OLD.hot_query_max_result_bytes IS DISTINCT FROM NEW.hot_query_max_result_bytes)
+EXECUTE FUNCTION invalidate_hosted_capture();`
+
 // sharedControlSteps follow the same rules for shared PostgreSQL control.
 // Version 1 is idempotent because workers of that build reapplied it on start.
 // 6: usage. 7: globally ordered native write epochs on the dedicated session.
@@ -191,6 +200,7 @@ var hostedDirectActivitySchemaV36 string
 // 34: detached immutable sources and durable import execution metadata.
 // 35: cross-worker invalidation of hosted capture authority.
 // 36: grouped hosted direct flush activity registration and commit authorization.
+// 37: invalidate worker query authority on tenant query budget changes.
 var sharedControlSteps = []string{
 	controlSchema + sharedControlSchema,
 	tenantDeletionSchema,
@@ -241,6 +251,7 @@ FOR EACH ROW WHEN (OLD.generation IS DISTINCT FROM NEW.generation) EXECUTE FUNCT
 	sharedImportSourcesV34,
 	hostedCaptureSchema,
 	hostedDirectActivitySchemaV36,
+	hostedQueryAuthoritySchemaV37,
 }
 
 // sqliteMetadataHas reports whether metadata holds key, and value when one is given.

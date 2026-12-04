@@ -219,8 +219,19 @@ func (s *Service) registerManagement(m *http.ServeMux) huma.API {
 			}
 		}
 		var a auth.Principal
+		var queryCredential hostedCaptureAuthority
+		var queryLease hostedCaptureLease
+		var queryCache *hostedCaptureCache
+		if s.hosted != nil && hostedQueryAuthorityOperation(ctx.Operation().OperationID) {
+			queryCache = s.hosted.capture
+		}
 		if err == nil {
-			a, err = s.authenticateResource(ctx.Context(), raw, resource)
+			if queryCache == nil {
+				a, err = s.authenticateResource(ctx.Context(), raw, resource)
+			} else {
+				queryCredential, queryLease, err = s.authenticateHostedQuery(ctx.Context(), queryCache, raw, resource)
+				a = queryCredential.actor
+			}
 		}
 		if err != nil {
 			if writeAuthenticationUnavailable(w, err) {
@@ -249,7 +260,17 @@ func (s *Service) registerManagement(m *http.ServeMux) huma.API {
 			return
 		}
 		if access.ProjectParameter != "" && ctx.Operation().OperationID != "delete-project" {
-			if err := s.requireProjectActive(ctx.Context(), ctx.Param(access.ProjectParameter)); err != nil {
+			project := ctx.Param(access.ProjectParameter)
+			if queryCache != nil {
+				var child context.Context
+				child, err = s.hostedQueryContext(ctx.Context(), queryCache, project, queryCredential, queryLease)
+				if err == nil {
+					ctx = huma.WithContext(ctx, child)
+				}
+			} else {
+				err = s.requireProjectActive(ctx.Context(), project)
+			}
+			if err != nil {
 				writeManagementProblem(w, err)
 				return
 			}

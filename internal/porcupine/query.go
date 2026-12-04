@@ -104,6 +104,9 @@ type AnalyticsQuery struct {
 type AnalyticsQueryOutput struct{ Body AnalyticsQuery }
 
 func (s *Service) analyticsProject(ctx context.Context, id string) error {
+	if policy, ok := cachedHostedQueryPolicy(ctx, id); ok {
+		return policy.check()
+	}
 	var exists int
 	if err := s.control.QueryRowContext(ctx, `SELECT count(*) FROM projects WHERE id=$1 AND NOT EXISTS(SELECT 1 FROM project_deletions WHERE project_id=$1)`, id).Scan(&exists); err != nil {
 		return apierr.New(503, "project storage unavailable")
@@ -144,9 +147,13 @@ func (s *Service) analyticsSchema(ctx context.Context, input *AnalyticsSchemaInp
 		{"revision", "UBIGINT", "Current revision for compare-and-swap mutations."},
 		{"is_imported", "UTINYINT", "1 for historical imports; 0 for live ingestion."},
 	}
-	tenant, err := s.projectTenant(ctx, project)
-	if err != nil {
-		return nil, err
+	policy, cached := cachedHostedQueryPolicy(ctx, project)
+	tenant := policy.tenant
+	if !cached {
+		tenant, err = s.projectTenant(ctx, project)
+		if err != nil {
+			return nil, err
+		}
 	}
 	deployment := s.queries.Limits()
 	effective := deployment.Effective(query.InteractiveQueryConfig{

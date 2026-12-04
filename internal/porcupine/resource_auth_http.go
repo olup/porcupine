@@ -16,17 +16,7 @@ func (s *Service) authenticateResource(ctx context.Context, raw, resource string
 		return s.authenticate(ctx, raw)
 	}
 	if s.externalAuthEnabled() && !strings.HasPrefix(raw, serviceKeyPrefix) {
-		config := s.resources.external.Config()
-		audience := ""
-		switch resource {
-		case s.resources.apiResource:
-			audience = config.APIAudience
-		case s.resources.mcpResource:
-			audience = config.MCPAudience
-		default:
-			return auth.Principal{}, errors.New("unknown authentication resource")
-		}
-		grant, err := s.resources.external.Verify(ctx, raw, audience, s.clock())
+		grant, err := s.verifyExternalResource(ctx, raw, resource)
 		if err != nil {
 			return auth.Principal{}, err
 		}
@@ -39,6 +29,20 @@ func (s *Service) authenticateResource(ctx context.Context, raw, resource string
 		return s.authenticateServiceKey(ctx, raw, resource)
 	}
 	return auth.Principal{}, errors.New("OAuth access token required")
+}
+
+func (s *Service) verifyExternalResource(ctx context.Context, raw, resource string) (*auth.ExternalGrant, error) {
+	config := s.resources.external.Config()
+	var audience string
+	switch resource {
+	case s.resources.apiResource:
+		audience = config.APIAudience
+	case s.resources.mcpResource:
+		audience = config.MCPAudience
+	default:
+		return nil, errors.New("unknown authentication resource")
+	}
+	return s.resources.external.Verify(ctx, raw, audience, s.clock())
 }
 
 func (s *Service) authChallenge(w http.ResponseWriter, resource string, invalid bool) {

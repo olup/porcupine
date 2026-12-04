@@ -362,6 +362,7 @@ func (s *Service) updateHumanGrant(ctx context.Context, id string, spec EmailHum
 	if err != nil || tx.Commit() != nil {
 		return nil, apierr.New(503, "human account storage unavailable")
 	}
+	s.invalidateHostedCapture()
 	return &EmailHumanOutput{Body: h}, nil
 }
 

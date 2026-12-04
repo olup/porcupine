@@ -50,6 +50,25 @@ type ResponseBounds struct {
 	MaxBytes int
 }
 
+type hostedAuthorityKey struct{}
+
+type hostedAuthority struct {
+	project, tenant string
+	limits          InteractiveQueryConfig
+	check           func() error
+}
+
+// WithHostedAuthority supplies the pre-queue policy and a request guard.
+// PostgreSQL still decides the effective budgets and grants the shared permit.
+func WithHostedAuthority(ctx context.Context, project, tenant string, limits InteractiveQueryConfig, check func() error) context.Context {
+	return context.WithValue(ctx, hostedAuthorityKey{}, hostedAuthority{project: project, tenant: tenant, limits: limits, check: check})
+}
+
+func (r *Runtime) authority(ctx context.Context, project string) (hostedAuthority, bool) {
+	authority, ok := ctx.Value(hostedAuthorityKey{}).(hostedAuthority)
+	return authority, r.hosted != nil && ok && authority.project == project
+}
+
 // run keeps worker and tenant capacity until the backend returns. The native
 // context may be canceled much earlier when an operation ignores interruption.
 func (r *Runtime) run(ctx context.Context, project string, operation operation, read func(context.Context, InteractiveQueryConfig) error) (bounds ResponseBounds, resultErr error) {
@@ -113,6 +132,11 @@ func (r *Runtime) run(ctx context.Context, project string, operation operation, 
 		}
 	}()
 	deadline, _ := native.Deadline()
+	if authority, ok := r.authority(ctx, project); ok {
+		if err := authority.check(); err != nil {
+			return ResponseBounds{}, err
+		}
+	}
 	started = time.Now()
 	if execution != nil {
 		execution.Begin()
@@ -143,11 +167,16 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 		return nil, InteractiveQueryConfig{}, reservation{}, lake.DuckLakeQueryError(ctx, err)
 	}
 	phases.enter(PhaseControl)
-	lookup, stopLookup := context.WithTimeout(ctx, r.limits.timeout())
-	tenant, limits, err := projectPolicy(lookup, r.control, project)
-	stopLookup()
-	if err != nil {
-		return nil, InteractiveQueryConfig{}, reservation{}, err
+	authority, cached := r.authority(ctx, project)
+	tenant, limits := authority.tenant, authority.limits
+	var err error
+	if !cached {
+		lookup, stopLookup := context.WithTimeout(ctx, r.limits.timeout())
+		tenant, limits, err = projectPolicy(lookup, r.control, project)
+		stopLookup()
+		if err != nil {
+			return nil, InteractiveQueryConfig{}, reservation{}, err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, InteractiveQueryConfig{}, reservation{}, lake.DuckLakeQueryError(ctx, err)
@@ -171,6 +200,12 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 			err = lake.DuckLakeQueryError(ctx, err)
 		}
 		return nil, InteractiveQueryConfig{}, reservation{}, err
+	}
+	if cached {
+		if err := authority.check(); err != nil {
+			releaseSlot()
+			return nil, InteractiveQueryConfig{}, reservation{}, err
+		}
 	}
 	var permit *permit
 	if r.worker != "" {
