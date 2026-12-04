@@ -20,6 +20,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/olup/porcupine/internal/importer"
 )
 
 func main() {
@@ -277,7 +279,7 @@ func (j *journey) check() error {
 		return err
 	}
 	j.admin = text(token["access_token"])
-	for _, help := range []struct{ command, contains string }{{"upload-import-chunk", "--x-chunk-sha256"}, {"login", "login"}} {
+	for _, help := range []struct{ command, contains string }{{"put-import-block", "--x-import-encoded-sha256"}, {"login", "login"}} {
 		out, err := j.cli("", nil, 0, "", help.command, "--help")
 		if err != nil {
 			return err
@@ -410,7 +412,12 @@ func (j *journey) check() error {
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		return err
 	}
-	manifest, _ := json.Marshal(object{"idempotency_key": "cli-import", "files": []any{object{"kind": "events", "path": "events.jsonl", "size_bytes": len(data), "sha256": digest}}})
+	block := importer.SourceBlock{Ordinal: 0, Encoding: "identity", EncodedBytes: int64(len(data)), DecodedBytes: int64(len(data)), EncodedSHA256: digest, DecodedSHA256: digest}
+	blocksDigest, err := importer.SourceBlocksSHA256([]importer.SourceBlock{block})
+	if err != nil {
+		return err
+	}
+	manifest, _ := json.Marshal(object{"idempotency_key": "cli-import", "manifest": importer.SourceManifest{FramingVersion: importer.SourceFramingVersion, Codec: "identity-v1", Format: "posthog", Files: []importer.SourceFile{{Kind: "events", Path: "events.jsonl", EncodedBytes: int64(len(data)), DecodedBytes: int64(len(data)), BlockCount: 1, BlocksSHA256: blocksDigest}}}})
 	job, err := j.cliJSON(key, manifest, "create-import", "--id", ids[0], "--body", "@-")
 	if err != nil {
 		return err
@@ -418,25 +425,39 @@ func (j *journey) check() error {
 	jobArgs := []string{"--id", ids[0], "--import-id", text(job["id"])}
 	fileArgs := append(append([]string{}, jobArgs...), "--file-id", text(list(job, "files")[0].(map[string]any)["id"]))
 	for _, source := range []string{"@" + path, "@-"} {
-		args := append([]string{"upload-import-chunk"}, fileArgs...)
-		args = append(args, "--upload-offset", "0", "--x-chunk-sha256", digest, "--body", source)
-		uploaded, err := j.cliJSON(key, data, args...)
+		args := append([]string{"put-import-block"}, fileArgs...)
+		args = append(args, "--ordinal", "0", "--x-import-encoding", "identity", "--x-import-encoded-bytes", fmt.Sprint(len(data)), "--x-import-decoded-bytes", fmt.Sprint(len(data)), "--x-import-encoded-sha256", digest, "--x-import-decoded-sha256", digest, "--body", source)
+		_, err := j.cliJSON(key, data, args...)
 		if err != nil {
 			return err
 		}
-		if err := require(list(uploaded, "files")[0].(map[string]any)["offset_bytes"] == float64(len(data)) && field(uploaded, "counts")["accepted"] == float64(1), "retry changed import count or offset"); err != nil {
+		uploaded, err := j.cliJSON(key, nil, append([]string{"get-import"}, jobArgs...)...)
+		if err != nil {
+			return err
+		}
+		if err := require(field(uploaded, "source")["uploaded_encoded_bytes"] == float64(len(data)) && field(uploaded, "counts")["accepted"] == float64(0), "source retry changed bytes or accepted rows before submission"); err != nil {
 			return err
 		}
 	}
-	if _, err := j.cliJSON(key, nil, append([]string{"complete-import-file"}, fileArgs...)...); err != nil {
+	if _, err := j.cliJSON(key, nil, append([]string{"submit-import"}, jobArgs...)...); err != nil {
 		return err
 	}
-	finished, err := j.cliJSON(key, nil, append([]string{"complete-import"}, jobArgs...)...)
-	if err != nil {
-		return err
-	}
-	if err := require(finished["state"] == "completed", "import incomplete"); err != nil {
-		return err
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		finished, err := j.cliJSON(key, nil, append([]string{"get-import"}, jobArgs...)...)
+		if err != nil {
+			return err
+		}
+		if finished["state"] == "completed" {
+			if err := require(field(finished, "counts")["accepted"] == float64(1), "background import changed acceptance count"); err != nil {
+				return err
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("background import did not complete")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	if _, err := j.setup("DELETE", "/access-keys/"+text(scoped["id"]), nil); err != nil {
 		return err

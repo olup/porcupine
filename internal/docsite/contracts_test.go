@@ -50,7 +50,18 @@ func TestPublishedDocumentationContracts(t *testing.T) {
 	for _, match := range mcpTool.FindAllStringSubmatch(contents(t, root, "internal/porcupine/mcp.go"), -1) {
 		tools[match[1]] = true
 	}
-	env := documentedConfigurationEnv(contents(t, root, "cmd/porcupine/config_file.go"))
+	configFiles, err := filepath.Glob(filepath.Join(root, "cmd/porcupine/config_*.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var configuration strings.Builder
+	for _, file := range configFiles {
+		if !strings.HasSuffix(file, "_test.go") {
+			configuration.WriteString(contents(t, root, "cmd/porcupine/"+filepath.Base(file)))
+			configuration.WriteByte('\n')
+		}
+	}
+	env := documentedConfigurationEnv(configuration.String())
 
 	check := func(file string) {
 		for i, line := range strings.Split(contents(t, root, file), "\n") {
@@ -83,7 +94,7 @@ func TestPublishedDocumentationContracts(t *testing.T) {
 		}
 	}
 
-	err := filepath.WalkDir(filepath.Join(root, "docs"), func(path string, entry fs.DirEntry, err error) error {
+	err = filepath.WalkDir(filepath.Join(root, "docs"), func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}

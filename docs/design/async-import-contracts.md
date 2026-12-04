@@ -91,11 +91,12 @@ type Store interface {
     PutImmutable(context.Context, Write, io.Reader) (Ref, error)
     Open(context.Context, Scope, Ref) (io.ReadCloser, error)
     Inventory(context.Context, Scope, string) (Page, error)
+    InventoryIntent(context.Context, Scope, string, string) (Page, error)
     Delete(context.Context, Scope, Artifact) error
 }
 ```
 
-B has no dependency on A's JSON parser or job metadata. It verifies exact encoded byte length and digest while storing, enforces the universal 9 MiB body cap, returns stable immutable refs and provides scoped orphan/version/unfinished-upload inventory. Source prefixes are derived from Scope plus intent/file/ordinal/digest, never path labels. Local writes use private durable temp files, fsync/no-replace rename/fsync-directory; S3 writes use immutable objects. An errored Put may have created an artifact: callers must retain the durable intent and cleanup ownership. B never claims that metadata was registered or events accepted.
+B has no dependency on A's JSON parser or job metadata. It verifies exact encoded byte length and digest while storing, enforces the universal 9 MiB body cap, returns stable immutable refs and provides scoped orphan/version/unfinished-upload inventory. `InventoryIntent` takes intent ID then cursor and lists the exact intent namespace without scanning all job artifacts. Source prefixes are derived from Scope plus intent/file/ordinal/digest, never path labels. Local writes use private durable temp files, fsync/no-replace rename/fsync-directory; S3 writes use immutable objects. An errored Put may have created an artifact: callers must retain the durable intent and cleanup ownership. B never claims that metadata was registered or events accepted.
 
 **Streaming PUT sequence:** D authenticates headers; C records/reserves an upload intent before bytes leave the service; B streams a limited reader to durable storage while hashing encoded bytes. After B returns, D reopens that exact ref and calls A's streaming `VerifySourceBlock` to check gzip CRC, decoded hash/length, single-member EOF and expansion bound. C registers it only after verification and a final authorization/lifecycle/generation check. This costs a bounded storage read, avoids a whole-body copy, and avoids concurrent pipe/decompression complexity. Huma's registration must use a streaming request-body adapter rather than materializing an unbounded `RawBody`. The request's reader has a hard `MaxEncodedBlockBytes + 1` cap regardless of Content-Length.
 
@@ -192,6 +193,8 @@ func (s *historicalBatchState) Write(context.Context, *sql.Tx) error
 ```
 
 F integrates heads prefetch, bulk-loads identity/person state, reduces in source order, updates overlay immediately, freezes each event snapshot with its exact reserved version, and batch-writes final dirty profiles/links/person states once per table within the same transaction as canonical events/usage/proof. Ignored person tombstones still update overlay. F owns native differential/rollback/replay tests, including per-event snapshots, and benchmarks identity-heavy workloads separately. No persistent schema changes merely for helper refactoring; any actual changed proof representation needs explicit version handling/owner migration and a preservation test. Do not silently reinterpret retained proof fingerprints.
+
+Implementation update: F owns appended native registry migration **13**, widening the retained proof size constraint from 2 MiB to **8 MiB** for the independently bounded 8,192-row outcomes, including worst-case escaped producer IDs. The proof representation and existing fingerprints are unchanged. Migration tests preserve an existing row and its original fingerprint, and verify the larger proof bound. This step is required by proof capacity, not by the `final-bytes` phase alone; released registry steps remain unchanged.
 
 ## Verification handoff
 
