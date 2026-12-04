@@ -171,6 +171,15 @@ var hostedCaptureNotifyV37 string
 //go:embed hosted_direct_train_v38.sql
 var hostedDirectTrainV38 string
 
+const hostedQueryAuthoritySchemaV39 = `CREATE CONSTRAINT TRIGGER hosted_query_tenant_policy
+AFTER UPDATE OF hot_query_max_concurrent,hot_query_timeout_ms,hot_query_max_rows,hot_query_max_result_bytes ON tenants
+DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+WHEN (OLD.hot_query_max_concurrent IS DISTINCT FROM NEW.hot_query_max_concurrent
+ OR OLD.hot_query_timeout_ms IS DISTINCT FROM NEW.hot_query_timeout_ms
+ OR OLD.hot_query_max_rows IS DISTINCT FROM NEW.hot_query_max_rows
+ OR OLD.hot_query_max_result_bytes IS DISTINCT FROM NEW.hot_query_max_result_bytes)
+EXECUTE FUNCTION invalidate_hosted_capture();`
+
 // sharedControlSteps follow the same rules for shared PostgreSQL control.
 // Version 1 is idempotent because workers of that build reapplied it on start.
 // 6: usage. 7: globally ordered native write epochs on the dedicated session.
@@ -196,6 +205,10 @@ var hostedDirectTrainV38 string
 // 33: per-project feature flag definitions.
 // 35: cross-worker invalidation of hosted capture authority.
 // 36: grouped hosted direct flush activity registration and commit authorization.
+// 37: notify workers of hosted capture authority changes.
+// 38: reserve and commit grouped direct live writes.
+// 39: invalidate worker query authority on tenant query budget changes.
+// 40: support worker tenant query leases with separate project activity tickets.
 var sharedControlSteps = []string{
 	controlSchema + sharedControlSchema,
 	tenantDeletionSchema,
@@ -249,6 +262,8 @@ FOR EACH ROW WHEN (OLD.generation IS DISTINCT FROM NEW.generation) EXECUTE FUNCT
 	hostedDirectActivitySchemaV36,
 	hostedCaptureNotifyV37,
 	hostedDirectTrainV38,
+	hostedQueryAuthoritySchemaV39,
+	`ALTER TABLE shared_query_permits ALTER COLUMN project_id DROP NOT NULL`,
 }
 
 // sqliteMetadataHas reports whether metadata holds key, and value when one is given.

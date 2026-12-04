@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"time"
 
 	"github.com/olup/porcupine/internal/acceptance"
@@ -35,11 +36,26 @@ type hostedRuntime struct {
 	nativeGrace     time.Duration
 }
 
+func hostedInteractiveQueryConfig(raw *query.InteractiveQueryConfig, lakeConfig lakeapi.DuckLakeConfig, procs int, engineBytes int64) (query.InteractiveQueryConfig, error) {
+	config, err := query.Normalize(raw)
+	if err != nil || raw != nil && raw.MaxConcurrent != 0 {
+		return config, err
+	}
+	memoryMB := cmp.Or(lakeConfig.MemoryLimitMB, lakeapi.DefaultHostedDuckLakeMemoryMB)
+	threads := cmp.Or(lakeConfig.Threads, lakeapi.DefaultHostedDuckLakeThreads)
+	// Match the small worker configuration where query slot wait dominated.
+	if procs >= 2 && engineBytes >= 1<<30 && memoryMB <= 256 && threads == 1 {
+		config.MaxConcurrent = 3
+	}
+	return config, nil
+}
+
 // openHostedProfile binds the shared providers before starting background work.
 func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, err error) {
 	ctx, stop := context.WithTimeout(context.Background(), 30*time.Second)
 	defer stop()
-	config, err := query.Normalize(c.InteractiveQueries)
+	lakeConfig := *c.DuckLake
+	config, err := hostedInteractiveQueryConfig(c.InteractiveQueries, lakeConfig, runtime.GOMAXPROCS(0), workermemory.Detect().EngineBytes())
 	if err != nil {
 		return nil, err
 	}
@@ -68,7 +84,6 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	if err := initializeSharedControl(ctx, control, c.BootstrapToken, config, s.externalAuthEnabled()); err != nil {
 		return nil, err
 	}
-	lakeConfig := *c.DuckLake
 	lakeConfig.Hosted = true
 	if err := control.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key='shared_source_id'").Scan(&lakeConfig.SharedSourceID); err != nil {
 		return nil, errors.New("hosted analytical source identity unavailable")
@@ -359,6 +374,7 @@ func (s *Service) awaitHostedNativeReturn(grace time.Duration) error {
 		}
 		active := s.queries.Status().Active
 		retiring := s.queries.RetiringEngines()
+		warming := s.queries.WarmingEngine()
 		refreshing := false
 		if catalog != nil {
 			select {
@@ -367,7 +383,7 @@ func (s *Service) awaitHostedNativeReturn(grace time.Duration) error {
 				refreshing = true
 			}
 		}
-		if !running && !refreshing && active == 0 && retiring == 0 {
+		if !running && !refreshing && active == 0 && retiring == 0 && !warming {
 			return nil
 		}
 		select {
@@ -384,6 +400,9 @@ func (s *Service) awaitHostedNativeReturn(grace time.Duration) error {
 			}
 			if retiring != 0 {
 				err = errors.Join(err, fmt.Errorf("hosted analytics engine retirement is still active (%d engines)", retiring))
+			}
+			if warming {
+				err = errors.Join(err, errors.New("hosted analytics engine warmup is still running"))
 			}
 			return err
 		case <-poll.C:

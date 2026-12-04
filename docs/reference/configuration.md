@@ -25,7 +25,7 @@ The generated file groups settings by purpose. Keep existing generated secrets w
 | `auth` | `mode` defaults to `builtin`; `external` selects a resource server with `public_url` and the explicit issuer, JWKS, audiences, algorithms, token types, clock tolerance, and token lifetime in `auth.external`. See the [external contract](external-auth.md). |
 | `email` | `admin_email`, `host`, `port`, `tls`, `from`, `username`, `password_file` |
 | `oidc` | `issuer`, `client_id`, and either `client_secret` or `client_secret_file` |
-| `ducklake` | `encrypted`, `memory_mb`, `threads`, `max_open_projects` ([defaults by profile](hosting-options.md#persistent-storage-and-resources)), maintenance/cleanup settings, `postgres_url` or `postgres_url_file`, and analytical `s3` |
+| `ducklake` | `encrypted`, `memory_mb`, `threads`, `max_open_projects` ([defaults by profile](hosting-options.md#persistent-storage-and-resources)), `query_parquet_cache_mb` ([hosted query caches](shared-deployment.md#hosted-query-caches)), maintenance/cleanup settings, `postgres_url` or `postgres_url_file`, and analytical `s3` |
 | `shared` | `control_database_url` or `control_database_url_file`: hosted PostgreSQL connection |
 | `pipeline` | `key` or `key_file` for destination encryption, plus allowed `s3_endpoints` |
 | `export` | Separate export-result `s3` settings and job/output limits |
@@ -145,11 +145,13 @@ A tenant budget can lower a deployment ceiling.
 
 | JSON path | Environment equivalent | Default | Accepted range |
 | --- | --- | --- | --- |
-| `query.max_concurrent` | `PORCUPINE_QUERY_MAX_CONCURRENT` | 2 | 2–64 analytical slots per server process |
+| `query.max_concurrent` | `PORCUPINE_QUERY_MAX_CONCURRENT` | 2, or 3 for eligible hosted workers | 2–64 analytical slots per server process |
 | `query.timeout_ms` | `PORCUPINE_QUERY_TIMEOUT_MS` | 5,000 | 1–60,000 ms |
 | `query.max_rows` | `PORCUPINE_QUERY_MAX_ROWS` | 1,000 | 1–100,000 rows |
 | `query.max_result_bytes` | `PORCUPINE_QUERY_MAX_RESULT_BYTES` | 1,048,576 | 256–67,108,864 bytes |
 
 An unset value uses its default. The pool includes the slot used by [exports and scheduled S3 queries](export-api.md#consistency-retries-and-revocation). These settings do not change per-engine memory budgets or provide process isolation. Configure them within the host's measured resource capacity. Query readers discover their effective limits through `get-event-schema`. [Tenant budgets](tenants.md#interactive-query-limits)
+
+Hosted workers default to three slots when startup `GOMAXPROCS` is at least two, the worker allocates at least 1 GiB to DuckDB engines, and its DuckDB settings allow one thread and at most 256 MiB per engine. An explicit `query.max_concurrent` takes precedence. The hosted worker reserves one analytical slot during live flushes.
 
 The hosted profile also has [metadata timeouts and worker supervision](shared-deployment.md#native-timeouts-and-worker-supervision). Those I/O allowances can extend native execution beyond a SQL deadline. Hosted workers retain execution-scoped reservations and quarantine affected interactive engines; automatic expiry can allow physical concurrency overshoot during a partition. Local mode has no shared reservation keeper.

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/olup/porcupine/internal/apierr"
+	"github.com/olup/porcupine/internal/observability"
 )
 
 const hostedEngineOverhead = 16 << 20
@@ -15,26 +16,31 @@ var ErrHostedEngineMemory = apierr.Detailed(429, "worker_limited", "analytics qu
 
 // Caller holds s.Mu. Active engines and opens reserve their full DuckDB
 // budget. Idle engines retain their last reported memory plus native overhead.
-func (s *DuckLakeStore) reserveHostedEngineLocked(existing *ProjectLake) error {
-	if s.memoryBudget.EngineBytes() == 0 {
-		return nil
-	}
-	active := (int64(s.Config.MemoryLimitMB) << 20) + hostedEngineOverhead
-	used := (int64(len(s.opening)+s.privateEngines) + 1) * active
+func (s *DuckLakeStore) hostedEngineReservationLocked(existing *ProjectLake) (used, active int64) {
+	active = (int64(s.Config.MemoryLimitMB) << 20) + hostedEngineOverhead
+	used = (int64(len(s.opening)+s.privateEngines) + 1) * active
 	for _, p := range s.Projects {
 		if p != existing {
 			used += hostedEngineCharge(p, active)
 		}
 	}
+	return used, active
+}
+
+func (s *DuckLakeStore) reserveHostedEngineLocked(existing *ProjectLake, preferRecentQueries bool) error {
+	if s.memoryBudget.EngineBytes() == 0 {
+		return nil
+	}
+	used, active := s.hostedEngineReservationLocked(existing)
 	pressure := s.memoryBudget.UnderPressure()
 	for used > s.memoryBudget.EngineBytes() || pressure {
-		id := s.oldestIdleProjectLocked(existing)
+		id := s.oldestIdleProjectLocked(existing, preferRecentQueries && !pressure)
 		if id == "" {
 			return ErrHostedEngineMemory
 		}
 		p := s.Projects[id]
 		used -= hostedEngineCharge(p, active)
-		if err := s.closeIdleProjectLocked(id); err != nil {
+		if err := s.closeIdleProjectLocked(id, true); err != nil {
 			return err
 		}
 		if pressure {
@@ -46,7 +52,7 @@ func (s *DuckLakeStore) reserveHostedEngineLocked(existing *ProjectLake) error {
 
 func (s *DuckLakeStore) leaseResidentProjectLocked(p *ProjectLake) (func(), error) {
 	if len(p.leases) == 0 {
-		if err := s.reserveHostedEngineLocked(p); err != nil {
+		if err := s.reserveHostedEngineLocked(p, true); err != nil {
 			return nil, err
 		}
 	}
@@ -74,9 +80,11 @@ func (s *DuckLakeStore) releaseHostedEngineLease(p *ProjectLake, lease *projectL
 		idle = -1
 	}
 	p.idleMemoryBytes = idle
-	if len(p.leases) == 0 && (idle > int64(s.Config.MemoryLimitMB)<<20 || s.memoryBudget.UnderPressure()) {
-		_ = s.closeIdleProjectLocked(p.projectID)
+	invalidated := p.query != nil && p.query.invalidated
+	if len(p.leases) == 0 && (invalidated || idle > int64(s.Config.MemoryLimitMB)<<20 || s.memoryBudget.UnderPressure()) {
+		_ = s.closeIdleProjectLocked(p.engineKey(), !invalidated)
 	}
+	p.notifyIdle()
 }
 
 func hostedEngineCharge(p *ProjectLake, active int64) int64 {
@@ -86,20 +94,81 @@ func hostedEngineCharge(p *ProjectLake, active int64) int64 {
 	return p.idleMemoryBytes + hostedEngineOverhead
 }
 
-func (s *DuckLakeStore) oldestIdleProjectLocked(exclude *ProjectLake) string {
-	oldest := ""
+func (s *DuckLakeStore) oldestIdleProjectLocked(exclude *ProjectLake, preferRecentQueries bool) string {
+	var oldest, replaceableQuery string
+	recent := time.Now().Add(-30 * time.Second)
 	for id, p := range s.Projects {
-		if p != exclude && len(p.leases) == 0 && (oldest == "" || p.lastUsed.Before(s.Projects[oldest].lastUsed)) {
+		if p == exclude || len(p.leases) != 0 {
+			continue
+		}
+		if oldest == "" || p.lastUsed.Before(s.Projects[oldest].lastUsed) {
 			oldest = id
 		}
+		if preferRecentQueries && p.query != nil && (p.leasesStarted <= 1 || p.lastUsed.Before(recent)) &&
+			(replaceableQuery == "" || p.lastUsed.Before(s.Projects[replaceableQuery].lastUsed)) {
+			replaceableQuery = id
+		}
+	}
+	// Prefer a one-off or stale query engine only when LRU already chose a
+	// query engine. The writer eviction order stays the same.
+	if replaceableQuery != "" && s.Projects[oldest].query != nil {
+		return replaceableQuery
 	}
 	return oldest
 }
 
-func (s *DuckLakeStore) closeIdleProjectLocked(project string) error {
-	err := s.Projects[project].DB.Close()
+func (s *DuckLakeStore) closeIdleProjectLocked(project string, keepQueryImage bool) error {
+	p := s.Projects[project]
+	var image *hostedQueryImage
+	if keepQueryImage && p.query != nil {
+		image, p.query.image = p.query.image, nil
+	}
+	err := p.close()
 	delete(s.Projects, project)
+	if image != nil {
+		if err == nil {
+			catalog := p.query.catalog
+			image.head, image.clone = catalog.head, catalog.clone
+			image.basePath, image.rebase = catalog.basePath, catalog.dataPath != catalog.basePath
+			s.queryImages.keep(image)
+		} else {
+			image.remove()
+		}
+	}
+	s.observeHostedEngine(hostedEngineEvicted)
 	return err
+}
+
+type hostedEngineOutcome uint8
+
+const (
+	hostedEngineWarm hostedEngineOutcome = iota
+	hostedEngineCold
+	hostedEngineEvicted
+	hostedEnginePreopened
+)
+
+var hostedEngineOutcomes = [...]string{"warm", "cold", "evicted", "preopened"}
+
+type hostedEngineMetrics struct {
+	registry *observability.Registry
+	counters [len(hostedEngineOutcomes)]observability.CounterMetric
+}
+
+// SetHostedEngineMetrics connects the engine pool to the worker registry.
+func (s *DuckLakeStore) SetHostedEngineMetrics(registry *observability.Registry) {
+	m := &hostedEngineMetrics{registry: registry}
+	for i, outcome := range hostedEngineOutcomes {
+		m.counters[i] = registry.BindCounter("porcupine_hosted_query_engines_total",
+			observability.Label{Name: "outcome", Value: outcome})
+	}
+	s.engineMetrics.Store(m)
+}
+
+func (s *DuckLakeStore) observeHostedEngine(outcome hostedEngineOutcome) {
+	if m := s.engineMetrics.Load(); m != nil {
+		m.registry.AddCounter(m.counters[outcome], 1)
+	}
 }
 
 func hostedEngineMemory(db *sql.DB) int64 {

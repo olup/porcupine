@@ -6,7 +6,11 @@ import (
 	"time"
 )
 
-const hostedQueryMaxWait = 2 * time.Second
+const (
+	hostedQueryMaxWait = 2 * time.Second
+	// An eight-panel dashboard can queue while all read slots are busy.
+	hostedQueryMinQueueSize = 8
+)
 
 // BeginLiveFlush reserves one worker slot for ingestion. Existing queries may
 // finish in the background while the writer proceeds without waiting for them.
@@ -34,7 +38,8 @@ func (c *capacity) acquireHosted(ctx context.Context, maxWait time.Duration) (fu
 	if c.hostedSlotAvailable() && c.waiting.Len() == 0 {
 		return c.reserve(""), nil
 	}
-	if c.waiting.Len() >= 2*c.max {
+	if c.waiting.Len() >= max(hostedQueryMinQueueSize, 2*c.max) {
+		activeQueryPhases(ctx).refuse("slot")
 		return nil, errWorkerFull
 	}
 
@@ -60,6 +65,7 @@ func (c *capacity) acquireHosted(ctx context.Context, maxWait time.Duration) (fu
 			return nil, err
 		}
 		if wait.Err() != nil {
+			activeQueryPhases(ctx).refuse("deadline")
 			return nil, errWorkerFull
 		}
 		if c.waiting.Front() == waiter && c.hostedSlotAvailable() {

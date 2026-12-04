@@ -26,15 +26,25 @@ const (
 )
 
 type hostedCaptureKey struct {
+	kind             hostedAuthorityKind
 	bearer, selector [sha256.Size]byte
 }
 
+type hostedAuthorityKind uint8
+
+const (
+	hostedCaptureAuthorityKind hostedAuthorityKind = iota
+	hostedQueryCredentialKind
+	hostedQueryProjectKind
+)
+
 type hostedCaptureAuthority struct {
-	actor      auth.Principal
-	api        bool
-	expires    time.Time
-	project    hostedCaptureProject
-	projectErr error
+	actor       auth.Principal
+	api         bool
+	expires     time.Time
+	project     hostedCaptureProject
+	projectErr  error
+	queryTenant Tenant
 }
 
 type hostedCaptureProject struct {
@@ -226,7 +236,25 @@ type hostedCaptureLease struct {
 type hostedCaptureLeaseKey struct{}
 
 func (c *hostedCaptureCache) resolve(ctx context.Context, bearer, selector string, load func(context.Context) (hostedCaptureAuthority, error)) (hostedCaptureAuthority, hostedCaptureLease, error) {
-	key := hostedCaptureKey{bearer: sha256.Sum256([]byte(bearer)), selector: sha256.Sum256([]byte(selector))}
+	key := hostedAuthorityKey(hostedCaptureAuthorityKind, bearer, selector)
+	value, lease, err := c.resolveAuthority(ctx, key, load)
+	if err != nil {
+		return value, lease, err
+	}
+	if !value.expires.IsZero() {
+		lease.deadline = earlierCaptureDeadline(lease.deadline, time.Now().Add(value.expires.Sub(c.clock())))
+	}
+	if len(value.actor.Projects) == 1 {
+		lease.project = value.actor.Projects[0]
+	}
+	return value, lease, nil
+}
+
+func hostedAuthorityKey(kind hostedAuthorityKind, bearer, selector string) hostedCaptureKey {
+	return hostedCaptureKey{kind: kind, bearer: sha256.Sum256([]byte(bearer)), selector: sha256.Sum256([]byte(selector))}
+}
+
+func (c *hostedCaptureCache) resolveAuthority(ctx context.Context, key hostedCaptureKey, load func(context.Context) (hostedCaptureAuthority, error)) (hostedCaptureAuthority, hostedCaptureLease, error) {
 	c.mu.RLock()
 	lease := hostedCaptureLease{generation: c.generation, deadline: c.checked.Add(hostedCaptureFreshness)}
 	value, found := c.entries[key]
@@ -242,7 +270,10 @@ func (c *hostedCaptureCache) resolve(ctx context.Context, bearer, selector strin
 		if err != nil {
 			return hostedCaptureAuthority{}, lease, err
 		}
-		if value.projectErr == nil && value.project.tenant != "" {
+		cacheable := value.projectErr == nil && value.project.tenant != "" ||
+			key.kind == hostedQueryCredentialKind && value.actor.ID != "" ||
+			key.kind == hostedQueryProjectKind && value.queryTenant.ID != ""
+		if cacheable {
 			c.mu.Lock()
 			if c.generation == lease.generation {
 				if _, alreadyCached := c.entries[key]; !alreadyCached && len(c.entries) == hostedCaptureCacheEntries {
@@ -255,12 +286,6 @@ func (c *hostedCaptureCache) resolve(ctx context.Context, bearer, selector strin
 			}
 			c.mu.Unlock()
 		}
-	}
-	if !value.expires.IsZero() {
-		lease.deadline = earlierCaptureDeadline(lease.deadline, time.Now().Add(value.expires.Sub(c.clock())))
-	}
-	if len(value.actor.Projects) == 1 {
-		lease.project = value.actor.Projects[0]
 	}
 	return value, lease, nil
 }
@@ -410,20 +435,28 @@ func (s *Service) loadHostedCaptureAuthority(ctx context.Context, bearer, select
 	if err != nil || !captureProjectScoped(a) {
 		return v, err
 	}
-	if a.Interactive && a.External == nil && strings.HasPrefix(bearer, "pc_at_") {
-		var expires int64
-		err := s.control.QueryRowContext(ctx, `SELECT coalesce(g.expires_at_ms,o.expires_at_ms) FROM oauth_tokens o
-			LEFT JOIN oauth_interactive_grants g ON g.id=o.interactive_grant_id OR (o.interactive_grant_id='' AND g.principal_id=o.client_id)
-			WHERE o.token_hash=$1`, pgx.QueryExecModeExec, hash(bearer)).Scan(&expires)
-		if err != nil {
-			return v, hostedCaptureCredentialReadError(err)
-		}
-		v.expires = earlierCaptureDeadline(v.expires, time.UnixMilli(expires))
+	v.expires, err = s.hostedOAuthAuthorityExpiry(ctx, bearer, a, expiry)
+	if err != nil {
+		return v, err
 	}
 	err = s.control.QueryRowContext(ctx, `SELECT `+hostedCaptureProjectColumns+` FROM projects p`+
 		hostedCaptureProjectJoins+` AND p.id=$1`, pgx.QueryExecModeExec, a.Projects[0]).Scan(v.project.scan()...)
 	v.projectErr = hostedCaptureProjectError(err)
 	return v, nil
+}
+
+func (s *Service) hostedOAuthAuthorityExpiry(ctx context.Context, bearer string, a auth.Principal, expiry time.Time) (time.Time, error) {
+	if !a.Interactive || a.External != nil || !strings.HasPrefix(bearer, "pc_at_") {
+		return expiry, nil
+	}
+	var expires int64
+	err := s.control.QueryRowContext(ctx, `SELECT coalesce(g.expires_at_ms,o.expires_at_ms) FROM oauth_tokens o
+		LEFT JOIN oauth_interactive_grants g ON g.id=o.interactive_grant_id OR (o.interactive_grant_id='' AND g.principal_id=o.client_id)
+		WHERE o.token_hash=$1`, pgx.QueryExecModeExec, hash(bearer)).Scan(&expires)
+	if err != nil {
+		return time.Time{}, hostedCaptureCredentialReadError(err)
+	}
+	return earlierCaptureDeadline(expiry, time.UnixMilli(expires)), nil
 }
 
 func captureProjectScoped(a auth.Principal) bool {

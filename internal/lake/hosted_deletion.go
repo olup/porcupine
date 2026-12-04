@@ -367,7 +367,10 @@ func (s *DuckLakeStore) DropSealedHostedProject(ctx context.Context, seal Hosted
 	defer s.Mu.Unlock()
 	project := scope.Key.ProjectID
 	p := s.Projects[project]
-	if s.opening[project] != nil || s.maintaining == project || (p != nil && len(p.leases) != 0) {
+	queryKey := hostedQueryEngineKey(project)
+	queryEngine := s.Projects[queryKey]
+	if s.opening[project] != nil || s.maintaining == project || (p != nil && len(p.leases) != 0) ||
+		s.opening[queryKey] != nil || (queryEngine != nil && len(queryEngine.leases) != 0) {
 		return errors.New("DuckLake project is in use")
 	}
 	tx, err := registry.db.BeginTx(ctx, nil)
@@ -397,6 +400,12 @@ FOR UPDATE OF p`, scope.Key.SourceID, project, scope.CatalogID, scope.StreamID, 
 			return err
 		}
 	}
+	if queryEngine != nil {
+		if err := s.closeIdleProjectLocked(queryKey, false); err != nil {
+			return err
+		}
+	}
+	s.queryImages.take(project).remove()
 	if deleted {
 		var exists bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname=$1)`, schema).Scan(&exists); err != nil {

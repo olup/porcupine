@@ -24,7 +24,8 @@ func (op operation) name() string { return operationNames[op] }
 
 type metrics struct {
 	*observability.Registry
-	active [len(operationNames)]atomic.Int64
+	active      [len(operationNames)]atomic.Int64
+	phaseSeries [phaseOperationCount][phaseEngineCount]atomic.Pointer[phaseDurationMetrics]
 }
 
 func (m *metrics) backend(contextErr, err error, op operation, elapsed time.Duration) {

@@ -83,7 +83,7 @@ Set `acceptance.flush_concurrency` or `PORCUPINE_HOSTED_FLUSH_CONCURRENCY` to an
 
 In an earlier OVH test, an average of 3.48 of the four coordinator slots were busy while the engine and PostgreSQL used about one CPU core combined. On a two-core worker, eight flushes can still saturate CPU if batches grow or provider latency drops. Measure CPU with production-sized batches, queries, and maintenance before raising the limit.
 
-Hosted analytical admission sets aside one of the two default query slots while live flushes are active. Queries already running can finish alongside flushes. Fallback compaction and history cleanup use a private engine within the worker memory budget.
+Hosted analytical admission sets aside one query slot while live flushes are active. Queries already running can finish alongside flushes. Fallback compaction and history cleanup use a private engine within the worker memory budget. [Interactive query ceilings](configuration.md#interactive-query-ceilings)
 
 ## Resident project engines
 
@@ -117,13 +117,25 @@ At startup, a hosted worker uses the smallest finite Linux memory cgroup limit i
 | Staged direct Parquet buffers, within the Go share | 6.25% | 128 MiB |
 | Other native allocations and operating system headroom | 20% | 410 MiB |
 
-An opening or leased engine charges its configured DuckDB memory limit and 16 MiB for native overhead. An idle engine charges its last reported DuckDB memory use, including cached remote Parquet blocks, plus the same overhead. When the total would exceed the engine share, the worker closes idle engines in least-recently-used order. If active work still occupies the budget, queries return HTTP 429 with `worker_limited` and live flushes retry. The worker can also close idle engines or refuse new engine leases when cgroup usage excluding inactive file pages reaches 80% of the limit.
+An opening or leased engine charges its configured DuckDB memory limit and 16 MiB for native overhead. An idle engine charges its last reported DuckDB memory use, including cached remote Parquet blocks, plus the same overhead. When the total would exceed the engine share, the worker closes the least recently used idle engine. If the least recently used engine is an idle query engine, the worker first looks for idle query engines used at most once or last used more than 30 seconds ago. If active work still occupies the budget, queries return HTTP 429 with `worker_limited` and live flushes retry. The worker can also close idle engines or refuse new engine leases when cgroup usage excluding inactive file pages reaches 80% of the limit.
 
 The Go runtime includes journal data, HTTP handlers, and direct Parquet work. Direct compaction divides the Go space outside the queue and staging limits between its preparation workers. A 2 GiB worker prepares up to two compactions at once and uses up to 38 MiB per unit for each of the input, decoded-row, and Arrow limits. Lower `queue.max_bytes` and `GOMEMLIMIT` settings still apply. The live admission limit takes effect for new requests. A worker can replay a journal that exceeds a newly lowered limit. Direct flushes and compaction share a staged Parquet buffer budget and can run up to 64 PUTs across the worker. A direct PUT starts its [object-request timeout](ducklake-s3.md) after getting a slot, within the group deadline. A successful PUT keeps its result while peers finish. A timed-out PUT leaves the object's state for the upload ledger to reconcile and the sealed batch retries with its original ID.
 
 DuckDB's memory limit covers its buffer manager. The 16 MiB charge and cgroup headroom account for other memory approximately, so measure total process and cgroup usage with your workload. DuckDB can spill up to 256 MiB to each engine's temporary directory.
 
-Budget a PostgreSQL metadata connection for each resident engine, one session each for capture-authority and maintenance notifications, and extra connections for transient engine work. Each coordinator session pins one connection from the control pool. That pool allows 16 connections plus one per configured flush slot above four, for 20 by default and 28 at 16 slots. The analytical registry pool has a separate ceiling of `max_open_projects` plus 16, or 80 by default. Multiply the per-worker budget by the number of workers and leave space for other PostgreSQL clients. Lower `max_open_projects` if resident engines exceed the database budget.
+Budget a PostgreSQL metadata connection for each resident engine that attaches the shared catalog, one session each for capture-authority and maintenance notifications, and extra connections for transient engine work. Interactive engines with a local catalog copy share the same resident engine budget. Each coordinator session pins one connection from the control pool. That pool allows 16 connections plus one per configured flush slot above four, for 20 by default and 28 at 16 slots. The analytical registry pool has a separate ceiling of `max_open_projects` plus 16, or 80 by default. Multiply the per-worker budget by the number of workers and leave space for other PostgreSQL clients. Lower `max_open_projects` if resident engines exceed the database budget.
+
+### Hosted query caches
+
+Interactive queries check the project's current catalog head in PostgreSQL at admission. A resident engine can use its local metadata copy when the head matches. The worker can also reuse a validated copy after engine eviction if the same source, project and stream still have the same head. A changed head refreshes or rebuilds the copy. A query falls back to the authoritative DuckLake attachment if the copy fails. With spare engine capacity, the worker can start DuckDB and load its extensions for an authorized read while it waits for admission. Once admitted, the query checks the catalog head and attaches the project.
+
+The worker keeps up to 64 detached catalog copies, with a 32 MiB limit per copy and a 128 MiB total limit. Detached copies live in private worker scratch space and older copies make room for newer ones. Copies of encrypted catalogs use a worker-local encryption key. The worker discards the copies on restart.
+
+Hosted workers can reuse Parquet copies from S3 across queries. The cache uses the worker's private, disposable DuckLake scratch space. Set `ducklake.query_parquet_cache_mb` or `PORCUPINE_DUCKLAKE_QUERY_PARQUET_CACHE_MB` to an integer from 0 through 65,536 MiB. The default is 2,048 MiB per worker. Set `0` to disable the cache. Standalone deployments use their existing read path.
+
+The cache evicts least recently used files to stay within its limit. Files can stay cached when DuckDB closes a project's engine. A worker starts with an empty cache after restart. Allow room for the cache alongside engine spill and other temporary files, and protect the scratch directory as analytical data. A file larger than 32 MiB uses direct S3 range reads. Queries use DuckLake's S3 read path when the cache cannot serve their catalog layout.
+
+The worker can use a Parquet file's size from the validated catalog copy to skip an S3 metadata request before downloading it. The download must match the recorded size before the worker can cache it. Files without a catalog size use an S3 HEAD request.
 
 ## Drain a worker
 
@@ -134,6 +146,14 @@ For a fleet-wide upgrade, pause producers, wait for expected events to become qu
 ## Hosted budgets {#shared-budgets}
 
 Hosted live admission checks a short-lived snapshot of policy and usage before buffering. Workers can admit events ahead of the published usage ledger and exceed the shared event or exception allowance. Exception counts reflect unique rows from published native commits. [Hosted usage accounting](../design/hosted-architecture.md#usage) · [Interactive query limits](tenants.md#interactive-query-limits)
+
+## Hosted query admission
+
+Interactive SQL, catalog, and profile calls reserve a worker slot and a tenant slot. The worker allows up to eight queued reads or twice its slot count, whichever is larger. Each queued read can wait up to two seconds. PostgreSQL counts granted slots across workers against the effective tenant concurrency limit. A worker can reuse a granted slot for up to five seconds from its original grant, with at most two idle seconds between queries. A slot serves one query at a time and stays reserved while the native call runs. Another worker can receive a capacity refusal while a slot is idle.
+
+Each project has its own activity ticket. Creating a ticket checks the project and tenant fences in PostgreSQL. The worker can share a ticket among requests in the same project and worker incarnation for up to 30 seconds, with at most eight idle seconds between queries. Project cleanup waits for outstanding tickets, including queries that have received cancellation but still have a live native call. A query with both a current tenant slot and a current project ticket uses worker-local admission. A cold or expired slot or ticket requires PostgreSQL.
+
+Requests recheck project and credential authority before dispatch. Workers apply a changed tenant policy when the authority cache refreshes and stop reusing slots granted with different limits. A worker stops admitting queries when it detects a listener disconnect or when the last successful version check is 33 seconds old. With a stable policy and working PostgreSQL leases, grants cannot exceed the tenant's configured concurrency. After a decrease, outstanding grants can admit up to their earlier tenant ceiling during the authority cache window, up to 64 per tenant. Already-running native calls keep their slots until return, with the expiry behavior below.
 
 ## Native timeouts and worker supervision
 

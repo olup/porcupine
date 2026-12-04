@@ -119,15 +119,20 @@ func TestBackgroundWorkRunsDuringContinuousLiveFlushes(t *testing.T) {
 func TestHostedQueryQueueIsBounded(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		r := New(InteractiveQueryConfig{MaxConcurrent: 2}, time.Now, nil)
+		r := New(InteractiveQueryConfig{MaxConcurrent: 3}, time.Now, nil)
 		defer r.BeginLiveFlush()()
 		active, err := r.capacity.acquireHosted(t.Context(), time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer active()
+		other, err := r.capacity.acquireHosted(t.Context(), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer other()
 
-		results := make([]chan error, 4)
+		results := make([]chan error, 8)
 		cancels := make([]context.CancelFunc, len(results))
 		for i := range results {
 			ctx, cancel := context.WithCancel(t.Context())
@@ -142,9 +147,18 @@ func TestHostedQueryQueueIsBounded(t *testing.T) {
 				results[i] <- err
 			}()
 			synctest.Wait()
+			select {
+			case err := <-results[i]:
+				t.Fatalf("panel %d returned before waiting: %v", i+1, err)
+			default:
+			}
 		}
+		started := time.Now()
 		if _, err := r.capacity.acquireHosted(t.Context(), time.Second); !errors.Is(err, errWorkerFull) {
 			t.Fatalf("full queue returned %v", err)
+		}
+		if time.Since(started) != 0 {
+			t.Fatal("full queue did not return immediately")
 		}
 		cancels[0]()
 		if err := <-results[0]; !errors.Is(err, context.Canceled) {

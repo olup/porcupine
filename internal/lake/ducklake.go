@@ -26,6 +26,13 @@ const (
 // MaxDuckLakeOpenProjects bounds resident engines per process.
 const MaxDuckLakeOpenProjects = 64
 
+// Hosted query Parquet cache limits are per worker, in MiB.
+const (
+	DefaultHostedDuckLakeQueryParquetCacheMB = 2048
+	MaxDuckLakeQueryParquetCacheMB           = 65536
+	DisableDuckLakeQueryParquetCache         = -1
+)
+
 // DuckLakeCacheBudgetEngines bounds the remote Parquet blocks that resident
 // engines cache together to this many engine memory limits. An idle engine
 // keeps its cache until it closes, so many resident engines could otherwise
@@ -56,20 +63,27 @@ type DuckLakeConfig struct {
 	PostgresURL            string
 	SharedSourceID         string
 	MetadataTimeoutSeconds int
+	// QueryParquetCacheMB uses the hosted default at zero and disables the
+	// cache at DisableDuckLakeQueryParquetCache.
+	QueryParquetCacheMB int
 }
 
-// ApplyResourceDefaults fills unset engine resources with the profile default
+// ApplyResourceDefaults fills unset resources with the profile default
 // and reports whether the result is within the accepted ranges.
 func (c *DuckLakeConfig) ApplyResourceDefaults() error {
 	memory, threads, open := DefaultDuckLakeMemoryMB, DefaultDuckLakeThreads, DefaultDuckLakeMaxOpenProjects
 	if c.Hosted {
 		memory, threads, open = DefaultHostedDuckLakeMemoryMB, DefaultHostedDuckLakeThreads, DefaultHostedDuckLakeMaxOpenProjects
+		c.QueryParquetCacheMB = cmp.Or(c.QueryParquetCacheMB, DefaultHostedDuckLakeQueryParquetCacheMB)
 	}
 	c.MemoryLimitMB = cmp.Or(c.MemoryLimitMB, memory)
 	c.Threads = cmp.Or(c.Threads, threads)
 	c.MaxOpenProjects = cmp.Or(c.MaxOpenProjects, open)
 	if c.MemoryLimitMB < 64 || c.MemoryLimitMB > 32768 || c.Threads < 1 || c.Threads > 4 || c.MaxOpenProjects < 1 || c.MaxOpenProjects > MaxDuckLakeOpenProjects {
 		return errors.New("invalid DuckLake resource configuration")
+	}
+	if c.QueryParquetCacheMB < DisableDuckLakeQueryParquetCache || c.QueryParquetCacheMB > MaxDuckLakeQueryParquetCacheMB {
+		return errors.New("invalid DuckLake query Parquet cache size")
 	}
 	return nil
 }

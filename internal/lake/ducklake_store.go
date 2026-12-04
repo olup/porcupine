@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -43,6 +44,9 @@ type DuckLakeStore struct {
 	privateEngines   int
 	directBuffers    *semaphore.Weighted
 	directPUTSlots   chan struct{}
+	queryParquet     *hostedQueryParquetCache
+	queryImages      *hostedQueryImages
+	engineMetrics    atomic.Pointer[hostedEngineMetrics]
 	// cacheBudget bounds the external file cache bytes that resident engines
 	// last reported together. Zero disables the check.
 	cacheBudget int64
@@ -64,12 +68,15 @@ type ProjectLake struct {
 	sharedStore        *DuckLakeStore
 	projectID          string
 	engineID           uint64
+	query              *hostedQueryEngine
 }
 
 type projectLease struct{ started time.Time }
 type projectOpening struct {
-	done chan struct{}
-	err  error
+	done             chan struct{}
+	err              error
+	queryInvalidated bool
+	warming          bool
 }
 
 func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
@@ -206,6 +213,18 @@ func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
 			return fail(err)
 		}
 	}
+	if config.Hosted && s.Remote != nil && config.QueryParquetCacheMB > 0 {
+		s.queryParquet, err = newHostedQueryParquetCache(root, s.Remote, int64(config.QueryParquetCacheMB)<<20)
+		if err != nil {
+			slog.Warn("hosted query disk cache unavailable")
+		}
+	}
+	if config.Hosted && s.SharedCatalog != nil && s.Remote != nil {
+		s.queryImages, err = newHostedQueryImages(root, config.Encrypted)
+		if err != nil {
+			slog.Warn("hosted query catalog disk cache unavailable")
+		}
+	}
 	processExtensions.prepare(s.duckDBExtensions())
 	return s, nil
 }
@@ -274,10 +293,19 @@ func (s *DuckLakeStore) LeaseProject(ctx context.Context, project string) (*Proj
 // Caller holds s.mu on entry and return. Cold initialization reserves its
 // engine slot, then releases the mutex during credential/file/network work.
 func (s *DuckLakeStore) leaseProjectLocked(ctx context.Context, project string) (*ProjectLake, func(), error) {
-	return s.leaseProjectModeLocked(ctx, project, false)
+	return s.leaseProjectModeLocked(ctx, project, leaseAnyProject)
 }
 
-func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project string, existingOnly bool) (*ProjectLake, func(), error) {
+type projectLeaseMode uint8
+
+const (
+	leaseAnyProject projectLeaseMode = iota
+	leaseExistingProject
+	leaseExistingQueryProject
+)
+
+func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project string, mode projectLeaseMode) (*ProjectLake, func(), error) {
+	existingOnly := mode != leaseAnyProject
 	if _, err := s.sourceIDLocked(ctx); err != nil {
 		return nil, nil, err
 	}
@@ -315,7 +343,7 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 		if pending.err != nil {
 			return nil, nil, pending.err
 		}
-		return s.leaseProjectModeLocked(ctx, project, existingOnly)
+		return s.leaseProjectModeLocked(ctx, project, mode)
 	}
 	if p := s.Projects[project]; p != nil {
 		HostedQueryPhase(ctx, "engine_reservation", p.engineID)
@@ -329,20 +357,23 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 		if err != nil {
 			return nil, nil, err
 		}
+		if mode == leaseExistingQueryProject {
+			s.observeHostedEngine(hostedEngineWarm)
+		}
 		return p, release, nil
 	}
-	if err := s.reserveHostedEngineLocked(nil); err != nil {
+	if err := s.reserveHostedEngineLocked(nil, s.Config.Hosted); err != nil {
 		return nil, nil, err
 	}
 	if len(s.Projects)+len(s.opening) >= s.Config.MaxOpenProjects {
-		oldest := s.oldestIdleProjectLocked(nil)
+		oldest := s.oldestIdleProjectLocked(nil, s.Config.Hosted)
 		if oldest == "" {
 			if s.Config.Hosted {
 				return nil, nil, ErrHostedEngineMemory
 			}
 			return nil, nil, apierr.Detailed(429, "active_project_limit", "DuckLake active project limit reached", "Retry after active project work finishes. The deployment operator can adjust the resident-project limit if memory allows.", "")
 		}
-		if err := s.closeIdleProjectLocked(oldest); err != nil {
+		if err := s.closeIdleProjectLocked(oldest, true); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -367,6 +398,9 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 		return nil, nil, err
 	}
 	s.Projects[project] = p
+	if mode == leaseExistingQueryProject {
+		s.observeHostedEngine(hostedEngineCold)
+	}
 	return p, s.addProjectLease(p), nil
 }
 
@@ -387,6 +421,7 @@ func (s *DuckLakeStore) addProjectLease(p *ProjectLake) func() {
 		_ = s.Mu.Lock(context.Background())
 		delete(p.leases, lease)
 		p.lastUsed = time.Now()
+		p.notifyIdle()
 		if cached >= 0 {
 			p.cachedBytes = cached
 			s.trimEngineCachesLocked()
@@ -848,7 +883,7 @@ func (s *DuckLakeStore) maintainProjects(ctx context.Context, maxCompactions int
 	}
 	projects := make(map[string]*ProjectLake)
 	for id, p := range s.Projects {
-		if !pendingOnly || p.maintenancePending.Load() {
+		if p.query == nil && (!pendingOnly || p.maintenancePending.Load()) {
 			projects[id] = p
 		}
 	}
@@ -1061,7 +1096,13 @@ func (s *DuckLakeStore) Close() error {
 	s.closed = true
 	var err error
 	for _, p := range s.Projects {
-		err = errors.Join(err, p.DB.Close())
+		err = errors.Join(err, p.close())
+	}
+	if s.queryImages != nil {
+		err = errors.Join(err, os.RemoveAll(s.queryImages.dir))
+	}
+	if s.queryParquet != nil {
+		err = errors.Join(err, s.queryParquet.Close())
 	}
 	if s.Remote != nil {
 		s.Remote.transport.CloseIdleConnections()

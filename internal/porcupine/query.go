@@ -104,6 +104,9 @@ type AnalyticsQuery struct {
 type AnalyticsQueryOutput struct{ Body AnalyticsQuery }
 
 func (s *Service) analyticsProject(ctx context.Context, id string) error {
+	if policy, ok := cachedHostedQueryPolicy(ctx, id); ok {
+		return policy.check(ctx)
+	}
 	var exists int
 	if err := s.control.QueryRowContext(ctx, `SELECT count(*) FROM projects WHERE id=$1 AND NOT EXISTS(SELECT 1 FROM project_deletions WHERE project_id=$1)`, id).Scan(&exists); err != nil {
 		return apierr.New(503, "project storage unavailable")
@@ -144,9 +147,15 @@ func (s *Service) analyticsSchema(ctx context.Context, input *AnalyticsSchemaInp
 		{"revision", "UBIGINT", "Current revision for compare-and-swap mutations."},
 		{"is_imported", "UTINYINT", "1 for historical imports; 0 for live ingestion."},
 	}
-	tenant, err := s.projectTenant(ctx, project)
-	if err != nil {
-		return nil, err
+	policy, cached := cachedHostedQueryPolicy(ctx, project)
+	var tenant Tenant
+	if cached {
+		tenant = policy.tenant
+	} else {
+		tenant, err = s.projectTenant(ctx, project)
+		if err != nil {
+			return nil, err
+		}
 	}
 	deployment := s.queries.Limits()
 	effective := deployment.Effective(query.InteractiveQueryConfig{
@@ -174,6 +183,7 @@ func (s *Service) analyticsSchema(ctx context.Context, input *AnalyticsSchemaInp
 }
 
 func (s *Service) analyticsQuery(ctx context.Context, input *AnalyticsQueryInput) (*AnalyticsQueryOutput, error) {
+	query.MarkQueryPhase(ctx, query.PhaseControl)
 	if err := s.analyticsProject(ctx, input.ID); err != nil {
 		return nil, err
 	}
@@ -188,10 +198,12 @@ func (s *Service) analyticsQuery(ctx context.Context, input *AnalyticsQueryInput
 	if reader == nil {
 		return nil, apierr.New(503, "analytics storage is not configured")
 	}
+	s.queries.WarmHostedEngine(ctx, reader, input.ID)
 	result, bounds, err := s.queries.SQL(ctx, reader, input.ID, input.Body.SQL, input.Body.Parameters, timeRange)
 	if err != nil {
 		return nil, err
 	}
+	query.MarkQueryPhase(ctx, query.PhaseControl)
 	ctx, cancel := context.WithDeadline(ctx, bounds.Deadline)
 	defer cancel()
 	delivery, err := s.deliveryStatus(ctx, input.ID)
@@ -199,6 +211,7 @@ func (s *Service) analyticsQuery(ctx context.Context, input *AnalyticsQueryInput
 		return nil, apierr.New(503, "delivery status unavailable")
 	}
 	output := AnalyticsQuery{Result: result, Delivery: delivery}
+	query.MarkQueryPhase(ctx, query.PhaseResultEncoding)
 	encoded, err := json.Marshal(output)
 	if err != nil || len(encoded) > bounds.MaxBytes {
 		return nil, apierr.Detailed(429, "result_byte_limit", "analytics result byte limit reached", "Select fewer columns or use create-event-export for a larger result.", "")

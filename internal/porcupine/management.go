@@ -17,6 +17,7 @@ import (
 	"github.com/olup/porcupine/internal/apierr"
 	"github.com/olup/porcupine/internal/auth"
 	eventapi "github.com/olup/porcupine/internal/event"
+	"github.com/olup/porcupine/internal/query"
 )
 
 type Project struct {
@@ -117,6 +118,24 @@ func principal(ctx context.Context) auth.Principal {
 	return ctx.Value(actorContextKey{}).(auth.Principal)
 }
 
+const queryOperationHeader = "X-Porcupine-Query-Operation"
+
+func queryPhaseOperationFromHeader(values []string) query.PhaseOperation {
+	if len(values) == 1 {
+		switch values[0] {
+		case "trends":
+			return query.PhaseTrends
+		case "funnel":
+			return query.PhaseFunnel
+		case "retention":
+			return query.PhaseRetention
+		case "visibility":
+			return query.PhaseVisibility
+		}
+	}
+	return query.PhaseSQL
+}
+
 func (s *Service) registerManagement(m *http.ServeMux) huma.API {
 	config := huma.DefaultConfig("Porcupine management API", "1.0.0")
 	config.OpenAPIPath = "/openapi"
@@ -162,9 +181,24 @@ func (s *Service) registerManagement(m *http.ServeMux) huma.API {
 		Unmarshal: json.Unmarshal,
 	}}
 	config.Formats["application/problem+json"] = config.Formats["application/json"]
+	measureQuery := s.hosted != nil && s.metrics != nil
+	if measureQuery {
+		config.Transformers = append(config.Transformers, func(ctx huma.Context, _ string, body any) (any, error) {
+			if ctx.Operation().OperationID == "query-events" {
+				query.MarkQueryPhase(ctx.Context(), query.PhaseResultEncoding)
+			}
+			return body, nil
+		})
+	}
 	api := humago.New(m, config)
 	api.UseMiddleware(func(ctx huma.Context, next func(huma.Context)) {
 		req, w := humago.Unwrap(ctx)
+		measured := measureQuery && ctx.Operation().OperationID == "query-events"
+		if measured {
+			measuredCtx, finish := s.queries.MeasureHostedRequest(ctx.Context(), queryPhaseOperationFromHeader(req.Header.Values(queryOperationHeader)))
+			defer finish()
+			ctx = huma.WithContext(ctx, measuredCtx)
+		}
 		if observation, ok := ctx.Context().Value(httpObservationKey{}).(*httpObservation); ok {
 			if internal, _ := ctx.Context().Value(mcpDispatchKey{}).(bool); !internal {
 				observation.operation = ctx.Operation().OperationID
@@ -185,8 +219,18 @@ func (s *Service) registerManagement(m *http.ServeMux) huma.API {
 			}
 		}
 		var a auth.Principal
+		var queryCredential hostedQueryCredential
+		var queryCache *hostedCaptureCache
+		if s.hosted != nil && hostedQueryAuthorityOperation(ctx.Operation().OperationID) {
+			queryCache = s.hosted.capture
+		}
 		if err == nil {
-			a, err = s.authenticateResource(ctx.Context(), raw, resource)
+			if queryCache == nil {
+				a, err = s.authenticateResource(ctx.Context(), raw, resource)
+			} else {
+				queryCredential, err = s.authenticateHostedQuery(ctx.Context(), queryCache, raw, resource)
+				a = queryCredential.actor
+			}
 		}
 		if err != nil {
 			if writeAuthenticationUnavailable(w, err) {
@@ -215,7 +259,17 @@ func (s *Service) registerManagement(m *http.ServeMux) huma.API {
 			return
 		}
 		if access.ProjectParameter != "" && ctx.Operation().OperationID != "delete-project" {
-			if err := s.requireProjectActive(ctx.Context(), ctx.Param(access.ProjectParameter)); err != nil {
+			project := ctx.Param(access.ProjectParameter)
+			if queryCache != nil {
+				var child context.Context
+				child, err = s.hostedQueryContext(ctx.Context(), queryCache, project, queryCredential, access)
+				if err == nil {
+					ctx = huma.WithContext(ctx, child)
+				}
+			} else {
+				err = s.requireProjectActive(ctx.Context(), project)
+			}
+			if err != nil {
 				writeManagementProblem(w, err)
 				return
 			}
@@ -245,6 +299,9 @@ func (s *Service) registerManagement(m *http.ServeMux) huma.API {
 			_, w := humago.Unwrap(ctx)
 			problem(w, http.StatusUnsupportedMediaType, "unsupported body encoding")
 			return
+		}
+		if measured {
+			query.MarkQueryPhase(ctx.Context(), query.PhaseRequestDecode)
 		}
 		next(huma.WithValue(ctx, actorContextKey{}, a))
 	})

@@ -129,5 +129,8 @@ func (s *Service) managementUnlinkHumanIdentity(ctx context.Context, input *Huma
 	if err := tx.Commit(); err != nil {
 		return nil, apierr.New(503, "identity storage unavailable")
 	}
+	if count > 0 {
+		s.invalidateHostedCapture()
+	}
 	return nil, nil
 }

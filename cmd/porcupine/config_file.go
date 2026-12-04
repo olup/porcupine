@@ -61,6 +61,7 @@ type FileConfig struct {
 		MemoryMB               *int         `json:"memory_mb,omitempty" env:"PORCUPINE_DUCKLAKE_MEMORY_MB"`
 		Threads                *int         `json:"threads,omitempty" env:"PORCUPINE_DUCKLAKE_THREADS"`
 		MaxOpenProjects        *int         `json:"max_open_projects,omitempty" env:"PORCUPINE_DUCKLAKE_MAX_OPEN_PROJECTS"`
+		QueryParquetCacheMB    *int         `json:"query_parquet_cache_mb,omitempty" env:"PORCUPINE_DUCKLAKE_QUERY_PARQUET_CACHE_MB"`
 		MetadataTimeoutSeconds *int         `json:"metadata_timeout_seconds,omitempty" env:"PORCUPINE_DUCKLAKE_METADATA_TIMEOUT_SECONDS"`
 		PostgresURL            string       `json:"postgres_url,omitempty" env:"PORCUPINE_DUCKLAKE_POSTGRES_URL" secret:"true"`
 		PostgresURLFile        string       `json:"postgres_url_file,omitempty" env:"PORCUPINE_DUCKLAKE_POSTGRES_URL_FILE" secret:"true"`

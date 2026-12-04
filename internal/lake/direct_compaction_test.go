@@ -181,6 +181,54 @@ func TestDuckLakeS3SharedPostgresDirectCompactionNativeInputs(t *testing.T) {
 	}
 }
 
+func TestDuckLakeS3SharedPostgresDirectCompactionSweep(t *testing.T) {
+	t.Parallel()
+	skipInShort(t)
+	ctx, writer, reader, config := sharedNativeStores(t)
+	coordinator := directLiveTestCoordinator(t, writer.SharedCatalog)
+	scope := newCompactionTestProject(t, writer, config.SharedSourceID, "aged-files")
+	var checkpoint NativeEffectCheckpoint
+	for i := range 3 {
+		checkpoint = appendCompactionTestEvents(t, writer, coordinator, scope, checkpoint, i, 1)
+	}
+	plan := compactionTestPlan(t, writer, scope, "current_events", "1")
+	plan.units[0].tier = 2
+	assertCompactionTestSuccess(t, writer.compactHostedGroup(ctx, coordinator, nil, []hostedCompactionPlan{plan})[0], 3)
+	oldSnapshot := compactionTestSnapshot(t, writer, scope)
+	rowsAt := func(snapshot int64) []string {
+		t.Helper()
+		return compactionTestQuery(t, reader, scope, fmt.Sprintf(`SELECT to_json(e)::VARCHAR FROM
+(SELECT rowid, * FROM lake.current_events AT (VERSION => %d)) e ORDER BY id`, snapshot))
+	}
+	oldRows := rowsAt(oldSnapshot)
+	appendCompactionTestEvents(t, writer, coordinator, scope, checkpoint, 3, 1)
+	tip := compactionTestSnapshot(t, writer, scope)
+	rows := rowsAt(tip)
+
+	now := time.Now().Add(2 * time.Hour)
+	if err := writer.CompactHostedGroupsDue(ctx, now, coordinator, nil, writer.MaintainHostedProject); err != nil {
+		t.Fatal(err)
+	}
+	if got := compactionTestSnapshot(t, writer, scope); got != tip+1 {
+		t.Fatalf("sweep advanced snapshot from %d to %d", tip, got)
+	}
+	if len(oldRows) != 6 || len(rows) != 8 || !slices.Equal(rowsAt(oldSnapshot), oldRows) || !slices.Equal(rowsAt(tip+1), rows) {
+		t.Fatal("sweep changed current or historical rows and row IDs")
+	}
+	p, release, err := reader.LeaseProject(ctx, scope.Key.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	files := directLiveTestRows(t, p.DB, `SELECT data_file FROM ducklake_list_files('lake','current_events')`)
+	if len(files) != 1 || !strings.HasSuffix(files[0], "-compact-2.parquet") {
+		t.Fatalf("sweep wrote unexpected event files: %v", files)
+	}
+	if got := directLiveTestRows(t, p.DB, `SELECT uuid FROM read_parquet(?,file_row_number=true) ORDER BY file_row_number`, files[0]); len(got) != 8 || got[0] != "batch-3-second" || got[7] != "batch-0-first" {
+		t.Fatalf("sweep did not sort rows by event time: %v", got)
+	}
+}
+
 func TestDuckLakeS3SharedPostgresDirectCompactionCommitFaults(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)

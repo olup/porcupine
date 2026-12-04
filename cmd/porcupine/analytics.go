@@ -45,6 +45,17 @@ func (s settings) analyticsConfiguration() (*lakeapi.DuckLakeConfig, error) {
 		}
 		*field.target = value
 	}
+	const queryParquetCacheSetting = "PORCUPINE_DUCKLAKE_QUERY_PARQUET_CACHE_MB"
+	if raw := s.get(queryParquetCacheSetting); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 0 || value > lakeapi.MaxDuckLakeQueryParquetCacheMB {
+			return nil, errors.New("invalid " + queryParquetCacheSetting)
+		}
+		if value == 0 {
+			value = lakeapi.DisableDuckLakeQueryParquetCache
+		}
+		config.QueryParquetCacheMB = value
+	}
 	if raw := s.get("PORCUPINE_DUCKLAKE_MAINTENANCE_INTERVAL"); raw != "" {
 		interval, err := time.ParseDuration(raw)
 		if err != nil || interval < time.Second || interval > 24*time.Hour {

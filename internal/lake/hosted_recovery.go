@@ -26,6 +26,10 @@ func (s *DuckLakeStore) existingHostedRecord(ctx context.Context, project string
 }
 
 func (s *DuckLakeStore) leaseHostedProjectExisting(ctx context.Context, project string) (*ProjectLake, func(), error) {
+	return s.leaseHostedProjectExistingMode(ctx, project, leaseExistingProject)
+}
+
+func (s *DuckLakeStore) leaseHostedProjectExistingMode(ctx context.Context, project string, mode projectLeaseMode) (*ProjectLake, func(), error) {
 	if project == "" || len(project) > 1000 {
 		return nil, nil, ErrHostedProjectNotReady
 	}
@@ -33,7 +37,7 @@ func (s *DuckLakeStore) leaseHostedProjectExisting(ctx context.Context, project 
 		return nil, nil, err
 	}
 	defer s.Mu.Unlock()
-	return s.leaseProjectModeLocked(ctx, project, true)
+	return s.leaseProjectModeLocked(ctx, project, mode)
 }
 
 // LookupHostedProjectExisting never bootstraps a registry record, schema, or
@@ -142,6 +146,7 @@ RETURNING h.sealed_effect_seq,h.next_effect_seq,h.ack_effect_seq`, scope.Key.Sou
 	if err := tx.Commit(); err != nil {
 		return HostedProjectSeal{}, err
 	}
+	s.invalidateHostedQuery(ctx, fence.Key.ProjectID)
 	return result, nil
 }
 

@@ -1,0 +1,422 @@
+package lake
+
+import (
+	"container/list"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+)
+
+// Large objects continue to use S3 ranges even when they fit in the worker
+// cache. DuckDB may read only a footer or selected columns from these objects.
+const hostedQueryParquetObjectLimit = 32 << 20
+
+type hostedQueryParquetCache struct {
+	remote         *DuckLakeObjectStore
+	dir            string
+	maxBytes       int64
+	requestTimeout time.Duration
+	address        string
+	server         *http.Server
+	ctx            context.Context
+	cancel         context.CancelFunc
+
+	mu        sync.Mutex
+	closed    bool
+	routes    map[string]hostedQueryParquetRoute
+	files     map[hostedQueryParquetKey]*list.Element
+	downloads map[hostedQueryParquetKey]*hostedQueryParquetDownload
+	lru       list.List
+	usedBytes int64 // Includes reserved download bytes and files held by readers.
+
+	requests      sync.WaitGroup
+	closeOnce     sync.Once
+	closeErr      error
+	downloadBytes atomic.Uint64
+	bypassedBytes atomic.Uint64
+}
+
+type hostedQueryParquetRoute struct {
+	prefix string
+	stream string
+	bearer string
+	sizes  map[string]int64
+}
+
+type hostedQueryParquetKey struct {
+	object string
+	stream string
+}
+
+type hostedQueryParquetFile struct {
+	key     hostedQueryParquetKey
+	path    string
+	size    int64
+	readers int
+}
+
+type hostedQueryParquetDownload struct {
+	done   chan struct{}
+	status int
+}
+
+func newHostedQueryParquetCache(root string, remote *DuckLakeObjectStore, maxBytes int64) (*hostedQueryParquetCache, error) {
+	if root == "" || remote == nil || remote.client == nil || maxBytes <= 0 || remote.Config.RequestTimeoutSeconds <= 0 {
+		return nil, errors.New("invalid hosted query Parquet cache configuration")
+	}
+	dir := filepath.Join(root, "hosted-query-parquet")
+	// This child belongs to the worker. A restart discards cached files and
+	// downloads interrupted by a crash.
+	if err := os.RemoveAll(dir); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, errors.Join(err, os.RemoveAll(dir))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &hostedQueryParquetCache{
+		remote: remote, dir: dir, maxBytes: maxBytes, address: listener.Addr().String(), ctx: ctx, cancel: cancel,
+		requestTimeout: time.Duration(remote.Config.RequestTimeoutSeconds) * time.Second,
+		routes:         make(map[string]hostedQueryParquetRoute), files: make(map[hostedQueryParquetKey]*list.Element),
+		downloads: make(map[hostedQueryParquetKey]*hostedQueryParquetDownload),
+	}
+	c.server = &http.Server{
+		Handler: http.HandlerFunc(c.serveHTTP), BaseContext: func(net.Listener) context.Context { return ctx },
+		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
+	}
+	go func() { _ = c.server.Serve(listener) }()
+	return c, nil
+}
+
+func (c *hostedQueryParquetCache) register(scope HostedProjectScope) (dataPath string, bearer string, release func(), publishSizes func(map[string]int64), err error) {
+	if scope.Key.SourceID != c.remote.sourceID || scope.Key.ProjectID == "" || scope.StreamID == "" ||
+		scope.CatalogID != SharedNativeCatalogID(scope.Key.SourceID, scope.Key.ProjectID) {
+		return "", "", nil, nil, ErrProjectWriteFenceStale
+	}
+	id, bearer := rand.Text(), rand.Text()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return "", "", nil, nil, net.ErrClosed
+	}
+	c.routes[id] = hostedQueryParquetRoute{prefix: c.remote.ProjectPrefix(scope.Key.ProjectID), stream: scope.StreamID, bearer: bearer}
+	release = func() {
+		c.mu.Lock()
+		delete(c.routes, id)
+		c.mu.Unlock()
+	}
+	publishSizes = func(sizes map[string]int64) {
+		c.mu.Lock()
+		if route, ok := c.routes[id]; ok {
+			route.sizes = sizes
+			c.routes[id] = route
+		}
+		c.mu.Unlock()
+	}
+	return "http://" + c.address + "/" + id + "/", bearer, release, publishSizes, nil
+}
+
+func (c *hostedQueryParquetCache) Close() error {
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		c.closed = true
+		clear(c.routes)
+		c.mu.Unlock()
+		c.cancel()
+		err := c.server.Close()
+		c.requests.Wait()
+		c.closeErr = errors.Join(err, os.RemoveAll(c.dir))
+	})
+	return c.closeErr
+}
+
+func (c *hostedQueryParquetCache) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	id, relative, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	if !ok || r.Host != c.address || r.URL.EscapedPath() != r.URL.Path || r.URL.RawQuery != "" || r.URL.ForceQuery ||
+		len(relative) > 1024 || !safeHostedDeletionSuffix(relative) ||
+		(path.Ext(relative) != ".parquet" && path.Ext(relative) != ".puffin") {
+		http.NotFound(w, r)
+		return
+	}
+	c.mu.Lock()
+	route, exists := c.routes[id]
+	bearer, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !exists || subtle.ConstantTimeCompare([]byte(bearer), []byte(route.bearer)) != 1 {
+		c.mu.Unlock()
+		http.NotFound(w, r)
+		return
+	}
+	c.requests.Add(1)
+	c.mu.Unlock()
+	defer c.requests.Done()
+
+	key := hostedQueryParquetKey{object: route.prefix + relative, stream: route.stream}
+	size := route.sizes[relative]
+	if value := r.Header.Get("Range"); value != "" && (!strings.HasPrefix(value, "bytes=") || strings.Contains(value, ",")) {
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Accept-Ranges", "bytes")
+	ctx, cancel := context.WithTimeout(r.Context(), c.requestTimeout)
+	defer cancel()
+	r = r.WithContext(ctx)
+	if r.Method == http.MethodHead {
+		c.serveHead(w, r, key, size)
+		return
+	}
+	c.serveGet(w, r, key, size)
+}
+
+func (c *hostedQueryParquetCache) serveHead(w http.ResponseWriter, r *http.Request, key hostedQueryParquetKey, size int64) {
+	c.mu.Lock()
+	elem := c.files[key]
+	if elem != nil {
+		if size <= 0 {
+			size = elem.Value.(*hostedQueryParquetFile).size
+		}
+		c.lru.MoveToFront(elem)
+	}
+	c.mu.Unlock()
+	if size <= 0 {
+		head, status := c.head(r.Context(), key.object)
+		if status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+		size = *head.ContentLength
+	}
+	// With the content type set and a HEAD request ServeContent only seeks.
+	http.ServeContent(w, r, "", time.Time{}, io.NewSectionReader(nil, 0, size))
+}
+
+func (c *hostedQueryParquetCache) serveGet(w http.ResponseWriter, r *http.Request, key hostedQueryParquetKey, size int64) {
+	c.mu.Lock()
+	elem := c.files[key]
+	download := c.downloads[key]
+	if elem == nil && download == nil {
+		download = &hostedQueryParquetDownload{done: make(chan struct{})}
+		c.downloads[key] = download
+		c.mu.Unlock()
+		// Other ranges may need this download after the first client
+		// disconnects. Keep the request deadline and worker shutdown signal.
+		deadline, _ := r.Context().Deadline()
+		ctx, cancel := context.WithDeadline(c.ctx, deadline)
+		download.status = c.download(ctx, key, size)
+		cancel()
+		c.mu.Lock()
+		delete(c.downloads, key)
+		close(download.done)
+		elem = c.files[key]
+	} else if elem == nil {
+		c.mu.Unlock()
+		select {
+		case <-download.done:
+		case <-r.Context().Done():
+			w.WriteHeader(hostedQueryObjectStatus(r.Context().Err()))
+			return
+		}
+		c.mu.Lock()
+		elem = c.files[key]
+	}
+	if elem != nil {
+		file := elem.Value.(*hostedQueryParquetFile)
+		if size > 0 && file.size != size {
+			c.mu.Unlock()
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		f, err := os.Open(file.path)
+		if err == nil {
+			file.readers++
+			c.lru.MoveToFront(elem)
+			c.mu.Unlock()
+			defer func() {
+				_ = f.Close()
+				c.mu.Lock()
+				file.readers--
+				c.mu.Unlock()
+			}()
+			http.ServeContent(w, r, "", time.Time{}, f)
+			return
+		}
+	}
+	c.mu.Unlock()
+	if download != nil && download.status != 0 {
+		w.WriteHeader(download.status)
+		return
+	}
+	c.serveRemoteRange(w, r, key.object)
+}
+
+func (c *hostedQueryParquetCache) download(ctx context.Context, key hostedQueryParquetKey, size int64) int {
+	input := &s3.GetObjectInput{Bucket: aws.String(c.remote.Config.Bucket), Key: aws.String(key.object)}
+	if size <= 0 {
+		head, status := c.head(ctx, key.object)
+		if status != 0 {
+			return status
+		}
+		size, input.IfMatch = *head.ContentLength, head.ETag
+	}
+	if size == 0 || size > hostedQueryParquetObjectLimit || !c.reserve(size) {
+		return 0
+	}
+	var keepReservation bool
+	defer func() {
+		if !keepReservation {
+			c.mu.Lock()
+			c.usedBytes -= size
+			c.mu.Unlock()
+		}
+	}()
+	temp, err := os.CreateTemp(c.dir, ".download-")
+	if err != nil {
+		return 0
+	}
+	defer func() {
+		_ = temp.Close()
+		if !keepReservation {
+			// A partial file that cannot be removed still consumes its reservation.
+			if err := os.Remove(temp.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
+				keepReservation = true
+			}
+		}
+	}()
+	obj, err := c.remote.client.GetObject(ctx, input)
+	if err != nil {
+		return hostedQueryObjectStatus(err)
+	}
+	defer obj.Body.Close()
+	if obj.ContentLength == nil || *obj.ContentLength != size || obj.ContentRange != nil {
+		return http.StatusBadGateway
+	}
+
+	// Never write more than the reserved size, even if the store sends more
+	// data than its headers declared. Confirm the whole body before publishing.
+	written, copyErr := io.Copy(temp, io.LimitReader(obj.Body, size))
+	c.downloadBytes.Add(uint64(written))
+	closeErr := temp.Close()
+	var diskErr *os.PathError
+	if errors.As(copyErr, &diskErr) || closeErr != nil {
+		return 0
+	}
+	_, eof := io.CopyN(io.Discard, obj.Body, 1)
+	if copyErr != nil || written != size || eof != io.EOF {
+		return http.StatusBadGateway
+	}
+	digest := sha256.Sum256([]byte(key.stream + "\x00" + key.object))
+	filename := filepath.Join(c.dir, hex.EncodeToString(digest[:]))
+	if err := os.Rename(temp.Name(), filename); err != nil {
+		return 0
+	}
+	c.mu.Lock()
+	c.files[key] = c.lru.PushFront(&hostedQueryParquetFile{key: key, path: filename, size: size})
+	c.mu.Unlock()
+	keepReservation = true
+	return 0
+}
+
+func (c *hostedQueryParquetCache) reserve(size int64) bool {
+	if size > c.maxBytes {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for elem := c.lru.Back(); elem != nil && size > c.maxBytes-c.usedBytes; {
+		previous := elem.Prev()
+		file := elem.Value.(*hostedQueryParquetFile)
+		if file.readers == 0 {
+			if err := os.Remove(file.path); err == nil || errors.Is(err, os.ErrNotExist) {
+				c.usedBytes -= file.size
+				delete(c.files, file.key)
+				c.lru.Remove(elem)
+			}
+		}
+		elem = previous
+	}
+	if size > c.maxBytes-c.usedBytes {
+		return false
+	}
+	c.usedBytes += size
+	return true
+}
+
+func (c *hostedQueryParquetCache) head(ctx context.Context, key string) (*s3.HeadObjectOutput, int) {
+	head, err := c.remote.client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(c.remote.Config.Bucket), Key: aws.String(key),
+	})
+	if err != nil {
+		return nil, hostedQueryObjectStatus(err)
+	}
+	if head.ContentLength == nil || *head.ContentLength < 0 {
+		return nil, http.StatusBadGateway
+	}
+	return head, 0
+}
+
+func (c *hostedQueryParquetCache) serveRemoteRange(w http.ResponseWriter, r *http.Request, key string) {
+	input := &s3.GetObjectInput{Bucket: aws.String(c.remote.Config.Bucket), Key: aws.String(key)}
+	if value := r.Header.Get("Range"); value != "" {
+		input.Range = aws.String(value)
+	}
+	obj, err := c.remote.client.GetObject(r.Context(), input)
+	if err != nil {
+		w.WriteHeader(hostedQueryObjectStatus(err))
+		return
+	}
+	defer obj.Body.Close()
+	if obj.ContentLength == nil || *obj.ContentLength < 0 || (input.Range == nil) != (obj.ContentRange == nil) {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(*obj.ContentLength, 10))
+	if obj.ContentRange != nil {
+		w.Header().Set("Content-Range", *obj.ContentRange)
+		w.WriteHeader(http.StatusPartialContent)
+	}
+	n, err := io.CopyN(w, obj.Body, *obj.ContentLength)
+	c.bypassedBytes.Add(uint64(n))
+	if err != nil {
+		panic(http.ErrAbortHandler)
+	}
+}
+
+func hostedQueryObjectStatus(err error) int {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return http.StatusGatewayTimeout
+	}
+	var response interface{ HTTPStatusCode() int }
+	if errors.As(err, &response) {
+		switch status := response.HTTPStatusCode(); status {
+		case http.StatusNotFound, http.StatusRequestedRangeNotSatisfiable:
+			return status
+		}
+	}
+	return http.StatusBadGateway
+}

@@ -60,6 +60,7 @@ type keeper struct {
 	unhealthy map[string]*queryQuarantine
 	draining  bool
 	retiring  int
+	warming   context.CancelFunc
 	running   bool
 	wake      chan struct{}
 	drain     chan struct{}
@@ -97,9 +98,9 @@ func (m *keeper) start(p *permit, cancel context.CancelFunc, unhealthyAt time.Ti
 		m.drain = make(chan struct{})
 	}
 	e := &sharedExecution{permit: p, cancel: cancel, operation: op, started: time.Now(), phase: "usage_admission"}
-	m.active[p.id] = e
+	m.active[p.scopeID()] = e
 	e.timer = time.AfterFunc(max(0, time.Until(unhealthyAt)), func() {
-		m.quarantine(p.id, "native_query_unresponsive", false)
+		m.quarantine(p.scopeID(), "native_query_unresponsive", false)
 	})
 	if !m.running {
 		m.running = true
@@ -111,7 +112,7 @@ func (m *keeper) start(p *permit, cancel context.CancelFunc, unhealthyAt time.Ti
 func (m *keeper) phase(p *permit, phase string, engineID uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if e := m.active[p.id]; e != nil && !e.returned {
+	if e := m.active[p.scopeID()]; e != nil && !e.returned {
 		e.phase = phase
 		if engineID != 0 {
 			e.engineID = engineID
@@ -123,7 +124,7 @@ func (m *keeper) returned(ctx context.Context, p *permit) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	stopped := ctx.Err()
-	if e := m.active[p.id]; e != nil {
+	if e := m.active[p.scopeID()]; e != nil {
 		if errors.Is(e.stopErr, errPermitUncertain) || stopped == nil {
 			stopped = e.stopErr
 		}
@@ -142,10 +143,10 @@ func (m *keeper) returned(ctx context.Context, p *permit) error {
 func (m *keeper) complete(p *permit, cleanupErr error) *queryQuarantine {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.active[p.id] == nil {
+	if m.active[p.scopeID()] == nil {
 		return nil
 	}
-	delete(m.active, p.id)
+	delete(m.active, p.scopeID())
 	q := m.unhealthy[p.project]
 	if q == nil || m.draining {
 		return nil
@@ -200,10 +201,12 @@ func (m *keeper) hasNativeWorkLocked() bool {
 
 func (m *keeper) renew(control *sql.DB, worker string) {
 	m.mu.Lock()
+	permits := make(map[string]string, len(m.active))
 	ids := make([]string, 0, len(m.active))
-	for id, e := range m.active {
+	for scope, e := range m.active {
 		if !e.returned {
-			ids = append(ids, id)
+			permits[scope] = e.permit.id
+			ids = append(ids, e.permit.id)
 		}
 	}
 	m.mu.Unlock()
@@ -225,12 +228,12 @@ WHERE worker_id=$1 AND expires_at>clock_timestamp() AND permit_id=ANY($3::text[]
 		}
 		err = errors.Join(err, rows.Err(), rows.Close())
 	}
-	for _, id := range ids {
+	for scope, id := range permits {
 		if err != nil || !renewed[id] {
-			m.quarantine(id, "query_permit_uncertain", true)
+			m.quarantine(scope, "query_permit_uncertain", true)
 		} else {
 			m.mu.Lock()
-			if e := m.active[id]; e != nil {
+			if e := m.active[scope]; e != nil {
 				e.uncertain = false
 			}
 			m.mu.Unlock()
@@ -362,6 +365,7 @@ func (r *Runtime) Drain() {
 		close(m.drain)
 	}
 	m.draining = true
+	warming := m.warming
 	cancels := make([]context.CancelFunc, 0, len(m.active))
 	for _, e := range m.active {
 		if e.returned {
@@ -373,7 +377,13 @@ func (r *Runtime) Drain() {
 		cancels = append(cancels, e.cancel)
 	}
 	m.mu.Unlock()
+	if r.hosted != nil {
+		r.hosted.drainIdle()
+	}
 	for _, cancel := range cancels {
 		cancel()
+	}
+	if warming != nil {
+		warming()
 	}
 }

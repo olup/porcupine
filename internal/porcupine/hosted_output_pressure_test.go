@@ -102,6 +102,10 @@ func TestDuckLakeS3SharedPostgresHostedOutputPressure(t *testing.T) {
 				}
 			}
 
+			// Observe the provisioning commits before exercising output pressure.
+			if err := s.hosted.capture.refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
 			send(events)
 			assertCounts(1000, 0)
 			send(events)

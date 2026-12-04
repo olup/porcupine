@@ -21,7 +21,19 @@ const (
 )
 
 type permit struct {
-	id, project string
+	id, project, tenant   string
+	scope                 string
+	limits                InteractiveQueryConfig
+	reuseUntil            time.Time
+	tenantLease           bool
+	ticket, retiredTicket *projectTicket
+}
+
+func (p *permit) scopeID() string {
+	if p.scope != "" {
+		return p.scope
+	}
+	return p.id
 }
 
 const policySQL = `SELECT t.id,t.hot_query_max_concurrent,t.hot_query_timeout_ms,t.hot_query_max_rows,t.hot_query_max_result_bytes
@@ -49,12 +61,12 @@ func projectPolicy(ctx context.Context, db *sql.DB, project string) (string, Int
 
 // Shared admission serializes concurrent grants and policy changes on the
 // tenant row and locks the project against deletion.
-func (r *Runtime) acquirePermit(ctx context.Context, project, tenant string) (_ InteractiveQueryConfig, _ *permit, resultErr error) {
+func (r *Runtime) acquirePermit(ctx context.Context, project, tenant string, reusable bool, ticket *projectTicket, incarnation string) (_ InteractiveQueryConfig, _ *permit, resultErr error) {
+	started := time.Now()
 	// Leave enough lease lifetime for the first renewal after commit.
 	ctx, cancel := context.WithTimeout(ctx, min(r.limits.timeout(), admissionTimeout))
 	defer cancel()
 	if r.metrics.Registry != nil {
-		started := time.Now()
 		defer func() {
 			r.metrics.ObserveDuration("porcupine_query_shared_permit_duration_seconds", time.Since(started),
 				observability.Label{Name: "outcome", Value: admissionOutcome(ctx.Err(), resultErr)})
@@ -75,7 +87,11 @@ func (r *Runtime) acquirePermit(ctx context.Context, project, tenant string) (_ 
 		return InteractiveQueryConfig{}, nil, admissionError(ctx, err)
 	}
 	limits = r.limits.Effective(limits)
-	if _, err = tx.ExecContext(ctx, `DELETE FROM shared_query_permits WHERE tenant_id=$1 AND expires_at<=clock_timestamp()`, tenant); err != nil {
+	var idle []string
+	if r.hosted != nil {
+		idle = r.hosted.retireIdle(tenant, limits, reusable)
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM shared_query_permits WHERE tenant_id=$1 AND (expires_at<=clock_timestamp() OR (worker_id=$2 AND permit_id=ANY($3::text[])))`, tenant, r.worker, idle); err != nil {
 		return InteractiveQueryConfig{}, nil, admissionError(ctx, err)
 	}
 	var active int
@@ -83,10 +99,20 @@ func (r *Runtime) acquirePermit(ctx context.Context, project, tenant string) (_ 
 		return InteractiveQueryConfig{}, nil, admissionError(ctx, err)
 	}
 	if active >= limits.MaxConcurrent {
+		if len(idle) > 0 {
+			if err := tx.Commit(); err != nil {
+				return InteractiveQueryConfig{}, nil, admissionError(ctx, err)
+			}
+		}
 		return InteractiveQueryConfig{}, nil, errTenantFull
 	}
-	p := &permit{id: event.NewID(), project: project}
-	_, err = tx.ExecContext(ctx, `INSERT INTO shared_query_permits(permit_id,tenant_id,project_id,worker_id,expires_at) VALUES($1,$2,$3,$4,clock_timestamp()+$5::bigint*interval '1 millisecond')`, p.id, tenant, project, r.worker, permitLifetime.Milliseconds())
+	p := &permit{id: event.NewID(), project: project, tenant: tenant, limits: limits, tenantLease: reusable, ticket: ticket}
+	rowProject := project
+	if reusable {
+		p.reuseUntil = started.Add(hostedPermitReuseWindow)
+		rowProject = ""
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO shared_query_permits(permit_id,tenant_id,project_id,worker_id,expires_at) VALUES($1,$2,NULLIF($3,''),$4,clock_timestamp()+$5::bigint*interval '1 millisecond')`, p.id, tenant, rowProject, r.worker, permitLifetime.Milliseconds())
 	if err != nil {
 		return InteractiveQueryConfig{}, nil, admissionError(ctx, err)
 	}
@@ -95,7 +121,18 @@ func (r *Runtime) acquirePermit(ctx context.Context, project, tenant string) (_ 
 			return InteractiveQueryConfig{}, nil, admissionError(ctx, err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if reusable && ticket == nil {
+		p.ticket, err = r.hosted.registerProject(ctx, tx, project, tenant, incarnation)
+		if err != nil {
+			r.hosted.discardUncommittedPermit()
+			return InteractiveQueryConfig{}, nil, admissionError(ctx, err)
+		}
+	}
+	err = tx.Commit()
+	if reusable && ticket == nil {
+		r.hosted.registeredProject(p.ticket, err == nil)
+	}
+	if err != nil {
 		if r.hosted != nil {
 			// A missed commit acknowledgement may leave a blocker. No
 			// execution starts unless the transaction succeeds.
@@ -126,8 +163,11 @@ func (r *Runtime) releasePermit(p *permit) error {
 func (r *Runtime) cleanupPermit(ctx context.Context, p *permit) error {
 	// A failed release leaves the reservation in place until expiry.
 	_, err := r.control.ExecContext(ctx, `DELETE FROM shared_query_permits WHERE permit_id=$1 AND worker_id=$2`, p.id, r.worker)
-	if r.hosted != nil {
+	if r.hosted != nil && (err == nil || !p.tenantLease) {
 		err = errors.Join(err, r.hosted.acknowledgeReturn(ctx, r.control, p))
+	}
+	if p.retiredTicket != nil {
+		err = errors.Join(err, r.cleanupProject(ctx, p.retiredTicket))
 	}
 	return err
 }

@@ -15,7 +15,47 @@ import (
 	"time"
 
 	ingestfmt "github.com/olup/porcupine/internal/ingest"
+	lakeapi "github.com/olup/porcupine/internal/lake"
+	"github.com/olup/porcupine/internal/query"
 )
+
+func TestHostedInteractiveQueryConfig(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name        string
+		raw         *query.InteractiveQueryConfig
+		lake        lakeapi.DuckLakeConfig
+		procs       int
+		engineBytes int64
+		want        int
+	}{
+		{name: "default settings", procs: 2, engineBytes: 1 << 30, want: 3},
+		{name: "larger worker", procs: 8, engineBytes: 4 << 30, want: 3},
+		{name: "one processor", procs: 1, engineBytes: 1 << 30, want: 2},
+		{name: "smaller engine budget", procs: 2, engineBytes: (1 << 30) - 1, want: 2},
+		{name: "more memory per engine", lake: lakeapi.DuckLakeConfig{MemoryLimitMB: 257}, procs: 2, engineBytes: 1 << 30, want: 2},
+		{name: "more threads per engine", lake: lakeapi.DuckLakeConfig{Threads: 2}, procs: 2, engineBytes: 1 << 30, want: 2},
+		{name: "explicit engine limits", raw: &query.InteractiveQueryConfig{TimeoutMS: 1234}, lake: lakeapi.DuckLakeConfig{MemoryLimitMB: 128, Threads: 1}, procs: 2, engineBytes: 1 << 30, want: 3},
+		{name: "explicit lower limit", raw: &query.InteractiveQueryConfig{MaxConcurrent: 2}, procs: 2, engineBytes: 1 << 30, want: 2},
+		{name: "explicit higher limit", raw: &query.InteractiveQueryConfig{MaxConcurrent: 4}, procs: 2, engineBytes: 1 << 30, want: 4},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := hostedInteractiveQueryConfig(tt.raw, tt.lake, tt.procs, tt.engineBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := query.Normalize(tt.raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want.MaxConcurrent = tt.want
+			if got != want {
+				t.Errorf("hosted query config = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
 
 func TestDuckLakeS3SharedPostgresHostedProfileProcesses(t *testing.T) {
 	t.Parallel()

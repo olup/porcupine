@@ -50,22 +50,54 @@ type ResponseBounds struct {
 	MaxBytes int
 }
 
+type hostedAuthorityKey struct{}
+
+type hostedAuthority struct {
+	project, tenant, incarnation string
+	limits                       InteractiveQueryConfig
+	check                        func(context.Context) (InteractiveQueryConfig, error)
+}
+
+// WithHostedAuthority supplies the pre-queue policy and a guard that returns
+// the current tenant policy. New leases are granted by PostgreSQL.
+func WithHostedAuthority(ctx context.Context, project, tenant, incarnation string, limits InteractiveQueryConfig, check func(context.Context) (InteractiveQueryConfig, error)) context.Context {
+	return context.WithValue(ctx, hostedAuthorityKey{}, hostedAuthority{project: project, tenant: tenant, incarnation: incarnation, limits: limits, check: check})
+}
+
+func (r *Runtime) authority(ctx context.Context, project string) (hostedAuthority, bool) {
+	authority, ok := ctx.Value(hostedAuthorityKey{}).(hostedAuthority)
+	return authority, r.hosted != nil && ok && authority.project == project
+}
+
 // run keeps worker and tenant capacity until the backend returns. The native
 // context may be canceled much earlier when an operation ignores interruption.
 func (r *Runtime) run(ctx context.Context, project string, operation operation, read func(context.Context, InteractiveQueryConfig) error) (bounds ResponseBounds, resultErr error) {
 	started := time.Now()
+	report := r.metrics.Registry != nil
+	var phases *phaseTiming
+	if r.hosted != nil && report {
+		phases = activeQueryPhases(ctx)
+		if phases == nil {
+			phases = newPhaseTiming(defaultPhaseOperations[operation], phaseAdmission, started)
+			ctx = context.WithValue(ctx, activePhasesKey{}, phases)
+			defer func() { phases.finish(&r.metrics, time.Now()) }()
+		} else {
+			phases.transition(phaseAdmission, started)
+		}
+	}
 	native, limits, release, err := r.admit(ctx, project, operation)
 	var execution *usage.Execution
 	if err == nil && r.recorder != nil {
+		phases.enter(phaseUsageAdmission)
 		execution, err = r.recorder.StartExecution(native, release.tenant, project, operation.name())
 		if err != nil {
 			err = apierr.New(503, "usage admission unavailable; query was not executed")
+			phases.enter(phaseRelease)
 			if stopped := release.finish(); stopped != nil {
 				err = resultError(native, stopped, nil)
 			}
 		}
 	}
-	report := r.metrics.Registry != nil
 	if report {
 		r.metrics.admission(ctx.Err(), err, operation, time.Since(started))
 	}
@@ -77,6 +109,7 @@ func (r *Runtime) run(ctx context.Context, project string, operation operation, 
 	}
 	returned := false
 	defer func() {
+		phases.enter(phaseRelease)
 		if release.returned != nil {
 			release.returned()
 		}
@@ -99,6 +132,17 @@ func (r *Runtime) run(ctx context.Context, project string, operation operation, 
 		}
 	}()
 	deadline, _ := native.Deadline()
+	if authority, ok := r.authority(ctx, project); ok {
+		current, err := authority.check(native)
+		if err != nil {
+			release.permit.reuseUntil = time.Time{}
+			return ResponseBounds{}, err
+		}
+		if limits.Effective(current) != limits {
+			release.permit.reuseUntil = time.Time{}
+			return ResponseBounds{}, apierr.New(503, "query limits changed during admission")
+		}
+	}
 	started = time.Now()
 	if execution != nil {
 		execution.Begin()
@@ -110,12 +154,17 @@ func (r *Runtime) run(ctx context.Context, project string, operation operation, 
 }
 
 type reservation struct {
+	permit   *permit
 	tenant   string
 	returned func() error
 	finish   func() error
 }
 
 func (r *Runtime) admit(ctx context.Context, project string, op operation) (context.Context, InteractiveQueryConfig, reservation, error) {
+	var phases *phaseTiming
+	if r.hosted != nil && r.metrics.Registry != nil {
+		phases = activeQueryPhases(ctx)
+	}
 	if r.worker != "" {
 		if err := r.keeper.allow(project); err != nil {
 			return nil, InteractiveQueryConfig{}, reservation{}, err
@@ -124,11 +173,17 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 	if err := ctx.Err(); err != nil {
 		return nil, InteractiveQueryConfig{}, reservation{}, lake.DuckLakeQueryError(ctx, err)
 	}
-	lookup, stopLookup := context.WithTimeout(ctx, r.limits.timeout())
-	tenant, limits, err := projectPolicy(lookup, r.control, project)
-	stopLookup()
-	if err != nil {
-		return nil, InteractiveQueryConfig{}, reservation{}, err
+	phases.enter(PhaseControl)
+	authority, cached := r.authority(ctx, project)
+	tenant, limits := authority.tenant, authority.limits
+	var err error
+	if !cached {
+		lookup, stopLookup := context.WithTimeout(ctx, r.limits.timeout())
+		tenant, limits, err = projectPolicy(lookup, r.control, project)
+		stopLookup()
+		if err != nil {
+			return nil, InteractiveQueryConfig{}, reservation{}, err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, InteractiveQueryConfig{}, reservation{}, lake.DuckLakeQueryError(ctx, err)
@@ -142,6 +197,7 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 	var releaseSlot func()
 	if r.hosted != nil {
 		// Queue before acquiring the shared permit and project activity blocker.
+		phases.enter(phaseAdmissionQueueWait)
 		releaseSlot, err = r.capacity.acquireHosted(ctx, min(hostedQueryMaxWait, limits.timeout()))
 	} else {
 		releaseSlot, err = r.capacity.tryAcquire(localTenant, limits.MaxConcurrent)
@@ -152,10 +208,46 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 		}
 		return nil, InteractiveQueryConfig{}, reservation{}, err
 	}
+	if cached {
+		current, err := authority.check(ctx)
+		if err != nil {
+			releaseSlot()
+			return nil, InteractiveQueryConfig{}, reservation{}, err
+		}
+		limits = r.limits.Effective(current)
+	}
 	var permit *permit
 	if r.worker != "" {
-		limits, permit, err = r.acquirePermit(ctx, project, tenant)
+		phases.enter(phaseSharedPermit)
+		var ticket *projectTicket
+		if cached {
+			ticket = r.hosted.takeProject(project, tenant, authority.incarnation)
+			permit = r.hosted.takeIdle(project, tenant, limits)
+		}
+		if permit == nil {
+			var granted InteractiveQueryConfig
+			granted, permit, err = r.acquirePermit(ctx, project, tenant, cached, ticket, authority.incarnation)
+			if cached {
+				limits = limits.Effective(granted)
+			} else {
+				limits = granted
+			}
+			if err != nil && ticket != nil {
+				r.returnProject(ticket, true)
+			}
+		} else if ticket != nil {
+			permit.ticket = ticket
+		} else {
+			permit.ticket, err = r.acquireProject(ctx, project, tenant, authority.incarnation)
+			if err != nil {
+				r.hosted.noteReturn(permit)
+				_ = r.releasePermit(permit)
+			}
+		}
 		if err != nil {
+			if phases != nil && errors.Is(err, errTenantFull) {
+				phases.refuse("tenant")
+			}
 			releaseSlot()
 			return nil, InteractiveQueryConfig{}, reservation{}, err
 		}
@@ -177,10 +269,23 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 		}
 		stopped := returned()
 		cancel()
-		if r.hosted != nil {
-			r.hosted.noteReturn(permit)
+		var cleanupErr error
+		healthy := cached && stopped == nil && !permit.reuseUntil.IsZero() && r.keeper.allow(project) == nil
+		if permit.ticket != nil && r.returnProject(permit.ticket, healthy) {
+			permit.retiredTicket = permit.ticket
 		}
-		cleanupErr := r.releasePermit(permit)
+		if !healthy || !r.keepIdle(permit) {
+			if r.hosted != nil {
+				r.hosted.noteReturn(permit)
+			}
+			if healthy {
+				go r.releasePermit(permit)
+			} else {
+				cleanupErr = r.releasePermit(permit)
+			}
+		} else if permit.retiredTicket != nil {
+			go r.releaseProject(permit.retiredTicket)
+		}
 		releaseSlot()
 		if q := r.keeper.complete(permit, cleanupErr); q != nil {
 			go r.recoverProject(permit.project, q.pending)
@@ -197,8 +302,12 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 			return nil, InteractiveQueryConfig{}, reservation{}, err
 		}
 		return lake.WithHostedQueryTrace(native, func(phase string, engineID uint64) {
+			phases.trace(phase)
 			r.keeper.phase(permit, phase, engineID)
-		}), limits, reservation{tenant: tenant, returned: returned, finish: finish}, nil
+		}), limits, reservation{permit: permit, tenant: tenant, returned: returned, finish: finish}, nil
+	}
+	if phases != nil {
+		native = lake.WithHostedQueryTrace(native, func(phase string, _ uint64) { phases.trace(phase) })
 	}
 	return native, limits, reservation{tenant: tenant, finish: finish}, nil
 }

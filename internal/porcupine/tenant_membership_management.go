@@ -255,6 +255,7 @@ func (s *Service) updateTenantMember(ctx context.Context, input *TenantMemberUpd
 	if err := tx.Commit(); err != nil {
 		return nil, apierr.New(503, "tenant membership storage unavailable")
 	}
+	s.invalidateHostedCapture()
 	return &TenantMemberOutput{Body: spec}, nil
 }
 
@@ -283,6 +284,7 @@ func (s *Service) revokeTenantMember(ctx context.Context, input *TenantMemberIDI
 	if err := tx.Commit(); err != nil {
 		return nil, apierr.New(503, "tenant membership storage unavailable")
 	}
+	s.invalidateHostedCapture()
 	return nil, nil
 }
 
