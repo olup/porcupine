@@ -215,13 +215,17 @@ func TestGroupedFlushFixedCadenceBoardsEveryProject(t *testing.T) {
 				c.MaxProjects = 32
 				c.TraceFlushes = true
 				c.Metrics = observability.NewRegistry("hosted")
-				var departures []FlushDeparture
+				departures := make(chan FlushDeparture, 2)
 				c.FlushGroup = &FlushGroupConfig{
 					MaxBytes: 64 << 20, MaxDuration: 25 * time.Second,
 					Writer: func(ctx context.Context, batches []FlushBatch) []error {
-						departures = append(departures, *LiveFlushBoarding(ctx).Departure)
 						if len(batches) != projects || batches[0].ProjectID != "hot" || len(batches[0].Events) != hotBatches*hotSize {
 							t.Errorf("train boarded %d projects or did not board the hot project's entire queue", len(batches))
+						}
+						select {
+						case departures <- *LiveFlushBoarding(ctx).Departure:
+						default:
+							t.Error("train departed more often than expected")
 						}
 						return make([]error, len(batches))
 					},
@@ -240,15 +244,15 @@ func TestGroupedFlushFixedCadenceBoardsEveryProject(t *testing.T) {
 					tick := start.Add(time.Duration(cycle) * period)
 					time.Sleep(time.Until(tick) - time.Nanosecond)
 					synctest.Wait()
-					if len(departures) != cycle-1 {
-						t.Fatalf("cycle %d started early: %+v", cycle, departures)
+					if count := len(departures); count != 0 {
+						t.Fatalf("cycle %d started early with %d departures", cycle, count)
 					}
 					time.Sleep(time.Nanosecond)
 					synctest.Wait()
-					if len(departures) != cycle {
-						t.Fatalf("cycle %d had the wrong number of departures: %+v", cycle, departures)
+					if count := len(departures); count != 1 {
+						t.Fatalf("cycle %d had %d departures, want 1", cycle, count)
 					}
-					got := departures[cycle-1]
+					got := <-departures
 					if got.Trigger != groupTimer || got.Closure != "time" || got.LeftBehind != 0 || got.Interval != period ||
 						got.Events != projects-1+hotBatches*hotSize || got.Bytes <= c.FlushBytes {
 						t.Fatalf("unexpected departure %+v", got)
