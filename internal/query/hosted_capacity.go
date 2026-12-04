@@ -97,15 +97,19 @@ func (r *Runtime) BeginLiveFlush() func() {
 	})
 }
 
-func (c *capacity) acquireHosted(ctx context.Context, project string, deadline time.Time, executionReserve time.Duration) (func(), error) {
+func hostedAdmissionDeadline(ctx context.Context, started time.Time, timeout time.Duration) time.Time {
+	deadline := started.Add(timeout)
+	if caller, ok := ctx.Deadline(); ok && caller.Before(deadline) {
+		deadline = caller
+	}
+	return deadline.Add(-min(hostedExecutionReserve, timeout/4))
+}
+
+func (c *capacity) acquireHosted(ctx context.Context, project string, queueDeadline time.Time) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	started := time.Now()
-	if clientDeadline, ok := ctx.Deadline(); ok && clientDeadline.Before(deadline) {
-		deadline = clientDeadline
-	}
-	queueDeadline := deadline.Add(-executionReserve)
 	if maxWait := started.Add(hostedQueryMaxWait); maxWait.Before(queueDeadline) {
 		queueDeadline = maxWait
 	}

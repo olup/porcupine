@@ -16,12 +16,12 @@ func TestHostedFlushReservesAnalyticalCapacity(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		r := New(InteractiveQueryConfig{MaxConcurrent: 2}, time.Now, nil)
-		first, err := r.capacity.acquireHosted(t.Context(), "a", time.Now().Add(time.Second), 0)
+		first, err := r.capacity.acquireHosted(t.Context(), "a", time.Now().Add(time.Second))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer first()
-		second, err := r.capacity.acquireHosted(t.Context(), "a", time.Now().Add(time.Second), 0)
+		second, err := r.capacity.acquireHosted(t.Context(), "a", time.Now().Add(time.Second))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -33,7 +33,7 @@ func TestHostedFlushReservesAnalyticalCapacity(t *testing.T) {
 		defer endSecondFlush()
 		queued := make(chan func(), 1)
 		go func() {
-			release, err := r.capacity.acquireHosted(t.Context(), "a", time.Now().Add(time.Second), 0)
+			release, err := r.capacity.acquireHosted(t.Context(), "a", time.Now().Add(time.Second))
 			if err != nil {
 				t.Error(err)
 			}
@@ -87,7 +87,7 @@ func TestBackgroundWorkRunsDuringContinuousLiveFlushes(t *testing.T) {
 			// the background job instead of displacing the writer.
 			queued := make(chan func(), 1)
 			go func() {
-				release, err := r.capacity.acquireHosted(t.Context(), "a", time.Now().Add(time.Second), 0)
+				release, err := r.capacity.acquireHosted(t.Context(), "a", time.Now().Add(time.Second))
 				if err != nil {
 					t.Error(err)
 				}
@@ -125,7 +125,7 @@ func TestHostedQueryQueueIsBounded(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := New(InteractiveQueryConfig{MaxConcurrent: 2}, time.Now, nil)
 		defer r.BeginLiveFlush()()
-		active, err := r.capacity.acquireHosted(t.Context(), "a", time.Now().Add(time.Second), 0)
+		active, err := r.capacity.acquireHosted(t.Context(), "a", time.Now().Add(time.Second))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -139,7 +139,7 @@ func TestHostedQueryQueueIsBounded(t *testing.T) {
 			defer cancel()
 			results[i] = make(chan error, 1)
 			go func() {
-				release, err := r.capacity.acquireHosted(ctx, "a", time.Now().Add(time.Second), 0)
+				release, err := r.capacity.acquireHosted(ctx, "a", time.Now().Add(time.Second))
 				if release != nil {
 					release()
 				}
@@ -147,7 +147,7 @@ func TestHostedQueryQueueIsBounded(t *testing.T) {
 			}()
 			synctest.Wait()
 		}
-		if _, err := r.capacity.acquireHosted(t.Context(), "a", time.Now().Add(time.Second), 0); !errors.Is(err, errHostedWorkerFull) {
+		if _, err := r.capacity.acquireHosted(t.Context(), "a", time.Now().Add(time.Second)); !errors.Is(err, errHostedWorkerFull) {
 			t.Fatalf("full queue returned %v", err)
 		}
 		cancels[0]()
@@ -160,7 +160,7 @@ func TestHostedQueryQueueIsBounded(t *testing.T) {
 			}
 		}
 		active()
-		release, err := r.capacity.acquireHosted(t.Context(), "a", time.Now().Add(time.Second), 0)
+		release, err := r.capacity.acquireHosted(t.Context(), "a", time.Now().Add(time.Second))
 		if err != nil {
 			t.Fatalf("waiters leaked capacity: %v", err)
 		}
@@ -185,7 +185,7 @@ func TestHostedQueueYieldsToResourcePressure(t *testing.T) {
 					memory:  func(string) bool { return reason != refuseMemory || !pressured.Load() },
 				}
 				start := time.Now()
-				_, err := r.capacity.acquireHosted(t.Context(), "a", start.Add(5*time.Second), hostedExecutionReserve)
+				_, err := r.capacity.acquireHosted(t.Context(), "a", hostedAdmissionDeadline(t.Context(), start, 5*time.Second))
 				if !errors.Is(err, errHostedWorkerFull) || time.Since(start) != hostedQueryMaxWait {
 					t.Fatalf("refused after %v with %v", time.Since(start), err)
 				}
@@ -197,7 +197,7 @@ func TestHostedQueueYieldsToResourcePressure(t *testing.T) {
 
 				admitted := make(chan func(), 1)
 				go func() {
-					release, _ := r.capacity.acquireHosted(t.Context(), "a", time.Now().Add(time.Second), 0)
+					release, _ := r.capacity.acquireHosted(t.Context(), "a", time.Now().Add(time.Second))
 					admitted <- release
 				}()
 				synctest.Wait()
@@ -221,14 +221,14 @@ func TestHostedQueryQueueLeavesTimeForExecution(t *testing.T) {
 		start := time.Now()
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		_, err := r.capacity.acquireHosted(ctx, "a", start.Add(5*time.Second), 250*time.Millisecond)
-		if !errors.Is(err, errHostedWorkerFull) || time.Since(start) != 750*time.Millisecond || ctx.Err() != nil {
+		_, err := r.capacity.acquireHosted(ctx, "a", hostedAdmissionDeadline(ctx, start, 5*time.Second))
+		if !errors.Is(err, errHostedWorkerFull) || time.Since(start) != 500*time.Millisecond || ctx.Err() != nil {
 			t.Fatalf("queued for %v, got %v with caller context %v", time.Since(start), err, ctx.Err())
 		}
 
 		// Insufficient time to execute is a refusal even with free capacity.
 		r.capacity.hosted.capture = nil
-		if _, err := r.capacity.acquireHosted(ctx, "a", start.Add(5*time.Second), hostedExecutionReserve); !errors.Is(err, errHostedWorkerFull) {
+		if _, err := r.capacity.acquireHosted(ctx, "a", hostedAdmissionDeadline(ctx, start, 5*time.Second)); !errors.Is(err, errHostedWorkerFull) {
 			t.Fatalf("insufficient execution time returned %v", err)
 		}
 	})
@@ -239,7 +239,7 @@ func TestHostedQueryQueueGivesOtherProjectsATurn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := New(InteractiveQueryConfig{MaxConcurrent: 2}, time.Now, nil)
 		defer r.BeginLiveFlush()()
-		active, err := r.capacity.acquireHosted(t.Context(), "a", time.Now().Add(time.Second), 0)
+		active, err := r.capacity.acquireHosted(t.Context(), "a", time.Now().Add(time.Second))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -251,7 +251,7 @@ func TestHostedQueryQueueGivesOtherProjectsATurn(t *testing.T) {
 		grants := make(chan grant, 3)
 		for _, request := range []string{"a1", "a2", "b1"} {
 			go func() {
-				release, err := r.capacity.acquireHosted(t.Context(), request[:1], time.Now().Add(time.Second), 0)
+				release, err := r.capacity.acquireHosted(t.Context(), request[:1], time.Now().Add(time.Second))
 				if err != nil {
 					t.Errorf("%s refused: %v", request, err)
 				}
@@ -277,13 +277,13 @@ func TestHostedQueryFallsBackToCPUCeiling(t *testing.T) {
 		r.capacity.hosted = hostedResources{cpus: 2, cpu: func() (bool, bool) { return false, false }}
 		defer r.BeginLiveFlush()()
 		for range 3 {
-			release, err := r.capacity.acquireHosted(t.Context(), "project", time.Now().Add(time.Second), 0)
+			release, err := r.capacity.acquireHosted(t.Context(), "project", time.Now().Add(time.Second))
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer release()
 		}
-		if _, err := r.capacity.acquireHosted(t.Context(), "project", time.Now().Add(time.Second), 0); !errors.Is(err, errHostedWorkerFull) {
+		if _, err := r.capacity.acquireHosted(t.Context(), "project", time.Now().Add(time.Second)); !errors.Is(err, errHostedWorkerFull) {
 			t.Fatalf("expected CPU fallback to limit fan-out, got %v", err)
 		}
 	})

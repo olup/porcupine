@@ -143,9 +143,11 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 		localTenant = ""
 	}
 	var releaseSlot func()
+	var admissionDeadline time.Time
 	if r.hosted != nil {
 		// Queue before acquiring the shared permit and project activity blocker.
-		releaseSlot, err = r.capacity.acquireHosted(ctx, project, started.Add(limits.timeout()), min(hostedExecutionReserve, limits.timeout()/4))
+		admissionDeadline = hostedAdmissionDeadline(ctx, started, limits.timeout())
+		releaseSlot, err = r.capacity.acquireHosted(ctx, project, admissionDeadline)
 	} else {
 		releaseSlot, err = r.capacity.tryAcquire(localTenant, limits.MaxConcurrent)
 	}
@@ -160,12 +162,15 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 		permitContext := ctx
 		if r.hosted != nil {
 			var stopPermit context.CancelFunc
-			permitContext, stopPermit = context.WithDeadline(ctx, started.Add(limits.timeout()))
+			permitContext, stopPermit = context.WithDeadline(ctx, admissionDeadline)
 			defer stopPermit()
 		}
 		limits, permit, err = r.acquirePermit(permitContext, project, tenant)
 		if err != nil {
 			releaseSlot()
+			if r.hosted != nil && errors.Is(permitContext.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+				err = r.capacity.refuseHosted(refuseDeadline)
+			}
 			return nil, InteractiveQueryConfig{}, reservation{}, err
 		}
 	}

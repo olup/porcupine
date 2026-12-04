@@ -381,10 +381,9 @@ func (g *sqlGuard) expression(node map[string]any, class string) error {
 	case "CAST", "SUBQUERY":
 		g.unstable = true
 	case "CONSTANT":
-		value, _ := node["value"].(map[string]any)
-		typ, _ := value["type"].(map[string]any)
-		switch typ["id"] {
-		case "NULL", "SQLNULL", "BOOLEAN", "VARCHAR", "INTEGER", "BIGINT", "HUGEINT", "DOUBLE", "DECIMAL":
+		literal, _ := node["literal"].(map[string]any)
+		switch literal["kind"] {
+		case "NULL_LITERAL", "BOOLEAN", "STRING", "INTEGER", "NUMERIC":
 		default:
 			g.unstable = true
 		}
