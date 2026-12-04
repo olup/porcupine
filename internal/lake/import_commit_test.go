@@ -248,6 +248,8 @@ func TestDuckLakeS3SharedPostgresNativeImportOutcomes(t *testing.T) {
 	live = LiveCommitBatch{ID: "new-live", TenantID: "tenant-a", Scope: scope, Inputs: []LiveCommitInput{newLiveInput(t, key.ProjectID, "live", liveID, "", `{}`)}}
 	commitLiveFixture(t, a, owner, live, &liveProofStager{objects: a.Remote, attempt: fence.AcquisitionID})
 	duplicates := nativeImportInput(t, a, scope, "job", "events", result.Import.Next, "bytes", row, nativeImportRow(key.ProjectID, liveID, "old-live", ""))
+	duplicates.Candidates[0].InvalidReason = "invalid_metadata"
+	duplicates.Candidates[1].Row.Kind = "persons"
 	duplicateResult := commitNativeImport(t, a, owner, duplicates)
 	if duplicateResult.Sequence != 3 || duplicateResult.Import.Delta.Duplicates != 2 || duplicateResult.AcceptedImport != 0 || duplicateResult.Totals[0].Live != 1 || duplicateResult.Totals[0].Import != 0 {
 		t.Fatal(duplicateResult)

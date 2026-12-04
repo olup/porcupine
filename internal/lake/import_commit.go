@@ -210,22 +210,19 @@ func (s *DuckLakeStore) CommitImportChunk(ctx context.Context, fence ProjectWrit
 		outcome.Next = ImportFileCheckpoint{Generation: input.Previous.Generation + 1, Offset: input.Key.ExpectedEnd, LineNumber: input.LineNumber, Completed: input.Key.Phase == "finalize", Parser: input.Parser, Samples: append([]importer.ImportRowSample(nil), input.Previous.Samples...)}
 		var exceptions int64
 		accepted := make([]PreparedLakeProjection, 0, len(input.Candidates))
-		acceptedIDs := make(map[string]int64, len(input.Candidates))
+		knownIDs, err := loadNativeImportHeads(ctx, tx, input.Candidates)
+		if err != nil {
+			return err
+		}
 		for position, c := range input.Candidates {
 			rowResult := ImportRowOutcome{Position: c.Position, UUID: c.Row.Event.UUID, ReceivedAt: at, Counts: importer.ImportCounts{Rows: 1}}
 			// Canonical writes are deferred, but later rows still deduplicate against
 			// accepted predecessors in this transaction.
-			existing, found := acceptedIDs[c.Row.Event.UUID]
-			err = nil
-			if !found {
-				err = tx.QueryRowContext(ctx, `SELECT event_id FROM lake.heads WHERE uuid=?`, c.Row.Event.UUID).Scan(&existing)
-			}
+			existing, found := knownIDs[c.Row.Event.UUID]
 			switch {
-			case err == nil:
+			case found:
 				rowResult.EventID = existing
 				rowResult.Counts.Duplicates = 1
-			case !errors.Is(err, sql.ErrNoRows):
-				return err
 			case c.InvalidReason != "":
 				rowResult.Counts.Invalid = 1
 				rowResult.Reason = c.InvalidReason
@@ -267,7 +264,7 @@ func (s *DuckLakeStore) CommitImportChunk(ctx context.Context, fence ProjectWrit
 						return e
 					}
 					accepted = append(accepted, prepared)
-					acceptedIDs[canonical.UUID] = canonical.ID
+					knownIDs[canonical.UUID] = canonical.ID
 					if canonical.Event == "$exception" {
 						exceptions++
 					}
@@ -346,6 +343,40 @@ func (s *DuckLakeStore) CommitImportChunk(ctx context.Context, fence ProjectWrit
 	}
 	return result, nil
 }
+
+func loadNativeImportHeads(ctx context.Context, tx *sql.Tx, candidates []ImportCandidate) (map[string]int64, error) {
+	known := make(map[string]int64, len(candidates))
+	if len(candidates) == 0 {
+		return known, nil
+	}
+	uuids := make([]string, len(candidates))
+	for i, candidate := range candidates {
+		uuids[i] = candidate.Row.Event.UUID
+	}
+	// Deleted events still own their UUIDs. Include invalid candidates too:
+	// a previously accepted UUID takes precedence over reclassification.
+	rows, err := tx.QueryContext(ctx, `SELECT uuid,event_id FROM lake.heads WHERE uuid IN (SELECT unnest(CAST(? AS VARCHAR[])))`, uuids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var uuid string
+		var id int64
+		if err := rows.Scan(&uuid, &id); err != nil {
+			return nil, err
+		}
+		if id <= 0 || known[uuid] != 0 && known[uuid] != id {
+			return nil, errors.New("invalid DuckLake event receipt")
+		}
+		known[uuid] = id
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	return known, nil
+}
+
 func validImportReason(reason string) bool {
 	return reason == "" || reason == "invalid_row" || reason == "invalid_metadata" || reason == "row_too_large" || reason == "unresolved_identity" || reason == "ignored_row"
 }
