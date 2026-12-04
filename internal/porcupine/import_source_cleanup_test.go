@@ -45,7 +45,7 @@ func seedCleanupScope(t *testing.T, m *importManager, project string) importsour
 		t.Fatal(err)
 	}
 	for _, name := range []string{"global", "tenant:tenant", "project:" + project} {
-		if _, err := m.db.Exec(`INSERT INTO import_source_capacity(scope,encoded_bytes,decoded_bytes,metadata_bytes,reserved_jobs) VALUES($1,100,200,30,1) ON CONFLICT(scope) DO UPDATE SET encoded_bytes=encoded_bytes+100,decoded_bytes=decoded_bytes+200,metadata_bytes=metadata_bytes+30,reserved_jobs=reserved_jobs+1`, name); err != nil {
+		if _, err := m.db.Exec(`INSERT INTO import_source_capacity(scope,encoded_bytes,decoded_bytes,metadata_bytes,reserved_jobs) VALUES($1,100,200,30,1) ON CONFLICT(scope) DO UPDATE SET encoded_bytes=import_source_capacity.encoded_bytes+100,decoded_bytes=import_source_capacity.decoded_bytes+200,metadata_bytes=import_source_capacity.metadata_bytes+30,reserved_jobs=import_source_capacity.reserved_jobs+1`, name); err != nil {
 			t.Fatal(err)
 		}
 	}
