@@ -273,10 +273,12 @@ an engine uses `cold`.
 The 13 operations, 30 phases, and four engine values bound the histogram to
 1,560 label combinations per worker. The worker emits only observed series.
 
-`admission_queue_wait` covers time in the worker's local admission queue.
+The worker records `admission_queue_wait` for requests that enter its local
+admission queue. Pressure checks before queue entry are part of `admission`.
 `porcupine_query_admission_refusals_total{operation,reason}` attributes
 worker admission refusals to the same operation labels. Its reasons
-are `capture_pressure`, `cpu_pressure`, `memory`, `deadline`, and `fairness`.
+are `capture_pressure`, `cpu_pressure`, `slot`, `memory`, `deadline`, and
+`fairness`.
 The worker-wide refusal counter also covers memory failures after admission.
 
 `porcupine_query_snapshot_reads_total{snapshot}` counts successful native

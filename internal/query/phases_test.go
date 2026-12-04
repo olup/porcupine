@@ -3,11 +3,11 @@ package query
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"math"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -68,6 +68,50 @@ func TestHostedQueryPhaseEnginePaths(t *testing.T) {
 	}
 }
 
+func TestHostedQueryPhaseFastPressureRefusal(t *testing.T) {
+	t.Parallel()
+	for _, reason := range []string{refuseCPU, refuseCapture} {
+		t.Run(reason, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				r := newHostedPhaseTestRuntime(t)
+				if reason == refuseCPU {
+					release, err := r.capacity.tryAcquire("", r.limits.MaxConcurrent)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer release()
+					r.capacity.hosted.cpus = 2
+					r.capacity.hosted.cpu = func() (bool, bool) { return true, true }
+				} else {
+					r.SetHostedCapturePressure(func() time.Duration { return time.Second })
+				}
+				ctx := WithPhaseOperation(t.Context(), PhaseVisibility)
+				bounds, err := r.Catalog(ctx, "project", func(context.Context) error { return nil })
+				requireHostedRefusal(t, err, "1")
+				if bounds != (ResponseBounds{}) {
+					t.Error("pressure refusal returned execution bounds")
+				}
+				var output strings.Builder
+				r.metrics.Write(&output, nil)
+				exposition := output.String()
+				assertPhaseTotals(t, exposition, "visibility", "none", map[string]float64{
+					"admission": 0, "total": 0,
+				})
+				for _, metric := range []string{"porcupine_query_queued_total", "porcupine_query_queue_wait_seconds"} {
+					if strings.Contains(exposition, metric) {
+						t.Errorf("fast refusal recorded %s", metric)
+					}
+				}
+				refusal := `porcupine_query_admission_refusals_total{profile="hosted",operation="visibility",reason="` + reason + `"} 1`
+				if !strings.Contains(exposition, refusal+"\n") {
+					t.Errorf("missing metric %s", refusal)
+				}
+			})
+		})
+	}
+}
+
 func TestHostedQueryPhaseQueueCancellationAndRefusal(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -76,18 +120,25 @@ func TestHostedQueryPhaseQueueCancellationAndRefusal(t *testing.T) {
 		stop bool
 	}{
 		{"cancelled", 100 * time.Millisecond, true},
-		{"capture pressure", hostedQueryMaxWait, false},
+		{"capture pressure", hostedPressurePoll, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				r := newHostedPhaseTestRuntime(t)
-				r.capacity.hosted.capture = func() bool { return true }
+				r.capacity.hosted.memory = func(string) bool { return false }
+				var capturePressure atomic.Bool
+				r.SetHostedCapturePressure(func() time.Duration {
+					if capturePressure.Load() {
+						return time.Second
+					}
+					return 0
+				})
 				ctx, cancel := context.WithCancel(WithPhaseOperation(t.Context(), PhaseVisibility))
 				defer cancel()
 				result := make(chan error, 1)
 				go func() {
-					_, bounds, err := r.SQL(ctx, nil, "project", "SELECT 1", nil, nil)
+					bounds, err := r.Catalog(ctx, "project", func(context.Context) error { return nil })
 					if bounds != (ResponseBounds{}) {
 						t.Error("queue rejection returned execution bounds")
 					}
@@ -100,13 +151,19 @@ func TestHostedQueryPhaseQueueCancellationAndRefusal(t *testing.T) {
 				if queued != 1 {
 					t.Fatal("query did not enter the hosted queue")
 				}
-				time.Sleep(tc.wait)
+				time.Sleep(100 * time.Millisecond)
 				if tc.stop {
 					cancel()
+				} else {
+					capturePressure.Store(true)
 				}
 				err := <-result
-				if err == nil || !tc.stop && !errors.Is(err, errHostedWorkerFull) {
-					t.Fatalf("queue termination returned %v", err)
+				if tc.stop {
+					if err == nil {
+						t.Fatal("queue cancellation returned success")
+					}
+				} else {
+					requireHostedRefusal(t, err, "1")
 				}
 				var output strings.Builder
 				r.metrics.Write(&output, nil)
@@ -114,9 +171,21 @@ func TestHostedQueryPhaseQueueCancellationAndRefusal(t *testing.T) {
 				assertPhaseTotals(t, text, "visibility", "none", map[string]float64{
 					"admission": 0, "admission_queue_wait": tc.wait.Seconds(), "total": tc.wait.Seconds(),
 				})
-				const refusal = `porcupine_query_admission_refusals_total{profile="hosted",operation="visibility",reason="capture_pressure"} 1`
-				if strings.Contains(text, refusal) == tc.stop {
-					t.Fatalf("admission refusal count does not match %s", tc.name)
+				const refusalPrefix = `porcupine_query_admission_refusals_total{profile="hosted",operation="visibility",reason="`
+				if tc.stop {
+					if strings.Contains(text, refusalPrefix) {
+						t.Error("queue cancellation recorded an admission refusal")
+					}
+				} else if !strings.Contains(text, refusalPrefix+refuseCapture+`"} 1`+"\n") {
+					t.Error("missing capture-pressure refusal after queueing")
+				}
+				for _, sample := range []string{
+					`porcupine_query_queued_total{profile="hosted"} 1`,
+					`porcupine_query_queue_wait_seconds_count{profile="hosted"} 1`,
+				} {
+					if !strings.Contains(text, sample+"\n") {
+						t.Errorf("missing metric %s", sample)
+					}
 				}
 			})
 		})

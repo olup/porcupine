@@ -59,16 +59,10 @@ func TestSharedHostedQueryMetrics(t *testing.T) {
 	if len(events) != 1 || events[0].(map[string]any)["event"] != eventName {
 		t.Fatalf("recent hosted events = %v, want one %q event", events, eventName)
 	}
-	releaseBackground, ok := reader.service.queries.TryBackground(t.Context())
-	if !ok {
-		t.Fatal("could not occupy a worker slot for the queued request")
-	}
-	defer releaseBackground()
-	releaseFlush := reader.service.queries.BeginLiveFlush()
-	defer releaseFlush()
+	waiters := reader.service.capturePressure.waiters
+	waiters <- struct{}{}
+	defer func() { <-waiters }()
 	sharedJourneyHTTP(t, reader.host.URL, http.MethodGet, path, credential, nil, nil, http.StatusTooManyRequests)
-	releaseFlush()
-	releaseBackground()
 
 	metrics := scrape(t, reader.service)
 	for _, line := range []string{
@@ -96,9 +90,12 @@ func TestSharedHostedQueryMetrics(t *testing.T) {
 	assertHostedQueryPhase(t, metrics, "sql", "engine_reservation", "warm", 2)
 	assertHostedQueryPhase(t, metrics, "recent_events", "native_result_read", "warm", 1)
 	assertHostedQueryPhase(t, metrics, "recent_events", "total", "warm", 1)
-	assertHostedQueryPhase(t, metrics, "recent_events", "admission_queue_wait", "none", 1)
+	assertHostedQueryPhase(t, metrics, "recent_events", "admission", "none", 1)
 	assertHostedQueryPhase(t, metrics, "recent_events", "total", "none", 1)
 	assertHostedQueryPhase(t, metrics, "schema", "total", "none", 1)
+	if strings.Contains(metrics, `porcupine_query_phase_duration_seconds_count{profile="hosted",operation="recent_events",phase="admission_queue_wait",engine="none"}`) {
+		t.Error("fast capture-pressure refusal recorded queue wait")
+	}
 
 	phaseLabels := regexp.MustCompile(`^porcupine_query_phase_duration_seconds_count\{profile="hosted",operation="(sql|visibility|recent_events|schema)",phase="[a-z_]+",engine="(cold|warm|none)"\} [0-9]+$`)
 	snapshotLabels := regexp.MustCompile(`^porcupine_query_snapshot_reads_total\{profile="hosted",snapshot="(first|same|changed)"\} [0-9]+$`)
