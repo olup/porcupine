@@ -348,10 +348,13 @@ func (s *DuckLakeStore) openHostedQueryEngine(ctx context.Context, head hostedQu
 		return nil, err
 	}
 	extensions := []string{"ducklake", "httpfs"}
+	// Give cache-backed reads one I/O thread for Parquet read-ahead.
+	asyncThreads := 1
 	if s.queryParquet == nil {
 		extensions = append([]string{"ducklake"}, s.Remote.Config.duckDBExtensions()...)
+		asyncThreads = 0
 	}
-	dsn := fmt.Sprintf("?async_threads=0&threads=%d&memory_limit=%dMiB", s.Config.Threads, s.Config.MemoryLimitMB)
+	dsn := fmt.Sprintf("?async_threads=%d&threads=%d&memory_limit=%dMiB", asyncThreads, s.Config.Threads, s.Config.MemoryLimitMB)
 	db, err := openDuckDB(ctx, dsn, extensions...)
 	if err != nil {
 		image.remove()

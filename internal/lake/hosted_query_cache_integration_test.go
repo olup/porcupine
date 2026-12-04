@@ -161,9 +161,15 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 		t.Fatal("lease using the pre-append catalog head", err)
 	}
 	leasedID, leasedSnapshot := leased.engineID, leased.query.head.snapshot
+	var threads, asyncThreads, readAheadDepth int
+	settingsErr := leased.DB.QueryRowContext(ctx, `SELECT current_setting('threads'),current_setting('async_threads'),current_setting('read_ahead_depth')`).
+		Scan(&threads, &asyncThreads, &readAheadDepth)
 	release()
 	if leasedID != engineID || leasedSnapshot != olderHead.snapshot+1 {
 		t.Fatalf("lease using pre-append snapshot %d used engine %d at snapshot %d, want engine %d at snapshot %d", olderHead.snapshot, leasedID, leasedSnapshot, engineID, olderHead.snapshot+1)
+	}
+	if settingsErr != nil || threads != store.Config.Threads || asyncThreads != 1 || readAheadDepth != -1 {
+		t.Fatalf("cached query engine settings = (%d, %d, %d), want (%d, 1, -1), error %v", threads, asyncThreads, readAheadDepth, store.Config.Threads, settingsErr)
 	}
 	preCompact := compactionTestSnapshot(t, writer, selected)
 	beforeRewrite := objectGets.Load()
