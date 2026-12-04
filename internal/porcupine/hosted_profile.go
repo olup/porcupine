@@ -18,7 +18,7 @@ import (
 	"github.com/olup/porcupine/internal/workermemory"
 )
 
-const hostedDirectMaxProjects = 16
+const hostedDirectMaxProjects = 32
 
 type hostedRuntime struct {
 	maintenance     *hostedMaintenance
