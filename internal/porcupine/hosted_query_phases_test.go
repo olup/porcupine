@@ -25,24 +25,25 @@ func (phaseQueryReader) Query(ctx context.Context, _, _ string, _ map[string]str
 
 func TestHostedQueryRequestTiming(t *testing.T) {
 	t.Parallel()
-	s := operationalService(t)
-	projectID, _ := project(t, s)
-	_, reader := key(t, s, []string{"events:read"}, []string{projectID})
+	fixture := operationalService(t)
+	projectID, _ := project(t, fixture)
+	_, reader := key(t, fixture, []string{"events:read"}, []string{projectID})
 
 	// Use SQLite for the management path and a reader stub for the native marks.
 	registry := observability.NewRegistry("hosted")
-	runtime := query.New(s.queries.Limits(), time.Now, registry)
-	runtime.Bind(s.control, "test-worker", 0)
+	runtime := query.New(fixture.queries.Limits(), time.Now, registry)
+	runtime.Bind(fixture.control, "test-worker", 0)
 	if err := runtime.UseHostedActivity(func(context.Context, *sql.Tx, string, string) error { return nil },
 		func(context.Context, *sql.DB, string, string) error { return nil }, func(context.Context, string) bool { return true }); err != nil {
 		t.Fatal(err)
 	}
-	runtime.Bind(s.control, "", 0)
+	runtime.Bind(fixture.control, "", 0)
 	runtime.SetLocalRecorder(nil)
-	s.queries = runtime
-	s.standaloneReader = phaseQueryReader{}
-	s.hosted = &hostedRuntime{}
-	defer func() { s.hosted = nil }()
+	s := &Service{
+		db: fixture.db, control: fixture.control, eventRules: fixture.eventRules,
+		queries: runtime, standaloneReader: phaseQueryReader{}, hosted: &hostedRuntime{},
+		metrics: &operationalMetrics{Registry: registry},
+	}
 
 	mux := http.NewServeMux()
 	s.registerManagement(mux)
