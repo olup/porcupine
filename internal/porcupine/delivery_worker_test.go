@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/olup/porcupine/internal/acceptance"
-	"github.com/olup/porcupine/internal/importer"
 )
 
 func TestStandaloneDeliveryWakesAndSweeps(t *testing.T) {
@@ -60,10 +59,10 @@ func TestStandaloneDeliveryWakesAndSweeps(t *testing.T) {
 
 		waitForIdle()
 		data := importTestRow("historical")
-		job := importTestCreate(t, s, id, editKey, "delivery-wake", []importer.ImportUploadFileSpec{{
-			Path: "events.jsonl", Kind: "events", SizeBytes: int64(len(data)), SHA256: importTestSHA(data),
-		}})
-		importTestPut(t, s, id, job, job.Files[0], editKey, 0, data, 200)
+		manifest, block := importTestSource(t, "posthog", "events.jsonl", "events", data)
+		job := importTestCreate(t, s, id, editKey, "delivery-wake", manifest)
+		importTestPut(t, s, id, job, job.Files[0], editKey, block, data, 200)
+		importTestWait(t, s, id, editKey, importTestSubmit(t, s, id, editKey, job))
 		expectReceipts(5)
 
 		waitForIdle()

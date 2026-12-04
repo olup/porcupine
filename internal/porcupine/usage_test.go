@@ -9,7 +9,6 @@ import (
 
 	"github.com/olup/porcupine/internal/acceptance"
 	"github.com/olup/porcupine/internal/apierr"
-	"github.com/olup/porcupine/internal/importer"
 	lakeapi "github.com/olup/porcupine/internal/lake"
 	"github.com/olup/porcupine/internal/usage"
 )
@@ -36,9 +35,11 @@ func TestUsageAcceptanceImportRetryIsolationAndPermissions(t *testing.T) {
 	nativeRequest(t, s, bToken, `{"type":"track","message_id":"other","actor_id":"u","name":"message"}`, 200)
 	_, importerToken := key(t, s, []string{"imports:write", "events:write"}, []string{a})
 	data := importTestRow("historical")
-	job := importTestCreate(t, s, a, importerToken, "usage-import", []importer.ImportUploadFileSpec{{Path: "events.jsonl", Kind: "events", SizeBytes: int64(len(data)), SHA256: importTestSHA(data)}})
-	importTestPut(t, s, a, job, job.Files[0], importerToken, 0, data, 200)
-	importTestPut(t, s, a, job, job.Files[0], importerToken, 0, data, 200)
+	manifest, block := importTestSource(t, "posthog", "events.jsonl", "events", data)
+	job := importTestCreate(t, s, a, importerToken, "usage-import", manifest)
+	importTestPut(t, s, a, job, job.Files[0], importerToken, block, data, 200)
+	importTestPut(t, s, a, job, job.Files[0], importerToken, block, data, 200)
+	importTestWait(t, s, a, importerToken, importTestSubmit(t, s, a, importerToken, job))
 	row := usageRow(t, s, defaultTenantID)
 	counts := row["counters"].(map[string]any)
 	if counts["accepted_live_events"] != "1" || counts["accepted_import_events"] != "1" || row["project_id"] != a {

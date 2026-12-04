@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/olup/porcupine/internal/importer"
 	lakeapi "github.com/olup/porcupine/internal/lake"
 )
 
@@ -261,10 +260,15 @@ func TestHistoricalImportsDeduplicatePrunedReceiptsAndRetryUnavailableLake(t *te
 			if err := store.Close(); err != nil {
 				t.Fatal(err)
 			}
-			importTestPut(t, s, projectID, blocked, blocked.Files[0], writer, 0, retryData, 503)
-			var offset int64
-			if err := s.db.QueryRow("SELECT offset_bytes FROM import_upload_files WHERE id=?", blocked.Files[0].ID).Scan(&offset); err != nil || offset != 0 {
-				t.Fatal("failed lookup advanced import", offset, err)
+			_, block := importTestSource(t, format, "events.jsonl", "events", retryData)
+			importTestPut(t, s, projectID, blocked, blocked.Files[0], writer, block, retryData, 200)
+			importTestSubmit(t, s, projectID, writer, blocked)
+			if _, err := s.imports.runImportQuantum(t.Context(), projectID); err == nil {
+				t.Fatal("closed analytical store allowed import acceptance")
+			}
+			status := importTestJob(t, importTestRequest(t, s, "GET", importTestBase(projectID, blocked.ID), writer, nil, nil, 200))
+			if status.Processing.DecodedBytes != 0 || status.Counts.Rows != 0 {
+				t.Fatal("failed lookup advanced import", status)
 			}
 			reopened, err := lakeapi.NewDuckLake(store.Config)
 			if err != nil {
@@ -288,8 +292,9 @@ func TestHistoricalPersonsDeduplicateAfterReceiptPruning(t *testing.T) {
 	s.receiptRetention = 48 * time.Hour
 	projectID, _ := project(t, s)
 	data := append([]byte(`{"person_id":"posthog-person","distinct_id":"browser","person_version":1,"person_distinct_id_version":1,"properties":{"plan":"team"}}`), '\n')
-	create := func(key string) importer.ImportUploadJob {
-		return importTestCreate(t, s, projectID, adminToken, key, []importer.ImportUploadFileSpec{{Path: "persons.jsonl", Kind: "persons", SizeBytes: int64(len(data)), SHA256: importTestSHA(data)}})
+	create := func(key string) ImportJob {
+		manifest, _ := importTestSource(t, "posthog", "persons.jsonl", "persons", data)
+		return importTestCreate(t, s, projectID, adminToken, key, manifest)
 	}
 	initial := finishFormatImport(t, s, projectID, adminToken, create("first-persons"), data)
 	if initial.Counts.Accepted != 1 {

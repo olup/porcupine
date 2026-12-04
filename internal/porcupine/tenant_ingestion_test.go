@@ -2,6 +2,7 @@ package porcupine
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"path/filepath"
@@ -11,13 +12,22 @@ import (
 	"time"
 
 	"github.com/olup/porcupine/internal/acceptance"
-	"github.com/olup/porcupine/internal/importer"
+	"github.com/olup/porcupine/internal/apierr"
 )
 
 func tenantAllowance(t *testing.T, s *Service, tenant string, limit int64) {
 	t.Helper()
 	if _, err := s.control.Exec(`UPDATE tenants SET ingestion_monthly_events=? WHERE id=?`, limit, tenant); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func requireImportBudgetFailure(t *testing.T, s *Service, project, code string) {
+	t.Helper()
+	_, err := s.imports.runImportQuantum(t.Context(), project)
+	var failure *apierr.Error
+	if !errors.As(tenantIngestionProblem(err), &failure) || failure.Code != code {
+		t.Fatalf("import budget failure: got %v, want %s", err, code)
 	}
 }
 func tenantAccepted(t *testing.T, s *Service, tenant, period string) int64 {
@@ -195,33 +205,39 @@ func TestTenantIngestionConcurrentExactLimit(t *testing.T) {
 func TestTenantIngestionImportQuotaRetainsCheckpointAndDates(t *testing.T) {
 	t.Parallel()
 	s := service(t, 100)
-	now := time.Date(2026, 11, 30, 23, 59, 59, 0, time.UTC)
+	now := time.Date(2026, 11, 30, 23, 59, 55, 0, time.UTC)
 	s.clock = func() time.Time { return now }
 	projectID, _ := project(t, s)
-	tenantAllowance(t, s, defaultTenantID, 1)
+	tenantAllowance(t, s, defaultTenantID, 0)
 	_, token := key(t, s, []string{"imports:write", "events:write"}, []string{projectID})
-	first := importTestRow("one")
-	data := append(append([]byte(nil), first...), importTestRow("two")...)
-	job := importTestCreate(t, s, projectID, token, "quota", []importer.ImportUploadFileSpec{{Path: "events.jsonl", Kind: "events", SizeBytes: int64(len(data)), SHA256: importTestSHA(data)}})
-	blocked := importTestPut(t, s, projectID, job, job.Files[0], token, 0, data, 429)
-	if !strings.Contains(blocked.Body.String(), "ingestion_budget_exceeded") {
-		t.Fatal(blocked.Body.String())
+	sources := map[string][]byte{"events-1.jsonl": importTestRow("one"), "events-2.jsonl": importTestRow("two")}
+	manifest, blocks := importTestManifest(t, "posthog", sources)
+	job := importTestCreate(t, s, projectID, token, "quota", manifest)
+	for _, file := range job.Files {
+		importTestPut(t, s, projectID, job, file, token, blocks[file.Path][0], sources[file.Path], 200)
 	}
-	status, err := s.imports.loadImportJob(t.Context(), projectID, job.ID)
-	if err != nil || status.Files[0].OffsetBytes != 0 || status.Counts.Rows != 0 || status.Counts.Invalid != 0 || eventCount(t, s) != 0 || tenantAccepted(t, s, defaultTenantID, "2026-11-01T00:00:00Z") != 0 {
-		t.Fatal("chunk committed partial quota state", status, err)
+	importTestSubmit(t, s, projectID, token, job)
+	requireImportBudgetFailure(t, s, projectID, "ingestion_budget_exceeded")
+	status := importTestJob(t, importTestRequest(t, s, "GET", importTestBase(projectID, job.ID), token, nil, nil, 200))
+	if status.Processing.DecodedBytes != 0 || status.Counts.Rows != 0 || status.Counts.Invalid != 0 || eventCount(t, s) != 0 || tenantAccepted(t, s, defaultTenantID, "2026-11-01T00:00:00Z") != 0 {
+		t.Fatal("batch committed partial quota state", status)
 	}
-	accepted := importTestJob(t, importTestPut(t, s, projectID, job, job.Files[0], token, 0, first, 200))
+	tenantAllowance(t, s, defaultTenantID, 1)
+	now = now.Add(2 * time.Second)
+	if _, err := s.imports.runImportQuantum(t.Context(), projectID); err != nil {
+		t.Fatal(err)
+	}
+	accepted := importTestJob(t, importTestRequest(t, s, "GET", importTestBase(projectID, job.ID), token, nil, nil, 200))
 	if accepted.Counts.Accepted != 1 {
 		t.Fatal(accepted)
 	}
-	importTestPut(t, s, projectID, job, job.Files[0], token, int64(len(first)), data[len(first):], 429)
-	now = now.Add(time.Second)
-	done := importTestJob(t, importTestPut(t, s, projectID, job, job.Files[0], token, int64(len(first)), data[len(first):], 200))
+	requireImportBudgetFailure(t, s, projectID, "ingestion_budget_exceeded")
+	now = now.Add(4 * time.Second)
+	done := importTestWait(t, s, projectID, token, job)
 	if done.Counts.Accepted != 2 || done.Counts.Invalid != 0 {
 		t.Fatal(done)
 	}
-	replay := importTestJob(t, importTestPut(t, s, projectID, job, job.Files[0], token, int64(len(first)), data[len(first):], 200))
+	replay := importTestWait(t, s, projectID, token, importTestSubmit(t, s, projectID, token, job))
 	if replay.Counts != done.Counts {
 		t.Fatal("chunk replay consumed quota", replay)
 	}
@@ -278,7 +294,12 @@ func TestTenantIngestionEveryHistoricalAdapterSharesQuota(t *testing.T) {
 			tenantAllowance(t, s, defaultTenantID, 2)
 			data := historicalJourney(t, format)
 			job := createFormatImport(t, s, p, token, format, "limited", data)
-			importTestPut(t, s, p, job, job.Files[0], token, 0, data, 429)
+			_, block := importTestSource(t, format, "events.jsonl", "events", data)
+			importTestPut(t, s, p, job, job.Files[0], token, block, data, 200)
+			importTestSubmit(t, s, p, token, job)
+			if _, err := s.imports.runImportQuantum(t.Context(), p); err == nil {
+				t.Fatal("adapter bypassed import quota")
+			}
 			if eventCount(t, s) != 0 {
 				t.Fatal("failed adapter chunk leaked acceptance")
 			}
@@ -412,7 +433,8 @@ func TestTenantExceptionAllowanceImportChunkAndReplay(t *testing.T) {
 	regular := importTestRow("analytics")
 	exception := []byte(strings.ReplaceAll(string(importTestRow("archived")), "imported purchase", "$exception"))
 	data := append(append([]byte(nil), regular...), exception...)
-	job := importTestCreate(t, s, p, token, "exception-quota", []importer.ImportUploadFileSpec{{Path: "events.jsonl", Kind: "events", SizeBytes: int64(len(data)), SHA256: importTestSHA(data)}})
+	manifest, block := importTestSource(t, "posthog", "events.jsonl", "events", data)
+	job := importTestCreate(t, s, p, token, "exception-quota", manifest)
 	setLimit := func(limit int) {
 		t.Helper()
 		if _, err := s.control.Exec(`UPDATE tenants SET ingestion_monthly_exceptions=$1 WHERE id=$2`, limit, defaultTenantID); err != nil {
@@ -420,13 +442,15 @@ func TestTenantExceptionAllowanceImportChunkAndReplay(t *testing.T) {
 		}
 	}
 	setLimit(0)
-	blocked := importTestPut(t, s, p, job, job.Files[0], token, 0, data, 429)
-	if !strings.Contains(blocked.Body.String(), exceptionBudgetExceeded) || eventCount(t, s) != 0 {
-		t.Fatal(blocked.Body.String())
+	importTestPut(t, s, p, job, job.Files[0], token, block, data, 200)
+	importTestSubmit(t, s, p, token, job)
+	requireImportBudgetFailure(t, s, p, exceptionBudgetExceeded)
+	if eventCount(t, s) != 0 {
+		t.Fatal("exception limit did not roll back import batch")
 	}
 	setLimit(1)
 	for range 2 {
-		got := importTestJob(t, importTestPut(t, s, p, job, job.Files[0], token, 0, data, 200))
+		got := importTestWait(t, s, p, token, job)
 		if got.Counts.Accepted != 2 {
 			t.Fatal(got)
 		}
