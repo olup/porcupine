@@ -97,13 +97,17 @@ func TestSharedHostedQueryCatalogRefresh(t *testing.T) {
 	openReader := func(image *hostedQueryMetadata) *sql.DB {
 		t.Helper()
 		reader := open("ducklake", "httpfs")
+		if err := attachHostedQueryMetadata(ctx, reader, image, false); err != nil {
+			t.Fatal("attach writable metadata", err)
+		}
 		attach := fmt.Sprintf(`ATTACH %s AS lake (READ_ONLY, METADATA_CATALOG 'query_metadata', METADATA_SCHEMA 'main',
  DATA_PATH %s, OVERRIDE_DATA_PATH true, CREATE_IF_NOT_EXISTS false, AUTOMATIC_MIGRATION false,
- DUCKLAKE_VERSION '1.1', SNAPSHOT_VERSION %d, DATA_INLINING_ROW_LIMIT 0, ENCRYPTED true, META_ENCRYPTION_KEY %s)`,
-			LakeLiteral("ducklake:"+image.path), LakeLiteral(directory), image.head.snapshot, LakeLiteral(image.key))
+ DUCKLAKE_VERSION '1.1', DATA_INLINING_ROW_LIMIT 0, ENCRYPTED true, META_ENCRYPTION_KEY %s)`,
+			LakeLiteral("ducklake:"+image.path), LakeLiteral(directory), LakeLiteral(image.key))
 		if _, err := reader.ExecContext(ctx, attach); err != nil {
 			t.Fatal("attach encrypted mirror", err)
 		}
+		image.db = reader
 		return reader
 	}
 	lease := func(force bool) *hostedQueryMetadata {
@@ -129,17 +133,18 @@ func TestSharedHostedQueryCatalogRefresh(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Rename(directory+"-hidden", directory) })
 	old := lease(false)
-	oldReader := openReader(old)
+	reader := openReader(old)
+	initialSnapshot := old.head.snapshot
 	if err := os.Rename(directory+"-hidden", directory); err != nil {
 		t.Fatal(err)
 	}
-	check(oldReader, `SELECT sum(id) FROM lake.current_events`, 6)
-	check(oldReader, `SELECT count(*) FROM lake.current_events WHERE retained='preserved'`, 1)
-	check(oldReader, `SELECT count(*) FROM query_metadata.ducklake_column WHERE column_name='obsolete'`, 0)
-	check(oldReader, `SELECT count(*) FROM query_metadata.ducklake_schema_versions`, 0)
-	check(oldReader, `SELECT count(*) FROM query_metadata.ducklake_snapshot`, 1)
-	check(oldReader, `SELECT count(*) FROM query_metadata.ducklake_snapshot_changes`, 0)
-	check(oldReader, `SELECT count(*) FROM query_metadata.ducklake_data_file d JOIN query_metadata.ducklake_table t USING(table_id) WHERE t.table_name='native_commit_proofs'`, 0)
+	check(reader, `SELECT sum(id) FROM lake.current_events`, 6)
+	check(reader, `SELECT count(*) FROM lake.current_events WHERE retained='preserved'`, 1)
+	check(reader, `SELECT count(*) FROM query_metadata.ducklake_column WHERE column_name='obsolete'`, 0)
+	check(reader, `SELECT count(*) FROM query_metadata.ducklake_schema_versions`, 0)
+	check(reader, `SELECT count(*) FROM query_metadata.ducklake_snapshot`, 1)
+	check(reader, `SELECT count(*) FROM query_metadata.ducklake_snapshot_changes`, 0)
+	check(reader, `SELECT count(*) FROM query_metadata.ducklake_data_file d JOIN query_metadata.ducklake_table t USING(table_id) WHERE t.table_name='native_commit_proofs'`, 0)
 
 	write(`DELETE FROM lake.current_events WHERE id=2`)
 	write(`INSERT INTO lake.current_events VALUES (8,'new',NULL)`)
@@ -147,16 +152,14 @@ func TestSharedHostedQueryCatalogRefresh(t *testing.T) {
 		t.Fatal("an ordinary read refreshed the project without a poll")
 	}
 	refreshed := lease(true)
-	if refreshed == old || refreshed.head.snapshot <= old.head.snapshot {
-		t.Fatal("the forced probe did not publish the newer generation")
+	if refreshed != old || refreshed.head.snapshot <= initialSnapshot {
+		t.Fatal("the forced probe did not advance the existing catalog")
 	}
-	reader := openReader(refreshed)
 	check(reader, `SELECT sum(id) FROM lake.current_events`, 12)
 	check(reader, `SELECT sum(id) FROM lake.current_events WHERE kind='new'`, 8)
 	check(reader, `SELECT count(*) FROM query_metadata.ducklake_file_partition_value`, 1)
 	check(reader, `SELECT count(*) FROM query_metadata.ducklake_delete_file WHERE encryption_key IS NOT NULL`, 1)
 	check(reader, `SELECT count(*) FROM query_metadata.ducklake_data_file WHERE encryption_key IS NOT NULL`, 2)
-	check(oldReader, `SELECT sum(id) FROM lake.current_events`, 6)
 
 	write(`INSERT INTO lake.current_events VALUES (9,'new',NULL)`)
 	if _, err := metadata.ExecContext(ctx, `ALTER TABLE `+schema+`.ducklake_sort_expression ADD COLUMN unsupported_type NUMERIC`); err != nil {
@@ -169,18 +172,26 @@ func TestSharedHostedQueryCatalogRefresh(t *testing.T) {
 	if _, err := metadata.ExecContext(ctx, `ALTER TABLE `+schema+`.ducklake_sort_expression DROP COLUMN unsupported_type`); err != nil {
 		t.Fatal(err)
 	}
-	reader = openReader(lease(true))
+	if recovered := lease(true); recovered != old {
+		t.Fatal("a rolled-back metadata refresh replaced the catalog")
+	}
 	check(reader, `SELECT sum(id) FROM lake.current_events`, 21)
 
 	write(`CALL ducklake_rewrite_data_files('lake','current_events',delete_threshold=>0)`)
 	mirror.poll(ctx)
 	afterRewrite := lease(false)
-	reader = openReader(afterRewrite)
+	if afterRewrite != old {
+		t.Fatal("rewrite replaced the catalog")
+	}
 	check(reader, `SELECT sum(id) FROM lake.current_events`, 21)
 	check(reader, `SELECT count(*) FROM query_metadata.ducklake_delete_file`, 0)
 	check(reader, `SELECT count(*) FROM query_metadata.ducklake_data_file`, 3)
 
-	// A second attachment of the current immutable generation needs no PG.
+	// A cold engine can reopen the current local catalog with PostgreSQL offline.
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	afterRewrite.db = nil
 	if err := metadata.Close(); err != nil {
 		t.Fatal(err)
 	}

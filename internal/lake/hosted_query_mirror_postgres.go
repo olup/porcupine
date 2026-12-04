@@ -51,15 +51,33 @@ func (m *hostedQueryMirror) pollBatch(ctx context.Context, jobs []*hostedQueryMi
 			m.finish(ctx, job, nil, job.started, probe.err)
 			continue
 		}
-		if job.previous.head == probe.head {
+		m.mu.Lock()
+		entry := m.entries[job.project]
+		matches := false
+		if !job.invalidated && entry != nil {
+			matches = entry.metadata.head == probe.head
+			if !matches && !entry.needsPG {
+				head := entry.metadata.head
+				for _, delta := range entry.deltas {
+					if !canApplyHostedQueryDelta(head, delta) {
+						break
+					}
+					head.snapshot, head.witness = delta.to.id, delta.to
+					if head == probe.head {
+						matches = true
+						break
+					}
+				}
+			}
+			if !matches {
+				entry.blocked = true
+			}
+		}
+		m.mu.Unlock()
+		if matches {
 			m.finish(ctx, job, job.previous, job.started, nil)
 			continue
 		}
-		m.mu.Lock()
-		if entry := m.entries[job.project]; !job.invalidated && entry != nil {
-			entry.blocked = true
-		}
-		m.mu.Unlock()
 		changed = append(changed, job)
 	}
 	for _, job := range changed {
@@ -235,6 +253,9 @@ func (m *hostedQueryMirror) readProject(ctx context.Context, project string, pre
 	})
 	if err != nil {
 		if metadata != nil && metadata != previous {
+			if previous != nil && metadata.path == previous.path {
+				return nil, errors.Join(errHostedQueryMirrorWrite, err)
+			}
 			metadata.remove()
 		}
 		var pg *pgconn.PgError
@@ -247,20 +268,44 @@ func (m *hostedQueryMirror) readProject(ctx context.Context, project string, pre
 }
 
 func (m *hostedQueryMirror) readCatalog(ctx context.Context, remote pgx.Tx, probe hostedQueryMirrorProbe, previous *hostedQueryMetadata) (*hostedQueryMetadata, error) {
-	if !canApplyHostedMirrorPGDelta(previous, probe) {
+	if !canUpdateHostedMirrorInPlace(previous, probe) {
 		previous = nil
 	}
+	metadata, err := m.copyCatalog(ctx, remote, probe, previous)
+	if previous != nil && errors.Is(err, errHostedQueryMirrorRebuild) {
+		return m.copyCatalog(ctx, remote, probe, nil)
+	}
+	return metadata, err
+}
+
+func (m *hostedQueryMirror) copyCatalog(ctx context.Context, remote pgx.Tx, probe hostedQueryMirrorProbe, previous *hostedQueryMetadata) (*hostedQueryMetadata, error) {
+	incremental := previous != nil &&
+		previous.head.witness.schemaVersion == probe.head.witness.schemaVersion &&
+		previous.head.witness.nextCatalogID == probe.head.witness.nextCatalogID
 	metadata := &hostedQueryMetadata{
 		head: probe.head, shape: probe.shape, basePath: probe.basePath, relativePaths: true,
 	}
-	if previous != nil {
+	if incremental {
 		metadata.relativePaths = previous.relativePaths
+	}
+	// The engine's mapping lookup also uses the allocator as its lower
+	// bound. A new mapping below a synthetic watermark requires reattach.
+	if previous != nil && previous.nextFileID > previous.head.witness.nextFileID {
+		query := "SELECT EXISTS(SELECT 1 FROM " + SharedNativeSchema(probe.head.scope.CatalogID) +
+			".ducklake_column_mapping WHERE mapping_id >= $1 AND mapping_id < $2)"
+		var missed bool
+		if err := remote.QueryRow(ctx, query, previous.head.witness.nextFileID, previous.nextFileID).Scan(&missed); err != nil {
+			return nil, err
+		}
+		if missed {
+			return nil, errHostedQueryMirrorRebuild
+		}
 	}
 	err := m.build(ctx, metadata, previous, func(local *sql.Conn, tx *sql.Tx) error {
 		qualified := strings.NewReplacer("meta.", SharedNativeSchema(probe.head.scope.CatalogID)+".")
 		tables := hostedQueryMetadataTables
 		var batch pgx.Batch
-		if previous != nil {
+		if incremental {
 			tables = hostedQueryMutableMetadata
 			idLists, err := hostedQueryMirrorIDs(ctx, tx)
 			if err != nil {
@@ -273,7 +318,7 @@ WHERE NOT EXISTS(SELECT 1 FROM meta.ducklake_delete_file r WHERE r.delete_file_i
 		}
 		for _, table := range tables {
 			statement := "SELECT r.* FROM meta.ducklake_" + table.name + " r" + table.filter
-			if previous != nil {
+			if incremental {
 				if column := hostedQueryMirrorDeltaColumn(table.name); column != "" {
 					statement += " AND r." + column + ">=$1"
 					batch.Queue(qualified.Replace(statement), previous.head.witness.nextFileID)
@@ -288,7 +333,7 @@ WHERE NOT EXISTS(SELECT 1 FROM meta.ducklake_delete_file r WHERE r.delete_file_i
 			cancel()
 			_ = results.Close()
 		}()
-		if previous != nil {
+		if incremental {
 			retiredData, err := readHostedQueryMirrorIDs(results)
 			if err != nil {
 				return err
@@ -307,7 +352,7 @@ WHERE NOT EXISTS(SELECT 1 FROM meta.ducklake_delete_file r WHERE r.delete_file_i
 			if err != nil {
 				return err
 			}
-			appendTo := previous != nil && hostedQueryMirrorDeltaColumn(table.name) != ""
+			appendTo := incremental && hostedQueryMirrorDeltaColumn(table.name) != ""
 			err = metadata.copyMirrorTable(ctx, local, tx, "ducklake_"+table.name, rows, appendTo, &budget)
 			if err != nil {
 				cancel()
@@ -325,14 +370,14 @@ WHERE NOT EXISTS(SELECT 1 FROM meta.ducklake_delete_file r WHERE r.delete_file_i
 	return metadata, nil
 }
 
-func canApplyHostedMirrorPGDelta(previous *hostedQueryMetadata, probe hostedQueryMirrorProbe) bool {
+func canUpdateHostedMirrorInPlace(previous *hostedQueryMetadata, probe hostedQueryMirrorProbe) bool {
 	if previous == nil || previous.shape != probe.shape || previous.basePath != probe.basePath {
 		return false
 	}
 	old, next := previous.head, probe.head
 	return old.scope == next.scope && old.settings == next.settings && old.snapshot < next.snapshot &&
-		old.witness.schemaVersion == next.witness.schemaVersion && old.witness.nextCatalogID == next.witness.nextCatalogID &&
-		old.witness.nextFileID <= next.witness.nextFileID && old.witness.time.Before(next.witness.time)
+		old.witness.schemaVersion <= next.witness.schemaVersion && old.witness.nextCatalogID <= next.witness.nextCatalogID &&
+		old.witness.nextFileID <= next.witness.nextFileID && !next.witness.time.Before(old.witness.time)
 }
 
 func hostedQueryMirrorDeltaColumn(table string) string {

@@ -1,6 +1,7 @@
 package lake
 
 import (
+	"cmp"
 	"container/list"
 	"context"
 	"crypto/rand"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,34 +40,53 @@ type hostedQueryMetadata struct {
 	sizes           map[string]int64
 	bytes           int64
 	engineValidated atomic.Bool
+	nextFileID      int64
 
-	// These fields are protected by the mirror mutex. Its readers only use
-	// the immutable catalog contents above.
-	pins   int
-	cached bool
+	// Attach, close and refresh share this lock. The resident engine owns the
+	// sole writable DuckDB attachment when present.
+	access sync.Mutex
+	db     *sql.DB
+
+	// Protected by the mirror mutex. A catalog update starts only after the
+	// last native query releases its reader count.
+	publishSizes func(map[string]int64)
+	pins         int
+	cached       bool
+	readers      int
+	idle         chan struct{}
 }
 
 type hostedQueryMirrorEntry struct {
-	metadata *hostedQueryMetadata
-	verified time.Time
-	blocked  bool
-	lru      *list.Element
+	metadata   *hostedQueryMetadata
+	verified   time.Time
+	blocked    bool
+	needsPG    bool
+	deltas     []hostedQueryDelta
+	deltaBytes int
+	lru        *list.Element
 }
 
 type hostedQueryMirrorJob struct {
 	project     string
 	started     time.Time
 	checksPG    bool
+	explicit    bool
 	previous    *hostedQueryMetadata
 	done        chan struct{}
 	err         error
 	invalidated bool
+	dirty       bool
 	deltas      []hostedQueryDelta
 	deltaBytes  int
 }
 
-// Catalog generations can be pinned after eviction by readers that already
-// attached them. Their bytes count against the worker limit until release.
+type hostedQueryCommitFence struct {
+	count int
+	done  chan struct{}
+}
+
+// An obsolete attachment pins its mirror file through engine close and
+// continues to count against the worker budget.
 type hostedQueryMirror struct {
 	db                  *sql.DB
 	source, fingerprint string
@@ -82,6 +103,7 @@ type hostedQueryMirror struct {
 	period              time.Duration
 	entries             map[string]*hostedQueryMirrorEntry
 	jobs                map[string]*hostedQueryMirrorJob
+	commits             map[string]*hostedQueryCommitFence
 	lru                 list.List
 	usedBytes           int64
 	work                sync.WaitGroup
@@ -116,6 +138,7 @@ func newHostedQueryMirror(db *sql.DB, source, fingerprint string, encrypted bool
 		dir: dir, key: key, maxBytes: options.maxBytes, timeout: options.timeout, ctx: ctx, cancel: cancel,
 		builders: make(chan struct{}, 2), period: hostedQueryMirrorDefaultPoll,
 		entries: make(map[string]*hostedQueryMirrorEntry), jobs: make(map[string]*hostedQueryMirrorJob),
+		commits: make(map[string]*hostedQueryCommitFence),
 	}, nil
 }
 
@@ -136,9 +159,16 @@ func (m *hostedQueryMirror) get(ctx context.Context, project string, force bool)
 			m.mu.Unlock()
 			return nil, nil, errHostedQueryCacheUnavailable
 		}
+		if fence := m.commits[project]; fence != nil {
+			m.mu.Unlock()
+			if err := waitHostedQueryEngine(ctx, fence.done); err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
 		entry := m.entries[project]
 		job := m.jobs[project]
-		if !force && entry != nil && !entry.blocked && time.Since(entry.verified) <= m.period+m.timeout {
+		if !force && m.currentLocked(project, entry, nil) {
 			metadata := entry.metadata
 			m.lru.MoveToFront(entry.lru)
 			metadata.pins++
@@ -147,17 +177,18 @@ func (m *hostedQueryMirror) get(ctx context.Context, project string, force bool)
 		}
 		phase := "catalog_cache_wait"
 		if job == nil {
-			if !force && entry != nil {
+			if !force && entry != nil && (entry.needsPG || len(entry.deltas) == 0 || !m.freshLocked(entry)) {
 				m.mu.Unlock()
 				return nil, nil, errHostedQueryMirrorStale
 			}
-			job = m.startJobLocked(project, entry, true)
-			go m.load(job)
+			job = m.startJobLocked(project, entry, force || entry == nil)
+			job.explicit = force
 			if entry == nil {
 				phase = "catalog_cache_fill"
 			} else {
 				phase = "catalog_cache_refresh"
 			}
+			go m.load(job)
 		}
 		m.mu.Unlock()
 		HostedQueryPhase(ctx, phase, 0)
@@ -170,17 +201,67 @@ func (m *hostedQueryMirror) get(ctx context.Context, project string, force bool)
 			continue
 		}
 		if job.err != nil {
+			if !job.checksPG && errors.Is(job.err, errHostedQueryMirrorStale) {
+				continue
+			}
 			return nil, nil, job.err
 		}
 		force = false
 	}
 }
 
+func (m *hostedQueryMirror) freshLocked(entry *hostedQueryMirrorEntry) bool {
+	return time.Since(entry.verified) <= m.period+m.timeout
+}
+
+func (m *hostedQueryMirror) currentLocked(project string, entry *hostedQueryMirrorEntry, metadata *hostedQueryMetadata) bool {
+	return !m.closed && entry != nil && !entry.blocked && m.commits[project] == nil &&
+		(metadata == nil || entry.metadata == metadata) && m.freshLocked(entry)
+}
+
 func (m *hostedQueryMirror) isCurrent(project string, metadata *hostedQueryMetadata) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.currentLocked(project, m.entries[project], metadata)
+}
+
+func (m *hostedQueryMirror) isResident(project string, metadata *hostedQueryMetadata) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	entry := m.entries[project]
-	return !m.closed && entry != nil && !entry.blocked && entry.metadata == metadata && time.Since(entry.verified) <= m.period+m.timeout
+	return entry != nil && entry.metadata == metadata
+}
+
+func (m *hostedQueryMirror) beginRead(project string, metadata *hostedQueryMetadata) (func(), bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.currentLocked(project, m.entries[project], metadata) {
+		return nil, false
+	}
+	metadata.readers++
+	return func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		metadata.readers--
+		if metadata.readers == 0 && metadata.idle != nil {
+			close(metadata.idle)
+			metadata.idle = nil
+		}
+	}, true
+}
+
+func (m *hostedQueryMirror) waitForReaders(ctx context.Context, metadata *hostedQueryMetadata) error {
+	m.mu.Lock()
+	if metadata.readers == 0 {
+		m.mu.Unlock()
+		return ctx.Err()
+	}
+	if metadata.idle == nil {
+		metadata.idle = make(chan struct{})
+	}
+	idle := metadata.idle
+	m.mu.Unlock()
+	return waitHostedQueryEngine(ctx, idle)
 }
 
 func (m *hostedQueryMirror) peek(project string) (*hostedQueryMetadata, func()) {
@@ -190,7 +271,7 @@ func (m *hostedQueryMirror) peek(project string) (*hostedQueryMetadata, func()) 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	entry := m.entries[project]
-	if m.closed || entry == nil || entry.blocked || time.Since(entry.verified) > m.period+m.timeout {
+	if !m.currentLocked(project, entry, nil) {
 		return nil, nil
 	}
 	metadata := entry.metadata
@@ -290,23 +371,12 @@ func (m *hostedQueryMirror) removeLocked(entry *hostedQueryMirrorEntry) {
 func (m *hostedQueryMirror) publishLocked(metadata *hostedQueryMetadata, verified time.Time) bool {
 	project := metadata.head.scope.Key.ProjectID
 	previous := m.entries[project]
-	required := m.usedBytes + metadata.bytes - m.maxBytes
+	required := metadata.bytes
 	if previous != nil && previous.metadata.pins == 0 {
 		required -= previous.metadata.bytes
 	}
-	var victims []*hostedQueryMirrorEntry
-	for e := m.lru.Back(); e != nil && required > 0; e = e.Prev() {
-		entry := e.Value.(*hostedQueryMirrorEntry)
-		if entry != previous && entry.metadata.pins == 0 {
-			victims = append(victims, entry)
-			required -= entry.metadata.bytes
-		}
-	}
-	if required > 0 {
+	if !m.makeRoomLocked(required, previous) {
 		return false
-	}
-	for _, entry := range victims {
-		m.removeLocked(entry)
 	}
 	entry := &hostedQueryMirrorEntry{metadata: metadata, verified: verified}
 	if previous == nil {
@@ -324,11 +394,33 @@ func (m *hostedQueryMirror) publishLocked(metadata *hostedQueryMetadata, verifie
 	return true
 }
 
+func (m *hostedQueryMirror) makeRoomLocked(bytes int64, except *hostedQueryMirrorEntry) bool {
+	required := m.usedBytes + bytes - m.maxBytes
+	var victims []*hostedQueryMirrorEntry
+	for e := m.lru.Back(); e != nil && required > 0; e = e.Prev() {
+		entry := e.Value.(*hostedQueryMirrorEntry)
+		if entry != except && entry.metadata.pins == 0 {
+			victims = append(victims, entry)
+			required -= entry.metadata.bytes
+		}
+	}
+	if required > 0 {
+		return false
+	}
+	for _, entry := range victims {
+		m.removeLocked(entry)
+	}
+	return true
+}
+
 func (m *hostedQueryMirror) startJobLocked(project string, entry *hostedQueryMirrorEntry, checksPG bool) *hostedQueryMirrorJob {
 	job := &hostedQueryMirrorJob{project: project, started: time.Now(), checksPG: checksPG, done: make(chan struct{})}
 	if entry != nil {
 		job.previous = entry.metadata
 		job.previous.pins++
+		if !checksPG {
+			job.deltas = slices.Clone(entry.deltas)
+		}
 	}
 	m.jobs[project] = job
 	m.work.Add(1)
@@ -348,96 +440,223 @@ func (m *hostedQueryMirror) withBuilder(ctx context.Context, build func() (*host
 func (m *hostedQueryMirror) load(job *hostedQueryMirrorJob) {
 	ctx, cancel := context.WithTimeout(m.ctx, m.timeout)
 	defer cancel()
-	if job.previous != nil {
+	if job.checksPG && !job.explicit && job.previous != nil {
 		m.pollBatch(ctx, []*hostedQueryMirrorJob{job})
 		return
 	}
-	metadata, err := m.readProject(ctx, job.project, job.previous)
-	m.finish(ctx, job, metadata, job.started, err)
+	if job.checksPG {
+		if job.previous != nil {
+			m.mu.Lock()
+			if entry := m.entries[job.project]; !job.invalidated && entry != nil {
+				entry.blocked = true
+			}
+			m.mu.Unlock()
+		}
+		metadata, err := m.readProject(ctx, job.project, job.previous)
+		m.finish(ctx, job, metadata, job.started, err)
+		return
+	}
+	metadata, err := m.withBuilder(ctx, func() (*hostedQueryMetadata, error) {
+		return m.applyDeltas(ctx, job.previous, job.deltas)
+	})
+	m.finish(ctx, job, metadata, time.Time{}, err)
 }
 
-func (m *hostedQueryMirror) finish(ctx context.Context, job *hostedQueryMirrorJob, metadata *hostedQueryMetadata, verified time.Time, err error) {
+func (m *hostedQueryMirror) finish(_ context.Context, job *hostedQueryMirrorJob, update *hostedQueryMetadata, verified time.Time, err error) {
 	defer m.work.Done()
 	m.mu.Lock()
-	for err == nil && !job.invalidated && !m.closed && len(job.deltas) != 0 {
-		deltas := job.deltas
-		job.deltas = nil
-		job.deltaBytes = 0
-		m.mu.Unlock()
-		updated, updateErr := m.withBuilder(ctx, func() (*hostedQueryMetadata, error) {
-			return m.applyDeltas(ctx, metadata, deltas)
-		})
-		if metadata != nil && metadata != job.previous && metadata != updated {
-			metadata.remove()
-		}
-		metadata, err = updated, updateErr
-		m.mu.Lock()
-	}
 	defer m.mu.Unlock()
-	m.unpinLocked(job.previous)
+	defer m.unpinLocked(job.previous)
+	current := m.entries[job.project]
 	if job.invalidated || m.closed {
 		err = errHostedQueryMirrorStale
 	}
 	if m.jobs[job.project] == job {
 		delete(m.jobs, job.project)
 	}
-	current := m.entries[job.project]
-	if err == nil && metadata == job.previous && current != nil && current.metadata == metadata {
-		current.verified = verified
-		current.blocked = false
-	} else if err == nil && (metadata == nil || !m.publishLocked(metadata, verified)) {
-		err = errHostedQueryMirrorCapacity
+	if err == nil {
+		switch {
+		case update == nil:
+			err = errHostedQueryCatalog
+		case update == job.previous:
+			// A head-only probe leaves the on-disk catalog unchanged.
+		case current != nil && current.metadata == job.previous && update.path == job.previous.path:
+			if !m.resizeLocked(current, update) {
+				err = errHostedQueryMirrorCapacity
+			}
+		default:
+			if !m.publishLocked(update, verified) {
+				err = errHostedQueryMirrorCapacity
+			} else {
+				deltas, bytes := job.deltas, job.deltaBytes
+				if current != nil {
+					deltas, bytes = current.deltas, current.deltaBytes
+				}
+				current = m.entries[job.project]
+				current.deltas, current.deltaBytes = deltas, bytes
+			}
+		}
+	}
+	if err == nil && current != nil {
+		if !verified.IsZero() && !job.dirty {
+			current.verified = verified
+			current.needsPG = false
+		}
+		dropAppliedHostedQueryDeltas(current)
+		current.needsPG = current.needsPG || job.dirty
+		current.blocked = current.needsPG || len(current.deltas) != 0
 	}
 	if err != nil {
-		if metadata != nil && metadata != job.previous {
-			metadata.remove()
+		sameFile := job.previous != nil && update != nil && update.path == job.previous.path
+		if update != nil && update != job.previous && !sameFile {
+			update.remove()
 		}
-		if !job.invalidated && current != nil && m.entries[job.project] == current &&
-			(errors.Is(err, ErrHostedProjectNotReady) || errors.Is(err, ErrProjectWriteSealed) || errors.Is(err, errSharedNativeDeleted)) {
-			m.removeLocked(current)
+		if !job.invalidated && current != nil {
+			switch {
+			case sameFile && update != job.previous, errors.Is(err, errHostedQueryMirrorWrite),
+				errors.Is(err, ErrHostedProjectNotReady), errors.Is(err, ErrProjectWriteSealed), errors.Is(err, errSharedNativeDeleted):
+				m.removeLocked(current)
+			case current.blocked || !job.checksPG:
+				current.needsPG = true
+				current.blocked = true
+			}
 		}
 	}
 	job.err = err
 	close(job.done)
+	if !job.invalidated && (job.dirty || !job.checksPG && err != nil) {
+		m.schedulePGLocked(job.project)
+	}
+}
+
+func (m *hostedQueryMirror) resizeLocked(entry *hostedQueryMirrorEntry, updated *hostedQueryMetadata) bool {
+	metadata := entry.metadata
+	if !m.makeRoomLocked(updated.bytes-metadata.bytes, entry) {
+		return false
+	}
+	m.usedBytes += updated.bytes - metadata.bytes
+	metadata.head.snapshot = updated.head.snapshot
+	metadata.head.witness = updated.head.witness
+	metadata.head.settings = updated.head.settings
+	metadata.nextFileID = updated.nextFileID
+	metadata.sizes = updated.sizes
+	metadata.bytes = updated.bytes
+	if metadata.publishSizes != nil {
+		metadata.publishSizes(metadata.sizes)
+	}
+	return true
+}
+
+func hostedQueryDeltaBytes(delta hostedQueryDelta) int {
+	return len(delta.files) + len(delta.columnStats) + len(delta.deleteFiles) + 8*(len(delta.retiredDataIDs)+len(delta.retiredDeleteIDs))
+}
+
+func dropAppliedHostedQueryDeltas(entry *hostedQueryMirrorEntry) {
+	head := entry.metadata.head
+	for len(entry.deltas) > 0 {
+		delta := entry.deltas[0]
+		if !hostedQueryHeadCoversDelta(head, delta) {
+			return
+		}
+		entry.deltaBytes -= hostedQueryDeltaBytes(delta)
+		entry.deltas[0] = hostedQueryDelta{}
+		entry.deltas = entry.deltas[1:]
+	}
 }
 
 func (m *hostedQueryMirror) apply(delta hostedQueryDelta) {
 	if m == nil || delta.scope.Key.SourceID != m.source {
 		return
 	}
-	project := delta.scope.Key.ProjectID
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.applyLocked(delta)
+}
+
+func (m *hostedQueryMirror) applyLocked(delta hostedQueryDelta) {
 	if m.closed {
 		return
 	}
-	entry := m.entries[project]
-	job := m.jobs[project]
-	if entry == nil && job == nil {
-		return
-	}
-	if entry != nil {
-		head := entry.metadata.head
-		if head.scope == delta.scope && sameHostedQueryMirrorSnapshot(head.witness, delta.to) {
+	project := delta.scope.Key.ProjectID
+	entry, job := m.entries[project], m.jobs[project]
+	switch {
+	case entry != nil:
+		if hostedQueryHeadCoversDelta(entry.metadata.head, delta) {
 			return
 		}
 		entry.blocked = true
+		if !appendHostedQueryDelta(&entry.deltas, &entry.deltaBytes, delta) {
+			m.requirePGLocked(project)
+		}
+	case job != nil:
+		if !appendHostedQueryDelta(&job.deltas, &job.deltaBytes, delta) {
+			m.requirePGLocked(project)
+		}
 	}
-	size := len(delta.files) + len(delta.columnStats) + len(delta.deleteFiles) + 8*(len(delta.retiredDataIDs)+len(delta.retiredDeleteIDs))
-	if job == nil {
-		job = m.startJobLocked(project, entry, false)
-		go func() {
-			ctx, cancel := context.WithTimeout(m.ctx, m.timeout)
-			defer cancel()
-			m.finish(ctx, job, entry.metadata, entry.verified, nil)
-		}()
+}
+
+func appendHostedQueryDelta(pending *[]hostedQueryDelta, bytes *int, delta hostedQueryDelta) bool {
+	size := hostedQueryDeltaBytes(delta)
+	if size > hostedQueryMaxMetadataBytes-*bytes || len(*pending) >= 16 {
+		*pending = nil
+		*bytes = 0
+		return false
 	}
-	if size > hostedQueryMaxMetadataBytes-job.deltaBytes || len(job.deltas) >= 16 {
-		job.invalidated = true
+	*bytes += size
+	*pending = append(*pending, delta)
+	slices.SortStableFunc(*pending, func(a, b hostedQueryDelta) int { return cmp.Compare(a.to.id, b.to.id) })
+	return true
+}
+
+func (m *hostedQueryMirror) requirePGLocked(project string) {
+	if entry := m.entries[project]; entry != nil {
+		entry.needsPG = true
+		entry.blocked = true
+	}
+	if job := m.jobs[project]; job != nil {
+		job.dirty = true
+	}
+}
+
+func (m *hostedQueryMirror) schedulePGLocked(project string) {
+	if m.closed || m.commits[project] != nil || m.jobs[project] != nil {
 		return
 	}
-	job.deltaBytes += size
-	job.deltas = append(job.deltas, delta)
+	if entry := m.entries[project]; entry != nil && entry.needsPG {
+		go m.load(m.startJobLocked(project, entry, true))
+	}
+}
+
+// A local commit fences new query admissions until we hear its outcome. An
+// uncertain result requires a fresh authoritative head before another lease.
+func (m *hostedQueryMirror) beginCommit(scope HostedProjectScope) func(*hostedQueryDelta, bool) {
+	if m == nil || scope.Key.SourceID != m.source {
+		return func(*hostedQueryDelta, bool) {}
+	}
+	project := scope.Key.ProjectID
+	m.mu.Lock()
+	fence := m.commits[project]
+	if fence == nil {
+		fence = &hostedQueryCommitFence{done: make(chan struct{})}
+		m.commits[project] = fence
+	}
+	fence.count++
+	m.mu.Unlock()
+	return func(delta *hostedQueryDelta, knownNoChange bool) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if delta != nil && delta.scope == scope {
+			m.applyLocked(*delta)
+		} else if !knownNoChange {
+			m.requirePGLocked(project)
+		}
+		fence.count--
+		if fence.count == 0 {
+			delete(m.commits, project)
+			close(fence.done)
+			m.schedulePGLocked(project)
+		}
+	}
 }
 
 func (m *hostedQueryMirror) run(ctx context.Context, period time.Duration) {
@@ -476,7 +695,7 @@ func (m *hostedQueryMirror) poll(ctx context.Context) {
 	for e := m.lru.Front(); e != nil; e = e.Next() {
 		entry := e.Value.(*hostedQueryMirrorEntry)
 		project := entry.metadata.head.scope.Key.ProjectID
-		if m.jobs[project] == nil {
+		if m.jobs[project] == nil && m.commits[project] == nil {
 			jobs = append(jobs, m.startJobLocked(project, entry, true))
 		}
 	}

@@ -7,7 +7,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
-	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -23,53 +23,62 @@ func (metadata *hostedQueryMetadata) remove() {
 	_ = os.Remove(metadata.path + ".wal")
 }
 
+var errHostedQueryMirrorWrite = errors.New("hosted query metadata update could not be published")
+var errHostedQueryMirrorRebuild = errors.New("hosted query metadata requires a new attachment")
+
 func (m *hostedQueryMirror) build(ctx context.Context, metadata, previous *hostedQueryMetadata, mutate func(*sql.Conn, *sql.Tx) error) (err error) {
-	metadata.path = filepath.Join(m.dir, metadata.head.scope.CatalogID+"-"+rand.Text()+".duckdb")
-	metadata.key = m.key
-	defer func() {
-		if err != nil {
-			metadata.remove()
+	var db *sql.DB
+	if previous == nil {
+		metadata.path = filepath.Join(m.dir, metadata.head.scope.CatalogID+"-"+rand.Text()+".duckdb")
+		metadata.key = m.key
+		metadata.nextFileID = metadata.head.witness.nextFileID
+		defer func() {
+			if err != nil {
+				metadata.remove()
+			}
+		}()
+	} else {
+		if err := m.waitForReaders(ctx, previous); err != nil {
+			return err
 		}
-	}()
-	if previous != nil {
-		if err := copyHostedQueryMirrorFile(previous.path, metadata.path); err != nil {
+		previous.access.Lock()
+		defer previous.access.Unlock()
+		if previous.nextFileID == math.MaxInt64 {
+			return errHostedQueryMirrorRebuild
+		}
+		metadata.path, metadata.key = previous.path, previous.key
+		// DuckLake caches table statistics by the file allocator. Advancing
+		// the local watermark also invalidates stats after an allocator-free
+		// retirement. Keep the authoritative allocator in the Go witness.
+		metadata.nextFileID = max(previous.nextFileID+1, metadata.head.witness.nextFileID)
+		db = previous.db
+	}
+	if db == nil {
+		const dsn = "?threads=1&async_threads=0&memory_limit=64MiB"
+		if metadata.key != "" {
+			db, err = openDuckDB(ctx, dsn, "httpfs")
+		} else {
+			db, err = sql.Open("duckdb", dsn)
+		}
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+		if metadata.key != "" {
+			if _, err := db.ExecContext(ctx, "LOAD httpfs"); err != nil {
+				return errHostedQueryCatalog
+			}
+		}
+		if err := attachHostedQueryMetadata(ctx, db, metadata, previous == nil); err != nil {
 			return err
 		}
 	}
-	const dsn = "?threads=1&async_threads=0&memory_limit=64MiB"
-	var db *sql.DB
-	if metadata.key != "" {
-		db, err = openDuckDB(ctx, dsn, "httpfs")
-	} else {
-		db, err = sql.Open("duckdb", dsn)
-	}
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
 	local, err := db.Conn(ctx)
 	if err != nil {
 		return err
 	}
 	defer local.Close()
-	attach := "ATTACH " + LakeLiteral(metadata.path) + " AS " + hostedQueryMetadataCatalog
-	var options []string
-	if previous == nil {
-		options = append(options, "BLOCK_SIZE 16384")
-	}
-	if metadata.key != "" {
-		if _, err := local.ExecContext(ctx, "LOAD httpfs"); err != nil {
-			return errHostedQueryCatalog
-		}
-		options = append(options, "ENCRYPTION_KEY "+LakeLiteral(metadata.key))
-	}
-	if len(options) != 0 {
-		attach += " (" + strings.Join(options, ", ") + ")"
-	}
-	if _, err := local.ExecContext(ctx, attach); err != nil {
-		return errHostedQueryCatalog
-	}
 	tx, err := local.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -78,21 +87,47 @@ func (m *hostedQueryMirror) build(ctx context.Context, metadata, previous *hoste
 	if err := mutate(local, tx); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return err
+	if previous != nil && previous.relativePaths != metadata.relativePaths {
+		return errHostedQueryMirrorRebuild
 	}
-	// A sealed generation is a single file. An engine attaching it read-only
-	// never needs to recover a writer WAL.
+	if previous != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE query_metadata.main.ducklake_snapshot SET next_file_id=$1", metadata.nextFileID); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return errors.Join(errHostedQueryMirrorWrite, err)
+	}
+	err = m.measure(ctx, local, metadata)
+	if err != nil {
+		return errors.Join(errHostedQueryMirrorWrite, err)
+	}
+	return nil
+}
+
+func attachHostedQueryMetadata(ctx context.Context, db *sql.DB, metadata *hostedQueryMetadata, create bool) error {
+	attach := "ATTACH " + LakeLiteral(metadata.path) + " AS " + hostedQueryMetadataCatalog
+	var options []string
+	if create {
+		options = append(options, "BLOCK_SIZE 16384")
+	}
+	if metadata.key != "" {
+		options = append(options, "ENCRYPTION_KEY "+LakeLiteral(metadata.key))
+	}
+	if len(options) != 0 {
+		attach += " (" + strings.Join(options, ", ") + ")"
+	}
+	if _, err := db.ExecContext(ctx, attach); err != nil {
+		return errHostedQueryCatalog
+	}
+	return nil
+}
+
+func (m *hostedQueryMirror) measure(ctx context.Context, local *sql.Conn, metadata *hostedQueryMetadata) error {
 	if _, err := local.ExecContext(ctx, "CHECKPOINT "+hostedQueryMetadataCatalog); err != nil {
 		return err
 	}
 	metadata.sizes, _ = hostedQueryParquetSizes(ctx, local, metadata.head.snapshot)
-	if err := local.Close(); err != nil {
-		return err
-	}
-	if err := db.Close(); err != nil {
-		return err
-	}
 	if _, err := os.Lstat(metadata.path + ".wal"); !errors.Is(err, os.ErrNotExist) {
 		return errHostedQueryCatalog
 	}
@@ -128,20 +163,6 @@ func validHostedQueryMirrorPath(basePath, value string, relative, directory bool
 		}
 	}
 	return safeHostedDeletionSuffix(value)
-}
-
-func copyHostedQueryMirrorFile(source, target string) error {
-	in, err := os.Open(source)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	_, err = io.Copy(out, in)
-	return errors.Join(err, out.Close())
 }
 
 func hostedQueryMirrorIDSet(ids []int64) string {
@@ -185,12 +206,10 @@ func (m *hostedQueryMirror) applyDeltas(ctx context.Context, previous *hostedQue
 	head := previous.head
 	var applied []hostedQueryDelta
 	for _, delta := range deltas {
-		if head.scope == delta.scope && head.snapshot >= delta.to.id && !head.witness.time.Before(delta.to.time) {
+		if hostedQueryHeadCoversDelta(head, delta) {
 			continue
 		}
-		if head.scope != delta.scope || !sameHostedQueryMirrorSnapshot(head.witness, delta.from) || delta.to.id != delta.from.id+1 ||
-			delta.to.schemaVersion != delta.from.schemaVersion || delta.to.nextCatalogID != delta.from.nextCatalogID ||
-			delta.to.nextFileID < delta.from.nextFileID || delta.to.time.Before(delta.from.time) {
+		if !canApplyHostedQueryDelta(head, delta) {
 			return nil, errHostedQueryMirrorStale
 		}
 		head.snapshot = delta.to.id
@@ -221,6 +240,19 @@ func (m *hostedQueryMirror) applyDeltas(ctx context.Context, previous *hostedQue
 		return nil, err
 	}
 	return metadata, nil
+}
+
+func hostedQueryHeadCoversDelta(head hostedQueryHead, delta hostedQueryDelta) bool {
+	return head.scope == delta.scope &&
+		(sameHostedQueryMirrorSnapshot(head.witness, delta.to) ||
+			head.snapshot > delta.to.id && !head.witness.time.Before(delta.to.time))
+}
+
+func canApplyHostedQueryDelta(head hostedQueryHead, delta hostedQueryDelta) bool {
+	return head.scope == delta.scope && sameHostedQueryMirrorSnapshot(head.witness, delta.from) &&
+		delta.to.id == delta.from.id+1 && delta.to.schemaVersion == delta.from.schemaVersion &&
+		delta.to.nextCatalogID == delta.from.nextCatalogID && delta.to.nextFileID >= delta.from.nextFileID &&
+		!delta.to.time.Before(delta.from.time)
 }
 
 func sameHostedQueryMirrorSnapshot(a, b directSnapshot) bool {

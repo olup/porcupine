@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -17,11 +18,12 @@ type hostedQueryHead struct {
 }
 
 type hostedQueryEngine struct {
-	metadata    *hostedQueryMetadata
-	unpin       func()
-	idle        chan struct{}
-	revoke      func()
-	invalidated bool
+	metadata     *hostedQueryMetadata
+	unpin        func()
+	idle         chan struct{}
+	revoke       func()
+	publishSizes func(map[string]int64)
+	invalidated  bool
 }
 
 // PostgreSQL project IDs cannot contain NUL. Keep interactive engines and
@@ -38,6 +40,17 @@ func (p *ProjectLake) engineKey() string {
 func (p *ProjectLake) close() error {
 	if p.query == nil {
 		return p.DB.Close()
+	}
+	metadata := p.query.metadata
+	if metadata != nil {
+		metadata.access.Lock()
+		defer metadata.access.Unlock()
+		if metadata.db == p.DB {
+			metadata.db = nil
+			p.sharedStore.queryMirror.mu.Lock()
+			metadata.publishSizes = nil
+			p.sharedStore.queryMirror.mu.Unlock()
+		}
 	}
 	if p.query.revoke != nil {
 		p.query.revoke()
@@ -106,7 +119,7 @@ func (s *DuckLakeStore) reclaimIdleHostedQueryEngine(ctx context.Context, projec
 	defer s.Mu.Unlock()
 	key := hostedQueryEngineKey(project)
 	if p := s.Projects[key]; p != nil && p.query.metadata != nil &&
-		!s.queryMirror.isCurrent(project, p.query.metadata) {
+		!s.queryMirror.isResident(project, p.query.metadata) {
 		p.query.invalidated = true
 		if len(p.leases) == 0 {
 			_ = s.closeIdleProjectLocked(key)
@@ -195,7 +208,8 @@ func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, metadata *ho
 					return nil, nil, err
 				}
 			}
-			if !s.queryMirror.isCurrent(project, metadata) {
+			endRead, ok := s.queryMirror.beginRead(project, metadata)
+			if !ok {
 				s.Mu.Unlock()
 				return nil, nil, errHostedQueryGenerationChanged
 			}
@@ -203,7 +217,10 @@ func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, metadata *ho
 			s.Mu.Unlock()
 			HostedQueryPhase(ctx, "catalog_cache_hit", p.engineID)
 			s.observeHostedEngine(hostedEngineWarm)
-			return p, release, nil
+			return p, func() {
+				endRead()
+				release()
+			}, nil
 		}
 		if p != nil && len(p.leases) != 0 {
 			if p.query.idle == nil {
@@ -241,13 +258,18 @@ func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, metadata *ho
 		p, err := s.openHostedQueryEngine(ctx, p, metadata, unpin)
 		unpin = nil
 		_ = s.Mu.Lock(context.Background())
-		if err == nil && !s.queryMirror.isCurrent(project, metadata) {
+		if err == nil && !s.queryMirror.isResident(project, metadata) {
 			err = errHostedQueryGenerationChanged
 		}
 		err = s.completeHostedQueryOpenLocked(key, pending, p, err)
 		if err != nil {
 			s.Mu.Unlock()
 			return nil, nil, err
+		}
+		endRead, ok := s.queryMirror.beginRead(project, metadata)
+		if !ok {
+			s.Mu.Unlock()
+			return nil, nil, errHostedQueryGenerationChanged
 		}
 		release := s.addProjectLease(p)
 		s.Mu.Unlock()
@@ -257,7 +279,10 @@ func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, metadata *ho
 		} else {
 			s.observeHostedEngine(hostedEngineCold)
 		}
-		return p, release, nil
+		return p, func() {
+			endRead()
+			release()
+		}, nil
 	}
 }
 
@@ -306,7 +331,19 @@ func (s *DuckLakeStore) openHostedQueryEngine(ctx context.Context, p *ProjectLak
 		}
 	}
 	p.query.metadata, p.query.unpin = metadata, unpin
-	if err := s.attachHostedQueryEngine(ctx, p); err != nil {
+	metadata.access.Lock()
+	err := s.attachHostedQueryEngine(ctx, p)
+	if err == nil {
+		metadata.db = p.DB
+		s.queryMirror.mu.Lock()
+		metadata.publishSizes = p.query.publishSizes
+		if metadata.publishSizes != nil {
+			metadata.publishSizes(metadata.sizes)
+		}
+		s.queryMirror.mu.Unlock()
+	}
+	metadata.access.Unlock()
+	if err != nil {
 		_ = p.close()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -375,14 +412,14 @@ func (s *DuckLakeStore) attachHostedQueryEngine(ctx context.Context, p *ProjectL
 	if err := os.MkdirAll(p.directory, 0700); err != nil {
 		return err
 	}
-	allowedPaths := "[]"
+	var allowedPaths = []string{LakeLiteral(metadata.path), LakeLiteral(metadata.path + ".wal")}
 	if s.queryParquet == nil || !metadata.relativePaths {
 		caFile, err := s.Remote.Configure(ctx, db, project)
 		if err != nil {
 			return err
 		}
 		if caFile != "" {
-			allowedPaths = "[" + LakeLiteral(caFile) + "]"
+			allowedPaths = append(allowedPaths, LakeLiteral(caFile))
 		}
 	} else {
 		route, bearer, revoke, publishSizes, err := s.queryParquet.register(scope)
@@ -390,7 +427,7 @@ func (s *DuckLakeStore) attachHostedQueryEngine(ctx context.Context, p *ProjectL
 			return err
 		}
 		dataPath, p.query.revoke = route, revoke
-		publishSizes(metadata.sizes)
+		p.query.publishSizes = publishSizes
 		for _, sql := range []string{
 			"SET GLOBAL http_proxy=''",
 			"SET GLOBAL http_retries=0",
@@ -414,11 +451,14 @@ func (s *DuckLakeStore) attachHostedQueryEngine(ctx context.Context, p *ProjectL
 	if metadata.key != "" {
 		metadataOptions = ", META_ENCRYPTION_KEY " + LakeLiteral(metadata.key)
 	}
+	if err := attachHostedQueryMetadata(ctx, db, metadata, false); err != nil {
+		return err
+	}
 	attach := fmt.Sprintf(`ATTACH %s AS lake (READ_ONLY, METADATA_CATALOG '%s', METADATA_SCHEMA 'main',
  DATA_PATH %s, OVERRIDE_DATA_PATH %t, CREATE_IF_NOT_EXISTS false, AUTOMATIC_MIGRATION false,
- DUCKLAKE_VERSION '1.1', SNAPSHOT_VERSION %d, DATA_INLINING_ROW_LIMIT 0, ENCRYPTED %t%s)`,
+ DUCKLAKE_VERSION '1.1', DATA_INLINING_ROW_LIMIT 0, ENCRYPTED %t%s)`,
 		LakeLiteral("ducklake:"+metadata.path), hostedQueryMetadataCatalog, LakeLiteral(dataPath), dataPath != metadata.basePath,
-		metadata.head.snapshot, s.Config.Encrypted, metadataOptions)
+		s.Config.Encrypted, metadataOptions)
 	if _, err := db.ExecContext(ctx, attach); err != nil {
 		return errHostedQueryCacheUnavailable
 	}
@@ -435,7 +475,7 @@ func (s *DuckLakeStore) attachHostedQueryEngine(ctx context.Context, p *ProjectL
 	for _, sql := range []string{
 		duckLakeEventsView,
 		"SET allowed_directories=[" + LakeLiteral(p.directory+string(os.PathSeparator)) + "," + LakeLiteral(dataPath) + "]",
-		"SET allowed_paths=" + allowedPaths,
+		"SET allowed_paths=[" + strings.Join(allowedPaths, ",") + "]",
 		"SET enable_external_access=false",
 		"SET GLOBAL allow_unsigned_extensions=false",
 		"SET autoinstall_known_extensions=false",
