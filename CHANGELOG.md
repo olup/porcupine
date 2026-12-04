@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.31.1
+
+- Historical PostHog import parsing avoids repeatedly decoding and encoding properties that have already passed validation. Duplicate-key rejection, numeric precision, privacy scrubbing, event and person output, and batch boundaries are preserved. In a local parser-and-batch comparison on one fixed 128 MiB source sample, processing time fell from 10.82 s to 7.24 s and allocated bytes fell by 59.9%; this does not measure end-to-end import throughput.
+- No migrations, import protocol changes or public SQL contract changes. [Upgrade from v0.31.0](docs/hosting.md#upgrade-from-v0310)
+
 ## 0.31.0
 
 - Historical imports now upload immutable compressed source blocks and submit a durable background job. `porcupine import --wait uploaded` returns after the source is stored and queued; processing continues after the client exits and resumes from a durable cursor after a worker restart. The default `--wait delivered` waits for analytical visibility. Upload, processing, acceptance and delivery progress are reported separately. Source upload never counts as event acceptance. [Import history](docs/imports.md)
