@@ -2,8 +2,10 @@ package lake
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -86,6 +88,35 @@ func TestDuckLakeS3SharedPostgresNativeImportLookupPerformance(t *testing.T) {
 					if row.EventID != firstProof.Import.Rows[i].EventID {
 						t.Fatal("existing row ID changed", i, row)
 					}
+				}
+			})
+		}
+	}
+}
+
+// Compare transaction-local reduction with the retained scalar reference. This
+// isolates the identity SQL work from object storage latency; the hosted suite
+// below separately measures end-to-end native commits.
+func BenchmarkHistoricalBatch(b *testing.B) {
+	for _, kind := range []string{"ordinary", "identity"} {
+		for _, overlay := range []bool{false, true} {
+			b.Run(fmt.Sprintf("%s/overlay_%t", kind, overlay), func(b *testing.B) {
+				db := historicalTestDB(b)
+				rows := make([]ImportCandidate, 512)
+				for i := range rows {
+					row := nativeImportRow("benchmark", uuid.NewSHA1(uuid.NameSpaceOID, []byte(fmt.Sprint(i))).String(), "page", fmt.Sprint(i%256))
+					row.Event.Properties = json.RawMessage(`{"payload":"` + strings.Repeat("x", 8192) + `"}`)
+					if kind == "identity" {
+						row.Kind = "persons"
+						row.Person = importer.Person{InternalID: fmt.Sprint(i % 256), IdentifiedID: fmt.Sprint(i % 256), PersonVersion: uint64(i + 1), MappingVersion: 1, Properties: row.Event.Properties}
+					}
+					rows[i] = ImportCandidate{Position: int64(i + 1), Row: row}
+				}
+				b.ReportAllocs()
+				b.SetBytes(512 * 8192)
+				b.ResetTimer()
+				for b.Loop() {
+					runHistoricalDifferential(b, db, rows, overlay, false)
 				}
 			})
 		}

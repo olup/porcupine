@@ -10,7 +10,10 @@ import (
 
 const nativeProofVersion = 1
 const nativeProofColumns = `proof_version,effect_seq,operation_id,input_fingerprint,proof_fingerprint,kind,evidence_json`
-const maxNativeProofBytes = 2 << 20
+
+// Large native import outcomes retain up to 8192 per-row classifications.
+// This changes only the admission/read bound; proof version and bytes stay fixed.
+const maxNativeProofBytes = 8 << 20
 
 func nativeEvidenceFingerprint(e NativeCommitEvidence) (string, error) {
 	e.ProofFingerprint = ""

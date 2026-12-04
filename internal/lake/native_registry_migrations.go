@@ -73,6 +73,8 @@ CREATE TABLE pc_native_direct_live_duplicates (
 	hostedCompactionRegistryStep,
 	hostedCompactionAgeRegistryStep,
 	nativeRegistryDirectLiveUUIDScope,
+	`ALTER TABLE pc_native_hosted_proofs DROP CONSTRAINT pc_native_hosted_proofs_evidence_json_check;
+ALTER TABLE pc_native_hosted_proofs ADD CONSTRAINT pc_native_hosted_proofs_evidence_json_check CHECK(octet_length(evidence_json)<=8388608);`,
 }
 
 const hostedCompactionAgeRegistryStep = `ALTER TABLE pc_native_compaction
