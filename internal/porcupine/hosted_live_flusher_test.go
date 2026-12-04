@@ -233,8 +233,9 @@ func runHostedFlusherFixture(t *testing.T, versioned bool) {
 
 	accountBody, _ := json.Marshal(TenantServiceAccountSpec{Name: "pipeline creator", Projects: []string{project}, Permissions: []string{"pipelines:write", "events:read"}})
 	account := sharedJourneyHTTP(t, a.host.URL, "POST", "/api/v1/tenants/default/service-accounts", admin, accountBody, nil, 201)
+	creatorAccount := account["client_id"].(string)
 	keyBody, _ := json.Marshal(ServiceKeySpec{Name: "pipeline native credential", Audience: "api", Projects: []string{project}, Permissions: []string{"pipelines:write", "events:read"}})
-	nativeKey := sharedJourneyHTTP(t, a.host.URL, "POST", "/api/v1/tenants/default/service-accounts/"+account["client_id"].(string)+"/api-keys", admin, keyBody, nil, 201)
+	nativeKey := sharedJourneyHTTP(t, a.host.URL, "POST", "/api/v1/tenants/default/service-accounts/"+creatorAccount+"/api-keys", admin, keyBody, nil, 201)
 	creator := nativeKey["id"].(string)
 
 	// The same authority adapter must reject parent/key revocation, grant
@@ -250,8 +251,8 @@ func runHostedFlusherFixture(t *testing.T, versioned bool) {
 		{tenant: defaultTenantID, want: true},
 		{tenant: "other", want: false},
 		{sql: `UPDATE access_keys SET revoked_at='revoked' WHERE id=$1`, id: creator, tenant: defaultTenantID},
-		{sql: `UPDATE access_keys SET revoked_at='revoked' WHERE id=$1`, id: account["client_id"].(string), tenant: defaultTenantID},
-		{sql: `UPDATE access_keys SET permissions='["events:read"]' WHERE id=$1`, id: account["client_id"].(string), tenant: defaultTenantID},
+		{sql: `UPDATE access_keys SET revoked_at='revoked' WHERE id=$1`, id: creatorAccount, tenant: defaultTenantID},
+		{sql: `UPDATE access_keys SET permissions='["events:read"]' WHERE id=$1`, id: creatorAccount, tenant: defaultTenantID},
 	} {
 		tx, er := a.service.control.Begin()
 		if er != nil {
@@ -307,7 +308,7 @@ func runHostedFlusherFixture(t *testing.T, versioned bool) {
 	}
 	err = fa.publisher.transaction(t.Context(), func(tx *sql.Tx) error {
 		for i := range fanout {
-			fanout[i] = output.PipelineTarget{ID: fmt.Sprintf("fanout-%02d", i), Incarnation: fmt.Sprintf("fanout-inc-%02d", i), RuleRevision: "rule", DestinationRevision: "dest", CreatorID: creator, Rule: pipelineRef(ref)}
+			fanout[i] = output.PipelineTarget{ID: fmt.Sprintf("fanout-%02d", i), Incarnation: fmt.Sprintf("fanout-inc-%02d", i), RuleRevision: "rule", DestinationRevision: "dest", CreatorID: creatorAccount, Rule: pipelineRef(ref)}
 			if e := fa.publisher.effects.CompareAndSwapDefinitionTx(t.Context(), tx, nil, output.PipelineDefinition{TenantID: defaultTenantID, ProjectID: project, State: "active", Target: fanout[i]}); e != nil {
 				return e
 			}
@@ -318,12 +319,29 @@ func runHostedFlusherFixture(t *testing.T, versioned bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The large plan shares one immutable rule. Fetch it once so the byte-cap
+	// assertion does not depend on 100 identical S3 reads before preparation.
+	ruleBody, err := sa.Remote.ReadImmutableEffectObject(t.Context(), scope, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fa.publisher.loadRule = func(_ context.Context, _, _ string, target output.PipelineTarget) ([]byte, error) {
+		if target.Rule != pipelineRef(ref) {
+			return nil, output.ErrPipelineConflict
+		}
+		return ruleBody, nil
+	}
 	oversized := batch("prepared-byte-cap")
 	oversized.Events[0].Input.Event.Properties = json.RawMessage(`{"value":"` + strings.Repeat("x", 900000) + `"}`)
 	putsBefore := effectPuts.Load()
-	if err = fa.FlushLive(t.Context(), oversized); err != nil {
+	err = fa.FlushLive(t.Context(), oversized)
+	fa.publisher.loadRule = nil
+	if err != nil {
 		t.Fatal("oversized preparation blocked native commit", err)
 	}
+	var overflowMetrics strings.Builder
+	fa.metrics.Write(&overflowMetrics, nil)
+	requireMetric(t, overflowMetrics.String(), `porcupine_webhook_refused_references_total{profile="hosted",reason="preparation_limit"} 100`)
 	if effectPuts.Load() != putsBefore {
 		t.Fatal("preparation overflow uploaded an effect object")
 	}
