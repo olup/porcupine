@@ -1,0 +1,365 @@
+package lake
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+type hostedQueryHead struct {
+	scope    HostedProjectScope
+	snapshot int64
+	witness  directSnapshot
+	settings string
+}
+
+type hostedQueryEngine struct {
+	head    hostedQueryHead
+	catalog *hostedQueryCatalog
+	idle    chan struct{}
+	revoke  func()
+}
+
+// PostgreSQL project IDs cannot contain NUL. Keep interactive engines and
+// writer engines in the same resident budget without sharing attachments.
+func hostedQueryEngineKey(project string) string { return "\x00query:" + project }
+
+func (p *ProjectLake) engineKey() string {
+	if p.query != nil {
+		return hostedQueryEngineKey(p.projectID)
+	}
+	return p.projectID
+}
+
+func (p *ProjectLake) close() error {
+	if p.query != nil && p.query.revoke != nil {
+		p.query.revoke()
+	}
+	return p.DB.Close()
+}
+
+func (p *ProjectLake) notifyIdle() {
+	if p.query != nil && p.query.idle != nil && len(p.leases) == 0 {
+		close(p.query.idle)
+		p.query.idle = nil
+	}
+}
+
+// hostedQuerySettingsSQL is evaluated against the same PostgreSQL read
+// snapshot as the catalog head. DuckLake can change options without a commit.
+func hostedQuerySettingsSQL(schema string) string {
+	return `(SELECT coalesce(md5(string_agg(row_to_json(m)::text, ',' ORDER BY key, scope, scope_id, value)), '')
+FROM ` + schema + `.ducklake_metadata m)`
+}
+
+func (s *DuckLakeStore) lookupHostedQueryHead(ctx context.Context, project string) (hostedQueryHead, error) {
+	registry, ok := s.registry.(*postgresNativeRegistry)
+	if !ok || project == "" || len(project) > 1000 {
+		return hostedQueryHead{}, ErrHostedProjectNotReady
+	}
+	ctx, cancel := registry.metadataContext(ctx)
+	defer cancel()
+	key := ProjectWriteKey{SourceID: registry.source, ProjectID: project}
+	catalogID := SharedNativeCatalogID(key.SourceID, key.ProjectID)
+	schema := SharedNativeSchema(catalogID)
+	head := hostedQueryHead{scope: HostedProjectScope{Key: key, CatalogID: catalogID}}
+	var stream sql.NullString
+	var ready, deleted, identityReady, open bool
+	var snapshot sql.NullInt64
+	var snapshotTime sql.NullTime
+	var schemaVersion, nextCatalogID, nextFileID sql.NullInt64
+	err := registry.db.QueryRowContext(ctx, `
+SELECT p.ready<>0,p.deleted<>0,h.stream_id,h.state IS NOT DISTINCT FROM 'open',
+       coalesce(h.identity_ready,false),latest.snapshot_id,latest.snapshot_time,
+       latest.schema_version,latest.next_catalog_id,latest.next_file_id,`+hostedQuerySettingsSQL(schema)+`
+FROM pc_native_projects p
+LEFT JOIN pc_native_hosted_streams h USING(source_id,project_id,catalog_id)
+LEFT JOIN LATERAL (
+ SELECT snapshot_id,snapshot_time,schema_version,next_catalog_id,next_file_id
+ FROM `+schema+`.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1
+) latest ON true
+WHERE p.source_id=$1 AND p.project_id=$2 AND p.catalog_id=$3`, pgx.QueryExecModeExec, key.SourceID, project, catalogID).Scan(
+		&ready, &deleted, &stream, &open, &identityReady, &snapshot, &snapshotTime,
+		&schemaVersion, &nextCatalogID, &nextFileID, &head.settings)
+	if err != nil {
+		var pg *pgconn.PgError
+		if errors.Is(err, sql.ErrNoRows) || errors.As(err, &pg) && pg.Code == "42P01" {
+			return hostedQueryHead{}, ErrHostedProjectNotReady
+		}
+		return hostedQueryHead{}, err
+	}
+	if deleted {
+		return hostedQueryHead{}, errSharedNativeDeleted
+	}
+	if !ready || !identityReady || !stream.Valid || stream.String == "" ||
+		!snapshot.Valid || !snapshotTime.Valid || !schemaVersion.Valid || !nextCatalogID.Valid || !nextFileID.Valid ||
+		snapshot.Int64 < 0 || head.settings == "" {
+		return hostedQueryHead{}, ErrHostedProjectNotReady
+	}
+	if !open {
+		return hostedQueryHead{}, ErrProjectWriteSealed
+	}
+	head.scope.StreamID = stream.String
+	head.snapshot = snapshot.Int64
+	head.witness = directSnapshot{id: snapshot.Int64, time: snapshotTime.Time.UTC(), schemaVersion: schemaVersion.Int64,
+		nextCatalogID: nextCatalogID.Int64, nextFileID: nextFileID.Int64}
+	return head, nil
+}
+
+func (r *HostedReader) leaseInteractive(ctx context.Context, project string) (*ProjectLake, func(), error) {
+	HostedQueryPhase(ctx, "project_scope_lookup", 0)
+	head, err := r.store.lookupHostedQueryHead(ctx, project)
+	if err != nil {
+		if errors.Is(err, ErrHostedProjectNotReady) || errors.Is(err, ErrProjectWriteSealed) || errors.Is(err, errSharedNativeDeleted) {
+			r.store.evictIdleHostedQuery(ctx, project)
+		}
+		if errors.Is(err, ErrHostedProjectNotReady) {
+			// Restored catalogs predating the registry stream still use its
+			// existing discovery and migration path.
+			return r.lease(ctx, project)
+		}
+		return nil, nil, err
+	}
+	HostedQueryPhase(ctx, "engine_lease", 0)
+	p, release, err := r.store.leaseHostedQueryEngine(ctx, head)
+	if err != nil {
+		if errors.Is(err, errHostedQueryCacheUnavailable) && ctx.Err() == nil {
+			HostedQueryPhase(ctx, "catalog_cache_fallback", 0)
+			return r.lease(ctx, project)
+		}
+		return nil, nil, err
+	}
+	return p, func() {
+		HostedQueryPhase(ctx, "engine_release", p.engineID)
+		release()
+	}, nil
+}
+
+var errHostedQueryCacheUnavailable = errors.New("hosted query cache unavailable")
+
+func (s *DuckLakeStore) evictIdleHostedQuery(ctx context.Context, project string) {
+	if s.Mu.Lock(ctx) != nil {
+		return
+	}
+	defer s.Mu.Unlock()
+	key := hostedQueryEngineKey(project)
+	if p := s.Projects[key]; p != nil && len(p.leases) == 0 {
+		_ = s.closeIdleProjectLocked(key)
+	}
+}
+
+func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, head hostedQueryHead) (*ProjectLake, func(), error) {
+	key := hostedQueryEngineKey(head.scope.Key.ProjectID)
+	for {
+		if err := s.Mu.Lock(ctx); err != nil {
+			return nil, nil, err
+		}
+		if s.closed {
+			s.Mu.Unlock()
+			return nil, nil, errors.New("DuckLake is closed")
+		}
+		if pending := s.opening[key]; pending != nil {
+			s.Mu.Unlock()
+			if err := waitHostedQueryEngine(ctx, pending.done); err != nil {
+				return nil, nil, err
+			}
+			if pending.err != nil {
+				return nil, nil, pending.err
+			}
+			continue
+		}
+
+		p := s.Projects[key]
+		if p != nil && p.query.head == head {
+			HostedQueryPhase(ctx, "catalog_cache_hit", p.engineID)
+			release, err := s.leaseResidentProjectLocked(p)
+			s.Mu.Unlock()
+			if err != nil {
+				return nil, nil, err
+			}
+			return p, release, nil
+		}
+		if p != nil && len(p.leases) != 0 {
+			if p.query.idle == nil {
+				p.query.idle = make(chan struct{})
+			}
+			idle := p.query.idle
+			s.Mu.Unlock()
+			if err := waitHostedQueryEngine(ctx, idle); err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
+		if err := s.reserveHostedEngineLocked(p); err != nil {
+			s.Mu.Unlock()
+			return nil, nil, err
+		}
+		if p == nil && len(s.Projects)+len(s.opening) >= s.Config.MaxOpenProjects {
+			oldest := s.oldestIdleProjectLocked(nil)
+			if oldest == "" {
+				s.Mu.Unlock()
+				return nil, nil, ErrHostedEngineMemory
+			}
+			if err := s.closeIdleProjectLocked(oldest); err != nil {
+				s.Mu.Unlock()
+				return nil, nil, err
+			}
+		}
+		pending := &projectOpening{done: make(chan struct{})}
+		s.opening[key] = pending
+		delete(s.Projects, key)
+		s.Mu.Unlock()
+
+		p, err := s.refreshHostedQueryEngine(ctx, p, head)
+		_ = s.Mu.Lock(context.Background())
+		delete(s.opening, key)
+		pending.err = err
+		close(pending.done)
+		if err != nil {
+			s.Mu.Unlock()
+			return nil, nil, err
+		}
+		s.Projects[key] = p
+		release := s.addProjectLease(p)
+		s.Mu.Unlock()
+		return p, release, nil
+	}
+}
+
+func waitHostedQueryEngine(ctx context.Context, done <-chan struct{}) error {
+	select {
+	case <-ctx.Done():
+	case <-done:
+	}
+	return ctx.Err()
+}
+
+func (s *DuckLakeStore) refreshHostedQueryEngine(ctx context.Context, p *ProjectLake, head hostedQueryHead) (*ProjectLake, error) {
+	if p != nil {
+		previous := p.query.head
+		if previous.scope == head.scope && previous.settings == head.settings && previous.snapshot < head.snapshot &&
+			previous.witness.schemaVersion == head.witness.schemaVersion && previous.witness.nextFileID <= head.witness.nextFileID &&
+			previous.witness.time.Before(head.witness.time) {
+			HostedQueryPhase(ctx, "catalog_cache_refresh", p.engineID)
+			if err := p.query.catalog.refresh(ctx, p.DB, head); err != nil {
+				_ = p.close()
+				return nil, errHostedQueryCacheUnavailable
+			}
+			p.query.head = head
+			return p, nil
+		}
+		_ = p.close()
+	}
+	p, err := s.openHostedQueryEngine(ctx, head)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errHostedQueryCacheUnavailable
+	}
+	return p, nil
+}
+
+func (s *DuckLakeStore) openHostedQueryEngine(ctx context.Context, head hostedQueryHead) (*ProjectLake, error) {
+	project := head.scope.Key.ProjectID
+	p := &ProjectLake{
+		directory: filepath.Join(s.ProjectDirectory(project), "query"), projectID: project,
+		shared: true, sharedStore: s, engineID: hostedQueryEngineIDs.Add(1),
+		leases: make(map[*projectLease]struct{}), lastUsed: time.Now(), query: &hostedQueryEngine{head: head},
+	}
+	HostedQueryPhase(ctx, "engine_open", p.engineID)
+	if err := os.MkdirAll(p.directory, 0700); err != nil {
+		return nil, err
+	}
+	extensions := []string{"ducklake", "httpfs"}
+	if s.queryParquet == nil {
+		extensions = append([]string{"ducklake"}, s.Remote.Config.duckDBExtensions()...)
+	}
+	db, err := openDuckDB(ctx, "?async_threads=0", extensions...)
+	if err != nil {
+		return nil, err
+	}
+	p.DB = db
+	db.SetMaxOpenConns(4)
+	fail := func(err error) (*ProjectLake, error) {
+		_ = p.close()
+		return nil, err
+	}
+	if _, err := db.ExecContext(ctx, "LOAD ducklake; SET allow_persistent_secrets=false"); err != nil {
+		return fail(err)
+	}
+	dataPath := s.Remote.projectPath(project)
+	allowedPaths := "[]"
+	if s.queryParquet == nil {
+		caFile, err := s.Remote.Configure(ctx, db, project)
+		if err != nil {
+			return fail(err)
+		}
+		if caFile != "" {
+			allowedPaths = "[" + LakeLiteral(caFile) + "]"
+		}
+	} else {
+		var bearer string
+		dataPath, bearer, p.query.revoke, err = s.queryParquet.register(head.scope)
+		if err != nil {
+			return fail(err)
+		}
+		for _, sql := range []string{
+			"LOAD httpfs",
+			"SET GLOBAL http_proxy=''",
+			"SET GLOBAL http_retries=0",
+			fmt.Sprintf("SET GLOBAL http_timeout=%d", s.Remote.Config.RequestTimeoutSeconds),
+			"CREATE SECRET pc_query_parquet (TYPE http, SCOPE " + LakeLiteral(dataPath) + ", BEARER_TOKEN " + LakeLiteral(bearer) + ")",
+		} {
+			if _, err := db.ExecContext(ctx, sql); err != nil {
+				return fail(err)
+			}
+		}
+	}
+	for _, sql := range []string{
+		"SET memory_limit='" + strconv.Itoa(s.Config.MemoryLimitMB) + "MiB'",
+		"SET threads=" + strconv.Itoa(s.Config.Threads),
+		"SET TimeZone='UTC'",
+		"SET temp_directory=" + LakeLiteral(filepath.Join(p.directory, "temp")),
+		"SET max_temp_directory_size='256MiB'",
+	} {
+		if _, err := db.ExecContext(ctx, sql); err != nil {
+			return fail(err)
+		}
+	}
+	p.query.catalog, err = newHostedQueryCatalog(ctx, db, s, head, dataPath)
+	if err != nil {
+		return fail(err)
+	}
+	if _, err := lakeCatalogVersion(ctx, db, false); err != nil {
+		return fail(err)
+	}
+	var identity string
+	if err := db.QueryRowContext(ctx, "SELECT id FROM lake.catalog_identity").Scan(&identity); err != nil || identity != head.scope.CatalogID {
+		return fail(errors.New("DuckLake project catalog identity changed"))
+	}
+	for _, sql := range []string{
+		duckLakeEventsView,
+		"SET allowed_directories=[" + LakeLiteral(p.directory+string(os.PathSeparator)) + "," + LakeLiteral(dataPath) + "]",
+		"SET allowed_paths=" + allowedPaths,
+		"SET enable_external_access=false",
+		"SET GLOBAL allow_unsigned_extensions=false",
+		"SET autoinstall_known_extensions=false",
+		"SET autoload_known_extensions=false",
+		"SET lock_configuration=true",
+	} {
+		if _, err := db.ExecContext(ctx, sql); err != nil {
+			return fail(err)
+		}
+	}
+	HostedQueryPhase(ctx, "engine_publish", p.engineID)
+	return p, nil
+}

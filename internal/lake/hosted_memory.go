@@ -75,8 +75,9 @@ func (s *DuckLakeStore) releaseHostedEngineLease(p *ProjectLake, lease *projectL
 	}
 	p.idleMemoryBytes = idle
 	if len(p.leases) == 0 && (idle > int64(s.Config.MemoryLimitMB)<<20 || s.memoryBudget.UnderPressure()) {
-		_ = s.closeIdleProjectLocked(p.projectID)
+		_ = s.closeIdleProjectLocked(p.engineKey())
 	}
+	p.notifyIdle()
 }
 
 func hostedEngineCharge(p *ProjectLake, active int64) int64 {
@@ -97,7 +98,7 @@ func (s *DuckLakeStore) oldestIdleProjectLocked(exclude *ProjectLake) string {
 }
 
 func (s *DuckLakeStore) closeIdleProjectLocked(project string) error {
-	err := s.Projects[project].DB.Close()
+	err := s.Projects[project].close()
 	delete(s.Projects, project)
 	return err
 }

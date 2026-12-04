@@ -119,7 +119,15 @@ The Go runtime includes journal data, HTTP handlers, and direct Parquet work. Di
 
 DuckDB's memory limit covers its buffer manager. The 16 MiB charge and cgroup headroom account for other memory approximately, so measure total process and cgroup usage with your workload. DuckDB can spill up to 256 MiB to each engine's temporary directory.
 
-Budget a PostgreSQL metadata connection for each resident engine and extra connections for transient engine work. Each coordinator session pins one connection from the control pool. That pool allows 16 connections plus one per configured flush slot above four, for 20 by default and 28 at 16 slots. The analytical registry pool has a separate ceiling of `max_open_projects` plus 16, or 80 by default. Multiply the per-worker budget by the number of workers and leave space for other PostgreSQL clients. Lower `max_open_projects` if resident engines exceed the database budget.
+Budget a PostgreSQL metadata connection for each resident engine that attaches the shared catalog and extra connections for transient engine work. Interactive engines with a local catalog copy share the same resident engine budget. Each coordinator session pins one connection from the control pool. That pool allows 16 connections plus one per configured flush slot above four, for 20 by default and 28 at 16 slots. The analytical registry pool has a separate ceiling of `max_open_projects` plus 16, or 80 by default. Multiply the per-worker budget by the number of workers and leave space for other PostgreSQL clients. Lower `max_open_projects` if resident engines exceed the database budget.
+
+### Hosted query caches
+
+Interactive queries check the project's current catalog head in PostgreSQL at admission. A resident engine can use its local metadata copy when the head matches. A change refreshes the copy, and a fresh engine builds its own copy. Workers check the same authoritative catalog.
+
+Hosted workers can reuse Parquet copies from S3 across queries. The cache uses the worker's private, disposable DuckLake scratch space. Set `ducklake.query_parquet_cache_mb` or `PORCUPINE_DUCKLAKE_QUERY_PARQUET_CACHE_MB` to an integer from 0 through 65,536 MiB. The default is 2,048 MiB per worker. Set `0` to disable the cache. Standalone deployments use their existing read path.
+
+The cache evicts least recently used files to stay within its limit. Files can stay cached when DuckDB closes a project's engine. A worker starts with an empty cache after restart. Allow room for the cache alongside engine spill and other temporary files, and protect the scratch directory as analytical data. A file larger than 32 MiB uses direct S3 range reads. Queries use DuckLake's S3 read path when the cache cannot serve their catalog layout.
 
 ## Drain a worker
 

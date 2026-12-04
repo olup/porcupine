@@ -41,15 +41,19 @@ func NewHostedReader(store *DuckLakeStore) (*HostedReader, error) {
 }
 
 func (r *HostedReader) Query(ctx context.Context, project, rawSQL string, parameters map[string]string, limits QueryExecutionLimits) (AnalyticsResult, error) {
-	return queryProject(ctx, r.lease, project, rawSQL, parameters, limits)
+	lease := r.leaseInteractive
+	if limits.EventSelection != nil {
+		lease = r.lease
+	}
+	return queryProject(ctx, lease, project, rawSQL, parameters, limits)
 }
 
 func (r *HostedReader) Catalog(ctx context.Context, input EventCatalogInput) (EventCatalog, error) {
-	return catalogProject(ctx, r.lease, input)
+	return catalogProject(ctx, r.leaseInteractive, input)
 }
 
 func (r *HostedReader) Profile(ctx context.Context, project string, options EventProfileOptions, asOf time.Time) (EventProfileRead, error) {
-	return profileProject(ctx, r.lease, project, options, asOf)
+	return profileProject(ctx, r.leaseInteractive, project, options, asOf)
 }
 
 func (r *HostedReader) lease(ctx context.Context, project string) (*ProjectLake, func(), error) {
@@ -77,22 +81,31 @@ func (r *HostedReader) RecycleEngine(ctx context.Context, project string) bool {
 	if s.Mu.Lock(ctx) != nil {
 		return false
 	}
-	p := s.Projects[project]
-	if s.opening[project] != nil || (p != nil && len(p.leases) != 0) {
-		s.Mu.Unlock()
-		return false
-	}
-	if p == nil {
-		s.Mu.Unlock()
-		return true
+	keys := []string{hostedQueryEngineKey(project), project}
+	for _, key := range keys {
+		p := s.Projects[key]
+		if s.opening[key] != nil || (p != nil && len(p.leases) != 0) {
+			s.Mu.Unlock()
+			return false
+		}
 	}
 	pending := &projectOpening{done: make(chan struct{})}
-	s.opening[project] = pending
-	delete(s.Projects, project)
+	var engines []*ProjectLake
+	for _, key := range keys {
+		if p := s.Projects[key]; p != nil {
+			engines = append(engines, p)
+			delete(s.Projects, key)
+		}
+		s.opening[key] = pending
+	}
 	s.Mu.Unlock()
-	_ = p.DB.Close()
+	for _, p := range engines {
+		_ = p.close()
+	}
 	_ = s.Mu.Lock(context.Background())
-	delete(s.opening, project)
+	for _, key := range keys {
+		delete(s.opening, key)
+	}
 	close(pending.done)
 	s.Mu.Unlock()
 	return true
@@ -108,7 +121,7 @@ const duckLakeListEventsSQL = `SELECT id,project_id,uuid,event,distinct_id,prope
 
 // ListEvents returns a bounded view of recently retained public event rows.
 func (r *HostedReader) ListEvents(ctx context.Context, project string, maxRows, maxBytes int) ([]event.Event, error) {
-	p, release, err := r.lease(ctx, project)
+	p, release, err := r.leaseInteractive(ctx, project)
 	if err != nil {
 		return nil, DuckLakeQueryError(ctx, err)
 	}

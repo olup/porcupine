@@ -50,7 +50,7 @@ The image runs as UID/GID 65532. Named volumes initialize from its writable `/da
 
 The default Compose server has a 2 GiB container memory limit. Two CPU cores and 2 GiB are the resource budget used for local architecture tests, not a hosted capacity guarantee. Leave additional memory for the operating system, Docker, and a proxy. A 4 GiB VM provides more headroom for a small deployment. Measure your event sizes, active projects, concurrent queries, and maintenance before choosing capacity.
 
-DuckDB's memory setting applies to each resident project engine. Native allocations, SQLite and the Go heap also contribute to container memory. Hosted workers apply a [shared memory budget](shared-deployment.md#worker-memory-budget) to engines and their Parquet caches. Standalone S3 deployments with more than four engines close the idle engine with the largest cache when the caches together exceed four times the engine memory setting. Durable accepted work retries after restart.
+DuckDB's memory setting applies to each resident project engine. Native allocations, SQLite and the Go heap also contribute to container memory. Hosted workers apply a [shared memory budget](shared-deployment.md#worker-memory-budget) to engines and their in-memory Parquet caches. Standalone S3 deployments with more than four engines close the idle engine with the largest cache when the caches together exceed four times the engine memory setting. Durable accepted work retries after restart.
 
 Native resource settings are deployment controls. The configuration file uses `ducklake.memory_mb`, `ducklake.threads`, `ducklake.max_open_projects` and `ducklake.maintenance_interval`. An explicit value overrides the profile default.
 
@@ -59,6 +59,7 @@ Native resource settings are deployment controls. The configuration file uses `d
 | `PORCUPINE_DUCKLAKE_MEMORY_MB` | 512 MiB | 256 MiB | 64 through 32,768 MiB per resident project engine |
 | `PORCUPINE_DUCKLAKE_THREADS` | 2 | 1 | 1 through 4 per engine |
 | `PORCUPINE_DUCKLAKE_MAX_OPEN_PROJECTS` | 4 | 64 | 1 through 64 resident engines |
+| `PORCUPINE_DUCKLAKE_QUERY_PARQUET_CACHE_MB` | Hosted only | 2,048 MiB per worker | 0 through 65,536 MiB on [disposable scratch storage](shared-deployment.md#worker-query-parquet-cache) |
 | `PORCUPINE_DUCKLAKE_MAINTENANCE_INTERVAL` | 2 seconds | [Hosted maintenance](ducklake-cleanup.md#hosted-profile) | 1 second through 24 hours |
 | `PORCUPINE_ACCEPTANCE_FLUSH_INTERVAL` | Hosted only | 30 seconds durable, 2 seconds buffered | 1 through 30 seconds |
 | `PORCUPINE_HOSTED_FLUSH_CONCURRENCY` | Hosted only | 8 per worker | 1 through 16 |

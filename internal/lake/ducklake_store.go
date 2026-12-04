@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -43,6 +44,7 @@ type DuckLakeStore struct {
 	privateEngines   int
 	directBuffers    *semaphore.Weighted
 	directPUTSlots   chan struct{}
+	queryParquet     *hostedQueryParquetCache
 	// cacheBudget bounds the external file cache bytes that resident engines
 	// last reported together. Zero disables the check.
 	cacheBudget int64
@@ -64,6 +66,7 @@ type ProjectLake struct {
 	sharedStore        *DuckLakeStore
 	projectID          string
 	engineID           uint64
+	query              *hostedQueryEngine
 }
 
 type projectLease struct{ started time.Time }
@@ -204,6 +207,12 @@ func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
 		s.Remote, err = newDuckLakeObjectStore(context.Background(), *config.S3, source)
 		if err != nil {
 			return fail(err)
+		}
+	}
+	if config.Hosted && s.Remote != nil && config.QueryParquetCacheMB > 0 {
+		s.queryParquet, err = newHostedQueryParquetCache(root, s.Remote, int64(config.QueryParquetCacheMB)<<20)
+		if err != nil {
+			slog.Warn("hosted query disk cache unavailable")
 		}
 	}
 	processExtensions.prepare(s.duckDBExtensions())
@@ -387,6 +396,7 @@ func (s *DuckLakeStore) addProjectLease(p *ProjectLake) func() {
 		_ = s.Mu.Lock(context.Background())
 		delete(p.leases, lease)
 		p.lastUsed = time.Now()
+		p.notifyIdle()
 		if cached >= 0 {
 			p.cachedBytes = cached
 			s.trimEngineCachesLocked()
@@ -826,7 +836,7 @@ func (s *DuckLakeStore) maintainProjects(ctx context.Context, maxCompactions int
 	}
 	projects := make(map[string]*ProjectLake)
 	for id, p := range s.Projects {
-		if !pendingOnly || p.maintenancePending.Load() {
+		if p.query == nil && (!pendingOnly || p.maintenancePending.Load()) {
 			projects[id] = p
 		}
 	}
@@ -1039,7 +1049,10 @@ func (s *DuckLakeStore) Close() error {
 	s.closed = true
 	var err error
 	for _, p := range s.Projects {
-		err = errors.Join(err, p.DB.Close())
+		err = errors.Join(err, p.close())
+	}
+	if s.queryParquet != nil {
+		err = errors.Join(err, s.queryParquet.Close())
 	}
 	if s.Remote != nil {
 		s.Remote.transport.CloseIdleConnections()

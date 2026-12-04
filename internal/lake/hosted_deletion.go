@@ -367,7 +367,10 @@ func (s *DuckLakeStore) DropSealedHostedProject(ctx context.Context, seal Hosted
 	defer s.Mu.Unlock()
 	project := scope.Key.ProjectID
 	p := s.Projects[project]
-	if s.opening[project] != nil || s.maintaining == project || (p != nil && len(p.leases) != 0) {
+	queryKey := hostedQueryEngineKey(project)
+	queryEngine := s.Projects[queryKey]
+	if s.opening[project] != nil || s.maintaining == project || (p != nil && len(p.leases) != 0) ||
+		s.opening[queryKey] != nil || (queryEngine != nil && len(queryEngine.leases) != 0) {
 		return errors.New("DuckLake project is in use")
 	}
 	tx, err := registry.db.BeginTx(ctx, nil)
@@ -394,6 +397,11 @@ FOR UPDATE OF p`, scope.Key.SourceID, project, scope.CatalogID, scope.StreamID, 
 	if p != nil {
 		delete(s.Projects, project)
 		if err := p.DB.Close(); err != nil {
+			return err
+		}
+	}
+	if queryEngine != nil {
+		if err := s.closeIdleProjectLocked(queryKey); err != nil {
 			return err
 		}
 	}

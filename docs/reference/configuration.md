@@ -25,7 +25,7 @@ The generated file groups settings by purpose. Keep existing generated secrets w
 | `auth` | `mode` defaults to `builtin`; `external` selects a resource server with `public_url` and the explicit issuer, JWKS, audiences, algorithms, token types, clock tolerance, and token lifetime in `auth.external`. See the [external contract](external-auth.md). |
 | `email` | `admin_email`, `host`, `port`, `tls`, `from`, `username`, `password_file` |
 | `oidc` | `issuer`, `client_id`, and either `client_secret` or `client_secret_file` |
-| `ducklake` | `encrypted`, `memory_mb`, `threads`, `max_open_projects` ([defaults by profile](hosting-options.md#persistent-storage-and-resources)), maintenance/cleanup settings, `postgres_url` or `postgres_url_file`, and analytical `s3` |
+| `ducklake` | `encrypted`, `memory_mb`, `threads`, `max_open_projects` ([defaults by profile](hosting-options.md#persistent-storage-and-resources)), `query_parquet_cache_mb` ([hosted query cache](shared-deployment.md#worker-query-parquet-cache)), maintenance/cleanup settings, `postgres_url` or `postgres_url_file`, and analytical `s3` |
 | `shared` | `control_database_url` or `control_database_url_file`: hosted PostgreSQL connection |
 | `pipeline` | `key` or `key_file` for destination encryption, plus allowed `s3_endpoints` |
 | `export` | Separate export-result `s3` settings and job/output limits |
