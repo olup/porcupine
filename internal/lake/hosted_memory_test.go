@@ -3,9 +3,33 @@ package lake
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"golang.org/x/sync/semaphore"
 )
+
+func TestHostedQueryEngineEvictionPrefersOneTimeQueries(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	hot := &ProjectLake{query: &hostedQueryEngine{}, lastUsed: now.Add(-3 * time.Second), leasesStarted: 2}
+	once := &ProjectLake{query: &hostedQueryEngine{}, lastUsed: now.Add(-2 * time.Second), leasesStarted: 1}
+	writer := &ProjectLake{lastUsed: now.Add(-time.Second)}
+	store := &DuckLakeStore{Projects: map[string]*ProjectLake{"hot": hot, "once": once, "writer": writer}}
+	if got := store.oldestIdleProjectLocked(nil, true); got != "once" {
+		t.Fatalf("query eviction chose %q, want one-time query engine", got)
+	}
+	if got := store.oldestIdleProjectLocked(nil, false); got != "hot" {
+		t.Fatalf("writer eviction chose %q, want oldest engine", got)
+	}
+	writer.lastUsed = now.Add(-4 * time.Second)
+	if got := store.oldestIdleProjectLocked(nil, true); got != "writer" {
+		t.Fatalf("query eviction chose %q, want oldest writer", got)
+	}
+	hot.lastUsed = now.Add(-time.Minute)
+	if got := store.oldestIdleProjectLocked(nil, true); got != "hot" {
+		t.Fatalf("query eviction chose %q, want expired query engine", got)
+	}
+}
 
 func TestHostedMemoryEvictsIdleAndProtectsLeasedEngines(t *testing.T) {
 	t.Parallel()
@@ -42,7 +66,7 @@ func TestHostedMemoryEvictsIdleAndProtectsLeasedEngines(t *testing.T) {
 		store.opening[string(rune('a'+i))] = &projectOpening{}
 	}
 	store.Projects["idle"].idleMemoryBytes = store.memoryBudget.EngineBytes()
-	admission := store.reserveHostedEngineLocked(nil)
+	admission := store.reserveHostedEngineLocked(nil, false)
 	clear(store.opening)
 	store.Mu.Unlock()
 

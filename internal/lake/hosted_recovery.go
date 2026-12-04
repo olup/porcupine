@@ -146,6 +146,7 @@ RETURNING h.sealed_effect_seq,h.next_effect_seq,h.ack_effect_seq`, scope.Key.Sou
 	if err := tx.Commit(); err != nil {
 		return HostedProjectSeal{}, err
 	}
+	s.invalidateHostedQuery(ctx, fence.Key.ProjectID)
 	return result, nil
 }
 

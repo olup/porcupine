@@ -89,6 +89,7 @@ func (r *HostedReader) RecycleEngine(ctx context.Context, project string) bool {
 			return false
 		}
 	}
+	s.queryImages.take(project).remove()
 	pending := &projectOpening{done: make(chan struct{})}
 	var engines []*ProjectLake
 	for _, key := range keys {

@@ -108,7 +108,7 @@ func (b *hostedQueryMetadataBudget) add(values [][]byte) bool {
 	return b.bytes <= hostedQueryMaxMetadataBytes && b.rows <= hostedQueryMaxMetadataRows
 }
 
-func newHostedQueryCatalog(ctx context.Context, db *sql.DB, store *DuckLakeStore, head hostedQueryHead, dataPath string, publishSizes func(map[string]int64)) (*hostedQueryCatalog, error) {
+func newHostedQueryCatalog(ctx context.Context, db *sql.DB, store *DuckLakeStore, head hostedQueryHead, dataPath string, publishSizes func(map[string]int64), image *hostedQueryImage) (*hostedQueryCatalog, error) {
 	scope := head.scope
 	if store.SharedCatalog == nil || store.Remote == nil || scope.Key.SourceID != store.Config.SharedSourceID || scope.Key.ProjectID == "" ||
 		scope.CatalogID != SharedNativeCatalogID(scope.Key.SourceID, scope.Key.ProjectID) || scope.StreamID == "" {
@@ -125,17 +125,40 @@ func newHostedQueryCatalog(ctx context.Context, db *sql.DB, store *DuckLakeStore
 	if err != nil || extension != hostedQueryDuckLakeExtension {
 		return nil, fmt.Errorf("%w: DuckLake extension revision", errHostedQueryCatalog)
 	}
-	if _, err := db.ExecContext(ctx, `ATTACH ':memory:' AS `+hostedQueryMetadataCatalog); err != nil {
+	if err := store.queryImages.attach(ctx, db, image); err != nil {
 		return nil, err
 	}
-	if err := c.copy(ctx, db, head, false); err != nil {
+	if image != nil && image.head == head {
+		if image.basePath != c.basePath || image.rebase != (c.dataPath != c.basePath) {
+			return nil, errHostedQueryCatalog
+		}
+		c.head, c.clone = head, image.clone
+		if c.publishSizes != nil {
+			if local, err := db.Conn(ctx); err == nil {
+				c.publishFileSizes(ctx, local)
+				_ = local.Close()
+			}
+		}
+	} else if err := c.copy(ctx, db, head, false); err != nil {
 		return nil, err
 	}
-	attach := fmt.Sprintf(`ATTACH 'ducklake::memory:' AS lake (METADATA_CATALOG '%s', METADATA_SCHEMA 'main',
+	metadataPath, metadataOptions := ":memory:", ""
+	if image != nil {
+		// DuckLake reuses the already attached database only when its path
+		// matches the metadata path in this attachment.
+		metadataPath = image.path
+		if store.queryImages.key != "" {
+			metadataOptions = ", META_ENCRYPTION_KEY " + LakeLiteral(store.queryImages.key)
+		}
+	}
+	attach := fmt.Sprintf(`ATTACH %s AS lake (METADATA_CATALOG '%s', METADATA_SCHEMA 'main',
  DATA_PATH %s, OVERRIDE_DATA_PATH %t, CREATE_IF_NOT_EXISTS false, AUTOMATIC_MIGRATION false,
- DUCKLAKE_VERSION '1.1', DATA_INLINING_ROW_LIMIT 0, ENCRYPTED %t)`,
-		hostedQueryMetadataCatalog, LakeLiteral(c.dataPath), c.dataPath != c.basePath, c.encrypted)
+ DUCKLAKE_VERSION '1.1', DATA_INLINING_ROW_LIMIT 0, ENCRYPTED %t%s)`,
+		LakeLiteral("ducklake:"+metadataPath), hostedQueryMetadataCatalog, LakeLiteral(c.dataPath), c.dataPath != c.basePath, c.encrypted, metadataOptions)
 	if _, err := db.ExecContext(ctx, attach); err != nil {
+		if metadataOptions != "" {
+			return nil, errHostedQueryCatalog
+		}
 		return nil, err
 	}
 	return c, nil
@@ -187,12 +210,16 @@ func (c *hostedQueryCatalog) copy(ctx context.Context, db *sql.DB, head hostedQu
 		return err
 	}
 	c.head, c.clone = head, clone
+	c.publishFileSizes(ctx, local)
+	return nil
+}
+
+func (c *hostedQueryCatalog) publishFileSizes(ctx context.Context, local *sql.Conn) {
 	if c.publishSizes != nil {
 		// An unsupported file layout can continue to use S3 HEAD.
-		sizes, _ := hostedQueryParquetSizes(ctx, local, head.snapshot)
+		sizes, _ := hostedQueryParquetSizes(ctx, local, c.head.snapshot)
 		c.publishSizes(sizes)
 	}
-	return nil
 }
 
 func hostedQueryParquetSizes(ctx context.Context, local *sql.Conn, snapshot int64) (map[string]int64, error) {

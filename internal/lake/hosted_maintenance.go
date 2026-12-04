@@ -148,7 +148,7 @@ func (s *DuckLakeStore) runHostedMaintenance(ctx context.Context, session *Proje
 			if err := s.Mu.Lock(nativeCtx); err != nil {
 				return nil, err
 			}
-			err = s.reserveHostedEngineLocked(nil)
+			err = s.reserveHostedEngineLocked(nil, false)
 			if err == nil {
 				s.privateEngines++
 			}

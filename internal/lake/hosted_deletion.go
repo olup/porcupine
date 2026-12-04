@@ -401,10 +401,11 @@ FOR UPDATE OF p`, scope.Key.SourceID, project, scope.CatalogID, scope.StreamID, 
 		}
 	}
 	if queryEngine != nil {
-		if err := s.closeIdleProjectLocked(queryKey); err != nil {
+		if err := s.closeIdleProjectLocked(queryKey, false); err != nil {
 			return err
 		}
 	}
+	s.queryImages.take(project).remove()
 	if deleted {
 		var exists bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname=$1)`, schema).Scan(&exists); err != nil {

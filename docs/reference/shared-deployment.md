@@ -115,7 +115,7 @@ At startup, a hosted worker uses the smallest finite Linux memory cgroup limit i
 | Staged direct Parquet buffers, within the Go share | 6.25% | 128 MiB |
 | Other native allocations and operating system headroom | 20% | 410 MiB |
 
-An opening or leased engine charges its configured DuckDB memory limit and 16 MiB for native overhead. An idle engine charges its last reported DuckDB memory use, including cached remote Parquet blocks, plus the same overhead. When the total would exceed the engine share, the worker closes idle engines in least-recently-used order. If active work still occupies the budget, queries return HTTP 429 with `worker_limited` and live flushes retry. The worker can also close idle engines or refuse new engine leases when cgroup usage excluding inactive file pages reaches 80% of the limit.
+An opening or leased engine charges its configured DuckDB memory limit and 16 MiB for native overhead. An idle engine charges its last reported DuckDB memory use, including cached remote Parquet blocks, plus the same overhead. When the total would exceed the engine share, the worker closes the least recently used idle engine. If a query needs to evict a query engine, it first looks for idle engines used once or last used more than 30 seconds ago. If active work still occupies the budget, queries return HTTP 429 with `worker_limited` and live flushes retry. The worker can also close idle engines or refuse new engine leases when cgroup usage excluding inactive file pages reaches 80% of the limit.
 
 The Go runtime includes journal data, HTTP handlers, and direct Parquet work. Direct compaction divides the Go space outside the queue and staging limits between its preparation workers. A 2 GiB worker prepares up to two compactions at once and uses up to 38 MiB per unit for each of the input, decoded-row, and Arrow limits. Lower `queue.max_bytes` and `GOMEMLIMIT` settings still apply. The live admission limit takes effect for new requests. A worker can replay a journal that exceeds a newly lowered limit. Direct flushes and compaction share a staged Parquet buffer budget and can run up to 64 PUTs across the worker. A direct PUT starts its [object-request timeout](ducklake-s3.md) after getting a slot, within the group deadline. A successful PUT keeps its result while peers finish. A timed-out PUT leaves the object's state for the upload ledger to reconcile and the sealed batch retries with its original ID.
 
@@ -125,7 +125,9 @@ Budget a PostgreSQL metadata connection for each resident engine that attaches t
 
 ### Hosted query caches
 
-Interactive queries check the project's current catalog head in PostgreSQL at admission. A resident engine can use its local metadata copy when the head matches. A change refreshes the copy, and a fresh engine builds its own copy. Workers check the same authoritative catalog.
+Interactive queries check the project's current catalog head in PostgreSQL at admission. A resident engine can use its local metadata copy when the head matches. The worker can also reuse a validated copy after engine eviction if the same source, project and stream still have the same head. A changed head refreshes or rebuilds the copy. A query falls back to the authoritative DuckLake attachment if the copy fails.
+
+The worker keeps up to 64 detached catalog copies, with a 32 MiB limit per copy and a 128 MiB total limit. Detached copies live in private worker scratch space and older copies make room for newer ones. Copies of encrypted catalogs use a worker-local encryption key. The worker discards the copies on restart.
 
 Hosted workers can reuse Parquet copies from S3 across queries. The cache uses the worker's private, disposable DuckLake scratch space. Set `ducklake.query_parquet_cache_mb` or `PORCUPINE_DUCKLAKE_QUERY_PARQUET_CACHE_MB` to an integer from 0 through 65,536 MiB. The default is 2,048 MiB per worker. Set `0` to disable the cache. Standalone deployments use their existing read path.
 

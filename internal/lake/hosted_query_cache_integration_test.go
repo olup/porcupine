@@ -25,7 +25,7 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 	sibling := newCompactionTestProject(t, writer, config.SharedSourceID, "query-cache-sibling")
 	checkpoint := appendCompactionTestEvents(t, writer, coordinator, selected, NativeEffectCheckpoint{}, 0, 1)
 	checkpoint = appendCompactionTestEvents(t, writer, coordinator, selected, checkpoint, 1, 1)
-	appendCompactionTestEvents(t, writer, coordinator, sibling, NativeEffectCheckpoint{}, 9, 1)
+	siblingCheckpoint := appendCompactionTestEvents(t, writer, coordinator, sibling, NativeEffectCheckpoint{}, 9, 1)
 
 	config.Directory = t.TempDir()
 	config.Hosted = true
@@ -110,17 +110,41 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 		t.Fatalf("warm query ran %d PostgreSQL statements, want one scope and snapshot lookup: %q", len(trace.statements), trace.statements)
 	}
 
-	if !reader.RecycleEngine(ctx, project) {
-		t.Fatal("could not recycle the idle query engine")
+	evict := func(project string) {
+		t.Helper()
+		if err := store.Mu.Lock(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer store.Mu.Unlock()
+		if err := store.closeIdleProjectLocked(hostedQueryEngineKey(project), true); err != nil {
+			t.Fatal(err)
+		}
+		if store.queryImages.idle[project] == nil {
+			t.Fatal("eviction did not retain the validated catalog")
+		}
 	}
+	evict(project)
+	trace.statements = nil
 	reopened := read(project, want...)
 	engineID = reopened["engine_publish"]
 	if got := objectGets.Load(); engineID == 0 || engineID == first["engine_publish"] || got != initialGets {
 		t.Fatalf("warm and reopened queries made %d additional Parquet GETs, expected a new cached engine: %v", got-initialGets, reopened)
 	}
+	if reopened["catalog_cache_hit"] != engineID || reopened["catalog_cache_fill"] != 0 ||
+		len(trace.statements) != 1 || !strings.Contains(trace.statements[0], "ducklake_snapshot") {
+		t.Fatalf("reopened engine copied metadata: phases %v, PostgreSQL statements %q", reopened, trace.statements)
+	}
 	siblingEngine := read(sibling.Key.ProjectID, "batch-9-first", "batch-9-second")["engine_publish"]
 	if siblingEngine == 0 || siblingEngine == engineID {
 		t.Fatalf("projects did not get separate engines: selected=%d sibling=%d", engineID, siblingEngine)
+	}
+	evict(sibling.Key.ProjectID)
+	appendCompactionTestEvents(t, otherWriter, coordinator, sibling, siblingCheckpoint, 10, 1)
+	siblingEvents := []string{"batch-9-first", "batch-9-second", "batch-10-first", "batch-10-second"}
+	if phases := read(sibling.Key.ProjectID, siblingEvents...); phases["catalog_cache_fill"] == 0 || phases["catalog_cache_hit"] != 0 {
+		t.Fatalf("query reused a detached catalog for a changed head: %v", phases)
+	} else {
+		siblingEngine = phases["engine_publish"]
 	}
 
 	olderHead, err := store.lookupHostedQueryHead(ctx, project)
@@ -201,6 +225,7 @@ FROM meta.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1`)).Scan(&id, &next
 		t.Fatalf("file retirement did not replace engine %d: %v", engineID, phases)
 	}
 	readCount("0")
+	evict(project)
 
 	fence := owner.Fence(selected.StreamID)
 	seal, err := writer.SealHostedProject(ctx, fence)
@@ -217,6 +242,9 @@ FROM meta.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1`)).Scan(&id, &next
 		}
 	}
 	requireDenied(project, "sealed")
+	if store.queryImages.idle[project] != nil {
+		t.Fatal("sealed project retained its detached catalog")
+	}
 	if err := writer.AcknowledgeNativeEffects(ctx, fence, selected, seal.FinalSequence); err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +255,7 @@ FROM meta.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1`)).Scan(&id, &next
 		t.Fatal(err)
 	}
 	requireDenied(project, "deleted")
-	if phases := read(sibling.Key.ProjectID, "batch-9-first", "batch-9-second"); phases["catalog_cache_hit"] != siblingEngine {
+	if phases := read(sibling.Key.ProjectID, siblingEvents...); phases["catalog_cache_hit"] != siblingEngine {
 		t.Fatalf("selected project removal disturbed sibling engine %d: %v", siblingEngine, phases)
 	}
 	const updateFingerprint = `UPDATE pc_native_sources SET fingerprint=$1 WHERE source_id=$2`

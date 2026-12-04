@@ -45,6 +45,7 @@ type DuckLakeStore struct {
 	directBuffers    *semaphore.Weighted
 	directPUTSlots   chan struct{}
 	queryParquet     *hostedQueryParquetCache
+	queryImages      *hostedQueryImages
 	engineMetrics    atomic.Pointer[hostedEngineMetrics]
 	// cacheBudget bounds the external file cache bytes that resident engines
 	// last reported together. Zero disables the check.
@@ -72,8 +73,9 @@ type ProjectLake struct {
 
 type projectLease struct{ started time.Time }
 type projectOpening struct {
-	done chan struct{}
-	err  error
+	done             chan struct{}
+	err              error
+	queryInvalidated bool
 }
 
 func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
@@ -216,6 +218,12 @@ func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
 			slog.Warn("hosted query disk cache unavailable")
 		}
 	}
+	if config.Hosted && s.SharedCatalog != nil && s.Remote != nil {
+		s.queryImages, err = newHostedQueryImages(root, config.Encrypted)
+		if err != nil {
+			slog.Warn("hosted query catalog disk cache unavailable")
+		}
+	}
 	processExtensions.prepare(s.duckDBExtensions())
 	return s, nil
 }
@@ -353,18 +361,18 @@ func (s *DuckLakeStore) leaseProjectModeLocked(ctx context.Context, project stri
 		}
 		return p, release, nil
 	}
-	if err := s.reserveHostedEngineLocked(nil); err != nil {
+	if err := s.reserveHostedEngineLocked(nil, false); err != nil {
 		return nil, nil, err
 	}
 	if len(s.Projects)+len(s.opening) >= s.Config.MaxOpenProjects {
-		oldest := s.oldestIdleProjectLocked(nil)
+		oldest := s.oldestIdleProjectLocked(nil, false)
 		if oldest == "" {
 			if s.Config.Hosted {
 				return nil, nil, ErrHostedEngineMemory
 			}
 			return nil, nil, apierr.Detailed(429, "active_project_limit", "DuckLake active project limit reached", "Retry after active project work finishes. The deployment operator can adjust the resident-project limit if memory allows.", "")
 		}
-		if err := s.closeIdleProjectLocked(oldest); err != nil {
+		if err := s.closeIdleProjectLocked(oldest, true); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -1066,6 +1074,9 @@ func (s *DuckLakeStore) Close() error {
 	var err error
 	for _, p := range s.Projects {
 		err = errors.Join(err, p.close())
+	}
+	if s.queryImages != nil {
+		err = errors.Join(err, os.RemoveAll(s.queryImages.dir))
 	}
 	if s.queryParquet != nil {
 		err = errors.Join(err, s.queryParquet.Close())

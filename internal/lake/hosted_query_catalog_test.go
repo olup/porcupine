@@ -43,6 +43,11 @@ func TestSharedHostedQueryCatalogRefresh(t *testing.T) {
 		Remote:        &DuckLakeObjectStore{Namespace: "native/" + source + "/", Config: DuckLakeS3Config{Bucket: "fixture"}},
 		registry:      &postgresNativeRegistry{db: metadata, source: source, fingerprint: "fixture"},
 	}
+	store.queryImages, err = newHostedQueryImages(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	image := store.queryImages.allocate()
 	for _, stmt := range []struct {
 		sql  string
 		args []any
@@ -103,7 +108,7 @@ func TestSharedHostedQueryCatalogRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Rename(directory+"-hidden", directory) })
-	catalog, err := newHostedQueryCatalog(ctx, reader, store, old, directory, nil)
+	catalog, err := newHostedQueryCatalog(ctx, reader, store, old, directory, nil, image)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,4 +177,21 @@ func TestSharedHostedQueryCatalogRefresh(t *testing.T) {
 	check(`SELECT count(*) FROM query_metadata.ducklake_delete_file`, 0)
 	check(`SELECT count(*) FROM query_metadata.ducklake_data_file`, 3)
 	check(definitionOID, retainedDefinition)
+
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	image.head, image.clone = catalog.head, catalog.clone
+	image.basePath, image.rebase = catalog.basePath, true
+	store.queryImages.keep(image)
+	// A cold image match must not borrow a PostgreSQL connection.
+	if err := metadata.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reader = open("ducklake", "httpfs")
+	if _, err := newHostedQueryCatalog(ctx, reader, store, afterRewrite, directory, nil, store.queryImages.take(project)); err != nil {
+		t.Fatal("reattach encrypted DuckLake catalog", err)
+	}
+	check(`SELECT sum(id) FROM lake.current_events`, 21)
+	check(`SELECT count(*) FROM query_metadata.ducklake_data_file`, 3)
 }
