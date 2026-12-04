@@ -3,6 +3,7 @@ package lake
 import (
 	"context"
 	"database/sql"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -81,6 +82,21 @@ INSERT INTO ` + schema + `.ducklake_partition_info VALUES(1,1,NULL);`)
 	if !raw.pair.Equal(at.Add(time.Minute)) || !raw.singleton.Equal(at.Add(-2*time.Hour+hostedCompactionTierOneAge)) {
 		t.Fatal("wrong raw pair and singleton deadlines", raw)
 	}
+	seed(264, 1, 1, 2_000, 100_000, "4", "")
+	seed(265, 1, 1, 2_000, 100_000, "4", "-compact-1")
+	seed(266, 1, 1, 2_000, 100_000, "4", "")
+	seed(267, 1, 1, hostedCompactionSweepEvents/2+1, 100_000, "4", "-compact-2")
+	seed(268, 1, 1, 2_000, hostedCompactionSweepBytes/2+1, "4", "-compact-2")
+	exec(`UPDATE ` + schema + `.ducklake_data_file SET partial_max=3 WHERE data_file_id=266`)
+	unit, _, err := registry.planHostedCompaction(ctx, catalog.CatalogID, at, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []int64{256, 257, 258, 259, 260, 261, 262, 263, 264, 265}; unit.tier != 2 || !slices.Equal(unit.fileIDs, want) {
+		t.Fatalf("daily sweep planned %#v, want mixed inputs %v", unit, want)
+	}
+	exec(`UPDATE ` + schema + `.ducklake_data_file SET end_snapshot=3 WHERE data_file_id BETWEEN 256 AND 268`)
+
 	seed(66, 1, 3, 60, 16_000, "2", "")
 	plan(false, 1, 65, 2)
 	exec(`UPDATE ` + schema + `.ducklake_data_file SET end_snapshot=3 WHERE data_file_id IN (65,66)`)
@@ -107,6 +123,17 @@ INSERT INTO ` + schema + `.ducklake_partition_info VALUES(1,1,NULL);`)
 	exec(`UPDATE ` + schema + `.ducklake_data_file SET end_snapshot=3 WHERE data_file_id>=1024`)
 	seed(2048, 3, 1, 500, hostedCompactionInputBytes, "7", "-compact-1")
 	plan(false, 2, 2048, 2)
+
+	// Each sweep unit is capped by its aggregate row count, byte count and fan-in.
+	exec(`UPDATE ` + schema + `.ducklake_data_file SET end_snapshot=3`)
+	seed(3072, 20, 1, 5_000, 120_000, "8", "")
+	plan(true, 2, 3072, 9)
+	exec(`UPDATE ` + schema + `.ducklake_data_file SET end_snapshot=3 WHERE data_file_id>=3072`)
+	seed(4096, 12, 1, 1_000, 3<<20, "9", "")
+	plan(true, 2, 4096, 2)
+	exec(`UPDATE ` + schema + `.ducklake_data_file SET end_snapshot=3 WHERE data_file_id>=4096`)
+	seed(8192, hostedCompactionSweepFiles+1, 1, 500, 60_000, "10", "")
+	plan(true, 2, 8192, hostedCompactionSweepFiles)
 }
 
 func TestSharedPostgresHostedCompactionThresholdWake(t *testing.T) {

@@ -24,6 +24,10 @@ const (
 	hostedCompactionHeadsRows     = 300_000
 	hostedCompactionSweep         = 24 * time.Hour
 	hostedCompactionSweepAge      = time.Hour
+	hostedCompactionSweepFiles    = 32
+	hostedCompactionSweepBytes    = 8 << 20
+	hostedCompactionSweepEvents   = 48_000
+	hostedCompactionSweepHeads    = 120_000
 )
 
 type hostedCompactionPlan struct {
@@ -43,10 +47,9 @@ type hostedCompactionRawSchedule struct {
 	singleton time.Time
 }
 
-// The planner reads catalog metadata only. It orders the groups by their
-// oldest input, so a busy month cannot keep an older eligible group waiting.
-// Tier-2 outputs are final. Native compaction outputs can join tier 2 when
-// DuckLake identifies them by their partial snapshot metadata.
+// The planner reads catalog metadata only. The daily sweep can combine old
+// files across tiers. Normal live work keeps tier-2 outputs out of the input
+// set to avoid re-encoding them as each new flush arrives.
 func (r *postgresNativeRegistry) planHostedCompaction(ctx context.Context, catalogID string, at time.Time, sweep bool) (unit hostedCompactionUnit, raw hostedCompactionRawSchedule, err error) {
 	ctx, cancel := r.metadataContext(ctx)
 	defer cancel()
@@ -56,7 +59,8 @@ func (r *postgresNativeRegistry) planHostedCompaction(ctx context.Context, catal
 	err = r.db.QueryRowContext(ctx, strings.ReplaceAll(hostedCompactionPlanSQL, "meta.", schema+"."), directCatalogArgs([]any{
 		hostedCompactionInputBytes, hostedCompactionUnitBytes, hostedCompactionEventsRows, hostedCompactionHeadsRows,
 		hostedCompactionTierOneFiles, at.Add(-hostedCompactionTierOneAge), hostedCompactionTierTwoFiles,
-		sweep, at.Add(-hostedCompactionSweepAge),
+		sweep, at.Add(-hostedCompactionSweepAge), hostedCompactionSweepFiles, hostedCompactionSweepBytes,
+		hostedCompactionSweepEvents, hostedCompactionSweepHeads,
 	})...).Scan(&unit.table, &unit.tier, &fileIDs, &unit.bytes, &pairTime, &singletonTime)
 	if err != nil {
 		return unit, raw, hostedCompactionInventoryError(err)
@@ -124,9 +128,11 @@ func hostedCompactionInventoryError(err error) error {
 
 const hostedCompactionPlanSQL = `
 WITH active AS MATERIALIZED (
- SELECT t.table_name,d.table_id,d.data_file_id,d.begin_snapshot,d.file_size_bytes,d.record_count,d.partition_id,
+ SELECT t.table_name,d.table_id,d.data_file_id,d.begin_snapshot,d.partial_max,d.file_size_bytes,d.record_count,d.partition_id,
+   right(d.path,18)='-compact-2.parquet' AS final,
    CASE WHEN right(d.path,18)='-compact-1.parquet' OR d.partial_max IS NOT NULL THEN 2 ELSE 1 END AS tier,
-   CASE WHEN t.table_name='current_events' THEN $3::bigint ELSE $4::bigint END AS max_rows
+   CASE WHEN t.table_name='current_events' THEN $3::bigint ELSE $4::bigint END AS live_rows,
+   CASE WHEN t.table_name='current_events' THEN $12::bigint ELSE $13::bigint END AS sweep_rows
  FROM meta.ducklake_table t
  JOIN meta.ducklake_data_file d USING(table_id)
  WHERE t.end_snapshot IS NULL AND t.table_name IN ('current_events','heads')
@@ -134,7 +140,7 @@ WITH active AS MATERIALIZED (
    AND d.record_count BETWEEN 1 AND
      (CASE WHEN t.table_name='current_events' THEN $3::bigint ELSE $4::bigint END)/2
    AND d.file_format='parquet' AND d.encryption_key IS NULL AND d.mapping_id IS NULL
-   AND right(d.path,18)<>'-compact-2.parquet'
+   AND ($8 OR right(d.path,18)<>'-compact-2.parquet')
    AND NOT EXISTS(SELECT 1 FROM meta.ducklake_delete_file x WHERE x.table_id=d.table_id AND x.data_file_id=d.data_file_id)
 ), partitions AS (
  SELECT v.table_id,v.data_file_id,array_agg(v.partition_value ORDER BY v.partition_key_index) AS parts,
@@ -145,43 +151,45 @@ WITH active AS MATERIALIZED (
  GROUP BY v.table_id,v.data_file_id
 ), inputs AS (
  SELECT d.*,p.parts,s.snapshot_time,
-   d.tier=2 AND $8 AND (s.snapshot_time IS NULL OR s.snapshot_time <= $9) AS old_tier_two
+   $8 AND (s.snapshot_time IS NULL OR s.snapshot_time <= $9) AS old
  FROM active d
  LEFT JOIN partitions p USING(table_id,data_file_id)
- LEFT JOIN meta.ducklake_snapshot s ON (d.tier=1 OR $8) AND s.snapshot_id=d.begin_snapshot
+ LEFT JOIN meta.ducklake_snapshot s ON (d.tier=1 OR $8) AND s.snapshot_id=coalesce(d.partial_max,d.begin_snapshot)
  WHERE (d.table_name='heads' AND d.partition_id IS NULL) OR
    (d.table_name='current_events' AND p.indexes=ARRAY[0,1]::bigint[]
     AND p.parts[1] ~ '^[0-9]{1,4}$' AND p.parts[2] ~ '^([1-9]|1[012])$'
     AND EXISTS(SELECT 1 FROM meta.ducklake_partition_info i
       WHERE i.table_id=d.table_id AND i.partition_id=d.partition_id AND i.end_snapshot IS NULL))
 ), ordered AS (
- SELECT inputs.*,CASE WHEN tier=1 THEN $5::bigint ELSE $7::bigint END AS max_files,
+ SELECT inputs.*,limits.*,
    row_number() OVER files AS rank,
    sum(file_size_bytes) OVER files AS bytes_so_far,
    sum(record_count) OVER files AS rows_so_far
  FROM inputs
- WINDOW files AS (PARTITION BY table_name,partition_id,parts,tier ORDER BY begin_snapshot,data_file_id)
+ CROSS JOIN LATERAL (VALUES
+   (tier,CASE WHEN tier=1 THEN $5::bigint ELSE $7::bigint END,$2::bigint,live_rows,NOT final),
+   (3,$10::bigint,$11::bigint,sweep_rows,old AND file_size_bytes<=$11/2 AND record_count<=sweep_rows/2)
+ ) AS limits(group_tier,max_files,max_bytes,max_rows,eligible)
+ WHERE eligible
+ WINDOW files AS (PARTITION BY table_name,partition_id,parts,group_tier ORDER BY begin_snapshot,data_file_id)
 ), groups AS (
- SELECT table_name,tier,min(begin_snapshot) AS oldest,
+ SELECT table_name,group_tier,min(begin_snapshot) AS oldest,
    array_agg(data_file_id ORDER BY rank) FILTER (WHERE fits) AS files,
    sum(file_size_bytes) FILTER (WHERE fits)::bigint AS bytes,
-   array_agg(data_file_id ORDER BY rank) FILTER (WHERE fits AND old_tier_two) AS aged_files,
-   sum(file_size_bytes) FILTER (WHERE fits AND old_tier_two)::bigint AS aged_bytes,
-   min(coalesce(snapshot_time,$6)) FILTER (WHERE fits AND tier=1) AS raw_oldest,
+   min(coalesce(snapshot_time,$6)) FILTER (WHERE fits AND group_tier=1) AS raw_oldest,
    count(*) FILTER (WHERE fits)>= max(max_files) OR bool_or(NOT fits)
-     OR sum(file_size_bytes) FILTER (WHERE fits)>= $2
+     OR sum(file_size_bytes) FILTER (WHERE fits)>= max(max_bytes)
      OR sum(record_count) FILTER (WHERE fits)>= max(max_rows) AS threshold
  FROM (
-   SELECT *,rank <= max_files AND bytes_so_far <= $2 AND rows_so_far <= max_rows AS fits
+   SELECT *,rank <= max_files AND bytes_so_far <= max_bytes AND rows_so_far <= max_rows AS fits
    FROM ordered
    WHERE rank <= max_files+1
- ) bounded GROUP BY table_name,partition_id,parts,tier
+ ) bounded GROUP BY table_name,partition_id,parts,group_tier
 ), ready AS (
- SELECT table_name,tier,to_json(CASE WHEN tier=1 OR threshold THEN files ELSE aged_files END) AS file_ids,
-   CASE WHEN tier=1 OR threshold THEN bytes ELSE aged_bytes END AS bytes
+ SELECT table_name,least(group_tier,2) AS tier,to_json(files) AS file_ids,bytes
  FROM groups
- WHERE cardinality(files)>=2 AND (threshold OR raw_oldest<=$6 OR cardinality(aged_files)>=2)
- ORDER BY oldest, table_name, tier, files[1] LIMIT 1
+ WHERE cardinality(files)>=2 AND (group_tier=3 OR threshold OR raw_oldest<=$6)
+ ORDER BY group_tier=3 DESC,oldest,table_name,group_tier,files[1] LIMIT 1
 ), waiting AS (
  SELECT min(raw_oldest) FILTER (WHERE cardinality(files)>=2 AND raw_oldest>$6) AS pair_time,
    min(raw_oldest) FILTER (WHERE cardinality(files)=1) AS singleton_time
