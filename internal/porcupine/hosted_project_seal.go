@@ -144,10 +144,11 @@ func (f *hostedLiveFlusher) verifyNoHostedCatalogEvidence(ctx context.Context, p
 	var hasEvidence bool
 	err := f.publisher.control.QueryRowContext(ctx, `SELECT EXISTS (
  SELECT 1 FROM pipeline_effect_streams WHERE project_id=$1
+ UNION ALL SELECT 1 FROM pipeline_effect_reservations WHERE project_id=$1
  UNION ALL SELECT 1 FROM hosted_mutation_projects WHERE project_id=$1
  UNION ALL SELECT 1 FROM hosted_mutation_intents WHERE project_id=$1
  UNION ALL SELECT 1 FROM import_uploads j JOIN import_upload_files f ON f.job_id=j.id
- WHERE j.project_id=$1 AND (f.generation<>0 OR f.parser_key<>'')
+ WHERE j.project_id=$1 AND (f.generation<>0 OR f.parser_key<>'' OR f.offset_bytes>0 OR f.rows>0)
 )`, project).Scan(&hasEvidence)
 	if err == nil && hasEvidence {
 		return lakeapi.ErrNativeEvidenceGap

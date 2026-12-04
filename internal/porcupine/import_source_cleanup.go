@@ -155,6 +155,21 @@ func (m *importManager) cleanupImportSourceScope(ctx context.Context, c importSo
 	if err := m.sourceRecoveryFloor(ctx, c.MarkedAt); err != nil {
 		return errors.Join(err, m.postponeImportSourceCleanup(ctx, c.Scope, c.Revision, m.rules.clock().Add(time.Minute)))
 	}
+	if m.hosted != nil && !c.ParserComplete {
+		var deleting bool
+		if err := m.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM project_deletions WHERE project_id=$1)`, c.Scope.ProjectID).Scan(&deleting); err != nil {
+			return err
+		}
+		// Sealed project cleanup already owns every native parser scope and
+		// holds the coordinator. Terminal jobs on active projects use a
+		// separate bounded acquisition, never recursively take that session.
+		if !deleting {
+			if err := m.cleanupTerminalImportParsers(ctx, c); err != nil {
+				return err
+			}
+			return errImportSourceCleanupPending
+		}
+	}
 	empty, err := sweepImportSourceArtifacts(ctx, m.sourceStore, c.Scope, "")
 	if err != nil {
 		return err

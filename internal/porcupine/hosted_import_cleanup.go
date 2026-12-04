@@ -14,7 +14,7 @@ func (s *Service) hostedImportCleanupObjects(ctx context.Context, scope lakeapi.
 		var hasCheckpoint bool
 		err := s.control.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM import_upload_files f
 JOIN import_uploads u ON u.id=f.job_id WHERE u.project_id=$1
-AND (f.generation<>0 OR f.parser_key<>''))`, scope.Key.ProjectID).Scan(&hasCheckpoint)
+AND (f.generation<>0 OR f.parser_key<>'' OR f.offset_bytes>0 OR f.rows>0))`, scope.Key.ProjectID).Scan(&hasCheckpoint)
 		if err != nil {
 			return nil, err
 		}

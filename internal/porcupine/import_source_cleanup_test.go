@@ -209,3 +209,65 @@ func TestImportSourceCleanupWaitsForJournalDelivery(t *testing.T) {
 		t.Fatal(state, err)
 	}
 }
+
+func TestImportSourceCleanupRetiredIntentKeepsRegisteredRetry(t *testing.T) {
+	t.Parallel()
+	m, actor, clock := importMetadataFixture(t, false)
+	m.service.control = m.control.(*sql.DB)
+	data := []byte("{}\n")
+	manifest, block := importTestSource(t, "native", "events.jsonl", "events", data)
+	job, err := m.createJob(t.Context(), "p", actor, importCreateRequest{Manifest: manifest, IdempotencyKey: "retired"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := m.beginBlockWrite(t.Context(), "p", job.ID, job.Files[0].ID, actor, block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(w importBlockWrite) importsource.Ref {
+		t.Helper()
+		ref, err := m.sourceStore.PutImmutable(t.Context(), importsource.Write{Scope: w.Scope, IntentID: w.IntentID, FileID: w.FileID, Ordinal: w.Block.Ordinal, SHA256: w.Block.EncodedSHA256, Bytes: w.Block.EncodedBytes}, bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ref
+	}
+	lost := put(first)
+	if err := m.retireBlockWrite(t.Context(), first, "upload_failed"); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := m.beginBlockWrite(t.Context(), "p", job.ID, job.Files[0].ID, actor, block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retained := put(retry)
+	if err := m.registerBlock(t.Context(), retry, retained, actor); err != nil {
+		t.Fatal(err)
+	}
+	clock.Add((importSourceWriteTimeout + 2*importSourceLateWriteWindow).Milliseconds())
+	for range 2 {
+		if err := m.cleanupRetiredImportWrites(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var complete int
+	if err := m.db.QueryRow(`SELECT cleanup_complete FROM import_source_writes WHERE id=$1`, first.IntentID).Scan(&complete); err != nil || complete != 0 {
+		t.Fatal("first scan prematurely settled", complete, err)
+	}
+	clock.Add((2 * importSourceLateWriteWindow).Milliseconds())
+	if err := m.cleanupRetiredImportWrites(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.db.QueryRow(`SELECT cleanup_complete FROM import_source_writes WHERE id=$1`, first.IntentID).Scan(&complete); err != nil || complete != 1 {
+		t.Fatal(complete, err)
+	}
+	if reader, err := m.sourceStore.Open(t.Context(), first.Scope, lost); err == nil {
+		reader.Close()
+		t.Fatal("retired orphan remains")
+	}
+	reader, err := m.sourceStore.Open(t.Context(), retry.Scope, retained)
+	if err != nil {
+		t.Fatal("registered retry removed", err)
+	}
+	reader.Close()
+}
