@@ -61,31 +61,53 @@ func (f *hostedLiveFlusher) acknowledgeHostedEffects(ctx context.Context, fence 
 }
 
 func hostedRecoveryProjects(ctx context.Context, db *sql.DB, after string) ([]string, error) {
+	projects, reclaim, err := readHostedRecoveryProjects(ctx, db, after, true)
+	if err != nil || !reclaim {
+		return projects, err
+	}
 	if err := reclaimExpiredHostedIncarnations(ctx, db); err != nil {
 		return nil, err
 	}
-	rows, err := db.QueryContext(ctx, `SELECT r.project_id FROM (
+	// Reclaim can enqueue projects and reset their retry times. Read those
+	// changes in a new statement snapshot before advancing the cursor.
+	projects, _, err = readHostedRecoveryProjects(ctx, db, after, false)
+	return projects, err
+}
+
+func readHostedRecoveryProjects(ctx context.Context, db *sql.DB, after string, checkIncarnations bool) ([]string, bool, error) {
+	check := 0
+	if checkIncarnations {
+		check = 1
+	}
+	rows, err := db.QueryContext(ctx, `SELECT lease.reclaim, candidates.project_id FROM (
+ SELECT $2::integer=1 AND EXISTS(SELECT 1 FROM hosted_worker_incarnations WHERE reclaim_after<statement_timestamp()) AS reclaim
+) lease LEFT JOIN LATERAL (
+SELECT r.project_id FROM (
 SELECT project_id FROM hosted_recovery_pending WHERE project_id>$1
 UNION SELECT project_id FROM pipeline_effect_reservations WHERE project_id>$1
 UNION SELECT project_id FROM import_uploads WHERE project_id>$1 AND state IN ('queued','processing') AND source_generation<>''
 ) r JOIN projects p ON p.id=r.project_id
 LEFT JOIN hosted_recovery_pending pending ON pending.project_id=r.project_id
-WHERE (pending.retry_at IS NULL OR pending.retry_at<=clock_timestamp())
+WHERE NOT lease.reclaim AND (pending.retry_at IS NULL OR pending.retry_at<=clock_timestamp())
 AND NOT EXISTS(SELECT 1 FROM project_deletions WHERE project_id=r.project_id)
-AND NOT EXISTS(SELECT 1 FROM tenant_deletions WHERE tenant_id=p.tenant_id) ORDER BY r.project_id LIMIT 32`, after)
+AND NOT EXISTS(SELECT 1 FROM tenant_deletions WHERE tenant_id=p.tenant_id) ORDER BY r.project_id LIMIT 32
+) candidates ON true ORDER BY candidates.project_id`, after, check)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 	var projects []string
+	var reclaim bool
 	for rows.Next() {
-		var project string
-		if err := rows.Scan(&project); err != nil {
-			return nil, err
+		var project sql.NullString
+		if err := rows.Scan(&reclaim, &project); err != nil {
+			return nil, false, err
 		}
-		projects = append(projects, project)
+		if project.Valid {
+			projects = append(projects, project.String)
+		}
 	}
-	return projects, rows.Err()
+	return projects, reclaim, rows.Err()
 }
 
 func (s *Service) startHostedRecovery(interval time.Duration) {

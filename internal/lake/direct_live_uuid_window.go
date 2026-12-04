@@ -53,16 +53,73 @@ func decodeDirectLiveUUIDWindow(snapshot sql.NullInt64, raw []byte) (directLiveU
 	return window, nil
 }
 
+type directLiveFileMutation struct {
+	files, retired, stats string
+	claimArgs             []any
+}
+
+// The prepared statistics and pinned snapshot come from the same read. A
+// DuckLake writer must claim this snapshot before changing the statistics,
+// so a successful claim makes the prepared merge current.
+const directLiveCommitClaimCTEs = directSnapshotHeadCTE + `, claimed AS (
+ INSERT INTO meta.ducklake_snapshot(snapshot_id,snapshot_time,schema_version,next_catalog_id,next_file_id)
+ SELECT snapshot_id+1,clock_timestamp(),schema_version,next_catalog_id,$23 FROM latest
+ WHERE snapshot_id=$4::bigint-1 AND schema_version=$19 AND next_catalog_id=$20 AND next_file_id=$21 AND snapshot_time=$22
+ RETURNING snapshot_id
+), changed AS (
+ INSERT INTO meta.ducklake_snapshot_changes(snapshot_id,changes_made,author,commit_extra_info)
+ SELECT snapshot_id,$24,CASE WHEN $25<>'' THEN 'porcupine-bookkeeping-v1' END,nullif($25,'') FROM claimed
+ RETURNING snapshot_id
+), `
+
 // Persist the UUID watermark, duplicate receipt or completed uploads together.
 // A UUID refreshed in this batch is excluded from pruning so one statement
 // never updates and deletes the same row.
 func (s *DuckLakeStore) writeDirectLiveIndex(ctx context.Context, tx *sql.Tx, p *directPreparedLive, snapshot int64, completedUploads int) (int64, error) {
-	scope := p.member.Batch.Scope
+	return s.writeDirectLiveMetadata(ctx, tx, p, snapshot, completedUploads, nil)
+}
+
+func (s *DuckLakeStore) writeDirectLiveMetadata(ctx context.Context, tx *sql.Tx, p *directPreparedLive, snapshot int64,
+	completedUploads int, mutation *directLiveFileMutation) (int64, error) {
+	mutationSQL := directLiveMutationSQL(p, snapshot, mutation)
 	if completedUploads > 0 {
-		if _, err := s.directUploadRegistry(scope, p.fence); err != nil {
+		if _, err := s.directUploadRegistry(p.member.Batch.Scope, p.fence); err != nil {
 			return 0, err
 		}
 	}
+	p.stats.AttemptedPGStatements++
+	var result directLiveMutationResult
+	err := tx.QueryRowContext(ctx, "WITH "+mutationSQL.ctes+" SELECT "+mutationSQL.result,
+		directCatalogArgs(mutationSQL.args)...).Scan(&result.scopeID, &result.uploaded, &result.snapshotClaimed)
+	if err != nil {
+		return 0, directSnapshotWriteError(err)
+	}
+	return result.scopeID.Int64, result.validate(completedUploads)
+}
+
+type directLiveMutationResult struct {
+	scopeID         sql.NullInt64
+	uploaded        int
+	snapshotClaimed bool
+}
+
+func (r directLiveMutationResult) validate(completedUploads int) error {
+	if !r.snapshotClaimed {
+		return errDirectSnapshotConflict
+	}
+	if !r.scopeID.Valid || r.uploaded != completedUploads {
+		return ErrProjectWriteFenceStale
+	}
+	return nil
+}
+
+type directLiveMutationQuery struct {
+	ctes, result string
+	args         []any
+}
+
+func directLiveMutationSQL(p *directPreparedLive, snapshot int64, mutation *directLiveFileMutation) directLiveMutationQuery {
+	scope := p.member.Batch.Scope
 	cutoff := p.now.Add(-p.window)
 	uuids := make([][]byte, 0, len(p.effective))
 	admitted := make([]time.Time, 0, len(p.effective))
@@ -87,12 +144,34 @@ func (s *DuckLakeStore) writeDirectLiveIndex(ctx context.Context, tx *sql.Tx, p 
 	if len(p.effective) > 0 {
 		limit = max(directLiveUUIDPruneLimit, 2*len(p.effective))
 	}
-	p.stats.AttemptedPGStatements++
-	var scopeID int64
-	var uploaded int
-	err := tx.QueryRowContext(ctx, `WITH position AS (
+	args := []any{scope.Key.SourceID, scope.Key.ProjectID, scope.StreamID,
+		snapshot, int64(p.window), uuids, admitted, cutoff, limit, p.member.Batch.ID, p.duplicateFingerprint,
+		scope.CatalogID, p.fence.Epoch, p.fence.AcquisitionID, p.attemptID}
+	prefix, guard, claimed := "", "", "true"
+	files, retired, statistics := "$16", "$17", "$18"
+	if mutation != nil && len(mutation.claimArgs) > 0 {
+		prefix = p.catalog.sql(directLiveCommitClaimCTEs)
+		claimed = "EXISTS (SELECT FROM changed)"
+		guard = " WHERE " + claimed
+		files = "(SELECT $16::jsonb FROM changed)"
+		retired = "(SELECT $17::jsonb FROM changed)"
+		statistics = "(SELECT $18::jsonb FROM changed)"
+	}
+	ctes := prefix + directLiveIndexCTEs(incoming, guard)
+	if mutation != nil {
+		ctes += p.catalog.sql(", " + directRegisterFileCTEs("$4", files, retired, statistics) +
+			directFilePartitionCTE + ", file_stats AS (" + directWriteFileStatsSQL + ")")
+		args = append(args, mutation.files, mutation.retired, mutation.stats)
+		args = append(args, mutation.claimArgs...)
+	}
+	return directLiveMutationQuery{ctes: ctes, args: args,
+		result: "(SELECT scope_id FROM position),(SELECT count(*) FROM uploads)," + claimed}
+}
+
+func directLiveIndexCTEs(incoming, guard string) string {
+	return `position AS (
  INSERT INTO pc_native_direct_live_positions(source_id,project_id,stream_id,snapshot_id,retention_ns)
- VALUES($1,$2,$3,$4,$5) ON CONFLICT(source_id,project_id,stream_id) DO UPDATE SET
+ SELECT $1,$2,$3,$4,$5` + guard + ` ON CONFLICT(source_id,project_id,stream_id) DO UPDATE SET
  snapshot_id=excluded.snapshot_id,retention_ns=excluded.retention_ns
  WHERE pc_native_direct_live_positions.snapshot_id<=excluded.snapshot_id RETURNING scope_id
 ), pruned AS (
@@ -103,7 +182,7 @@ func (s *DuckLakeStore) writeDirectLiveIndex(ctx context.Context, tx *sql.Tx, p 
  ))
 ), indexed AS (
  INSERT INTO pc_native_direct_live_uuids(scope_id,uuid,admitted_at)
- `+incoming+`
+ ` + incoming + `
 ), receipt AS (
  INSERT INTO pc_native_direct_live_duplicates(source_id,project_id,stream_id,batch_id,fingerprint)
  SELECT $1,$2,$3,$10,$11 FROM position WHERE $11<>''
@@ -112,14 +191,7 @@ func (s *DuckLakeStore) writeDirectLiveIndex(ctx context.Context, tx *sql.Tx, p 
  AND catalog_id=$12 AND fence_epoch=$13 AND fence_nonce=$14 AND attempt_id=$15 AND NOT retired AND state='uploaded'
  AND EXISTS(SELECT 1 FROM position)
  RETURNING 1
-)
-SELECT scope_id,(SELECT count(*) FROM uploads) FROM position`, scope.Key.SourceID, scope.Key.ProjectID, scope.StreamID,
-		snapshot, int64(p.window), uuids, admitted, cutoff, limit, p.member.Batch.ID, p.duplicateFingerprint,
-		scope.CatalogID, p.fence.Epoch, p.fence.AcquisitionID, p.attemptID).Scan(&scopeID, &uploaded)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && uploaded != completedUploads {
-		return 0, ErrProjectWriteFenceStale
-	}
-	return scopeID, err
+)`
 }
 
 func pruneDirectLiveUUIDs(ctx context.Context, db interface {

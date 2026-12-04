@@ -69,6 +69,10 @@ type hostedDirectFlushMember struct {
 func (f *hostedLiveFlusher) flushDirectLive(ctx context.Context, batches []acceptance.FlushBatch, results []error, fallbacks []string) {
 	started, cpu := time.Now(), hostedDirectCPUTime()
 	var stats lakeapi.DirectLiveCycleStats
+	trace := newHostedLiveTrace(ctx, batches)
+	if trace != nil {
+		defer func() { trace.log(ctx, "direct", started, stats, results, fallbacks) }()
+	}
 	defer func() {
 		f.metrics.observeDirectLiveCycle(batches, stats, time.Since(started), hostedDirectCPUTime()-cpu)
 	}()
@@ -110,7 +114,11 @@ func (f *hostedLiveFlusher) flushDirectLive(ctx context.Context, batches []accep
 		if errors.Is(err, context.DeadlineExceeded) {
 			timeouts = len(indices)
 		}
-		f.metrics.observeDirectLivePhase("preflight", time.Since(started), timeouts)
+		elapsed := time.Since(started)
+		if trace != nil {
+			trace.preflight = elapsed
+		}
+		f.metrics.observeDirectLivePhase("preflight", elapsed, timeouts)
 		return
 	}
 	var cleanupStarted time.Time
@@ -119,7 +127,11 @@ func (f *hostedLiveFlusher) flushDirectLive(ctx context.Context, batches []accep
 		_ = group.Release()
 		f.metrics.observeHostedFlushPhase("coordinator_held", time.Since(acquired))
 		if !cleanupStarted.IsZero() {
-			f.metrics.observeDirectLivePhase("cleanup", time.Since(cleanupStarted), cleanupTimeouts)
+			elapsed := time.Since(cleanupStarted)
+			if trace != nil {
+				trace.cleanup = elapsed
+			}
+			f.metrics.observeDirectLivePhase("cleanup", elapsed, cleanupTimeouts)
 		}
 	}()
 	if f.beginLiveFlush != nil {
@@ -155,7 +167,11 @@ func (f *hostedLiveFlusher) flushDirectLive(ctx context.Context, batches []accep
 		}
 		if member.prepared != nil {
 			readyMembers = append(readyMembers, i)
-			ready = append(ready, member.prepared.directMember())
+			direct := member.prepared.directMember()
+			if trace != nil {
+				direct.Timing = &trace.projects[index].DirectLiveMemberTiming
+			}
+			ready = append(ready, direct)
 		}
 	}
 	var preflightTimeouts int
@@ -164,7 +180,11 @@ func (f *hostedLiveFlusher) flushDirectLive(ctx context.Context, batches []accep
 			preflightTimeouts++
 		}
 	}
-	f.metrics.observeDirectLivePhase("preflight", time.Since(started), preflightTimeouts)
+	preflight := time.Since(started)
+	if trace != nil {
+		trace.preflight = preflight
+	}
+	f.metrics.observeDirectLivePhase("preflight", preflight, preflightTimeouts)
 	if len(ready) > 0 {
 		var outcomes []lakeapi.DirectLiveOutcome
 		publishing := make(map[string]*preparedHostedLiveCommit)
@@ -204,7 +224,11 @@ func (f *hostedLiveFlusher) flushDirectLive(ctx context.Context, batches []accep
 			}
 		}
 		if publish {
-			f.metrics.observeDirectLivePhase("publish", time.Since(publishStarted), publishTimeouts)
+			elapsed := time.Since(publishStarted)
+			if trace != nil {
+				trace.publish = elapsed
+			}
+			f.metrics.observeDirectLivePhase("publish", elapsed, publishTimeouts)
 		}
 	}
 
@@ -276,7 +300,11 @@ WHERE hosted_project_activity.project_id=returned.project_id AND hosted_project_
 	return err
 }
 
-func (f *hostedLiveFlusher) flushDirectFallback(ctx context.Context, batch acceptance.FlushBatch, reason string) error {
+func (f *hostedLiveFlusher) flushDirectFallback(ctx context.Context, batch acceptance.FlushBatch, reason string) (err error) {
+	if trace := newHostedLiveTrace(ctx, []acceptance.FlushBatch{batch}); trace != nil {
+		started := time.Now()
+		defer func() { trace.log(ctx, "duckdb", started, lakeapi.DirectLiveCycleStats{}, []error{err}, nil) }()
+	}
 	f.metrics.observeDirectLiveFallback(reason)
 	slog.WarnContext(ctx, "hosted live batch using DuckDB writer", "project_id", batch.ProjectID, "reason", reason)
 	return f.FlushLive(ctx, batch)

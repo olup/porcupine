@@ -53,35 +53,17 @@ func (s *Store) PublishSourceTotals(ctx context.Context, reports []SourceTotals)
 // PublishSourceTotalsTx joins the caller's durable effects transaction. It does
 // not commit; native evidence and the caller's checkpoint determine replay.
 func (s *Store) PublishSourceTotalsTx(ctx context.Context, tx *sql.Tx, reports []SourceTotals) error {
-	if len(reports) > 1000 {
-		return ErrTooLarge
+	reports, err := s.RetainedSourceTotals(reports)
+	if err != nil {
+		return err
 	}
 	for _, r := range reports {
-		if !validID(r.SourceID) || !validID(r.TenantID) || !validID(r.ProjectID) || !validDay(r.Day) || r.Revision < 1 || !r.Counters.Valid() || r.Unresolved < 0 || r.Unresolved > r.Counters.Queries {
-			return errors.New("invalid cumulative usage report")
-		}
-		if r.LastObserved != "" {
-			at, err := time.Parse(time.RFC3339Nano, r.LastObserved)
-			if err != nil || Stamp(at) != r.LastObserved {
-				return errors.New("invalid cumulative usage observation time")
-			}
-		}
-		if r.Day < Day(s.Clock().AddDate(0, 0, -s.Config.RetentionDays)) {
-			continue
-		}
 		args := []any{r.SourceID, r.TenantID, r.ProjectID, r.Day, r.Revision}
 		for _, v := range r.Counters.Values() {
 			args = append(args, v)
 		}
 		args = append(args, r.Unresolved, r.LastObserved)
-		set := []string{"revision=excluded.revision", "unresolved_queries=excluded.unresolved_queries", "last_observed_at=excluded.last_observed_at"}
-		where := []string{"usage_rollups.revision<excluded.revision"}
-		for _, c := range columns {
-			set = append(set, c+"=excluded."+c)
-			where = append(where, "usage_rollups."+c+"<=excluded."+c)
-		}
-		q := `INSERT INTO usage_rollups(source_id,tenant_id,project_id,day_start,revision,` + strings.Join(columns, ",") + `,unresolved_queries,last_observed_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT(source_id,tenant_id,project_id,day_start) DO UPDATE SET ` + strings.Join(set, ",") + ` WHERE ` + strings.Join(where, " AND ")
-		result, err := tx.ExecContext(ctx, q, args...)
+		result, err := tx.ExecContext(ctx, sourceTotalsFromValues, args...)
 		if err != nil {
 			return err
 		}
@@ -105,6 +87,49 @@ func (s *Store) PublishSourceTotalsTx(ctx context.Context, tx *sql.Tx, reports [
 		return ErrConflict
 	}
 	return nil
+}
+
+// RetainedSourceTotals validates reports and selects those within the store's
+// retention window. Native publication uses the same rules in its transaction.
+func (s *Store) RetainedSourceTotals(reports []SourceTotals) ([]SourceTotals, error) {
+	if len(reports) > 1000 {
+		return nil, ErrTooLarge
+	}
+	if len(reports) == 0 {
+		return nil, nil
+	}
+	cutoff := Day(s.Clock().AddDate(0, 0, -s.Config.RetentionDays))
+	retained := make([]SourceTotals, 0, len(reports))
+	for _, r := range reports {
+		if !validID(r.SourceID) || !validID(r.TenantID) || !validID(r.ProjectID) || !validDay(r.Day) || r.Revision < 1 || !r.Counters.Valid() || r.Unresolved < 0 || r.Unresolved > r.Counters.Queries {
+			return nil, errors.New("invalid cumulative usage report")
+		}
+		if r.LastObserved != "" {
+			at, err := time.Parse(time.RFC3339Nano, r.LastObserved)
+			if err != nil || Stamp(at) != r.LastObserved {
+				return nil, errors.New("invalid cumulative usage observation time")
+			}
+		}
+		if r.Day >= cutoff {
+			retained = append(retained, r)
+		}
+	}
+	return retained, nil
+}
+
+var sourceTotalsFromValues = SourceTotalsUpsertSQL(`VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`)
+
+// SourceTotalsUpsertSQL builds the cumulative upsert for a fixed SQL selector.
+// The selector supplies the scope, day, revision, counters in Values order,
+// unresolved queries, and observation time.
+func SourceTotalsUpsertSQL(selector string) string {
+	set := []string{"revision=excluded.revision", "unresolved_queries=excluded.unresolved_queries", "last_observed_at=excluded.last_observed_at"}
+	where := []string{"usage_rollups.revision<excluded.revision"}
+	for _, c := range columns {
+		set = append(set, c+"=excluded."+c)
+		where = append(where, "usage_rollups."+c+"<=excluded."+c)
+	}
+	return `INSERT INTO usage_rollups(source_id,tenant_id,project_id,day_start,revision,` + strings.Join(columns, ",") + `,unresolved_queries,last_observed_at) ` + selector + ` ON CONFLICT(source_id,tenant_id,project_id,day_start) DO UPDATE SET ` + strings.Join(set, ",") + ` WHERE ` + strings.Join(where, " AND ")
 }
 func (s *Store) RecordStorageSample(ctx context.Context, v StorageSample) error {
 	tx, err := s.DB.BeginTx(ctx, nil)

@@ -301,7 +301,7 @@ WITH files AS (
  SELECT data_file_id,table_id,begin_snapshot,path,true,'parquet',record_count,file_size_bytes,footer_size,
    row_id_start,partition_id,row_group_count,partial_max FROM files
  RETURNING data_file_id,table_id
-)`+directWriteFileStatsSQL), string(data))
+)`+directFilePartitionCTE+directWriteFileStatsSQL), string(data))
 	if err != nil {
 		return err
 	}

@@ -155,8 +155,9 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		}
 		buffer.FlushGroup = &acceptance.FlushGroupConfig{
 			Writer: h.flusher.FlushLiveGroup, MaxProjects: hostedDirectMaxProjects,
-			MaxBytes: 32 << 20, MaxDuration: 25 * time.Second,
+			MaxBytes: 32 << 20, MaxDuration: 25 * time.Second, BorrowProjectCapacity: true,
 		}
+		buffer.TraceFlushes = os.Getenv("PORCUPINE_TRACE_LIVE_FLUSHES") == "1"
 	}
 	s.imports.hosted = h.flusher
 	h.flusher.imports = s.imports
