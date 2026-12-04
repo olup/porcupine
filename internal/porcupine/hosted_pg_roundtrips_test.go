@@ -101,9 +101,9 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 	if preparationExchanges != 1 {
 		t.Errorf("warm preparation made %d PostgreSQL exchanges, want one for %d projects", preparationExchanges, projects)
 	}
-	// Both warmed paths use 15 statements. Allow an independent background
-	// statement and a prepare on a cold pooled connection.
-	const exchangeBudget, statementBudget = 17, 16
+	// Both warmed paths use 15 statements. An idle pooled connection may
+	// send a liveness probe, which is an exchange without a SQL command.
+	const exchangeBudget, statementBudget = 18, 15
 	if len(flush.exchanges) == 0 || len(flush.exchanges) > exchangeBudget || flush.statements > statementBudget {
 		t.Errorf("drain made %d PostgreSQL exchanges and %d statements, want at most %d and %d: %q",
 			len(flush.exchanges), flush.statements, exchangeBudget, statementBudget, flush.exchanges)
@@ -147,7 +147,7 @@ func (w *hostedPostgresWire) add(query string, message byte) {
 	if message != 'E' {
 		w.trace.exchanges = append(w.trace.exchanges, query)
 	}
-	if message != 'S' {
+	if message != 'S' && query != "-- ping" {
 		w.trace.statements++
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/jackc/pgx/v5"
 	"github.com/olup/porcupine/internal/event"
 	"github.com/olup/porcupine/internal/s3client"
 )
@@ -151,7 +152,7 @@ func (r *postgresNativeRegistry) writeDirectUploadGroup(ctx context.Context, que
 	}
 	ctx, cancel := r.metadataContext(ctx)
 	defer cancel()
-	rows, err := r.db.QueryContext(ctx, query, r.source, string(input))
+	rows, err := r.db.QueryContext(ctx, query, pgx.QueryExecModeExec, r.source, string(input))
 	if err != nil {
 		return nil, err
 	}

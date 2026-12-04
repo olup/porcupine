@@ -7,6 +7,7 @@ import (
 	"math"
 	"sort"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -92,7 +93,7 @@ SELECT h.classid IS NOT NULL,s.id IS NOT NULL,
  END
 FROM unnest($2::bigint[],$3::bigint[],$4::bigint[]) WITH ORDINALITY AS i(high,low,blocks,ord)
 LEFT JOIN held h ON h.classid=i.high AND h.objid=i.low
-LEFT JOIN sequence s ON true ORDER BY i.ord`, g.pid, highs, lows, blocks, SharedEventIDBlockSize)
+LEFT JOIN sequence s ON true ORDER BY i.ord`, pgx.QueryExecModeExec, g.pid, highs, lows, blocks, SharedEventIDBlockSize)
 	if err == nil {
 		array := pgtype.NewMap()
 		for position, i := range indices {
