@@ -155,6 +155,9 @@ func TestImportCancellationFencesNextBatchAndOtherProjectContinues(t *testing.T)
 	t.Parallel()
 	s := service(t, 10)
 	stopImportTestWorker(t, s)
+	policy := importer.DefaultBatchPolicy()
+	policy.MaxRows = 1
+	s.imports.batchPolicyOverride = &policy
 	a, _ := project(t, s)
 	b, _ := project(t, s)
 	_, token := key(t, s, []string{"imports:write", "events:write"}, []string{a, b})
@@ -164,9 +167,6 @@ func TestImportCancellationFencesNextBatchAndOtherProjectContinues(t *testing.T)
 		job := importTestCreate(t, s, project, token, "two-projects", manifest)
 		importTestPut(t, s, project, job, job.Files[0], token, block, data, 200)
 		importTestSubmit(t, s, project, token, job)
-		if _, err := s.db.Exec(`UPDATE import_uploads SET policy_json=json_set(policy_json,'$.MaxRows',1) WHERE id=$1`, job.ID); err != nil {
-			t.Fatal(err)
-		}
 		return job
 	}
 	ja, jb := create(a), create(b)
