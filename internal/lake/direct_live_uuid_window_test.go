@@ -54,17 +54,14 @@ func TestSharedNativeDirectLiveUUIDWindow(t *testing.T) {
 		}
 	}
 	store := &DuckLakeStore{}
-	var aID int64
 	withTx(func(tx *sql.Tx) {
 		prepared := directPreparedLive{
 			member: DirectLiveMember{Batch: LiveCommitBatch{Scope: a, ID: "batch"}}, now: now, window: window,
 			effective: []LiveCommitInput{binary, boundary, expired}, uuidInsertOnly: true,
 		}
-		id, err := store.writeDirectLiveIndex(ctx, tx, &prepared, 17, 0)
-		if err != nil {
+		if _, err := store.writeDirectLiveIndex(ctx, tx, &prepared, 17, 0); err != nil {
 			t.Fatal(err)
 		}
-		aID = id
 		prepared.effective, prepared.uuidInsertOnly = []LiveCommitInput{older}, false
 		if _, err := store.writeDirectLiveIndex(ctx, tx, &prepared, 17, 0); err != nil {
 			t.Fatal(err)
@@ -110,7 +107,7 @@ func TestSharedNativeDirectLiveUUIDWindow(t *testing.T) {
 	})
 	later := now.Add(window)
 	withTx(func(tx *sql.Tx) {
-		if more, err := pruneDirectLiveUUIDs(ctx, tx, aID, now, 1); err != nil || !more {
+		if more, err := pruneDirectLiveUUIDs(ctx, tx, a, later, 1); err != nil || !more {
 			t.Fatal("pruning did not report reaching its bound", more, err)
 		}
 		if _, known, err := loadDirectLiveUUIDsForTest(ctx, tx, a, []LiveCommitInput{binary, boundary}); err != nil || len(known) != 1 || !known[binary.Event.UUID].Equal(binary.AdmittedAt) {

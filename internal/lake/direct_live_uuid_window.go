@@ -195,33 +195,33 @@ func directLiveIndexCTEs(incoming, guard string) string {
 }
 
 func pruneDirectLiveUUIDs(ctx context.Context, db interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}, scopeID int64, cutoff time.Time, limit int) (bool, error) {
-	result, err := db.ExecContext(ctx, `DELETE FROM pc_native_direct_live_uuids
-WHERE ctid=ANY(ARRAY(
- SELECT ctid FROM pc_native_direct_live_uuids WHERE scope_id=$1 AND admitted_at<$2 ORDER BY admitted_at LIMIT $3
-)) AND scope_id=$1 AND admitted_at<$2`, scopeID, cutoff, limit)
-	if err != nil {
-		return false, err
-	}
-	pruned, err := result.RowsAffected()
-	return pruned == int64(limit), err
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, scope HostedProjectScope, now time.Time, limit int) (bool, error) {
+	var more bool
+	// Compute the cutoff at PostgreSQL's microsecond precision, rounding the
+	// difference down after subtracting the full nanosecond retention window.
+	err := db.QueryRowContext(ctx, `WITH position AS (
+ SELECT scope_id, $4::timestamptz - make_interval(secs => (retention_ns/1000000000)::float8)
+  + interval '1 microsecond' * (($5::bigint-retention_ns%1000000000+1000000000)/1000-1000000) AS cutoff
+ FROM pc_native_direct_live_positions WHERE source_id=$1 AND project_id=$2 AND stream_id=$3
+), pruned AS (
+ DELETE FROM pc_native_direct_live_uuids u USING position p
+ WHERE u.scope_id=p.scope_id AND u.admitted_at<p.cutoff AND u.ctid=ANY(ARRAY(
+  SELECT ctid FROM pc_native_direct_live_uuids
+  WHERE scope_id=p.scope_id AND admitted_at<p.cutoff ORDER BY admitted_at LIMIT $6
+ ))
+ RETURNING 1
+)
+SELECT count(*)=$6 FROM pruned`, directCatalogArgs([]any{
+		scope.Key.SourceID, scope.Key.ProjectID, scope.StreamID, now.Truncate(time.Second), now.Nanosecond(), limit,
+	})...).Scan(&more)
+	return more, err
 }
 
 func (r *postgresNativeRegistry) pruneHostedDirectLiveUUIDs(ctx context.Context, scope HostedProjectScope, now time.Time) (bool, error) {
 	ctx, cancel := r.metadataContext(ctx)
 	defer cancel()
-	var window time.Duration
-	var scopeID int64
-	err := r.db.QueryRowContext(ctx, `SELECT scope_id,retention_ns FROM pc_native_direct_live_positions
-WHERE source_id=$1 AND project_id=$2 AND stream_id=$3`, scope.Key.SourceID, scope.Key.ProjectID, scope.StreamID).Scan(&scopeID, &window)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return pruneDirectLiveUUIDs(ctx, r.db, scopeID, now.Add(-window), directLiveUUIDPruneLimit)
+	return pruneDirectLiveUUIDs(ctx, r.db, scope, now, directLiveUUIDPruneLimit)
 }
 
 func readDirectDuplicateReceipt(ctx context.Context, db interface {

@@ -75,7 +75,27 @@ CREATE TABLE pc_native_direct_live_duplicates (
 	nativeRegistryDirectLiveUUIDScope,
 	`ALTER TABLE pc_native_hosted_proofs DROP CONSTRAINT pc_native_hosted_proofs_evidence_json_check;
 ALTER TABLE pc_native_hosted_proofs ADD CONSTRAINT pc_native_hosted_proofs_evidence_json_check CHECK(octet_length(evidence_json)<=8388608);`,
+	hostedMaintenanceWakeRegistryStep,
 }
+
+// Notifications are hints. The schedules and abandoned-claim deadlines stay
+// in the registry so a disconnected worker can rebuild its next wake time.
+const hostedMaintenanceWakeRegistryStep = `
+CREATE FUNCTION pc_native_notify_maintenance() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF TG_OP='UPDATE' AND TG_TABLE_NAME<>'pc_native_projects' THEN
+   IF NEW.next_attempt>=OLD.next_attempt THEN RETURN NULL; END IF;
+ END IF;
+ PERFORM pg_notify('pc_native_maintenance',NEW.source_id);
+ RETURN NULL;
+END
+$$;
+CREATE TRIGGER pc_native_maintenance_wake AFTER INSERT OR UPDATE OF next_attempt ON pc_native_compaction
+FOR EACH ROW WHEN (NEW.state<>'running') EXECUTE FUNCTION pc_native_notify_maintenance();
+CREATE TRIGGER pc_native_maintenance_wake AFTER INSERT OR UPDATE OF next_attempt ON pc_native_cleanup
+FOR EACH ROW WHEN (NEW.state<>'running') EXECUTE FUNCTION pc_native_notify_maintenance();
+CREATE TRIGGER pc_native_maintenance_ready AFTER UPDATE OF ready ON pc_native_projects
+FOR EACH ROW WHEN (OLD.ready=0 AND NEW.ready=1 AND NEW.deleted=0) EXECUTE FUNCTION pc_native_notify_maintenance();`
 
 const hostedCompactionAgeRegistryStep = `ALTER TABLE pc_native_compaction
  ADD COLUMN raw_singleton_after bigint NOT NULL DEFAULT 0;
