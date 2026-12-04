@@ -128,20 +128,21 @@ func (r *HostedReader) ListEvents(ctx context.Context, project string, maxRows, 
 	}
 	defer release()
 	HostedQueryPhase(ctx, "begin_native_transaction", p.engineID)
-	tx, err := p.DB.BeginTx(ctx, nil)
+	tx, unbind, err := p.beginAnalyticalRead(ctx)
 	if err != nil {
 		return nil, DuckLakeQueryError(ctx, err)
 	}
+	defer unbind()
 	defer func() {
 		HostedQueryPhase(ctx, "native_transaction_close", p.engineID)
 		_ = tx.Rollback()
 	}()
 	HostedQueryPhase(ctx, "native_execute", p.engineID)
 	var minID, maxID int64
-	if err := tx.QueryRowContext(ctx, duckLakeListEventBoundsSQL, maxRows).Scan(&minID, &maxID); err != nil {
+	if err := tx.QueryRowContext(ctx, p.analyticalSQL(duckLakeListEventBoundsSQL), maxRows).Scan(&minID, &maxID); err != nil {
 		return nil, DuckLakeQueryError(ctx, err)
 	}
-	rows, err := tx.QueryContext(ctx, duckLakeListEventsSQL, minID, maxID, maxRows)
+	rows, err := tx.QueryContext(ctx, p.analyticalSQL(duckLakeListEventsSQL), minID, maxID, maxRows)
 	if err != nil {
 		return nil, DuckLakeQueryError(ctx, err)
 	}

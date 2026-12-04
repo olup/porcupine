@@ -66,6 +66,9 @@ type DuckLakeConfig struct {
 	// QueryParquetCacheMB uses the hosted default at zero and disables the
 	// cache at DisableDuckLakeQueryParquetCache.
 	QueryParquetCacheMB int
+	// QueryOwnedMetadata uses worker-cached file metadata for hosted analytics.
+	QueryOwnedMetadata     bool
+	QueryOwnedPollInterval time.Duration
 }
 
 // ApplyResourceDefaults fills unset resources with the profile default
@@ -84,6 +87,9 @@ func (c *DuckLakeConfig) ApplyResourceDefaults() error {
 	}
 	if c.QueryParquetCacheMB < DisableDuckLakeQueryParquetCache || c.QueryParquetCacheMB > MaxDuckLakeQueryParquetCacheMB {
 		return errors.New("invalid DuckLake query Parquet cache size")
+	}
+	if c.QueryOwnedMetadata && (!c.Hosted || c.PostgresURL == "" || c.S3 == nil || c.QueryParquetCacheMB <= 0 || c.QueryOwnedPollInterval < 0) {
+		return errors.New("query-owned metadata requires hosted DuckLake with shared storage and a local Parquet cache")
 	}
 	return nil
 }

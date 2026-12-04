@@ -25,6 +25,14 @@ func (s settings) analyticsConfiguration() (*lakeapi.DuckLakeConfig, error) {
 		}
 		config.Encrypted = encrypted
 	}
+	const queryOwnedMetadataSetting = "PORCUPINE_DUCKLAKE_QUERY_OWNED_METADATA"
+	if raw := s.get(queryOwnedMetadataSetting); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return nil, errors.New("invalid " + queryOwnedMetadataSetting)
+		}
+		config.QueryOwnedMetadata = enabled
+	}
 	config.PostgresURL, err = s.secretSetting("PORCUPINE_DUCKLAKE_POSTGRES_URL")
 	if err != nil {
 		return nil, err

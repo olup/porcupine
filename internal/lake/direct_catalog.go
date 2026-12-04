@@ -544,21 +544,20 @@ func directSnapshotWriteError(err error) error {
 	return err
 }
 
-func (c *directCatalog) claimSnapshot(ctx context.Context, fileCount int64, insert string, extra ...any) error {
-	args, err := c.snapshotClaimArgs(fileCount, extra)
+func (c *directCatalog) claimCompactionSnapshot(ctx context.Context, fileCount int64) (directSnapshot, error) {
+	args, err := c.snapshotClaimArgs(fileCount, nil)
 	if err != nil {
-		return err
+		return directSnapshot{}, err
 	}
 	// DuckLake claims the same primary key. This serializes writers that
 	// prepared against the same snapshot on a different backend.
-	result, err := c.exec(ctx, c.sql(directSnapshotHeadSQL+insert), args...)
-	if err != nil {
-		return directSnapshotWriteError(err)
+	next := c.snapshot
+	next.nextFileID += fileCount
+	err = c.queryRow(ctx, c.sql(directSnapshotHeadSQL+directSnapshotInsertSQL+",snapshot_time"), args...).Scan(&next.id, &next.time)
+	if errors.Is(err, sql.ErrNoRows) {
+		return directSnapshot{}, errDirectSnapshotConflict
 	}
-	if affected, err := result.RowsAffected(); err != nil || affected != 1 {
-		return errors.Join(errDirectSnapshotConflict, err)
-	}
-	return nil
+	return next, directSnapshotWriteError(err)
 }
 
 func directChanges(prefix string, tables map[int64]bool) []string {

@@ -40,7 +40,7 @@ func TestConfigFileStrictDecoding(t *testing.T) {
 
 func TestConfigEnvironmentOverrideAndUnknownVariable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "porcupine.json")
-	if err := os.WriteFile(path, []byte(`{"listen":"127.0.0.1:7777","acceptance":{"flush_concurrency":4},"geoip_database":"/file-country.mmdb","query":{"max_rows":900},"ducklake":{"cleanup_enabled":false,"encrypted":true,"query_parquet_cache_mb":128}}`), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"listen":"127.0.0.1:7777","acceptance":{"flush_concurrency":4},"geoip_database":"/file-country.mmdb","query":{"max_rows":900},"ducklake":{"cleanup_enabled":false,"encrypted":true,"query_parquet_cache_mb":128,"query_owned_metadata":true}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PORCUPINE_ADDR", "127.0.0.1:8888")
@@ -48,6 +48,7 @@ func TestConfigEnvironmentOverrideAndUnknownVariable(t *testing.T) {
 	t.Setenv("PORCUPINE_GEOIP_DATABASE", "/env-country.mmdb")
 	t.Setenv("PORCUPINE_DUCKLAKE_ENCRYPTED", "false")
 	t.Setenv("PORCUPINE_DUCKLAKE_QUERY_PARQUET_CACHE_MB", "0")
+	t.Setenv("PORCUPINE_DUCKLAKE_QUERY_OWNED_METADATA", "false")
 	t.Setenv("PORCUPINE_HOSTED_FLUSH_CONCURRENCY", "8")
 	s, err := loadSettings(path, true)
 	if err != nil {
@@ -68,6 +69,9 @@ func TestConfigEnvironmentOverrideAndUnknownVariable(t *testing.T) {
 	}
 	if cfg.DuckLake.QueryParquetCacheMB != lakeapi.DisableDuckLakeQueryParquetCache {
 		t.Fatal("environment did not disable the DuckLake query Parquet cache")
+	}
+	if cfg.DuckLake.QueryOwnedMetadata {
+		t.Fatal("environment did not disable query-owned metadata")
 	}
 	if cfg.HostedFlushConcurrency != 8 {
 		t.Fatalf("environment did not override the hosted flush concurrency: %d", cfg.HostedFlushConcurrency)
@@ -113,6 +117,44 @@ func TestConfigDuckLakeEncryption(t *testing.T) {
 			}
 			if got := config.DuckLake.Encrypted; got != tc.want {
 				t.Fatalf("DuckLake encryption = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestConfigHostedQueryOwnedMetadata(t *testing.T) {
+	t.Parallel()
+	hosted := strings.Replace(hostedConfigurationJSON, `"ducklake":{`, `"ducklake":{"query_owned_metadata":true,`, 1)
+	for _, test := range []struct {
+		name, body, wantError string
+		enabled               bool
+	}{
+		{name: "default", body: hostedConfigurationJSON},
+		{name: "file opt-in", body: hosted, enabled: true},
+		{name: "standalone", body: `{"ducklake":{"query_owned_metadata":true}}`, wantError: "requires the hosted profile"},
+		{name: "disabled Parquet cache", body: strings.Replace(hosted, `"ducklake":{`, `"ducklake":{"query_parquet_cache_mb":0,`, 1), wantError: "a local Parquet cache"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			s, err := readSettings(strings.NewReader(test.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, cfg, err := s.serviceConfig()
+			if err == nil {
+				err = porcupine.ValidateConfig(cfg)
+			}
+			if test.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantError) {
+					t.Fatalf("expected error containing %q, got %v", test.wantError, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.DuckLake.QueryOwnedMetadata; got != test.enabled {
+				t.Fatalf("query-owned metadata enabled = %t, want %t", got, test.enabled)
 			}
 		})
 	}

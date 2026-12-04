@@ -49,6 +49,9 @@ const (
 	phaseCatalogCacheFill
 	phaseCatalogCacheRefresh
 	phaseCatalogCacheFallback
+	phaseOwnedMetadataHit
+	phaseOwnedMetadataMiss
+	phaseQueryOwnedBind
 	phasePrepareSQL
 	phaseNativeConnection
 	phaseBindResultColumns
@@ -88,6 +91,9 @@ var queryPhaseNames = [queryPhaseCount]string{
 	phaseCatalogCacheFill:       "catalog_cache_fill",
 	phaseCatalogCacheRefresh:    "catalog_cache_refresh",
 	phaseCatalogCacheFallback:   "catalog_cache_fallback",
+	phaseOwnedMetadataHit:       "query_owned_metadata_hit",
+	phaseOwnedMetadataMiss:      "query_owned_metadata_unavailable",
+	phaseQueryOwnedBind:         "query_owned_bind",
 	phasePrepareSQL:             "prepare_sql",
 	phaseNativeConnection:       "native_connection",
 	phaseBindResultColumns:      "bind_result_columns",
@@ -186,7 +192,7 @@ func (p *phaseTiming) transition(phase QueryPhase, at time.Time) {
 	p.closePhase(at)
 	p.phase, p.changed = phase, at
 	switch phase {
-	case phaseEngineReservation, phaseEngineAttach, phaseCatalogCacheHit, phaseCatalogCacheRefresh:
+	case phaseEngineReservation, phaseEngineAttach, phaseCatalogCacheHit, phaseCatalogCacheRefresh, phaseQueryOwnedBind:
 		p.engine = max(p.engine, phaseEngineWarm)
 	case phaseEngineOpenWait:
 		p.engine = max(p.engine, phaseEngineWait)

@@ -235,6 +235,7 @@ func (s *DuckLakeStore) installHostedCompactionGroup(ctx context.Context, group 
 		}
 	}
 	for len(ready) > 0 {
+		deltas := make(map[int]queryOwnedDelta, len(ready))
 		memberFailed := false
 		err := group.runControlTx(ctx, "750ms", func(ctx context.Context, tx *sql.Tx, held map[int64]bool) error {
 			for _, i := range ready {
@@ -245,7 +246,7 @@ func (s *DuckLakeStore) installHostedCompactionGroup(ctx context.Context, group 
 					continue
 				}
 				if err == nil {
-					err = s.writeDirectCompaction(ctx, install, stream, p.fence, p.upload.intent.AttemptID)
+					deltas[i], err = s.writeDirectCompaction(ctx, install, stream, p.fence, p.upload.intent.AttemptID)
 				}
 				if err != nil {
 					outcomes[i].err = err
@@ -267,6 +268,7 @@ func (s *DuckLakeStore) installHostedCompactionGroup(ctx context.Context, group 
 			}
 			outcomes[i].err = err
 			if err == nil {
+				s.publishQueryOwnedDelta(deltas[i])
 				for _, r := range prepared[i].replacements {
 					outcomes[i].stats.FilesProcessed += int64(len(r.inputs))
 					outcomes[i].stats.FilesCreated++

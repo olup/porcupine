@@ -228,7 +228,7 @@ func (c *hostedQueryParquetCache) serveGet(w http.ResponseWriter, r *http.Reques
 		// disconnects. Keep the request deadline and worker shutdown signal.
 		deadline, _ := r.Context().Deadline()
 		ctx, cancel := context.WithDeadline(c.ctx, deadline)
-		download.status = c.download(ctx, key, size)
+		download.status = c.download(ctx, key, size, "")
 		cancel()
 		c.mu.Lock()
 		delete(c.downloads, key)
@@ -275,7 +275,7 @@ func (c *hostedQueryParquetCache) serveGet(w http.ResponseWriter, r *http.Reques
 	c.serveRemoteRange(w, r, key.object)
 }
 
-func (c *hostedQueryParquetCache) download(ctx context.Context, key hostedQueryParquetKey, size int64) int {
+func (c *hostedQueryParquetCache) download(ctx context.Context, key hostedQueryParquetKey, size int64, localDir string) int {
 	input := &s3.GetObjectInput{Bucket: aws.String(c.remote.Config.Bucket), Key: aws.String(key.object)}
 	if size <= 0 {
 		head, status := c.head(ctx, key.object)
@@ -284,7 +284,7 @@ func (c *hostedQueryParquetCache) download(ctx context.Context, key hostedQueryP
 		}
 		size, input.IfMatch = *head.ContentLength, head.ETag
 	}
-	if size == 0 || size > hostedQueryParquetObjectLimit || !c.reserve(size) {
+	if size == 0 || (localDir == "" && size > hostedQueryParquetObjectLimit) || !c.reserve(size) {
 		return 0
 	}
 	var keepReservation bool
@@ -295,7 +295,10 @@ func (c *hostedQueryParquetCache) download(ctx context.Context, key hostedQueryP
 			c.mu.Unlock()
 		}
 	}()
-	temp, err := os.CreateTemp(c.dir, ".download-")
+	if localDir == "" {
+		localDir = c.dir
+	}
+	temp, err := os.CreateTemp(localDir, ".download-")
 	if err != nil {
 		return 0
 	}
@@ -331,7 +334,7 @@ func (c *hostedQueryParquetCache) download(ctx context.Context, key hostedQueryP
 		return http.StatusBadGateway
 	}
 	digest := sha256.Sum256([]byte(key.stream + "\x00" + key.object))
-	filename := filepath.Join(c.dir, hex.EncodeToString(digest[:]))
+	filename := filepath.Join(localDir, hex.EncodeToString(digest[:]))
 	if err := os.Rename(temp.Name(), filename); err != nil {
 		return 0
 	}

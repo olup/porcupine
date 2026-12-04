@@ -1,0 +1,205 @@
+package lake
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"fmt"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+)
+
+const queryOwnedEventsTable = "temp.main._pc_owned_current_events"
+
+func (p *ProjectLake) bindQueryOwnedViews(ctx context.Context, conn *sql.Conn, window *QueryTimeRange, person, projectViews bool) (func(), error) {
+	s := p.sharedStore
+	m := s.queryOwned.get(p.projectID)
+	if m == nil || m.head.scope != p.query.head.scope {
+		return nil, errQueryOwnedMetadata
+	}
+	HostedQueryPhase(ctx, "query_owned_bind", p.engineID)
+	tables := []string{"current_events"}
+	if person {
+		tables = append(tables, "identity_links", "identity_profiles")
+	}
+	chosen := make(map[string][]queryOwnedFile, len(tables))
+	objects := make([]queryOwnedObject, 0, len(m.files))
+	var total int64
+	for _, id := range slices.Sorted(maps.Keys(m.files)) {
+		file := m.files[id]
+		if !slices.Contains(tables, file.table) || file.table == "current_events" && !file.overlaps(window) {
+			continue
+		}
+		chosen[file.table] = append(chosen[file.table], file)
+		objects = append(objects, file.queryOwnedObject)
+		objects = append(objects, file.deletes...)
+	}
+	for _, object := range objects {
+		if object.size > s.queryParquet.maxBytes-total {
+			return nil, errQueryOwnedMetadata
+		}
+		total += object.size
+	}
+	cacheFiles := make([]*hostedQueryParquetFile, len(objects))
+	group, download := errgroup.WithContext(ctx)
+	group.SetLimit(8)
+	for i, object := range objects {
+		group.Go(func() error {
+			file, err := s.queryParquet.pinQueryOwnedFile(download, m.head.scope, object)
+			cacheFiles[i] = file
+			return err
+		})
+	}
+	if err := group.Wait(); err != nil {
+		s.queryParquet.unpinQueryOwnedFiles(cacheFiles)
+		return nil, err
+	}
+	localPaths := make(map[string]string, len(cacheFiles))
+	for i, file := range cacheFiles {
+		localPaths[objects[i].path] = file.path
+	}
+
+	created := make([]string, 0, len(tables)+1)
+	cleanup := func() {
+		defer s.queryParquet.unpinQueryOwnedFiles(cacheFiles)
+		for i := len(created) - 1; i >= 0; i-- {
+			dropCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+			_, err := conn.ExecContext(dropCtx, "DROP VIEW IF EXISTS temp.main."+created[i])
+			cancel()
+			if err != nil {
+				// Closing a poisoned connection also clears its temporary views.
+				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+				return
+			}
+		}
+	}
+	create := func(name, selectSQL string) error {
+		created = append(created, name)
+		_, err := conn.ExecContext(ctx, "CREATE TEMP VIEW "+name+" AS "+selectSQL)
+		return err
+	}
+	for _, name := range tables {
+		readSQL := queryOwnedTableSQL(m.tables[name], chosen[name], localPaths, m.head.snapshot)
+		if name == "current_events" {
+			readSQL = "SELECT * FROM (" + readSQL + ") WHERE project_id=" + LakeLiteral(p.projectID)
+		}
+		if err := create("_pc_owned_"+name, readSQL); err != nil {
+			cleanup()
+			return nil, errQueryOwnedMetadata
+		}
+	}
+	if projectViews {
+		selectSQL, name := duckLakeCoreEventsSelect, "_pc_events_core"
+		if person {
+			selectSQL, name = duckLakeEventsSelect, "events"
+		}
+		selectSQL = strings.ReplaceAll(selectSQL, "lake.", "temp.main._pc_owned_")
+		if err := create(name, selectSQL); err != nil {
+			cleanup()
+			return nil, errQueryOwnedMetadata
+		}
+	}
+	return cleanup, nil
+}
+
+func queryOwnedTableSQL(table queryOwnedTable, files []queryOwnedFile, paths map[string]string, snapshot int64) string {
+	schema, nulls, names := queryOwnedColumns(table.columns)
+	if len(files) == 0 {
+		return "SELECT " + nulls + " WHERE false"
+	}
+	// Files without deletes can share a multi-file scan. A position delete is
+	// interpreted only against the data file identified by its metadata link.
+	groups := make(map[string][]string)
+	var branches []string
+	for _, file := range files {
+		local := paths[file.path]
+		if len(file.deletes) == 0 {
+			groups[file.key] = append(groups[file.key], local)
+			continue
+		}
+		data := queryOwnedParquetSQL([]string{local}, schema, file.key, true)
+		deleteColumns := append(slices.Clone(directDeleteColumns), directDeleteSnapshotColumn)
+		deleteSchema, _, _ := queryOwnedColumns(deleteColumns)
+		var deletes []string
+		for _, ref := range file.deletes {
+			scan := queryOwnedParquetSQL([]string{paths[ref.path]}, deleteSchema, ref.key, false)
+			deletes = append(deletes, fmt.Sprintf("SELECT CASE WHEN pos IS NULL OR pos<0 OR pos>=%d THEN error('invalid Parquet position delete') ELSE pos END AS pos FROM %s WHERE _ducklake_internal_snapshot_id IS NULL OR _ducklake_internal_snapshot_id<=%d",
+				file.rows, scan, snapshot))
+		}
+		branches = append(branches, "SELECT "+names+" FROM "+data+" AS data ANTI JOIN ("+strings.Join(deletes, " UNION ALL ")+") AS deleted ON data.file_row_number=deleted.pos")
+	}
+	for _, key := range slices.Sorted(maps.Keys(groups)) {
+		branches = append(branches, "SELECT "+names+" FROM "+queryOwnedParquetSQL(groups[key], schema, key, false))
+	}
+	return strings.Join(branches, " UNION ALL ")
+}
+
+func queryOwnedParquetSQL(paths []string, schema, key string, rowNumber bool) string {
+	literals := make([]string, len(paths))
+	for i, path := range paths {
+		literals[i] = LakeLiteral(path)
+	}
+	statement := "read_parquet([" + strings.Join(literals, ",") + "], hive_partitioning=false, schema=" + schema
+	if rowNumber {
+		statement += ", file_row_number=true"
+	}
+	if key != "" {
+		statement += ", encryption_config={footer_key_value:from_base64(" + LakeLiteral(key) + ")}"
+	}
+	return statement + ")"
+}
+
+func queryOwnedColumns(columns []directColumn) (schema, nulls, names string) {
+	var fields, typedNulls, identifiers []string
+	for _, col := range columns {
+		typ := queryOwnedSQLTypes[col.kind]
+		name := `"` + col.name + `"`
+		fields = append(fields, strconv.Itoa(int(col.id))+":{name:"+LakeLiteral(col.name)+",type:"+LakeLiteral(typ)+",default_value:NULL}")
+		typedNulls = append(typedNulls, "NULL::"+typ+" AS "+name)
+		identifiers = append(identifiers, name)
+	}
+	return "map{" + strings.Join(fields, ",") + "}", strings.Join(typedNulls, ","), strings.Join(identifiers, ",")
+}
+
+var queryOwnedSQLTypes = map[string]string{
+	"varchar": "VARCHAR", "boolean": "BOOLEAN", "int32": "INTEGER", "int64": "BIGINT",
+	"timestamptz": "TIMESTAMPTZ", "uint64": "UBIGINT", "uint8": "UTINYINT",
+}
+
+func (p *ProjectLake) analyticalSQL(statement string) string {
+	if p.query != nil && p.query.owned {
+		return strings.ReplaceAll(statement, "lake.current_events", queryOwnedEventsTable)
+	}
+	return statement
+}
+
+func (p *ProjectLake) beginAnalyticalRead(ctx context.Context) (*sql.Tx, func(), error) {
+	if p.query == nil || !p.query.owned {
+		tx, err := p.DB.BeginTx(ctx, nil)
+		return tx, func() {}, err
+	}
+	conn, err := p.DB.Conn(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanup, err := p.bindQueryOwnedViews(ctx, conn, nil, false, false)
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	release := func() {
+		cleanup()
+		_ = conn.Close()
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	return tx, release, nil
+}

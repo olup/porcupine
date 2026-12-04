@@ -21,6 +21,7 @@ type hostedQueryHead struct {
 }
 
 type hostedQueryEngine struct {
+	owned       bool
 	head        hostedQueryHead
 	catalog     *hostedQueryCatalog
 	image       *hostedQueryImage
@@ -123,6 +124,9 @@ WHERE p.source_id=$1 AND p.project_id=$2 AND p.catalog_id=$3 AND n.fingerprint=$
 }
 
 func (r *HostedReader) leaseInteractive(ctx context.Context, project string) (*ProjectLake, func(), error) {
+	if r.store.queryOwned != nil {
+		return r.leaseQueryOwned(ctx, project)
+	}
 	HostedQueryPhase(ctx, "project_scope_lookup", 0)
 	head, err := r.store.lookupHostedQueryHead(ctx, project)
 	if err != nil {
@@ -154,6 +158,7 @@ func (r *HostedReader) leaseInteractive(ctx context.Context, project string) (*P
 var errHostedQueryCacheUnavailable = errors.New("hosted query cache unavailable")
 
 func (s *DuckLakeStore) invalidateHostedQuery(ctx context.Context, project string) {
+	s.queryOwned.invalidate(project)
 	if s.Mu.Lock(ctx) != nil {
 		return
 	}
@@ -256,7 +261,7 @@ func (s *DuckLakeStore) leaseHostedQueryEngine(ctx context.Context, head hostedQ
 		pending := &projectOpening{done: make(chan struct{})}
 		s.opening[key] = pending
 		var image *hostedQueryImage
-		if p == nil || p.query.catalog == nil {
+		if s.queryOwned == nil && (p == nil || p.query.catalog == nil) {
 			image = s.queryImages.take(head.scope.Key.ProjectID)
 		}
 		delete(s.Projects, key)
@@ -311,6 +316,21 @@ func waitHostedQueryEngine(ctx context.Context, done <-chan struct{}) error {
 }
 
 func (s *DuckLakeStore) refreshHostedQueryEngine(ctx context.Context, p *ProjectLake, head hostedQueryHead, image *hostedQueryImage) (*ProjectLake, error) {
+	if s.queryOwned != nil {
+		if p != nil && p.query.head.scope.StreamID != "" && p.query.head.scope != head.scope {
+			_ = p.close()
+			p = nil
+		}
+		if p == nil {
+			var err error
+			p, err = s.prepareHostedQueryEngine(ctx, head.scope.Key.ProjectID)
+			if err != nil {
+				return nil, err
+			}
+		}
+		p.query.head = head
+		return p, nil
+	}
 	if p != nil && p.query.catalog != nil {
 		previous := p.query.head
 		// DuckLake caches table statistics by the next file ID. A whole-file
@@ -365,6 +385,9 @@ func (s *DuckLakeStore) prepareHostedQueryEngine(ctx context.Context, project st
 		leases: make(map[*projectLease]struct{}), lastUsed: time.Now(), query: &hostedQueryEngine{},
 	}
 	HostedQueryPhase(ctx, "engine_open", p.engineID)
+	if s.queryOwned != nil {
+		return s.prepareQueryOwnedEngine(ctx, p)
+	}
 	extensions := []string{"ducklake", "httpfs"}
 	// Give cache-backed reads one I/O thread for Parquet read-ahead.
 	asyncThreads := 1

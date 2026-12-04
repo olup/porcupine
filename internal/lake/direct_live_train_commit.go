@@ -73,6 +73,7 @@ func (s *DuckLakeStore) commitDirectLiveTrain(ctx context.Context, group *Projec
 								err = ErrDirectLiveTrainFallback
 							}
 							if err == nil {
+								mutation.queryOwnedTime = s.queryOwned != nil
 								query := directLiveMutationSQL(p, p.catalog.snapshot.id+1, &mutation)
 								commit.MutationSQL = "WITH " + query.ctes + " SELECT * FROM (SELECT " + query.result +
 									") result(scope_id,uploaded,claimed)"
@@ -93,10 +94,19 @@ func (s *DuckLakeStore) commitDirectLiveTrain(ctx context.Context, group *Projec
 		return err
 	}
 	var raw []byte
+	var commitTime time.Time
+	const statement = `SELECT commit_hosted_direct_train($1::jsonb,$2::integer,$3::bigint[],$4::jsonb,$5::text,$6::text)`
+	query, values := statement, []any{&raw}
+	if s.queryOwned != nil {
+		// The pinned statement time is also written into each claimed snapshot
+		// so its exact witness is available without a second exchange.
+		query += ",statement_timestamp()"
+		values = append(values, &commitTime)
+	}
 	group.operations.Lock()
 	stats.AttemptedPGStatements++
-	err = group.conn.QueryRowContext(ctx, `SELECT commit_hosted_direct_train($1::jsonb,$2::integer,$3::bigint[],$4::jsonb,$5::text,$6::text)`,
-		pgx.QueryExecModeExec, string(payload), group.pid, group.locks, string(group.train.socket), s.Config.SharedSourceID, settleDirectUploadGroupSQL).Scan(&raw)
+	err = group.conn.QueryRowContext(ctx, query,
+		pgx.QueryExecModeExec, string(payload), group.pid, group.locks, string(group.train.socket), s.Config.SharedSourceID, settleDirectUploadGroupSQL).Scan(values...)
 	if err == nil {
 		group.train.released = true
 	}
@@ -119,6 +129,13 @@ func (s *DuckLakeStore) commitDirectLiveTrain(ctx context.Context, group *Projec
 		case !ok:
 			p.outcome.Err = ErrProjectWriteSessionLost
 		case outcome == "":
+			if s.queryOwned != nil {
+				next := p.catalog.snapshot
+				next.id++
+				next.nextFileID += int64(len(p.files))
+				next.time = commitTime.UTC()
+				s.publishQueryOwnedDelta(queryOwnedDelta{scope: p.evidence.Scope, before: p.catalog.snapshot, after: next, writes: p.files})
+			}
 			p.outcome.Result = CommittedLiveBatch{Evidence: p.evidence, Fresh: true}
 		case outcome == "fenced":
 			p.outcome.Err = ErrDirectLiveTrainFenced

@@ -85,6 +85,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		return nil, err
 	}
 	lakeConfig.Hosted = true
+	lakeConfig.QueryOwnedPollInterval = buffer.FlushInterval
 	if err := control.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key='shared_source_id'").Scan(&lakeConfig.SharedSourceID); err != nil {
 		return nil, errors.New("hosted analytical source identity unavailable")
 	}

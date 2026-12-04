@@ -80,7 +80,9 @@ VALUES($1,'query-reader',$2,'events:read','["a","b","d"]',$5,$6),($3,'query-read
 	b.registerManagement(mux)
 	call := func(method, path, token string, internal bool, status int) *httptest.ResponseRecorder {
 		t.Helper()
-		r := httptest.NewRequest(method, path, strings.NewReader(`{"sql":"SELECT count(*) FROM events"}`))
+		work, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		r := httptest.NewRequestWithContext(work, method, path, strings.NewReader(`{"sql":"SELECT count(*) FROM events"}`))
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Authorization", "Bearer "+token)
 		if internal {
@@ -105,6 +107,18 @@ VALUES($1,'query-reader',$2,'events:read','["a","b","d"]',$5,$6),($3,'query-read
 	}
 	schemaRows(1000)
 	call(http.MethodPost, queryPath, apiToken, false, 200)
+	// Hold the worker's only control connection after warming authority and
+	// admission. The HTTP handler must complete without using the pool.
+	func() {
+		b.control.SetMaxOpenConns(1)
+		defer b.control.SetMaxOpenConns(0)
+		conn, err := b.control.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		call(http.MethodPost, queryPath, apiToken, false, 200)
+	}()
 	call(http.MethodPost, queryPath, apiToken, true, 401)
 	call(http.MethodPost, queryPath, mcpToken, true, 200)
 	call(http.MethodPost, queryPath, mcpToken, false, 401)
@@ -142,7 +156,7 @@ VALUES($1,'query-reader',$2,'events:read','["a","b","d"]',$5,$6),($3,'query-read
 	exec(`INSERT INTO project_deletions(project_id,tenant_id,completed) VALUES('a','one',0)`)
 	refresh()
 	call(http.MethodPost, queryPath, apiToken, false, 404)
-	if reads != 4 {
+	if reads != 5 {
 		t.Fatalf("a denied request executed native work: reads=%d", reads)
 	}
 	refresh()

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -56,6 +57,7 @@ func decodeDirectLiveUUIDWindow(snapshot sql.NullInt64, raw []byte) (directLiveU
 type directLiveFileMutation struct {
 	files, retired, stats string
 	claimArgs             []any
+	queryOwnedTime        bool
 }
 
 // The prepared statistics and pinned snapshot come from the same read. A
@@ -150,7 +152,11 @@ func directLiveMutationSQL(p *directPreparedLive, snapshot int64, mutation *dire
 	prefix, guard, claimed := "", "", "true"
 	files, retired, statistics := "$16", "$17", "$18"
 	if mutation != nil && len(mutation.claimArgs) > 0 {
-		prefix = p.catalog.sql(directLiveCommitClaimCTEs)
+		claim := directLiveCommitClaimCTEs
+		if mutation.queryOwnedTime {
+			claim = strings.Replace(claim, "clock_timestamp()", "statement_timestamp()", 1)
+		}
+		prefix = p.catalog.sql(claim)
 		claimed = "EXISTS (SELECT FROM changed)"
 		guard = " WHERE " + claimed
 		files = "(SELECT $16::jsonb FROM changed)"
