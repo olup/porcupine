@@ -227,7 +227,7 @@ the number of quarantined projects on this worker.
 
 Watchdog entries include `project_id`, `operation`, the last recorded `phase`,
 `elapsed_ms` since the keeper registered the scope, and `engine_id`. An
-`engine_id` of zero means the scope had yet to identify a resident engine.
+`engine_id` of zero means the scope had yet to identify an engine or start opening one.
 Engine IDs are local to the serving process.
 
 Collect stderr from each serving process with a JSON log parser. Filter by

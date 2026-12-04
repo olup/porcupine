@@ -22,11 +22,12 @@ import (
 
 type cancellationIgnoringQuery struct {
 	query.HostedReader
-	project     string
-	entered     chan struct{}
-	resume      chan struct{}
-	shouldBlock atomic.Bool
-	engineID    atomic.Uint64
+	project         string
+	entered         chan struct{}
+	resume          chan struct{}
+	shouldBlock     atomic.Bool
+	engineID        atomic.Uint64
+	openingEngineID atomic.Uint64
 }
 
 func (s *cancellationIgnoringQuery) Query(ctx context.Context, project, sql string, parameters map[string]string, limits lakeapi.QueryExecutionLimits) (lakeapi.AnalyticsResult, error) {
@@ -34,7 +35,13 @@ func (s *cancellationIgnoringQuery) Query(ctx context.Context, project, sql stri
 		return s.HostedReader.Query(ctx, project, sql, parameters, limits)
 	}
 	if !s.shouldBlock.CompareAndSwap(true, false) {
-		ctx = lakeapi.WithHostedQueryTrace(ctx, func(_ string, engineID uint64) {
+		ctx = lakeapi.WithHostedQueryTrace(ctx, func(phase string, engineID uint64) {
+			if phase == "engine_open" {
+				if s.engineID.Load() == 0 {
+					s.openingEngineID.Store(engineID)
+				}
+				return
+			}
 			if engineID != 0 {
 				s.engineID.Store(engineID)
 			}
@@ -167,9 +174,14 @@ func TestSharedQueryExecutionRetainsRenewalUntilNativeReturns(t *testing.T) {
 		t.Fatal("finished native scope retained its permit", count, err)
 	}
 	blocked.engineID.Store(0)
+	blocked.openingEngineID.Store(0)
 	pitrAssertEvent(t, a.host.URL, project, adminToken, "recovered")
-	if recoveredEngine := blocked.engineID.Load(); recoveredEngine == 0 || recoveredEngine == warmEngine {
+	recoveredEngine := blocked.engineID.Load()
+	if recoveredEngine == 0 || recoveredEngine == warmEngine {
 		t.Fatal("recovered query did not open a fresh engine", warmEngine, recoveredEngine)
+	}
+	if openingEngine := blocked.openingEngineID.Load(); openingEngine != recoveredEngine {
+		t.Fatal("recovered query did not report its engine ID during cold open", openingEngine, recoveredEngine)
 	}
 	admin = sharedJourneyHTTP(t, a.host.URL, "GET", "/api/v1/status", adminToken, nil, nil, 200)
 	execution := admin["query_execution"].(map[string]any)

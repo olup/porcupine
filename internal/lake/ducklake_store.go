@@ -448,6 +448,11 @@ func (s *DuckLakeStore) openProjectMode(ctx context.Context, project string, ini
 }
 
 func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, initialize func(context.Context, *sql.DB) error, existingOnly, maintenanceOnly bool, extraExtensions ...string) (*ProjectLake, error) {
+	var engineID uint64
+	if s.SharedCatalog != nil {
+		engineID = hostedQueryEngineIDs.Add(1)
+		HostedQueryPhase(ctx, "engine_open", engineID)
+	}
 	directory := s.ProjectDirectory(project)
 	var catalogID string
 	var ready bool
@@ -682,7 +687,7 @@ func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, i
 		}
 	}
 	if s.SharedCatalog != nil {
-		return &ProjectLake{DB: db, directory: directory, leases: make(map[*projectLease]struct{}), lastUsed: time.Now(), shared: true, sharedStore: s, projectID: project, engineID: hostedQueryEngineIDs.Add(1)}, nil
+		return &ProjectLake{DB: db, directory: directory, leases: make(map[*projectLease]struct{}), lastUsed: time.Now(), shared: true, sharedStore: s, projectID: project, engineID: engineID}, nil
 	}
 	info, err := os.Stat(catalog)
 	if err != nil {
