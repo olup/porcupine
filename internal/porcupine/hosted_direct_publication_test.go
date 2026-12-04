@@ -238,4 +238,25 @@ EXECUTE FUNCTION reject_direct_test_checkpoint()`); err != nil {
 		}
 	}
 	assertPublished(restarted, [2]int64{3, 2}, 5, 3)
+
+	// A catalog write exception aborts the combined statement before COMMIT.
+	// Retrying the isolated members must publish only the healthy project.
+	catalog := lakeapi.SharedNativeSchema(scopes[1].CatalogID)
+	if _, err := restarted.control.ExecContext(ctx, `
+CREATE FUNCTION reject_direct_test_snapshot() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN RAISE EXCEPTION 'injected snapshot rejection'; END;
+$$;
+CREATE TRIGGER reject_direct_test_snapshot BEFORE INSERT ON `+catalog+`.ducklake_snapshot
+FOR EACH ROW EXECUTE FUNCTION reject_direct_test_snapshot()`); err != nil {
+		t.Fatal(err)
+	}
+	for i := range batches {
+		batches[i].ID = eventapi.NewID()
+		batches[i].Events[0].Input.Event.UUID = eventapi.NewID()
+	}
+	results = restarted.hosted.flusher.FlushLiveGroup(ctx, batches)
+	if results[0] != nil || results[1] == nil || !strings.Contains(results[1].Error(), "injected snapshot rejection") {
+		t.Fatalf("isolated catalog write returned %v", results)
+	}
+	assertPublished(restarted, [2]int64{4, 2}, 6, 4)
 }

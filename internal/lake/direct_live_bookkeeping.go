@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -62,8 +64,10 @@ const directLivePreparedStatsSQL = `,
   WHERE t.table_id IN (SELECT table_id FROM layout_columns WHERE table_name IN ('heads','current_events'))
  ) s)`
 
-func directLiveBookkeepingWithCatalog(c *directCatalog) string {
-	return c.sql(`WITH bookkeeping(registry_catalog,ready,deleted,catalog_id,stream_id) AS MATERIALIZED (` +
+var directLiveBookkeepingBinds = regexp.MustCompile(`\$[0-9]+`)
+
+func directLiveBookkeepingWithCatalog(c *directCatalog, offset int) string {
+	query := `WITH bookkeeping(registry_catalog,ready,deleted,catalog_id,stream_id) AS MATERIALIZED (` +
 		directLiveBookkeepingSQL + `)
 SELECT b.*,o.*,l.* FROM bookkeeping b
 LEFT JOIN LATERAL (` + directCatalogOptionsSQL + `
@@ -72,7 +76,14 @@ LEFT JOIN LATERAL (` + directCatalogOptionsSQL + `
 ) o ON true
 LEFT JOIN LATERAL (` + directCatalogLayoutSQL("$8", directLivePreparedStatsSQL) + `
  WHERE o.version='1.1' AND o.data_path=$10 AND o.encrypted='false' AND o.inlining='0' AND NOT o.unsupported
-) l ON true`)
+) l ON true`
+	if offset != 0 {
+		query = directLiveBookkeepingBinds.ReplaceAllStringFunc(query, func(bind string) string {
+			ordinal, _ := strconv.Atoi(bind[1:])
+			return "$" + strconv.Itoa(ordinal+offset)
+		})
+	}
+	return c.sql(query)
 }
 
 func directLiveNeedsSeparateCatalog(err error) bool {
@@ -84,51 +95,86 @@ func directLiveNeedsSeparateCatalog(err error) bool {
 
 func readDirectLiveBookkeeping(ctx context.Context, db hostedBookkeepingQuery, batch LiveCommitBatch,
 	checkpoint NativeEffectCheckpoint, now time.Time, observe LiveCommitObserver, catalog *directCatalog) (directLiveBookkeeping, error) {
-	state := directLiveBookkeeping{total: NativeSourceTotals{Day: now.UTC().Format("2006-01-02T00:00:00Z"), Revision: checkpoint.Sequence + 1}}
 	started := time.Now()
-	var predecessor, prior, matches []byte
-	var snapshot sql.NullInt64
-	args := []any{batch.Scope.Key.SourceID, batch.Scope.Key.ProjectID, batch.Scope.StreamID,
-		directLiveInputUUIDs(batch.Inputs), checkpoint.Sequence, batch.ID, state.total.Day}
-	fields := []any{&predecessor, &prior, &state.duplicate, &state.total.Live, &state.total.Import, &snapshot, &matches}
+	var row directLiveBookkeepingRow
+	args := directLiveBookkeepingArgs(batch, checkpoint, now, catalog)
 	query := directLiveBookkeepingSQL
 	if catalog != nil {
-		query = directLiveBookkeepingWithCatalog(catalog)
-		args = directCatalogArgs(append(args, catalog.meta, batch.Scope.CatalogID, catalog.dataPath))
+		query = directLiveBookkeepingWithCatalog(catalog, 0)
+		args = directCatalogArgs(args)
+	}
+	if err := db.QueryRowContext(ctx, query, args...).Scan(row.fields(catalog != nil)...); err != nil {
+		observe.since(LiveCommitPredecessor, started)
+		return directLiveBookkeeping{}, err
+	}
+	return row.bookkeeping(batch.Scope, checkpoint, now, observe, time.Since(started))
+}
+
+func directLiveBookkeepingArgs(batch LiveCommitBatch, checkpoint NativeEffectCheckpoint, now time.Time, catalog *directCatalog) []any {
+	args := []any{batch.Scope.Key.SourceID, batch.Scope.Key.ProjectID, batch.Scope.StreamID,
+		directLiveInputUUIDs(batch.Inputs), checkpoint.Sequence, batch.ID, now.UTC().Format("2006-01-02T00:00:00Z")}
+	if catalog != nil {
+		args = append(args, catalog.meta, batch.Scope.CatalogID, catalog.dataPath)
+	}
+	return args
+}
+
+type directLiveBookkeepingRow struct {
+	stream                      hostedStreamRow
+	predecessor, prior, matches []byte
+	snapshot                    sql.NullInt64
+	state                       directLiveBookkeeping
+}
+
+func (r *directLiveBookkeepingRow) fields(catalog bool) []any {
+	state := &r.state
+	fields := append(r.stream.fields(), &r.predecessor, &r.prior, &state.duplicate,
+		&state.total.Live, &state.total.Import, &r.snapshot, &r.matches)
+	if catalog {
 		fields = append(fields, state.options.fields()...)
 		fields = append(fields, state.layout.fields()...)
 		fields = append(fields, &state.stats)
 	}
-	stream, err := scanHostedStream(batch.Scope.Key, db.QueryRowContext(ctx, query, args...), fields...)
-	if err == nil && stream.Scope != batch.Scope {
+	return fields
+}
+
+func (r *directLiveBookkeepingRow) bookkeeping(scope HostedProjectScope, checkpoint NativeEffectCheckpoint,
+	now time.Time, observe LiveCommitObserver, readTime time.Duration) (directLiveBookkeeping, error) {
+	started := time.Now()
+	state := r.state
+	state.total.Day, state.total.Revision = now.UTC().Format("2006-01-02T00:00:00Z"), checkpoint.Sequence+1
+	stream, err := r.stream.state(scope.Key)
+	if err == nil && stream.Scope != scope {
 		err = ErrProjectWriteFenceStale
 	}
 	if err == nil {
 		err = validateHostedPredecessor(stream, checkpoint)
 	}
 	if err == nil && checkpoint.Sequence > 0 {
-		if len(predecessor) == 0 {
+		if len(r.predecessor) == 0 {
 			err = ErrNativeEvidenceGap
 		} else {
 			var proof NativeCommitEvidence
-			proof, err = decodeDirectLiveProof(predecessor, batch.Scope)
+			proof, err = decodeDirectLiveProof(r.predecessor, scope)
 			if err == nil && proof.ProofFingerprint != checkpoint.Fingerprint {
 				err = ErrNativeEvidenceGap
 			}
 		}
 	}
-	observe.since(LiveCommitPredecessor, started)
+	if observe != nil {
+		observe(LiveCommitPredecessor, readTime+time.Since(started))
+	}
 	if err != nil {
 		return state, err
 	}
 	started = time.Now()
-	if len(prior) > 0 {
-		state.prior, err = decodeDirectLiveProof(prior, batch.Scope)
+	if len(r.prior) > 0 {
+		state.prior, err = decodeDirectLiveProof(r.prior, scope)
 	}
 	observe.since(LiveCommitProofLookup, started)
 	state.stream = stream
 	if err == nil && state.prior.Sequence == 0 && !state.duplicate.Valid {
-		state.window, err = decodeDirectLiveUUIDWindow(snapshot, matches)
+		state.window, err = decodeDirectLiveUUIDWindow(r.snapshot, r.matches)
 	}
 	return state, err
 }
