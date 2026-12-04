@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"runtime"
@@ -186,7 +187,7 @@ func TestSourceBlockIntegrityAndExpansion(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := VerifySourceBlock(ctx, bytes.NewReader(encoded), good); err == nil {
+	if err := VerifySourceBlock(ctx, bytes.NewReader(encoded), good); !errors.Is(err, context.Canceled) {
 		t.Fatal("cancelled verification succeeded")
 	}
 }

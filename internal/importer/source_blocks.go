@@ -150,6 +150,9 @@ func VerifySourceBlock(ctx context.Context, r io.Reader, b SourceBlock) error {
 // DecodeSourceBlock streams decoded bytes, then verifies their integrity. Callers
 // must not expose or accept the output until this function succeeds.
 func DecodeSourceBlock(ctx context.Context, r io.Reader, b SourceBlock, dst io.Writer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := ValidateSourceBlock(b); err != nil {
 		return err
 	}
@@ -162,6 +165,9 @@ func DecodeSourceBlock(ctx context.Context, r io.Reader, b SourceBlock, dst io.W
 		var err error
 		gz, err = gzip.NewReader(encoded)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return errors.New("invalid source gzip header")
 		}
 		defer gz.Close()
@@ -170,6 +176,9 @@ func DecodeSourceBlock(ctx context.Context, r io.Reader, b SourceBlock, dst io.W
 	}
 	n, err := io.Copy(io.MultiWriter(decodedHash, dst), io.LimitReader(decoded, SourceBlockBytes+1))
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return errors.New("invalid source block stream")
 	}
 	if n > SourceBlockBytes {
