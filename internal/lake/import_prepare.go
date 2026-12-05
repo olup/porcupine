@@ -16,18 +16,26 @@ var ErrImportPreparationStale = errors.New("historical import preparation snapsh
 // objects are uploaded outside the writer fence, under a bounded ledger attempt.
 // A writer must atomically claim that inventory to install the chunk.
 type PreparedImportChunk struct {
-	store       *DuckLakeStore
-	key         ImportChunkKey
-	tenant      string
-	fingerprint string
-	high        int64
-	outcome     ImportChunkOutcome
-	exceptions  int64
-	catalog     *directCatalog
-	files       []directFile
-	deletes     []directDelete
-	upload      preparedImportUpload
-	released    bool
+	store            *DuckLakeStore
+	key              ImportChunkKey
+	tenant           string
+	fingerprint      string
+	high             int64
+	outcome          ImportChunkOutcome
+	exceptions       int64
+	catalog          *directCatalog
+	files            []directFile
+	deletes          []directDelete
+	upload           preparedImportUpload
+	released         bool
+	receiptIndex     *importReceiptIndex
+	receiptCommitted bool
+	receiptEntries   []importReceiptEntry
+}
+
+// UsesReceiptCache reports whether preparation used the exact scratch index.
+func (p *PreparedImportChunk) UsesReceiptCache() bool {
+	return p != nil && p.receiptIndex != nil
 }
 
 func (p *PreparedImportChunk) Release() {
@@ -37,6 +45,10 @@ func (p *PreparedImportChunk) Release() {
 	p.released = true
 	p.catalog.releaseBuffers()
 	p.files, p.deletes = nil, nil
+	if p.receiptIndex != nil {
+		p.store.importReceipts.complete(p.receiptIndex, p.high, p.receiptCommitted, p.receiptEntries)
+		p.receiptIndex, p.receiptEntries = nil, nil
+	}
 }
 
 // PrepareImportChunk pins one native snapshot. Reserve candidate IDs after
@@ -125,9 +137,17 @@ func (s *DuckLakeStore) PrepareImportChunk(ctx context.Context, input ImportChun
 	}
 	var accepted []PreparedLakeProjection
 	var identities *historicalBatchState
-	p.outcome, accepted, identities, p.exceptions, err = prepareHistoricalImport(ctx, tx, input, ids, s.liveCommitTime())
+	var knownIDs map[string]int64
+	knownIDs, p.receiptIndex = s.importReceipts.lookup(ctx, tx, scope, state.High, input.Candidates)
+	p.outcome, accepted, identities, p.exceptions, err = prepareHistoricalImport(ctx, tx, input, ids, s.liveCommitTime(), knownIDs)
 	if err != nil {
 		return nil, err
+	}
+	if p.receiptIndex != nil {
+		p.receiptEntries = make([]importReceiptEntry, len(accepted))
+		for i, row := range accepted {
+			p.receiptEntries[i] = importReceiptEntry{key: importReceiptKey(row.projection.UUID), id: row.projection.ID}
+		}
 	}
 	// Ensure the native reader actually reduced the same pinned state.
 	if err = tx.QueryRowContext(ctx, "SELECT id FROM ducklake_current_snapshot('lake')").Scan(&snapshot); err != nil {
@@ -340,6 +360,7 @@ func (s *DuckLakeStore) CommitPreparedImportChunk(ctx context.Context, session *
 			return NativeCommitEvidence{}, err
 		}
 	}
+	var installed bool
 	err = session.RunControlTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		state, c, found, err := validate(ctx, tx)
 		if err != nil || found {
@@ -365,7 +386,11 @@ func (s *DuckLakeStore) CommitPreparedImportChunk(ctx context.Context, session *
 		if err != nil {
 			return err
 		}
-		return c.commitSnapshot(ctx, p.files, p.deletes)
+		if err := c.commitSnapshot(ctx, p.files, p.deletes); err != nil {
+			return err
+		}
+		installed = true
+		return nil
 	})
 	if errors.Is(err, errDirectSnapshotConflict) {
 		err = fmt.Errorf("%w: %v", ErrImportPreparationStale, err)
@@ -373,6 +398,7 @@ func (s *DuckLakeStore) CommitPreparedImportChunk(ctx context.Context, session *
 	if err != nil {
 		return NativeCommitEvidence{}, err
 	}
+	p.receiptCommitted = installed
 	s.refreshQueryOwnedAfterCommit(scope)
 	return result, nil
 }

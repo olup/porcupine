@@ -14,6 +14,7 @@ import (
 	eventapi "github.com/olup/porcupine/internal/event"
 	"github.com/olup/porcupine/internal/importer"
 	lakeapi "github.com/olup/porcupine/internal/lake"
+	"github.com/olup/porcupine/internal/observability"
 )
 
 type importProject struct {
@@ -171,6 +172,13 @@ FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p
 		prepared, prepErr = f.native.PrepareImportChunk(ctx, input)
 		if prepared != nil {
 			defer prepared.Release()
+			if f.metrics != nil {
+				lookup := "native"
+				if prepared.UsesReceiptCache() {
+					lookup = "exact_cache"
+				}
+				f.metrics.Add("porcupine_hosted_import_receipt_cache_chunks_total", 1, observability.Label{Name: "lookup", Value: lookup})
+			}
 		}
 	}
 	// An intervening write may have invalidated preparation before upload.

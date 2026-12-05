@@ -206,7 +206,7 @@ func (s *DuckLakeStore) CommitImportChunk(ctx context.Context, fence ProjectWrit
 			return err
 		}
 		at := s.liveCommitTime()
-		outcome, accepted, identities, exceptions, err := prepareHistoricalImport(ctx, tx, input, ids, at)
+		outcome, accepted, identities, exceptions, err := prepareHistoricalImport(ctx, tx, input, ids, at, nil)
 		if err != nil {
 			return err
 		}
@@ -253,14 +253,17 @@ func (s *DuckLakeStore) CommitImportChunk(ctx context.Context, fence ProjectWrit
 
 // prepareHistoricalImport reduces rows in source order; sorting output files must
 // never change the UUID or identity decisions recorded in this outcome.
-func prepareHistoricalImport(ctx context.Context, tx *sql.Tx, input ImportChunkInput, ids EventIDReservation, at time.Time) (ImportChunkOutcome, []PreparedLakeProjection, *historicalBatchState, int64, error) {
+func prepareHistoricalImport(ctx context.Context, tx *sql.Tx, input ImportChunkInput, ids EventIDReservation, at time.Time, knownIDs map[string]int64) (ImportChunkOutcome, []PreparedLakeProjection, *historicalBatchState, int64, error) {
 	outcome := ImportChunkOutcome{Key: input.Key, ManifestSHA256: input.ManifestSHA256, SourceID: input.SourceID, Format: input.Format, InputSHA256: input.InputSHA256, Previous: input.Previous, AccountedAt: at, Delta: input.Parsed, Rows: []ImportRowOutcome{}, Samples: append([]importer.ImportRowSample(nil), input.Samples...)}
 	outcome.Next = ImportFileCheckpoint{Generation: input.Previous.Generation + 1, Offset: input.Key.ExpectedEnd, LineNumber: input.LineNumber, Completed: input.Key.Phase != "bytes", Parser: input.Parser, Samples: append([]importer.ImportRowSample(nil), input.Previous.Samples...)}
 	var exceptions int64
 	accepted := make([]PreparedLakeProjection, 0, len(input.Candidates))
-	knownIDs, err := loadNativeImportHeads(ctx, tx, input.Candidates)
-	if err != nil {
-		return ImportChunkOutcome{}, nil, nil, 0, err
+	if knownIDs == nil {
+		var err error
+		knownIDs, err = loadNativeImportHeads(ctx, tx, input.Candidates)
+		if err != nil {
+			return ImportChunkOutcome{}, nil, nil, 0, err
+		}
 	}
 	stateIDs, retained, err := historicalBatchInputs(input.Candidates)
 	if err != nil {

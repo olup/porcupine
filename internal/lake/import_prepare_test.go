@@ -150,6 +150,17 @@ CREATE TRIGGER reject_import_install BEFORE INSERT ON `+schema+`.ducklake_snapsh
 		t.Fatal("installed inventory was not settled atomically", staged, err)
 	}
 
+	// Release follows the writer-session release. Only now may the scratch
+	// index include the installed receipts and advance its logical high.
+	index := prepared.receiptIndex
+	if index == nil || index.high != 0 || !prepared.receiptCommitted {
+		t.Fatal("prepared import did not pin an initially-empty receipt index")
+	}
+	prepared.Release()
+	if b.importReceipts.index != index || index.high != proof.Sequence {
+		t.Fatal("committed prepared import did not advance receipt index")
+	}
+
 	// The inventory was abandoned by a real failed install. Its files are
 	// collected only after witnessing and the restore horizon. Simulate one
 	// additional PUT whose client disconnected before receiving a result.
@@ -228,21 +239,26 @@ CREATE TRIGGER reject_import_install BEFORE INSERT ON `+schema+`.ducklake_snapsh
 	newPerson.Event.UUID = event.NewID()
 	newPerson.Person.PersonVersion++
 	newPerson.Person.Properties = json.RawMessage(`{"archived":2}`)
-	next := nativeImportInput(t, b, scope, "job", "events", proof.Import.Next, "final-bytes", newPerson, ev)
+	liveID := event.NewID()
+	next := nativeImportInput(t, b, scope, "job", "events", proof.Import.Next, "final-bytes", newPerson, ev, nativeImportRow(key.ProjectID, liveID, "old-live", ""))
 	next.Candidates[1].InvalidReason = "invalid_metadata"
 	stale, err := b.PrepareImportChunk(ctx, next)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer stale.Release()
+	if stale.receiptIndex != index || stale.outcome.Delta.Duplicates != 1 || stale.outcome.Rows[1].EventID != proof.Import.Rows[0].EventID {
+		t.Fatal("cached duplicate ownership changed")
+	}
 	owner = acquireFenceSession(t, coordinator, key)
 	fence = owner.Fence(scope.StreamID)
 	if err := a.AdvanceWriteFence(ctx, fence); err != nil {
 		t.Fatal(err)
 	}
-	// A canonical write on another job invalidates its optimistic snapshot.
-	other := nativeImportInput(t, a, scope, "other-job", "events", ImportFileCheckpoint{}, "final-bytes", nativeImportRow(key.ProjectID, event.NewID(), "other", "person"))
-	commitNativeImport(t, a, owner, other)
+	// A live write on another store invalidates both the optimistic snapshot
+	// and the receipt completeness at the new logical high.
+	live := LiveCommitBatch{ID: "intervening-live", TenantID: input.TenantID, Scope: scope, Inputs: []LiveCommitInput{newLiveInput(t, key.ProjectID, "live", liveID, "", `{}`)}}
+	commitLiveFixture(t, a, owner, live, &liveProofStager{objects: a.Remote, attempt: fence.AcquisitionID})
 	if _, err := b.CommitPreparedImportChunk(ctx, owner, fence, stale, nil); !errors.Is(err, ErrImportPreparationStale) {
 		t.Fatal("accepted stale preparation", err)
 	}
@@ -255,13 +271,16 @@ CREATE TRIGGER reject_import_install BEFORE INSERT ON `+schema+`.ducklake_snapsh
 		t.Fatal(err)
 	}
 	defer fresh.Release()
+	if fresh.receiptIndex != nil || fresh.outcome.Delta.Duplicates != 2 {
+		t.Fatal("exact fallback did not include intervening live receipt")
+	}
 	owner = acquireFenceSession(t, coordinator, key)
 	fence = owner.Fence(scope.StreamID)
 	if err := b.AdvanceWriteFence(ctx, fence); err != nil {
 		t.Fatal(err)
 	}
 	updated, err := b.CommitPreparedImportChunk(ctx, owner, fence, fresh, nil)
-	if err != nil || updated.Sequence != 3 || updated.Import.Next.Generation != 2 || !updated.Import.Next.Completed || updated.Import.Delta.Duplicates != 1 || updated.Import.Rows[1].EventID != proof.Import.Rows[0].EventID {
+	if err != nil || updated.Sequence != 3 || updated.Import.Next.Generation != 2 || !updated.Import.Next.Completed || updated.Import.Delta.Duplicates != 2 || updated.Import.Rows[1].EventID != proof.Import.Rows[0].EventID {
 		t.Fatal("prepared replacement did not advance exactly once", updated, err)
 	}
 	project, release, err := a.LeaseProject(ctx, key.ProjectID)
