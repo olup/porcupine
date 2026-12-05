@@ -92,6 +92,20 @@ func heavyTypedFixture(t *testing.T) (*lakeapi.DuckLakeStore, *lakeapi.HostedRea
 	return store, reader, session, project, manifest
 }
 
+func heavyTypedMode(t *testing.T) string {
+	t.Helper()
+	mode := os.Getenv("HEAVY_QUERY_TYPED_MODE")
+	switch mode {
+	case "":
+		return "plan"
+	case "plan", "day-plan":
+		return mode
+	default:
+		t.Fatal("invalid HEAVY_QUERY_TYPED_MODE")
+		return ""
+	}
+}
+
 func TestHeavyTypedProjectionBuild(t *testing.T) {
 	t.Parallel()
 	_, reader, session, project, path := heavyTypedFixture(t)
@@ -102,11 +116,12 @@ func TestHeavyTypedProjectionBuild(t *testing.T) {
 	if period == "" {
 		period = "weekly"
 	}
+	mode := heavyTypedMode(t)
 	var manifest lakeapi.HeavyTypedManifest
 	var result lakeapi.HeavyTypedBuildResult
 	err := session.RunNative(t.Context(), func(ctx context.Context) error {
 		var err error
-		manifest, result, err = reader.BuildHeavyTypedProjection(ctx, project, period)
+		manifest, result, err = reader.BuildHeavyTypedProjection(ctx, project, period, mode)
 		return err
 	})
 	data, _ := json.Marshal(result)
@@ -149,6 +164,12 @@ func TestHeavyTypedProjectionProfile(t *testing.T) {
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		t.Fatal("invalid diagnostic receipt")
 	}
+	if manifest.Mode == "" {
+		manifest.Mode = "plan" // receipts from the original typed-plan harness
+	}
+	if manifest.Mode != heavyTypedMode(t) {
+		t.Fatal("projection mode does not match HEAVY_QUERY_TYPED_MODE")
+	}
 	if err := reader.ValidateHeavyTypedProjection(t.Context(), project, manifest); err != nil {
 		t.Fatal("typed projection validation failed")
 	}
@@ -166,7 +187,7 @@ func TestHeavyTypedProjectionProfile(t *testing.T) {
 	}
 	emit := func(kind string, run int, result lakeapi.HeavyQueryProfileResult) {
 		t.Helper()
-		data, err := json.Marshal(map[string]any{"kind": kind, "run": run, "fixture": "year-1", "query": "trend", "physical_layout": "diagnostic row-level typed plan", "period": manifest.Period, "result": result, "window": limits.TimeRange, "max_rows": limits.MaxRows, "threads": store.Config.Threads, "memory_mib": store.Config.MemoryLimitMB, "cache_mib": store.Config.QueryParquetCacheMB, "diagnostic_timeout_seconds": limits.Timeout.Seconds()})
+		data, err := json.Marshal(map[string]any{"kind": kind, "run": run, "fixture": "year-1", "query": "trend", "physical_layout": "diagnostic row-level typed " + manifest.Mode, "mode": manifest.Mode, "period": manifest.Period, "result": result, "window": limits.TimeRange, "max_rows": limits.MaxRows, "threads": store.Config.Threads, "memory_mib": store.Config.MemoryLimitMB, "cache_mib": store.Config.QueryParquetCacheMB, "diagnostic_timeout_seconds": limits.Timeout.Seconds()})
 		if err != nil {
 			t.Fatal("profile encoding failed")
 		}
@@ -188,10 +209,11 @@ func TestHeavyTypedProjectionProfile(t *testing.T) {
 	}
 	switch os.Getenv("HEAVY_QUERY_TYPED_VERIFY") {
 	case "1":
-		// Verify the whole authoritative year's exact grouped values, never
+		// Verify exact grouped values against the authoritative query, never
 		// use this run as timing evidence or mix it with cold/warm profiling.
-		if limits.TimeRange != nil {
-			t.Fatal("verification requires all history")
+		// Day-plan also supports checking aligned and partial-day windows.
+		if manifest.Mode == "plan" && limits.TimeRange != nil {
+			t.Fatal("typed-plan verification requires all history")
 		}
 		want := execute("verify_raw", 0, false, true)
 		got := execute("verify_typed", 0, true, true)

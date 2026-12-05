@@ -28,7 +28,44 @@ import (
 
 const heavyTypedRawSQL = "SELECT date_trunc('day', event_time) AS day, json_extract_string(properties,'$.plan') AS plan, count(*) AS views FROM events WHERE event='page_viewed' GROUP BY 1,2 ORDER BY 1,2"
 const heavyTypedSQL = "SELECT date_trunc('day', event_time) AS day, _pc_typed_plan AS plan, count(*) AS views FROM events WHERE event='page_viewed' GROUP BY 1,2 ORDER BY 1,2"
+const heavyTypedDaySQL = "SELECT _pc_typed_day AS day, _pc_typed_plan AS plan, count(*) AS views FROM events WHERE event='page_viewed' GROUP BY 1,2 ORDER BY 1,2"
 const heavyTypedPrefix = "_diagnostic_cache/typed-plan-v1/"
+const heavyTypedDayPrefix = "_diagnostic_cache/typed-day-plan-v1/"
+
+func heavyTypedObjectPrefix(mode string) string {
+	switch mode {
+	case "plan", "":
+		return heavyTypedPrefix
+	case "day-plan":
+		return heavyTypedDayPrefix
+	default:
+		return ""
+	}
+}
+
+func heavyTypedRequireUTC(ctx context.Context, conn *sql.Conn) error {
+	var zone string
+	if err := conn.QueryRowContext(ctx, "SELECT current_setting('TimeZone')").Scan(&zone); err != nil {
+		return err
+	}
+	if zone != "UTC" {
+		return errors.New("typed day projection requires UTC")
+	}
+	return nil
+}
+
+// For a whole UTC day boundary B and any microsecond timestamp T,
+// date_trunc('day', T) >= B iff T >= B (and likewise for < B).
+// Keep the original timestamp filter for windows with either partial day.
+func heavyTypedEventCTE(mode string, window *QueryTimeRange) string {
+	prefix := eventQueryCTE("_pc_events_core", window)
+	if mode == "day-plan" && window != nil &&
+		window.From.Equal(window.From.UTC().Truncate(24*time.Hour)) &&
+		window.To.Equal(window.To.UTC().Truncate(24*time.Hour)) {
+		prefix = strings.ReplaceAll(prefix, "event_time", "_pc_typed_day")
+	}
+	return strings.ReplaceAll(prefix, "FROM main.", "FROM temp.main.")
+}
 
 // This manifest is a protected, offline diagnostic receipt, not DuckLake
 // metadata. It is scoped to one immutable authoritative catalog head.
@@ -38,7 +75,7 @@ type HeavyTypedManifest struct {
 	SnapshotTime                                       time.Time
 	Settings                                           string
 	Token                                              string
-	Period                                             string
+	Period, Mode                                       string
 	SourceRows                                         int64
 	Files                                              []HeavyTypedFile
 }
@@ -51,6 +88,7 @@ type HeavyTypedFile struct {
 
 type HeavyTypedBuildResult struct {
 	Period         string  `json:"period"`
+	Mode           string  `json:"mode"`
 	Rows           int64   `json:"page_rows"`
 	Files          int     `json:"files"`
 	Bytes          int64   `json:"bytes"`
@@ -98,10 +136,13 @@ func heavyTypedCountSource(m *queryOwnedManifest) (int64, error) {
 	return rows, nil
 }
 
-func (r *HostedReader) BuildHeavyTypedProjection(ctx context.Context, project, period string) (m HeavyTypedManifest, result HeavyTypedBuildResult, err error) {
+func (r *HostedReader) BuildHeavyTypedProjection(ctx context.Context, project, period, mode string) (m HeavyTypedManifest, result HeavyTypedBuildResult, err error) {
 	start := time.Now()
 	defer func() { result.ElapsedSeconds = time.Since(start).Seconds() }()
-	result.Period, result.Stage = period, "guard"
+	result.Period, result.Mode, result.Stage = period, mode, "guard"
+	if mode == "" || heavyTypedObjectPrefix(mode) == "" {
+		return m, result, errors.New("invalid projection mode")
+	}
 	if period != heavyTimeWeekly && period != heavyTimeTiered {
 		return m, result, errors.New("invalid projection period")
 	}
@@ -118,7 +159,7 @@ func (r *HostedReader) BuildHeavyTypedProjection(ctx context.Context, project, p
 		return m, result, errors.New("owned manifest required")
 	}
 	head := p.manifest.head
-	m = HeavyTypedManifest{Scope: head.scope, Snapshot: head.snapshot, SchemaVersion: head.witness.schemaVersion, NextCatalogID: head.witness.nextCatalogID, NextFileID: head.witness.nextFileID, SnapshotTime: head.witness.time, Settings: head.settings, Token: rand.Text(), Period: period}
+	m = HeavyTypedManifest{Scope: head.scope, Snapshot: head.snapshot, SchemaVersion: head.witness.schemaVersion, NextCatalogID: head.witness.nextCatalogID, NextFileID: head.witness.nextFileID, SnapshotTime: head.witness.time, Settings: head.settings, Token: rand.Text(), Period: period, Mode: mode}
 	m.SourceRows, err = heavyTypedCountSource(p.manifest)
 	if err != nil {
 		return m, result, err
@@ -136,6 +177,11 @@ func (r *HostedReader) BuildHeavyTypedProjection(ctx context.Context, project, p
 		return m, result, err
 	}
 	defer conn.Close()
+	if m.Mode == "day-plan" {
+		if err := heavyTypedRequireUTC(ctx, conn); err != nil {
+			return m, result, err
+		}
+	}
 	event := "page_viewed"
 	for begin := yearSeedEnd.AddDate(0, 0, -365); begin.Before(yearSeedEnd); {
 		_, end := heavyTimePeriodBounds(begin, period)
@@ -177,7 +223,13 @@ func (r *HostedReader) buildHeavyTypedPeriod(ctx context.Context, p analyticalPr
 	}
 	local := filepath.Join(dir, "period.parquet")
 	defer os.Remove(local)
-	selectSQL := "SELECT project_id,event,event_time,identity_snapshot,json_extract_string(properties,'$.plan') AS _pc_typed_plan" + source + " ORDER BY event_time"
+	projection := "SELECT project_id,event,event_time,identity_snapshot,json_extract_string(properties,'$.plan') AS _pc_typed_plan"
+	order := " ORDER BY event_time"
+	if m.Mode == "day-plan" {
+		projection += ",date_trunc('day',event_time) AS _pc_typed_day"
+		order = " ORDER BY _pc_typed_day,_pc_typed_plan,event_time"
+	}
+	selectSQL := projection + source + order
 	if _, err := conn.ExecContext(ctx, "COPY ("+selectSQL+") TO "+LakeLiteral(local)+" (FORMAT PARQUET, COMPRESSION SNAPPY, ROW_GROUP_SIZE 8192)"); err != nil {
 		return file, err
 	}
@@ -191,6 +243,15 @@ func (r *HostedReader) buildHeavyTypedPeriod(ctx context.Context, p analyticalPr
 	if file.Rows != expected || file.MinTime.Before(window.From) || !file.MaxTime.Before(window.To) {
 		return file, errors.New("typed projection row count or time bounds mismatch")
 	}
+	if m.Mode == "day-plan" {
+		var mismatches int64
+		if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM "+read+" WHERE _pc_typed_day IS DISTINCT FROM date_trunc('day',event_time)").Scan(&mismatches); err != nil {
+			return file, err
+		}
+		if mismatches != 0 {
+			return file, errors.New("typed day projection differs from UTC date_trunc")
+		}
+	}
 	f, err := os.Open(local)
 	if err != nil {
 		return file, err
@@ -201,7 +262,7 @@ func (r *HostedReader) buildHeavyTypedPeriod(ctx context.Context, p analyticalPr
 		return file, err
 	}
 	file.Bytes = info.Size()
-	file.Path = heavyTypedPrefix + m.Token + "/" + window.From.Format(time.DateOnly) + ".parquet"
+	file.Path = heavyTypedObjectPrefix(m.Mode) + m.Token + "/" + window.From.Format(time.DateOnly) + ".parquet"
 	remote := r.store.Remote
 	key := remote.ProjectPrefix(m.Scope.Key.ProjectID) + file.Path
 	put, err := remote.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(remote.Config.Bucket), Key: aws.String(key), Body: f, ContentLength: aws.Int64(file.Bytes), IfNoneMatch: aws.String("*")})
@@ -220,7 +281,7 @@ func (r *HostedReader) ValidateHeavyTypedProjection(ctx context.Context, project
 	if err := heavyTypedGuard(r.store); err != nil {
 		return err
 	}
-	if m.Scope.Key.ProjectID != project || m.Scope.Key.SourceID != r.store.Config.SharedSourceID || m.Scope.CatalogID != SharedNativeCatalogID(m.Scope.Key.SourceID, project) || m.Scope.StreamID == "" || m.SourceRows != yearSeedMaxRows || len(m.Token) != 26 || len(m.Files) < 12 || len(m.Files) > 65 || (m.Period != heavyTimeWeekly && m.Period != heavyTimeTiered) {
+	if m.Scope.Key.ProjectID != project || m.Scope.Key.SourceID != r.store.Config.SharedSourceID || m.Scope.CatalogID != SharedNativeCatalogID(m.Scope.Key.SourceID, project) || m.Scope.StreamID == "" || m.SourceRows != yearSeedMaxRows || len(m.Token) != 26 || len(m.Files) < 12 || len(m.Files) > 65 || (m.Period != heavyTimeWeekly && m.Period != heavyTimeTiered) || heavyTypedObjectPrefix(m.Mode) == "" {
 		return errors.New("invalid diagnostic projection manifest")
 	}
 	for _, ch := range m.Token {
@@ -238,7 +299,7 @@ func (r *HostedReader) ValidateHeavyTypedProjection(ctx context.Context, project
 		}
 		_, end := heavyTimePeriodBounds(begin, m.Period)
 		end = minTime(end, yearSeedEnd)
-		if f.Path != heavyTypedPrefix+m.Token+"/"+begin.Format(time.DateOnly)+".parquet" || f.ETag == "" || f.Rows <= 0 || f.Bytes <= 0 || f.MinTime.Before(begin) || !f.MaxTime.Before(end) || f.MaxTime.Before(f.MinTime) {
+		if f.Path != heavyTypedObjectPrefix(m.Mode)+m.Token+"/"+begin.Format(time.DateOnly)+".parquet" || f.ETag == "" || f.Rows <= 0 || f.Bytes <= 0 || f.MinTime.Before(begin) || !f.MaxTime.Before(end) || f.MaxTime.Before(f.MinTime) {
 			return errors.New("invalid diagnostic object")
 		}
 		begin = end
@@ -310,7 +371,11 @@ func (r *HostedReader) bindHeavyTypedProjection(ctx context.Context, p analytica
 	}
 	var read string
 	if len(paths) == 0 {
-		read = "(SELECT NULL::VARCHAR AS project_id,NULL::VARCHAR AS event,NULL::TIMESTAMPTZ AS event_time,NULL::VARCHAR AS identity_snapshot,NULL::VARCHAR AS _pc_typed_plan WHERE false)"
+		read = "(SELECT NULL::VARCHAR AS project_id,NULL::VARCHAR AS event,NULL::TIMESTAMPTZ AS event_time,NULL::VARCHAR AS identity_snapshot,NULL::VARCHAR AS _pc_typed_plan"
+		if m.Mode == "day-plan" {
+			read += ",NULL::TIMESTAMPTZ AS _pc_typed_day"
+		}
+		read += " WHERE false)"
 	} else {
 		var literals []string
 		for _, k := range slices.Sorted(maps.Keys(paths)) {
@@ -318,7 +383,11 @@ func (r *HostedReader) bindHeavyTypedProjection(ctx context.Context, p analytica
 		}
 		read = "read_parquet([" + strings.Join(literals, ",") + "],hive_partitioning=false)"
 	}
-	_, err := conn.ExecContext(ctx, "CREATE TEMP VIEW _pc_events_core AS SELECT event,event_time,_pc_typed_plan FROM "+read+" WHERE project_id="+LakeLiteral(m.Scope.Key.ProjectID)+" AND identity_snapshot=''")
+	columns := "event,event_time,_pc_typed_plan"
+	if m.Mode == "day-plan" {
+		columns += ",_pc_typed_day"
+	}
+	_, err := conn.ExecContext(ctx, "CREATE TEMP VIEW _pc_events_core AS SELECT "+columns+" FROM "+read+" WHERE project_id="+LakeLiteral(m.Scope.Key.ProjectID)+" AND identity_snapshot=''")
 	if err != nil {
 		release()
 		return 0, 0, nil, err
@@ -382,20 +451,30 @@ func (r *HostedReader) HeavyTypedProjectionProfile(ctx context.Context, project 
 	result.Owned = true
 	stamp("prepare_sql")
 	raw := heavyTypedRawSQL
+	mode := ""
 	if typed {
+		mode = m.Mode
 		raw = heavyTypedSQL
+		if mode == "day-plan" {
+			raw = heavyTypedDaySQL
+		}
 	}
 	canonical, args, statement, err := nativequery.PrepareQuery(ctx, p.DB, raw, nil)
 	if err != nil || !statement.UsesEvents() || statement.NeedsPerson() {
 		return result, errors.New("invalid fixed query")
 	}
-	prefix := strings.ReplaceAll(eventQueryCTE("_pc_events_core", limits.TimeRange), "FROM main.", "FROM temp.main.")
+	prefix := heavyTypedEventCTE(mode, limits.TimeRange)
 	stamp("native_connection")
 	conn, err := p.DB.Conn(ctx)
 	if err != nil {
 		return result, err
 	}
 	defer conn.Close()
+	if m.Mode == "day-plan" {
+		if err := heavyTypedRequireUTC(ctx, conn); err != nil {
+			return result, err
+		}
+	}
 	stamp("bind_views")
 	var unbind func()
 	if typed {
@@ -423,6 +502,12 @@ func (r *HostedReader) HeavyTypedProjectionProfile(ctx context.Context, project 
 	columns, types, err := duckLakeResultColumns(ctx, conn, prefix, canonical, args)
 	if err != nil {
 		return result, err
+	}
+	if m.Mode == "day-plan" && (len(types) != 3 ||
+		columns[0].Name != "day" || types[0].InternalType() != duckdb.TYPE_TIMESTAMP_TZ ||
+		columns[1].Name != "plan" || types[1].InternalType() != duckdb.TYPE_VARCHAR ||
+		columns[2].Name != "views" || types[2].InternalType() != duckdb.TYPE_BIGINT) {
+		return result, errors.New("unexpected trend result schema")
 	}
 	wrapped := prefix + "SELECT CAST(to_json(_pc_result) AS VARCHAR) FROM (" + canonical + ") AS _pc_result LIMIT " + strconv.Itoa(limits.MaxRows+1)
 	if !verify {

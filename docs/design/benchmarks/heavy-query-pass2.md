@@ -109,25 +109,46 @@ Compare the month-partitioned and weekly layouts on the same trend SQL over
 Freeze maintenance for the experiment and restore the original setting
 before restarting the worker.
 
-## Typed-plan diagnostic
+## Typed projection diagnostics
 
 The tagged `TestHeavyTypedProjectionBuild` and
-`TestHeavyTypedProjectionProfile` harnesses isolate JSON extraction and
+`TestHeavyTypedProjectionProfile` harnesses isolate JSON extraction, day truncation, and
 column I/O on the verified year fixture. They require the stopped bench
 worker, the same project guard, and a new protected absolute path in
 `HEAVY_QUERY_TYPED_MANIFEST`. Set `HEAVY_QUERY_TYPED_PERIOD=weekly`.
+
+Select the representation with `HEAVY_QUERY_TYPED_MODE`:
+
+- `plan` (default): typed plan string, sorted by occurrence time.
+- `day-plan`: typed plan and the exact DuckDB UTC
+  `date_trunc('day',event_time)` result, sorted by day, plan and occurrence time.
 
 The builder reads the authoritative, scoped event view and writes one raw
 projection row per visible page view, with its timestamp and identity
 snapshot and the exact DuckDB string extraction of the plan property. It
 uploads immutable diagnostic objects outside the authoritative catalog.
 The protected receipt binds them to the original catalog snapshot, and
-each profile checks the scope and object identities before execution.
+each profile checks the scope, mode and object identities before execution.
+Use a separate receipt for each mode; receipts must match
+`HEAVY_QUERY_TYPED_MODE`. The day-plan arm retains the original microsecond
+timestamp and checks the stored day against the native UTC truncation on
+every row. Its output day is TIMESTAMPTZ, with the same public result schema
+as the raw query. The builder and profiler require the UTC connection
+setting for this arm.
+
+The day-plan trend reads the day column directly. When both window boundaries
+are UTC midnights, its generated CTE can use the stored day in place of
+the timestamp: truncation to UTC midnight preserves the comparison to
+either inclusive or exclusive whole-day boundary. For a partial-day
+window it filters on the original timestamp, exactly as in the raw query.
+Both arms retain the project and identity-snapshot restrictions, SQL
+policy and result wrapper.
 
 First run the profile harness with `HEAVY_QUERY_TYPED_VERIFY=1` and no time
 window; it compares the exact grouped result hash and row count against
 the authoritative raw query. This is a correctness check, not a timing
-arm. Then run a fresh native store for each requested time window with
+arm. Day-plan additionally accepts a time window in verification mode to
+check both whole UTC day boundaries and partial-day boundaries. Then run a fresh native store for each requested time window with
 `HEAVY_QUERY_TYPED_VERIFY=0` and `HEAVY_QUERY_PROFILE_RUNS=2`. Do not
 reuse a receipt after changing the catalog or resetting the seed.
 
