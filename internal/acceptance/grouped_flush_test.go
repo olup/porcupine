@@ -203,6 +203,69 @@ func TestGroupedFlushThresholdsBoardWaitingProjects(t *testing.T) {
 	}
 }
 
+func TestGroupedFlushAdaptiveCadence(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c := testBufferConfig()
+		c.FlushInterval = 30 * time.Second
+		c.TraceFlushes = true
+		cycles := []struct {
+			start, interval, duration time.Duration
+		}{
+			{8 * time.Second, 8 * time.Second, 12 * time.Second},
+			{27200 * time.Millisecond, 19200 * time.Millisecond, 24 * time.Second},
+			{57200 * time.Millisecond, 30 * time.Second, 2 * time.Second},
+			{86800 * time.Millisecond, 29600 * time.Millisecond, 2 * time.Second},
+			{117800 * time.Millisecond, 8 * time.Second, 0},
+		}
+		departures := make(chan FlushDeparture, len(cycles))
+		cycle := 0
+		c.FlushGroup = &FlushGroupConfig{
+			MaxBytes: c.MaxBytes, MaxDuration: 25 * time.Second, AdaptiveCadence: true,
+			Writer: func(ctx context.Context, batches []FlushBatch) []error {
+				if cycle >= len(cycles) || len(batches) != 2 {
+					t.Errorf("unexpected group %d with %d projects", cycle, len(batches))
+					return make([]error, len(batches))
+				}
+				duration := cycles[cycle].duration
+				cycle++
+				departures <- *LiveFlushBoarding(ctx).Departure
+				time.Sleep(duration)
+				return make([]error, len(batches))
+			},
+		}
+		b := newTestBuffer(t, c, unexpectedSingleFlush(t))
+		synctest.Wait()
+		start := time.Now()
+		for i, want := range cycles {
+			tick := start.Add(want.start)
+			if i == len(cycles)-1 {
+				// Withhold work through the preceding timer tick to clear the cycle estimate.
+				time.Sleep(time.Until(tick.Add(-want.interval)))
+				synctest.Wait()
+			}
+			acceptGroupedTestBatch(t, b, "a", 1)
+			acceptGroupedTestBatch(t, b, "b", 1)
+			time.Sleep(time.Until(tick) - time.Nanosecond)
+			synctest.Wait()
+			if len(departures) != 0 {
+				t.Fatalf("group %d departed before %s", i, want.start)
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			if len(departures) != 1 {
+				t.Fatalf("group %d had %d departures at %s", i, len(departures), want.start)
+			}
+			if got := <-departures; got.Trigger != groupTimer || got.Interval != want.interval {
+				t.Fatalf("group %d departed with %+v, want timer with %s interval", i, got, want.interval)
+			}
+		}
+		if err := b.Drain(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestGroupedFlushFixedCadenceBoardsEveryProject(t *testing.T) {
 	t.Parallel()
 	for _, period := range []time.Duration{10 * time.Second, 30 * time.Second} {

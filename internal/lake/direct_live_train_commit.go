@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strings"
 	"time"
 
@@ -20,10 +19,14 @@ var (
 )
 
 type directLiveTrainCommit struct {
-	Project         string                 `json:"project"`
-	Ticket          string                 `json:"ticket"`
-	Tenant          string                 `json:"tenant"`
-	Settlement      *directUploadIntent    `json:"settlement,omitempty"`
+	Project    string              `json:"project"`
+	Ticket     string              `json:"ticket"`
+	Tenant     string              `json:"tenant"`
+	Settlement *directUploadIntent `json:"settlement,omitempty"`
+	directLiveTrainWrite
+}
+
+type directLiveTrainWrite struct {
 	MutationSQL     string                 `json:"mutation_sql,omitempty"`
 	MutationArgs    []any                  `json:"mutation_args,omitempty"`
 	ExpectedObjects int                    `json:"expected_objects"`
@@ -32,7 +35,7 @@ type directLiveTrainCommit struct {
 
 // FinishDirectLiveTrain settles upload outcomes, commits ready members and
 // returns every reservation in one implicit PostgreSQL transaction.
-func (s *DuckLakeStore) commitDirectLiveTrain(ctx context.Context, group *ProjectWriteGroup, prepared []*directPreparedLive, stats *DirectLiveCycleStats, publish func(NativeCommitEvidence) (DirectLivePublication, error)) error {
+func (s *DuckLakeStore) commitDirectLiveTrain(ctx context.Context, group *ProjectWriteGroup, prepared []*directPreparedLive, stats *DirectLiveCycleStats) error {
 	ctx, cancel := context.WithTimeout(ctx, directLiveCommitTimeout)
 	defer cancel()
 	started := time.Now()
@@ -60,28 +63,11 @@ func (s *DuckLakeStore) commitDirectLiveTrain(ctx context.Context, group *Projec
 			if p != nil && p.outcome.Err == nil && p.outcome.Result == nil {
 				p.outcome.Err = context.Cause(p.ctx)
 				if p.outcome.Err == nil {
-					switch {
-					case p.duplicateFingerprint != "", publish == nil, p.trainUpload == nil,
-						p.catalog.preparedLiveStats == nil, len(p.deletes) != 0:
+					if p.trainUpload == nil {
 						p.outcome.Err = ErrDirectLiveTrainFallback
-					default:
-						mutation, count, err := prepareDirectLiveFileMutation(p)
-						if err == nil {
-							var publication DirectLivePublication
-							publication, err = publish(p.evidence)
-							if err == nil && publication.CheckpointCount != 1 {
-								err = ErrDirectLiveTrainFallback
-							}
-							if err == nil {
-								query := directLiveMutationSQL(p, p.catalog.snapshot.id+1, &mutation)
-								commit.MutationSQL = "WITH " + query.ctes + " SELECT * FROM (SELECT " + query.result +
-									") result(scope_id,uploaded,claimed)"
-								commit.MutationArgs, commit.ExpectedObjects = query.args, int(count)
-								commit.Publication = &publication
-								writing[key.ProjectID] = p
-							}
-						}
-						p.outcome.Err = err
+					} else {
+						commit.directLiveTrainWrite = p.trainWrite
+						writing[key.ProjectID] = p
 					}
 				}
 			}
@@ -93,10 +79,17 @@ func (s *DuckLakeStore) commitDirectLiveTrain(ctx context.Context, group *Projec
 		return err
 	}
 	var raw []byte
+	lockStarted := time.Now()
 	group.operations.Lock()
+	queryStarted := time.Now()
 	stats.AttemptedPGStatements++
 	err = group.conn.QueryRowContext(ctx, `SELECT commit_hosted_direct_train($1::jsonb,$2::integer,$3::bigint[],$4::jsonb,$5::text,$6::text)`,
 		pgx.QueryExecModeExec, string(payload), group.pid, group.locks, string(group.train.socket), s.Config.SharedSourceID, settleDirectUploadGroupSQL).Scan(&raw)
+	if timing := group.train.timing; timing != nil {
+		timing.CommitPrepare = lockStarted.Sub(started)
+		timing.CommitSessionLock = queryStarted.Sub(lockStarted)
+		timing.CommitSQL = time.Since(queryStarted)
+	}
 	if err == nil {
 		group.train.released = true
 	}
@@ -133,8 +126,15 @@ func (s *DuckLakeStore) commitDirectLiveTrain(ctx context.Context, group *Projec
 	return nil
 }
 
-func (s *DuckLakeStore) prepareDirectLiveTrainUpload(p *directPreparedLive, m DirectLiveTrainMember) (*directGroupUpload, error) {
-	if len(p.deletes) > 0 {
+func (s *DuckLakeStore) prepareDirectLiveTrainUpload(p *directPreparedLive, m DirectLiveTrainMember, publish func(NativeCommitEvidence) (DirectLivePublication, error)) (*directGroupUpload, error) {
+	if publish == nil || p.catalog.preparedLiveStats == nil || len(p.deletes) > 0 {
+		return nil, ErrDirectLiveTrainFallback
+	}
+	publication, err := publish(p.evidence)
+	if err != nil {
+		return nil, err
+	}
+	if publication.CheckpointCount != 1 {
 		return nil, ErrDirectLiveTrainFallback
 	}
 	for i := range p.files {
@@ -154,57 +154,20 @@ func (s *DuckLakeStore) prepareDirectLiveTrainUpload(p *directPreparedLive, m Di
 		}
 		f.uri = dir + name
 	}
+	mutation, count, err := prepareDirectLiveFileMutation(p)
+	if err != nil {
+		return nil, err
+	}
 	upload, err := s.prepareDirectGroupUpload(p.ctx, p.catalog, p.evidence.Scope, p.fence, p.member.Session, p.files)
 	if err != nil {
 		return nil, err
 	}
 	upload.intent.AttemptID = m.attempt
+	p.attemptID = m.attempt
+	query := directLiveMutationSQL(p, p.catalog.snapshot.id+1, &mutation)
+	p.trainWrite = directLiveTrainWrite{
+		MutationSQL:  "WITH " + query.ctes + " SELECT * FROM (SELECT " + query.result + ") result(scope_id,uploaded,claimed)",
+		MutationArgs: query.args, ExpectedObjects: int(count), Publication: &publication,
+	}
 	return upload, nil
-}
-
-func (s *DuckLakeStore) uploadDirectLiveTrain(group *ProjectWriteGroup, prepared []*directPreparedLive, deadline time.Time, stats *DirectLiveCycleStats) time.Duration {
-	started := time.Now()
-	uploads := make([]*directGroupUpload, 0, len(prepared))
-	for _, p := range prepared {
-		if p.outcome.Err != nil || p.outcome.Result != nil {
-			continue
-		}
-		if err := context.Cause(p.ctx); err != nil {
-			p.recordPhaseError(p.ctx, err, deadline, "upload")
-			continue
-		}
-		m := group.train.members[p.fence.Key]
-		upload, err := s.prepareDirectLiveTrainUpload(p, m)
-		if err != nil {
-			p.outcome.Err = err
-			continue
-		}
-		p.attemptID = m.attempt
-		p.trainUpload = upload
-		upload.timing = p.member.Timing
-		upload.putCtx, upload.cancelPUT = context.WithDeadline(upload.ctx, deadline)
-		upload.results = make([]directGroupPUTResult, len(upload.files))
-		if upload.timing != nil {
-			upload.putTimings = make([]directGroupPUTTiming, len(upload.files))
-		}
-		upload.recordError = func(err error) {
-			p.outcome.Err = err
-			if errors.Is(err, context.DeadlineExceeded) {
-				p.timeout = "upload"
-			}
-		}
-		uploads = append(uploads, upload)
-	}
-	s.runDirectGroupPUTs(uploads)
-	for _, upload := range uploads {
-		upload.recordPUTs(stats)
-		upload.cancelPUT()
-		p := group.train.requests[ProjectWriteKey{SourceID: s.Config.SharedSourceID, ProjectID: upload.intent.ProjectID}]
-		for _, k := range p.Keys {
-			if !slices.Contains(upload.intent.Keys, k) {
-				upload.intent.Pending = append(upload.intent.Pending, k)
-			}
-		}
-	}
-	return time.Since(started)
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	"github.com/olup/porcupine/internal/acceptance"
@@ -22,6 +23,7 @@ import (
 type hostedRuntime struct {
 	maintenance     *hostedMaintenance
 	maintenanceWake chan struct{}
+	liveFlushes     atomic.Int32
 	incarnation     *hostedIncarnation
 	native          *lakeapi.DuckLakeStore
 	flusher         *hostedLiveFlusher
@@ -158,7 +160,16 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	}
 	h.flusher.incarnation = inc
 	h.flusher.metrics = s.metrics
-	h.flusher.beginLiveFlush = s.queries.BeginLiveFlush
+	h.flusher.beginLiveFlush = func() func() {
+		h.liveFlushes.Add(1)
+		finish := s.queries.BeginLiveFlush()
+		return func() {
+			finish()
+			if h.liveFlushes.Add(-1) == 0 {
+				h.wakeMaintenance()
+			}
+		}
+	}
 	flushLive := h.flusher.FlushLive
 	if cmp.Or(c.HostedLiveWriter, DefaultHostedLiveWriter) == HostedLiveWriterDirect {
 		h.maintenanceWake = make(chan struct{}, 1)
@@ -170,7 +181,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		}
 		buffer.FlushGroup = &acceptance.FlushGroupConfig{
 			Writer: h.flusher.FlushLiveGroup, MaxBytes: 64 << 20, MaxDuration: 25 * time.Second,
-			BorrowProjectCapacity: true, OnDeparture: h.wakeMaintenance,
+			AdaptiveCadence: c.HostedAdaptiveFlush, BorrowProjectCapacity: true,
 		}
 		buffer.TraceFlushes = os.Getenv("BENCH_TRACE_LIVE_FLUSHES") == "1"
 	}
@@ -231,7 +242,12 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	s.acceptance = h.buffer
 	s.startDeletionRecovery()
 	s.startHostedRecovery(lakeConfig.MaintenanceInterval)
-	h.maintenance = s.startHostedMaintenance(max(lakeConfig.MaintenanceInterval, buffer.FlushInterval))
+	idleSpacing := max(lakeConfig.MaintenanceInterval, buffer.FlushInterval)
+	wakeSpacing := idleSpacing
+	if buffer.FlushGroup != nil && buffer.FlushGroup.AdaptiveCadence {
+		wakeSpacing = max(lakeConfig.MaintenanceInterval, min(buffer.FlushInterval, 5*time.Second))
+	}
+	h.maintenance = s.startHostedMaintenance(wakeSpacing, idleSpacing)
 	s.pipelines.Start()
 	s.exports.Start()
 	s.startUsage()

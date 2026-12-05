@@ -14,7 +14,7 @@ import (
 	"github.com/olup/porcupine/internal/event"
 )
 
-const hostedCompactionDispatchSpread = time.Minute
+const hostedCompactionDispatchSpread = 30 * time.Second
 
 type hostedGroupedCompactionClaim struct {
 	nativeCleanupAttempt
@@ -38,23 +38,28 @@ type hostedCompactionScheduleResult struct {
 // exact inputs under their coordinator sessions. Each pass schedules at most
 // one native fallback, which uses the existing maintenance fence.
 func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Time, coordinator *PostgresProjectCoordinator, activity HostedCompactionActivity, nativeFallback func(context.Context, *ProjectWriteSession) (DuckLakeMaintenanceStats, error)) error {
+	_, err := s.CompactHostedGroups(ctx, now, coordinator, activity, nativeFallback)
+	return err
+}
+
+func (s *DuckLakeStore) CompactHostedGroups(ctx context.Context, now time.Time, coordinator *PostgresProjectCoordinator, activity HostedCompactionActivity, nativeFallback func(context.Context, *ProjectWriteSession) (DuckLakeMaintenanceStats, error)) (stats DuckLakeMaintenanceStats, err error) {
 	registry, ok := s.registry.(*postgresNativeRegistry)
 	if coordinator == nil || nativeFallback == nil || s.SharedCatalog == nil || !ok {
-		return ErrHostedProjectNotReady
+		return stats, ErrHostedProjectNotReady
 	}
 	ctx, cancel := context.WithTimeout(ctx, hostedCompactionTimeout)
 	defer cancel()
 	if err := s.Mu.Lock(ctx); err != nil {
-		return err
+		return stats, err
 	}
 	closed := s.closed
 	s.Mu.Unlock()
 	if closed {
-		return errors.New("DuckLake is closed")
+		return stats, errors.New("DuckLake is closed")
 	}
 	attempt, claims, err := registry.claimHostedCompactionGroup(ctx, now)
 	if err != nil || len(claims) == 0 {
-		return err
+		return stats, err
 	}
 
 	started := time.Now()
@@ -80,10 +85,10 @@ func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Tim
 		}
 		if !s.Config.Encrypted {
 			inventory, prefetched := inventories[i]
-			unit, raw := inventory.unit, inventory.raw
+			units, raw := inventory.units, inventory.raw
 			var err error
 			if !prefetched {
-				unit, raw, err = registry.planHostedCompaction(ctx, claim.catalogID, now, sweep)
+				units, raw, err = registry.planHostedCompaction(ctx, claim.catalogID, now, sweep)
 			}
 			if err != nil {
 				if errors.Is(err, ErrDirectLiveUnsupported) {
@@ -93,16 +98,23 @@ func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Tim
 				}
 				continue
 			}
-			if len(unit.fileIDs) > 0 {
-				if groupBytes+unit.bytes > hostedCompactionGroupBytes || groupFiles+len(unit.fileIDs) > hostedCompactionGroupFiles {
-					results[i].stats.More = true
-					continue
+			if len(units) > 0 {
+				var selected []hostedCompactionUnit
+				for _, unit := range units {
+					if groupBytes+unit.bytes > hostedCompactionGroupBytes || groupFiles+len(unit.fileIDs) > hostedCompactionGroupFiles {
+						continue
+					}
+					selected = append(selected, unit)
+					groupBytes += unit.bytes
+					groupFiles += len(unit.fileIDs)
 				}
-				members = append(members, i)
-				key := ProjectWriteKey{SourceID: registry.source, ProjectID: claim.ProjectID}
-				plans = append(plans, hostedCompactionPlan{key: key, units: []hostedCompactionUnit{unit}})
-				groupBytes += unit.bytes
-				groupFiles += len(unit.fileIDs)
+				if len(selected) == 0 {
+					results[i].stats.More = true
+				} else {
+					members = append(members, i)
+					key := ProjectWriteKey{SourceID: registry.source, ProjectID: claim.ProjectID}
+					plans = append(plans, hostedCompactionPlan{key: key, units: selected})
+				}
 				continue
 			}
 			results[i].raw = raw
@@ -149,11 +161,13 @@ func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Tim
 		}
 		var result hostedCompactionOutcome
 		result, finished[i] = scheduleHostedCompactionResult(ctx, now, claim, results[i], native[i])
+		stats.FilesProcessed += result.stats.FilesProcessed
+		stats.FilesCreated += result.stats.FilesCreated
 		err = errors.Join(err, result.err)
 	}
 	record, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer stop()
-	return errors.Join(err, registry.finishHostedCompactionGroup(record, attempt, now, finished))
+	return stats, errors.Join(err, registry.finishHostedCompactionGroup(record, attempt, now, finished))
 }
 
 func scheduleHostedCompactionResult(ctx context.Context, now time.Time, claim hostedGroupedCompactionClaim, result hostedCompactionOutcome, native bool) (hostedCompactionOutcome, hostedCompactionScheduleResult) {

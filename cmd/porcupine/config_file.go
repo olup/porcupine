@@ -20,6 +20,7 @@ type FileConfig struct {
 	Acceptance   struct {
 		Mode             string `json:"mode,omitempty" env:"PORCUPINE_ACCEPTANCE_MODE"`
 		FlushInterval    string `json:"flush_interval,omitempty" env:"PORCUPINE_ACCEPTANCE_FLUSH_INTERVAL"`
+		AdaptiveFlush    *bool  `json:"adaptive_flush,omitempty" env:"PORCUPINE_ACCEPTANCE_ADAPTIVE_FLUSH"`
 		FlushConcurrency *int   `json:"flush_concurrency,omitempty" env:"PORCUPINE_HOSTED_FLUSH_CONCURRENCY"`
 		LiveWriter       string `json:"live_writer,omitempty" env:"PORCUPINE_HOSTED_LIVE_WRITER"`
 		LiveDedupWindow  string `json:"live_dedup_window,omitempty" env:"PORCUPINE_HOSTED_LIVE_DEDUP_WINDOW"`

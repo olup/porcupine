@@ -29,6 +29,7 @@ type hostedLiveTrace struct {
 	projects                    []hostedLiveTraceProject
 	existing                    []int
 	preflight, publish, cleanup time.Duration
+	postgres                    lake.DirectLiveTrainTiming
 }
 
 func newHostedLiveTrace(ctx context.Context, batches []acceptance.FlushBatch) *hostedLiveTrace {
@@ -93,6 +94,9 @@ func (t *hostedLiveTrace) log(ctx context.Context, writer string, started time.T
 		// return after SQL visibility, so these are upper bounds.
 		slog.Any("admission_to_publication_upper_bounds_s", latency),
 		slog.Any("projects", t.projects),
+	}
+	if writer == "direct_train" {
+		attrs = append(attrs, slog.Any("postgres", t.postgres))
 	}
 	if d := t.boarding.Departure; d != nil && (writer == "direct" || writer == "direct_train") {
 		attrs = append(attrs, slog.String("departure_trigger", d.Trigger), slog.String("closure", d.Closure),

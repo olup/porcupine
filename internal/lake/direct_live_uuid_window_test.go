@@ -128,6 +128,25 @@ func TestSharedNativeDirectLiveUUIDWindow(t *testing.T) {
 			t.Fatal("independent duplicate receipt did not survive pruning", fingerprint, found, err)
 		}
 	})
+	withTx(func(tx *sql.Tx) {
+		prepared := directPreparedLive{
+			member: DirectLiveMember{Batch: LiveCommitBatch{Scope: a, ID: "refresh"}}, now: now, window: window,
+			effective: []LiveCommitInput{binary, boundary}, uuidInsertOnly: true,
+		}
+		if _, err := store.writeDirectLiveIndex(ctx, tx, &prepared, 18, 0); err != nil {
+			t.Fatal(err)
+		}
+		prepared.now, prepared.uuidInsertOnly = later, false
+		refreshed := newInput(binary.Event.UUID, later)
+		prepared.effective = []LiveCommitInput{refreshed}
+		if _, err := store.writeDirectLiveIndex(ctx, tx, &prepared, 19, 0); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, known, err := loadDirectLiveUUIDsForTest(ctx, tx, a, []LiveCommitInput{binary, boundary})
+		if err != nil || snapshot != 19 || len(known) != 1 || !known[binary.Event.UUID].Equal(refreshed.AdmittedAt) {
+			t.Fatal("live pruning lost a refreshed UUID or left an expired row", snapshot, known, err)
+		}
+	})
 }
 
 func TestSharedNativeDirectLiveUUIDMigration(t *testing.T) {

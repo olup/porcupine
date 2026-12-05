@@ -58,18 +58,18 @@ INSERT INTO ` + schema + `.ducklake_partition_info VALUES(1,1,NULL);`)
 	}
 	plan := func(sweep bool, tier, firstID, count int) hostedCompactionRawSchedule {
 		t.Helper()
-		unit, raw, err := registry.planHostedCompaction(ctx, catalog.CatalogID, at, sweep)
+		units, raw, err := registry.planHostedCompaction(ctx, catalog.CatalogID, at, sweep)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if count == 0 {
-			if len(unit.fileIDs) > 0 {
-				t.Fatalf("unexpected unit %#v", unit)
+			if len(units) > 0 {
+				t.Fatalf("unexpected units %#v", units)
 			}
 			return raw
 		}
-		if unit.table != "current_events" || unit.tier != tier || len(unit.fileIDs) != count || unit.fileIDs[0] != int64(firstID) {
-			t.Fatalf("unit %#v, want tier %d with first ID %d and %d files", unit, tier, firstID, count)
+		if len(units) != 1 || units[0].table != "current_events" || units[0].tier != tier || len(units[0].fileIDs) != count || units[0].fileIDs[0] != int64(firstID) {
+			t.Fatalf("units %#v, want one tier %d with first ID %d and %d files", units, tier, firstID, count)
 		}
 		return raw
 	}
@@ -88,12 +88,12 @@ INSERT INTO ` + schema + `.ducklake_partition_info VALUES(1,1,NULL);`)
 	seed(267, 1, 1, hostedCompactionSweepEvents/2+1, 100_000, "4", "-compact-2")
 	seed(268, 1, 1, 2_000, hostedCompactionSweepBytes/2+1, "4", "-compact-2")
 	exec(`UPDATE ` + schema + `.ducklake_data_file SET partial_max=3 WHERE data_file_id=266`)
-	unit, _, err := registry.planHostedCompaction(ctx, catalog.CatalogID, at, true)
+	units, _, err := registry.planHostedCompaction(ctx, catalog.CatalogID, at, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []int64{256, 257, 258, 259, 260, 261, 262, 263, 264, 265}; unit.tier != 2 || !slices.Equal(unit.fileIDs, want) {
-		t.Fatalf("daily sweep planned %#v, want mixed inputs %v", unit, want)
+	if want := []int64{256, 257, 258, 259, 260, 261, 262, 263, 264, 265}; len(units) != 1 || units[0].tier != 2 || !slices.Equal(units[0].fileIDs, want) {
+		t.Fatalf("daily sweep planned %#v, want mixed inputs %v", units, want)
 	}
 	exec(`UPDATE ` + schema + `.ducklake_data_file SET end_snapshot=3 WHERE data_file_id BETWEEN 256 AND 268`)
 
@@ -131,11 +131,13 @@ INSERT INTO ` + schema + `.ducklake_partition_info VALUES(1,1,NULL);`)
 		t.Fatalf("grouped planner returned %d inventories, want %d", len(inventories), len(claims))
 	}
 	for i, claim := range claims {
-		unit, raw, err := registry.planHostedCompaction(ctx, claim.catalogID, at, !claim.sweep.After(at))
+		units, raw, err := registry.planHostedCompaction(ctx, claim.catalogID, at, !claim.sweep.After(at))
 		got := inventories[i]
-		if err != nil || got.unit.table != unit.table || got.unit.tier != unit.tier || got.unit.bytes != unit.bytes ||
-			!slices.Equal(got.unit.fileIDs, unit.fileIDs) || got.raw != raw {
-			t.Fatalf("grouped inventory %d = %+v, want %+v and %+v: %v", i, got, unit, raw, err)
+		sameUnit := func(got, want hostedCompactionUnit) bool {
+			return got.table == want.table && got.tier == want.tier && got.bytes == want.bytes && slices.Equal(got.fileIDs, want.fileIDs)
+		}
+		if err != nil || !slices.EqualFunc(got.units, units, sameUnit) || got.raw != raw {
+			t.Fatalf("grouped inventory %d = %+v, want %+v and %+v: %v", i, got, units, raw, err)
 		}
 	}
 	// An omitted direct unit can still need a native rewrite. The grouped
@@ -171,6 +173,14 @@ INSERT INTO ` + schema + `.ducklake_partition_info VALUES(1,1,NULL);`)
 	exec(`UPDATE ` + schema + `.ducklake_data_file SET end_snapshot=3 WHERE data_file_id>=4096`)
 	seed(8192, hostedCompactionSweepFiles+1, 1, 500, 60_000, "10", "")
 	plan(true, 2, 8192, hostedCompactionSweepFiles)
+
+	exec(`INSERT INTO ` + schema + `.ducklake_data_file VALUES
+ (2,9001,1,NULL,50000,500,NULL,'9001.parquet',NULL,'parquet',NULL,NULL),
+ (2,9002,1,NULL,50000,500,NULL,'9002.parquet',NULL,'parquet',NULL,NULL)`)
+	units, _, err = registry.planHostedCompaction(ctx, catalog.CatalogID, at, true)
+	if err != nil || len(units) != 2 || units[0].table != "current_events" || units[1].table != "heads" {
+		t.Fatalf("planned units %#v, want one per table: %v", units, err)
+	}
 }
 
 func TestSharedPostgresHostedCompactionThresholdWake(t *testing.T) {
@@ -334,7 +344,7 @@ func TestSharedPostgresHostedCompactionAgeWake(t *testing.T) {
 
 func TestSharedPostgresHostedCompactionScheduleUpgrade(t *testing.T) {
 	t.Parallel()
-	for _, previousVersion := range []int{9, 10} {
+	for _, previousVersion := range []int{9, 10, len(nativeRegistrySteps) - 1} {
 		t.Run(strconv.Itoa(previousVersion), func(t *testing.T) {
 			t.Parallel()
 			db, _ := registryTestDB(t)
@@ -353,7 +363,7 @@ INSERT INTO pc_native_projects(source_id,project_id,catalog_id,ready,deleted)
 VALUES('upgraded','ready','catalog-ready',1,0),('upgraded','pending','catalog-pending',0,0),('upgraded','deleted','catalog-deleted',1,1);`); err != nil {
 				t.Fatal(err)
 			}
-			if previousVersion == 10 {
+			if previousVersion >= 10 {
 				if _, err := db.ExecContext(ctx, `
 INSERT INTO pc_native_compaction(source_id,project_id,attempt_id,next_attempt,last_attempt,state,sweep_after)
 SELECT source_id,project_id,'',$1,0,'ok',$1 FROM pc_native_projects`, time.Now().Add(time.Hour).UnixMilli()); err != nil {

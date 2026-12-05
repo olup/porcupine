@@ -37,6 +37,16 @@ func TestDuckLakeS3SharedPostgresDirectCompactionEquivalence(t *testing.T) {
 		return compactionTestQuery(t, reader, scope, fmt.Sprintf(columns, version))
 	}
 	snapshot := compactionTestSnapshot(t, writer, direct)
+	checkUUIDPosition := func(want int64) {
+		t.Helper()
+		var got int64
+		err := writer.SharedCatalog.QueryRowContext(ctx, `SELECT snapshot_id FROM pc_native_direct_live_positions
+WHERE source_id=$1 AND project_id=$2 AND stream_id=$3`, direct.Key.SourceID, direct.Key.ProjectID, direct.StreamID).Scan(&got)
+		if err != nil || got != want {
+			t.Fatalf("direct UUID index watermark = %d, want %d: %v", got, want, err)
+		}
+	}
+	checkUUIDPosition(snapshot)
 	expected := rowsAt(direct, "")
 	earlyVersion := fmt.Sprintf(" AT (VERSION => %d)", snapshot-3)
 	early := rowsAt(direct, earlyVersion)
@@ -64,6 +74,7 @@ func TestDuckLakeS3SharedPostgresDirectCompactionEquivalence(t *testing.T) {
 	if got := compactionTestSnapshot(t, writer, direct); got != snapshot+1 {
 		t.Fatalf("direct compaction advanced snapshot from %d to %d", snapshot, got)
 	}
+	checkUUIDPosition(snapshot + 1)
 	if len(writer.Projects) != 0 {
 		t.Fatal("direct compaction opened a DuckDB project engine")
 	}

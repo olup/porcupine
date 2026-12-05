@@ -47,13 +47,17 @@ func (f *hostedLiveFlusher) flushDirectTrain(ctx context.Context, batches []acce
 		}
 		return nil
 	}
-	group, reservations, err := f.native.ReserveDirectLiveTrain(ctx, f.coordinator, inputs, incarnation)
+	trace := newHostedLiveTrace(ctx, batches)
+	var postgresTiming *lakeapi.DirectLiveTrainTiming
+	if trace != nil {
+		postgresTiming = &trace.postgres
+	}
+	group, reservations, err := f.native.ReserveDirectLiveTrain(ctx, f.coordinator, inputs, incarnation, postgresTiming)
 	acquired := time.Now()
 	if group == nil && err == nil {
 		return indices
 	}
 	f.metrics.observeHostedFlushPhase("coordinator_wait", acquired.Sub(started))
-	trace := newHostedLiveTrace(ctx, batches)
 	var stats lakeapi.DirectLiveCycleStats
 	if trace != nil {
 		trace.preflight = acquired.Sub(started)

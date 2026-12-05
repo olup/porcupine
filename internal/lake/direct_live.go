@@ -49,9 +49,11 @@ type DirectLiveAuthorization struct {
 	TenantID string
 }
 
-// DirectLiveGroupHooks run on the transaction holding the project locks.
+// Authorize and Publish run in the transaction holding the project locks.
 // Authorize returns an error per request and can fail the group separately.
 // Publish receives only successful, fresh commits before the transaction commits.
+// TrainPublish builds the publication before upload and may run concurrently
+// across members.
 type DirectLiveGroupHooks struct {
 	Authorize    func(context.Context, *sql.Tx, []DirectLiveAuthorization) ([]error, error)
 	Publish      func(context.Context, *sql.Tx, []NativeCommitEvidence) error
@@ -80,6 +82,7 @@ type DirectLiveMemberTiming struct {
 // DirectLiveCycleStats counts attempted catalog and upload operations, including
 // failed members. CompressedBytes is the sum of attempted Parquet PUT sizes.
 // Timeouts counts each timed-out member in the phase that failed it.
+// Train phase durations cover their wall-clock spans and can overlap.
 type DirectLiveCycleStats struct {
 	AttemptedPUTs, AttemptedPGStatements, CompressedBytes          int64
 	PrepareDuration, StageDuration, UploadDuration, CommitDuration time.Duration
@@ -93,6 +96,7 @@ type directPreparedLive struct {
 	fence                ProjectWriteFence
 	prefetch             *directLiveBookkeepingPrefetch
 	trainUpload          *directGroupUpload
+	trainWrite           directLiveTrainWrite
 	catalog              *directCatalog
 	stream               hostedStreamState
 	bookkeepingChange    string
@@ -173,11 +177,7 @@ func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *Projec
 	})
 
 	var catchupBytes atomic.Int64
-	prepareStarted := time.Now()
-	if !train {
-		s.prefetchDirectLiveBookkeeping(ctx, prepared, workDeadline, groupHooks.Authorize != nil, &stats)
-	}
-	runDirectLivePhase(prepared, DirectLivePrepareWorkers, workDeadline, "prepare", func(ctx context.Context, p *directPreparedLive) {
+	prepare := func(ctx context.Context, p *directPreparedLive) {
 		catchup := directLiveCatchupReservation{total: &catchupBytes}
 		p.outcome.Result, p.outcome.Err = s.prepareDirectLive(ctx, p, &catchup, groupHooks.Authorize != nil || train)
 		if p.outcome.Err != nil {
@@ -186,20 +186,23 @@ func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *Projec
 			p.catalog.releaseBuffers()
 			catchup.release()
 		}
-	})
-	stats.PrepareDuration = time.Since(prepareStarted)
-	uploads := slices.DeleteFunc(slices.Clone(prepared), func(p *directPreparedLive) bool {
-		return p.outcome.Err != nil || p.outcome.Result != nil || p.duplicateFingerprint != ""
-	})
-	// A stager can reserve effects on the shared PostgreSQL session. Only that
-	// control transaction is serialized, so effect object PUTs can overlap.
-	stats.StageDuration = runDirectLivePhase(uploads, directLiveStageWorkers, workDeadline, "stage", func(ctx context.Context, p *directPreparedLive) {
-		p.outcome.Err = s.stageDirectLiveProof(ctx, p)
-	})
-	if !train {
-		stats.UploadDuration = s.uploadDirectLiveGroup(ctx, uploads, workDeadline, &stats)
+	}
+	if train {
+		s.prepareAndUploadDirectLiveTrain(group, prepared, workDeadline, &stats, prepare, groupHooks.TrainPublish)
 	} else {
-		stats.UploadDuration = s.uploadDirectLiveTrain(group, uploads, workDeadline, &stats)
+		prepareStarted := time.Now()
+		s.prefetchDirectLiveBookkeeping(ctx, prepared, workDeadline, groupHooks.Authorize != nil, &stats)
+		runDirectLivePhase(prepared, DirectLivePrepareWorkers, workDeadline, "prepare", prepare)
+		stats.PrepareDuration = time.Since(prepareStarted)
+		uploads := slices.DeleteFunc(slices.Clone(prepared), func(p *directPreparedLive) bool {
+			return p.outcome.Err != nil || p.outcome.Result != nil || p.duplicateFingerprint != ""
+		})
+		// The shared PostgreSQL session serializes effect reservations.
+		// Uploads of effect objects can run concurrently.
+		stats.StageDuration = runDirectLivePhase(uploads, directLiveStageWorkers, workDeadline, "stage", func(ctx context.Context, p *directPreparedLive) {
+			p.outcome.Err = s.stageDirectLiveProof(ctx, p)
+		})
+		stats.UploadDuration = s.uploadDirectLiveGroup(ctx, uploads, workDeadline, &stats)
 	}
 	for _, p := range prepared {
 		for i := range p.files {
@@ -214,7 +217,7 @@ func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *Projec
 	started := time.Now()
 	if !train {
 		s.commitPreparedDirectLive(ctx, group, prepared, &stats, groupHooks)
-	} else if err := s.commitDirectLiveTrain(ctx, group, prepared, &stats, groupHooks.TrainPublish); err != nil {
+	} else if err := s.commitDirectLiveTrain(ctx, group, prepared, &stats); err != nil {
 		if groupHooks.TrainError != nil {
 			*groupHooks.TrainError = err
 		}
@@ -248,45 +251,55 @@ func runDirectLivePhase(prepared []*directPreparedLive, limit int, deadline time
 		return 0
 	}
 	started := time.Now()
+	runDirectLiveWorkers(len(prepared), limit, func(i int) {
+		prepared[i].runPhase(deadline, phase, work)
+	})
+	return time.Since(started)
+}
+
+func runDirectLiveWorkers(count, limit int, work func(int)) {
 	var workers sync.WaitGroup
-	queue := make(chan *directPreparedLive)
-	for range min(limit, len(prepared)) {
+	queue := make(chan int)
+	for range min(limit, count) {
 		workers.Go(func() {
-			for p := range queue {
-				if p.outcome.Err != nil || p.outcome.Result != nil {
-					continue
-				}
-				ctx, cancel := directLivePhaseContext(p.ctx, deadline)
-				if err := context.Cause(ctx); err != nil {
-					p.outcome.Err = err
-				} else {
-					var started time.Time
-					if p.member.Timing != nil {
-						started = time.Now()
-						if phase == "prepare" && p.prefetch != nil {
-							started = started.Add(-p.prefetch.duration)
-						}
-					}
-					work(ctx, p)
-					if p.member.Timing != nil {
-						if phase == "prepare" {
-							p.member.Timing.Prepare = time.Since(started)
-						} else {
-							p.member.Timing.Stage = time.Since(started)
-						}
-					}
-				}
-				p.recordPhaseError(ctx, p.outcome.Err, deadline, phase)
-				cancel()
+			for i := range queue {
+				work(i)
 			}
 		})
 	}
-	for _, p := range prepared {
-		queue <- p
+	for i := range count {
+		queue <- i
 	}
 	close(queue)
 	workers.Wait()
-	return time.Since(started)
+}
+
+func (p *directPreparedLive) runPhase(deadline time.Time, phase string, work func(context.Context, *directPreparedLive)) {
+	if p.outcome.Err != nil || p.outcome.Result != nil {
+		return
+	}
+	ctx, cancel := directLivePhaseContext(p.ctx, deadline)
+	defer cancel()
+	if err := context.Cause(ctx); err != nil {
+		p.outcome.Err = err
+	} else {
+		var started time.Time
+		if p.member.Timing != nil {
+			started = time.Now()
+			if phase == "prepare" && p.prefetch != nil {
+				started = started.Add(-p.prefetch.duration)
+			}
+		}
+		work(ctx, p)
+		if p.member.Timing != nil {
+			if phase == "prepare" {
+				p.member.Timing.Prepare = time.Since(started)
+			} else {
+				p.member.Timing.Stage = time.Since(started)
+			}
+		}
+	}
+	p.recordPhaseError(ctx, p.outcome.Err, deadline, phase)
 }
 
 func directLivePhaseContext(ctx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {

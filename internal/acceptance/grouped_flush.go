@@ -18,9 +18,14 @@ type FlushGroupConfig struct {
 	Writer      FlushGroupFunc
 	MaxBytes    int64
 	MaxDuration time.Duration
+	// AdaptiveCadence uses recent cycle duration to schedule timer departures.
+	AdaptiveCadence bool
 	// OnDeparture may wake background work once per group outside shutdown.
 	// It must not block.
 	OnDeparture func()
+	// OnCycleComplete runs after the last group in an adaptive cycle returns.
+	// It must not block.
+	OnCycleComplete func()
 	// BorrowProjectCapacity allows projects to double their limits while the
 	// resulting worker occupancy stays within half of both worker limits.
 	BorrowProjectCapacity bool
@@ -39,16 +44,29 @@ type groupedFlushCandidate struct {
 }
 
 const (
-	groupTimer    = "timer"
-	groupPressure = "pressure"
-	groupBytes    = "bytes"
-	groupDrain    = "drain"
+	groupTimer               = "timer"
+	groupPressure            = "pressure"
+	groupBytes               = "bytes"
+	groupDrain               = "drain"
+	minAdaptiveFlushInterval = 8 * time.Second
 )
 
 type groupedSchedule struct {
-	cutoff, nextTick time.Time
-	generation       uint64
-	more             bool
+	cutoff, nextTick      time.Time
+	generation            uint64
+	more                  bool
+	interval, recentCycle time.Duration
+	cycleStarted          time.Time
+}
+
+func (s *groupedSchedule) finishCycle(now time.Time, maxInterval time.Duration) {
+	cycle := now.Sub(s.cycleStarted)
+	s.cycleStarted = time.Time{}
+	// Make room immediately for a slower cycle. Shorten more gradually so a
+	// single fast cycle does not erase the headroom.
+	s.recentCycle = max(cycle, s.recentCycle+(cycle-s.recentCycle)/4)
+	s.interval = min(maxInterval, max(minAdaptiveFlushInterval, s.recentCycle+s.recentCycle*3/5))
+	s.nextTick = now.Add(s.interval - cycle)
 }
 
 func (b *Buffer) scheduleGrouped(now time.Time, s *groupedSchedule, wait *time.Duration) {
@@ -60,7 +78,7 @@ func (b *Buffer) scheduleGrouped(now time.Time, s *groupedSchedule, wait *time.D
 		return
 	}
 	canGroup := b.groupRunning == 0
-	interval := b.config.FlushInterval
+	interval := s.interval
 	// Leave room for requests arriving while the next group is in flight.
 	workerPressure := b.events >= b.config.MaxEvents-b.config.MaxEvents/10 ||
 		b.bytes >= b.config.MaxBytes-b.config.MaxBytes/10
@@ -173,13 +191,23 @@ func (b *Buffer) scheduleGrouped(now time.Time, s *groupedSchedule, wait *time.D
 		}
 	}
 	if trigger == groupTimer && !waitingForSlot {
-		// Keep the original phase after a pressure departure or a slow cycle.
-		s.nextTick = s.nextTick.Add((now.Sub(s.nextTick)/interval + 1) * interval)
+		if config.AdaptiveCadence && b.events == 0 {
+			// An empty tick returns the scheduler to its shortest interval.
+			s.recentCycle = 0
+			s.interval = min(b.config.FlushInterval, minAdaptiveFlushInterval)
+			s.nextTick = now.Add(s.interval)
+		} else {
+			// Preserve the timer phase; adaptive departures set a new phase on completion.
+			s.nextTick = s.nextTick.Add((now.Sub(s.nextTick)/interval + 1) * interval)
+		}
 	}
 	if canGroup && !waitingForSlot {
 		s.more = departure.LeftBehind > 0
 	}
 	if len(group) > 0 && b.ctx.Err() == nil {
+		if config.AdaptiveCadence && trigger != groupDrain {
+			s.cycleStarted = now
+		}
 		if s.more {
 			departure.Closure = groupBytes
 		}
