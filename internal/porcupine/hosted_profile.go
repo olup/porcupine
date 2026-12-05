@@ -178,6 +178,11 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 			Writer: h.flusher.FlushLiveGroup, MaxBytes: 64 << 20, MaxDuration: 25 * time.Second,
 			BorrowProjectCapacity: true, OnDeparture: h.wakeMaintenance,
 		}
+		if c.HostedAdaptiveFlush {
+			buffer.FlushGroup.AdaptiveCPUTime = func() (time.Duration, int) {
+				return hostedDirectCPUTime(), runtime.GOMAXPROCS(0)
+			}
+		}
 		buffer.TraceFlushes = os.Getenv("BENCH_TRACE_LIVE_FLUSHES") == "1"
 	}
 	s.imports.hosted = h.flusher

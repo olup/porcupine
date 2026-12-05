@@ -198,6 +198,7 @@ func (s *DuckLakeStore) uploadDirectLiveTrain(group *ProjectWriteGroup, prepared
 		}
 		p.attemptID = m.attempt
 		p.trainUpload = upload
+		upload.train = true
 		upload.timing = p.member.Timing
 		upload.putCtx, upload.cancelPUT = context.WithDeadline(upload.ctx, deadline)
 		upload.results = make([]directGroupPUTResult, len(upload.files))

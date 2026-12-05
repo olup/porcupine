@@ -141,13 +141,11 @@ func (c *directCatalog) stageParquetWithProperties(ctx context.Context, table *d
 }
 
 func (c *directCatalog) upload(ctx context.Context, f directFile, key string) error {
-	if _, err := c.remote.client.PutObject(ctx, &s3.PutObjectInput{
+	_, err := c.remote.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: aws.String(c.remote.Config.Bucket), Key: aws.String(key), Body: bytes.NewReader(f.data),
 		ContentLength: aws.Int64(f.size), IfNoneMatch: aws.String("*"),
-	}, func(options *s3.Options) { options.Retryer = aws.NopRetryer{} }); err != nil {
-		return analyticalS3Error(ctx)
-	}
-	return nil
+	}, directSingleS3Attempt)
+	return err
 }
 
 func directArrowType(kind string) (arrow.DataType, error) {
