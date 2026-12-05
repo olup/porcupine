@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+## 0.35.0
+
+- With durable admission, hosted direct flush trains seal newly selected journal batches in one SQLite transaction before transferring them to the writer. This reduces the time capture must wait for the queue lock. Whole requests, stable batch IDs, and acknowledgment after the journal commit are unchanged. [PR #265](https://github.com/olup/porcupine/pull/265)
+- Train object uploads get at most two PUT attempts within the existing deadline on transient failures. If a conditional retry finds an object already at the reserved key, the worker verifies its exact bytes before accepting it. Exhausted transient failures defer the sealed batch for retry without imposing new admission backpressure. Existing queue limits still apply. Permanent or fenced failures retain their previous handling. [Hosted writer settings](docs/reference/shared-deployment.md#choose-the-hosted-live-writer)
+- Hosted durable admission with the direct writer can opt in to `acceptance.adaptive_flush` or `PORCUPINE_ACCEPTANCE_ADAPTIVE_FLUSH`. After five seconds the worker checks charged queue occupancy, process CPU, and recent train duration. Spare capacity permits an early departure. Otherwise it uses the configured maximum interval, 30 seconds by default. The setting defaults to false. Ordinary warm direct trains still use two PostgreSQL exchanges. [Hosted flush settings](docs/reference/shared-deployment.md#tune-the-hosted-flush-timer)
+- No migrations. The public SQL contract and stored formats are unchanged. Drain and restart the hosted fleet. [Upgrade from v0.34.0](docs/hosting.md#upgrade-from-v0340)
+
+### OVH benchmark measurements
+
+One five-minute measured run per configuration after one minute of warmup, on the same two-vCPU worker, separate PostgreSQL VM, and OVH S3. Each run started from the same seed of 106.9 million events in 103 projects. The normal workload offered 1,000 events/s across 100 projects, with two scheduled queries/s and dashboard traffic. The light workload offered 100 events/s across ten projects with the same query load. Candidate configurations used a one-minute maintenance interval and train tracing, unlike the fleet baseline.
+
+| Normal workload metric | Before #265 | Grouped sealing and PUT retry, fixed timer | Adaptive timer |
+| --- | ---: | ---: | ---: |
+| Capture acknowledged by cutoff | 99.467% | 99.897% | 99.701% |
+| Successful queries | 624/624 | 619/624 | 598/624 |
+| Successful query p50 / p95 | 272 / 1,829 ms | 322 / 1,943 ms | 283 / 2,651 ms |
+| Completed dashboards | 3/3 | 3/3 | 0/3 |
+| Public query visibility p95 | 60.56 s | 38.36 s | 38.54 s |
+| PostgreSQL top-level statements/s | 19.16 | 17.82 | 17.62 |
+
+With the fixed timer, all 300,000 scheduled events were acknowledged by the end of drain, but 309 were late at the measurement cutoff. The 99.897% result fell nine events short of the 99.9% target. The adaptive normal run used the 30-second timer throughout and had more capture misses and query failures than the fixed-timer candidate.
+
+| Light workload metric | Fixed timer | Adaptive timer |
+| --- | ---: | ---: |
+| Capture acknowledged by cutoff | 100% | 100% |
+| Successful queries | 624/624 | 624/624 |
+| Public query visibility p95 | 54.65 s | 26.37 s |
+| Successful query p50 / p95 | 138 / 488 ms | 305 / 774 ms |
+| PostgreSQL top-level statements/s | 14.26 | 18.33 |
+| Growth in active data files | +201 | +515 |
+
+All 150 traced ordinary direct train attempts used exactly two PostgreSQL exchanges. Fallbacks and more frequent metadata refreshes still add PostgreSQL work. Active data file counts grew in every candidate; this test does not establish long-term compaction stability. Adaptive departures are opt-in because earlier visibility under light load comes with more files and higher aggregate PostgreSQL traffic, and the normal-load run regressed. These are single runs, not throughput or visibility guarantees.
+
 ## 0.34.0
 
 - Hosted workers share eligible concurrent SQL reads that are identical (same project, credential scope, effective limits, SQL, bindings, time range and published snapshot) and keep small successful results per snapshot in a bounded process-local cache. Every request is authorized and counted separately, keeps its own deadline and cancellation, and never sees a snapshot older than it would have pinned. Defaults: coalescing on, a 16 MiB result cache and 256 KiB per entry; both can be turned off. [PR #260](https://github.com/olup/porcupine/pull/260) · [Settings](docs/reference/configuration.md#hosted-query-result-reuse)

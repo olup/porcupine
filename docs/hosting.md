@@ -1,6 +1,6 @@
 # Host Porcupine
 
-Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.34.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
+Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.35.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
 
 <a id="choose-a-storage-mode"></a>
 
@@ -63,6 +63,21 @@ Review [persistent storage and memory settings](reference/hosting-options.md#per
 ## Upgrade
 
 Follow the steps for your installed version.
+
+### Upgrade from v0.34.0
+
+v0.35.0 applies no migrations. The control schemas, native registry, worker journal format, analytical layouts, and public SQL contract are unchanged. Restart standalone instances on the new image.
+
+Hosted direct flush trains seal newly selected journal batches in one SQLite transaction. Transient object upload failures can defer a batch without blocking further admission within the existing queue limits. The durable acknowledgment contract is unchanged. The 30-second durable flush timer remains the default. To opt in to shorter timer departures on lightly loaded workers, set `acceptance.adaptive_flush: true` or `PORCUPINE_ACCEPTANCE_ADAPTIVE_FLUSH=true`. [Hosted flush settings](reference/shared-deployment.md#tune-the-hosted-flush-timer)
+
+Use a fleet-wide restart rather than a rolling upgrade. Mixed-version operation has not been verified.
+
+1. Pause producers and drain all hosted workers. Verify accepted events in SQL and resolve any drain or recovery errors.
+2. Stop the fleet. Take a complete recovery point covering PostgreSQL, S3, import sources, and persistent worker journals. Keep the v0.34.0 image and configuration. [Hosted recovery](reference/shared-deployment.md#recovery-and-retention)
+3. Run `porcupine config check` with the new image. Start v0.35.0 on the same storage and, in durable mode, the same journal volumes.
+4. Wait for readiness. Verify ingestion, SQL visibility on every worker, and progress of any resumed imports before restoring traffic. [Verify delivery](reference/instance-status.md#verify-delivery-before-routing-traffic)
+
+To return to v0.34.0, pause producers and drain the new fleet before stopping it. Restart with the old configuration and the same storage. Remove `acceptance.adaptive_flush` and its environment override before starting the older image, even if the value is false. The schemas do not require a restore.
 
 ### Upgrade from v0.33.1
 
