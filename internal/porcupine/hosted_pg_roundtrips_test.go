@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -111,7 +112,7 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 	for _, exchange := range flush.exchanges {
 		if exchange.connection == train[0].connection {
 			trainExchanges++
-		} else if exchange.query != "-- ping" {
+		} else if exchange.query != hostedPostgresPing {
 			t.Errorf("unexpected PostgreSQL exchange outside the train connection: %v", exchange)
 		}
 	}
@@ -165,14 +166,50 @@ SELECT 1 FROM pc_native_direct_live_duplicates WHERE project_id=$1 AND batch_id=
 	}
 }
 
+func TestHostedPostgresWireAttributesHeartbeatPings(t *testing.T) {
+	t.Parallel()
+	var wire hostedPostgresWire
+	const heartbeat = "UPDATE hosted_worker_incarnations SET expires_at=$1"
+	const reserve = "CALL reserve_hosted_direct_train()"
+	const commit = "SELECT commit_hosted_direct_train()"
+	wire.add(1, hostedPostgresPing, 'Q')
+	if trace := wire.take(); len(trace.exchanges) != 0 {
+		t.Fatalf("recorded ping before its associated exchange: %v", trace.exchanges)
+	}
+	wire.add(4, hostedPostgresPing, 'Q')
+	wire.add(4, heartbeat, 'E')
+	wire.add(4, heartbeat, 'S')
+	wire.add(2, hostedPostgresPing, 'Q')
+	wire.add(2, "SELECT unrelated", 'Q')
+	wire.add(1, heartbeat, 'E')
+	wire.add(1, heartbeat, 'S')
+	wire.add(1, reserve, 'E')
+	wire.add(1, reserve, 'S')
+	wire.add(1, commit, 'E')
+	wire.add(1, commit, 'S')
+	wire.add(3, hostedPostgresPing, 'Q')
+	wire.add(3, reserve, 'E')
+	wire.add(3, reserve, 'S')
+	trace := wire.take()
+	want := []hostedPostgresWireExchange{
+		{2, hostedPostgresPing}, {2, "SELECT unrelated"}, {1, reserve}, {1, commit}, {3, hostedPostgresPing}, {3, reserve},
+	}
+	if trace.statements != 4 || !slices.Equal(trace.exchanges, want) {
+		t.Fatalf("recorded %d statements and exchanges %v, want 4 statements and exchanges %v", trace.statements, trace.exchanges, want)
+	}
+}
+
+const hostedPostgresPing = "-- ping"
+
 // Count frontend boundaries that request a server response. PostgreSQL's
 // extended protocol can execute several commands before one Sync. A separate
 // Parse/Describe/Sync takes an exchange even though it executes no statement.
 // SimpleQuery also covers a COPY stream. Its data frames carry no extra Sync.
 // Every SimpleQuery in the measured paths contains one command.
 type hostedPostgresWire struct {
-	mu    sync.Mutex
-	trace hostedPostgresWireTrace
+	mu           sync.Mutex
+	trace        hostedPostgresWireTrace
+	pendingPings map[int]int
 }
 
 type hostedPostgresWireTrace struct {
@@ -187,18 +224,36 @@ type hostedPostgresWireExchange struct {
 
 func (w *hostedPostgresWire) add(connection int, query string, message byte) {
 	query = strings.TrimSpace(query)
+	heartbeat := strings.HasPrefix(query, "UPDATE hosted_worker_incarnations")
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if message != 'E' {
+		// Attribute a checkout ping to the next exchange on its connection.
+		// The heartbeat can start on that connection across a trace boundary.
+		if query == hostedPostgresPing {
+			if w.pendingPings == nil {
+				w.pendingPings = make(map[int]int)
+			}
+			w.pendingPings[connection]++
+			return
+		}
+		if !heartbeat {
+			for range w.pendingPings[connection] {
+				w.trace.exchanges = append(w.trace.exchanges, hostedPostgresWireExchange{connection: connection, query: hostedPostgresPing})
+			}
+		}
+		delete(w.pendingPings, connection)
+	}
 	// These periodic statements run independently of request and flush work.
-	if strings.HasPrefix(query, "UPDATE hosted_worker_incarnations") ||
+	if heartbeat ||
 		query == "LISTEN hosted_capture_changed" ||
 		strings.Contains(query, "FROM hosted_capture_version v WHERE id=1") {
 		return
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	if message != 'E' {
 		w.trace.exchanges = append(w.trace.exchanges, hostedPostgresWireExchange{connection: connection, query: query})
 	}
-	if message != 'S' && query != "-- ping" {
+	if message != 'S' {
 		w.trace.statements++
 	}
 }
