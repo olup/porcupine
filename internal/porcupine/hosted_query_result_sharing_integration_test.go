@@ -280,6 +280,6 @@ func TestDuckLakeS3SharedPostgresHostedQueryResultSharing(t *testing.T) {
 	if err := reader.hosted.capture.refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	sharedJourneyQuery(t, readerHTTP.URL, project, both, countSQL, http.StatusNotFound)
+	sharedJourneyQuery(t, readerHTTP.URL, project, both, countSQL, http.StatusForbidden)
 	assertCount(sharedJourneyQuery(t, readerHTTP.URL, other, both, countSQL, http.StatusOK), "1")
 }
