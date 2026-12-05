@@ -271,7 +271,8 @@ func (r *postgresNativeRegistry) retireDirectUploads(ctx context.Context, scope 
 	defer cancel()
 	rows, err := r.db.QueryContext(ctx, `WITH eligible AS (
  SELECT object_key FROM pc_native_direct_uploads
- WHERE source_id=$1 AND project_id=$2 AND catalog_id=$3 AND stream_id=$4 AND fence_epoch<$5
+ WHERE source_id=$1 AND project_id=$2 AND catalog_id=$3 AND stream_id=$4
+ AND (fence_epoch<$5 OR (prepared_until IS NOT NULL AND prepared_until<=clock_timestamp()))
  AND next_check_at<=$6 AND (witnessed_at IS NULL OR witnessed_at<$7)
  ORDER BY next_check_at,object_key LIMIT $8
  FOR UPDATE SKIP LOCKED

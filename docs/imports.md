@@ -73,7 +73,7 @@ Network errors and temporary server pressure trigger bounded retries. Redirects 
 
 The worker processes bounded batches independently of HTTP upload blocks. It restores its durable cursor after a restart and yields between batches. Source storage, classification, and analytical delivery have separate checkpoints.
 
-For unencrypted hosted catalogs with the supported direct-writer layout, the worker prepares historical rows and identity changes before taking the project write fence. It writes accepted events to time-partitioned, sorted ZSTD Parquet files. If the analytical snapshot has changed, the worker discards the preparation and retries from the durable cursor. Upload authorization, object uploads, catalog registration, and proof publication still run under the fence. Other catalog layouts use the existing analytical writer. Standalone imports still use the durable SQLite journal.
+For unencrypted hosted catalogs with the supported direct-writer layout, the worker prepares historical rows and identity changes before taking the project write fence. It writes accepted events to time-partitioned, sorted ZSTD Parquet files and uploads the files under a bounded attempt ledger. If the analytical snapshot has changed, the worker discards the preparation and retries from the durable cursor. The fence covers validation, a claim of the uploaded files, catalog registration, and proof publication. Other catalog layouts use the existing analytical writer. Standalone imports still use the durable SQLite journal.
 
 The commit unit remains a source-order batch, not a complete historical period. The [background jobs design](design/background-jobs.md#imports-as-jobs) describes the remaining work and measurement limits.
 

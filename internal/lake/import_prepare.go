@@ -8,14 +8,13 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"time"
 )
 
 var ErrImportPreparationStale = errors.New("historical import preparation snapshot changed")
 
-// PreparedImportChunk owns bounded Parquet buffers until Release. No attempt
-// objects are uploaded during preparation; the existing fenced upload ledger
-// authorizes each PUT when a project writer installs this chunk.
+// PreparedImportChunk owns bounded Parquet buffers until Release. Its immutable
+// objects are uploaded outside the writer fence, under a bounded ledger attempt.
+// A writer must atomically claim that inventory to install the chunk.
 type PreparedImportChunk struct {
 	store       *DuckLakeStore
 	key         ImportChunkKey
@@ -27,6 +26,7 @@ type PreparedImportChunk struct {
 	catalog     *directCatalog
 	files       []directFile
 	deletes     []directDelete
+	upload      preparedImportUpload
 	released    bool
 }
 
@@ -163,6 +163,9 @@ func (s *DuckLakeStore) PrepareImportChunk(ctx context.Context, input ImportChun
 	}
 	p.files = append(p.files, identityFiles...)
 	p.files = append(p.files, fileHead)
+	if err = s.prepareImportUpload(ctx, p); err != nil {
+		return nil, err
+	}
 	return p, nil
 }
 
@@ -328,8 +331,9 @@ func (s *DuckLakeStore) CommitPreparedImportChunk(ctx context.Context, session *
 		return state, false, nil
 	}
 
-	// Reject stale preparation before paying for uploads. The final metadata
-	// transaction repeats this check on the backend that owns the project lock.
+	// Validate once before asking policy about the prepared exceptions.
+	// The final metadata transaction repeats the check and claims the ledger
+	// inventory on the backend that owns the project lock.
 	var found bool
 	err := session.RunControlTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		_, prior, err := validate(ctx, tx)
@@ -344,28 +348,12 @@ func (s *DuckLakeStore) CommitPreparedImportChunk(ctx context.Context, session *
 			return NativeCommitEvidence{}, err
 		}
 	}
-	files := slices.Clone(p.files)
-	for _, d := range p.deletes {
-		if !d.wholeFile {
-			files = append(files, d.file)
-		}
-	}
-	upload, err := s.prepareDirectGroupUpload(ctx, p.catalog, scope, fence, session, files)
-	if err != nil {
-		return NativeCommitEvidence{}, err
-	}
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		deadline = time.Now().Add(directLiveCycleTimeout)
-	}
-	s.uploadDirectGroup(ctx, []*directGroupUpload{upload}, deadline, &DirectLiveCycleStats{})
-	if err := upload.err; err != nil {
-		return NativeCommitEvidence{}, err
-	}
-
 	err = session.RunControlTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		state, found, err := validate(ctx, tx)
 		if err != nil || found {
+			return err
+		}
+		if err := claimPreparedImportUpload(ctx, tx, scope, p.upload); err != nil {
 			return err
 		}
 		sequence := state.High + 1
@@ -387,10 +375,7 @@ func (s *DuckLakeStore) CommitPreparedImportChunk(ctx context.Context, session *
 		if err != nil {
 			return err
 		}
-		if err := c.commitSnapshot(ctx, p.files, p.deletes); err != nil {
-			return err
-		}
-		return s.finishDirectCompactionUploads(ctx, tx, scope, fence, upload.intent.AttemptID, upload.intent.Keys)
+		return c.commitSnapshot(ctx, p.files, p.deletes)
 	})
 	if errors.Is(err, errDirectSnapshotConflict) {
 		err = fmt.Errorf("%w: %v", ErrImportPreparationStale, err)

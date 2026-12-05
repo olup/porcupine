@@ -77,7 +77,17 @@ CREATE TABLE pc_native_direct_live_duplicates (
 ALTER TABLE pc_native_hosted_proofs ADD CONSTRAINT pc_native_hosted_proofs_evidence_json_check CHECK(octet_length(evidence_json)<=8388608);`,
 	hostedMaintenanceWakeRegistryStep,
 	queryOwnedWakeRegistryStep,
+	nativeRegistryPreparedImportUploads,
 }
+
+// Prepared import attempts do not own a project writer fence. Only the
+// final writer transaction can claim an uploaded inventory.
+const nativeRegistryPreparedImportUploads = `ALTER TABLE pc_native_direct_uploads
+ ALTER COLUMN fence_epoch DROP NOT NULL,
+ ALTER COLUMN fence_nonce DROP NOT NULL,
+ ADD COLUMN prepared_until timestamptz,
+ ADD CHECK ((prepared_until IS NULL AND fence_epoch IS NOT NULL AND fence_nonce IS NOT NULL)
+ OR (prepared_until IS NOT NULL AND fence_epoch IS NULL AND fence_nonce IS NULL));`
 
 // Notifications are hints. The schedules and abandoned-claim deadlines stay
 // in the registry so a disconnected worker can rebuild its next wake time.

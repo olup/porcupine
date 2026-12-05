@@ -355,7 +355,7 @@ func authorizeHostedLiveCommit(ctx context.Context, tx *sql.Tx, project, tenant 
 }
 
 func (f *hostedLiveFlusher) commitImportHeld(ctx context.Context, session *lakeapi.ProjectWriteSession, fence lakeapi.ProjectWriteFence, input lakeapi.ImportChunkInput, authorize func(context.Context) error) (lakeapi.NativeCommitEvidence, error) {
-	return f.commitImportHeldWith(ctx, fence, input, authorize, func(ctx context.Context) (lakeapi.NativeCommitEvidence, error) {
+	return f.commitImportHeldWith(ctx, fence, input, nil, authorize, func(ctx context.Context) (lakeapi.NativeCommitEvidence, error) {
 		var ids lakeapi.EventIDReservation
 		var err error
 		if len(input.Candidates) > 0 {
@@ -371,15 +371,22 @@ func (f *hostedLiveFlusher) commitImportHeld(ctx context.Context, session *lakea
 }
 
 func (f *hostedLiveFlusher) commitPreparedImportHeld(ctx context.Context, session *lakeapi.ProjectWriteSession, fence lakeapi.ProjectWriteFence, input lakeapi.ImportChunkInput, prepared *lakeapi.PreparedImportChunk, authorize func(context.Context) error) (lakeapi.NativeCommitEvidence, error) {
-	return f.commitImportHeldWith(ctx, fence, input, authorize, func(ctx context.Context) (lakeapi.NativeCommitEvidence, error) {
+	return f.commitImportHeldWith(ctx, fence, input, prepared, authorize, func(ctx context.Context) (lakeapi.NativeCommitEvidence, error) {
 		return f.native.CommitPreparedImportChunk(ctx, session, fence, prepared, func(ctx context.Context, exceptions int64) error {
 			return f.policy.admit(ctx, input.TenantID, exceptions)
 		})
 	})
 }
 
-func (f *hostedLiveFlusher) commitImportHeldWith(ctx context.Context, fence lakeapi.ProjectWriteFence, input lakeapi.ImportChunkInput, authorize func(context.Context) error, commit func(context.Context) (lakeapi.NativeCommitEvidence, error)) (lakeapi.NativeCommitEvidence, error) {
-	prior, found, err := f.native.FindImportChunk(ctx, fence, input)
+func (f *hostedLiveFlusher) commitImportHeldWith(ctx context.Context, fence lakeapi.ProjectWriteFence, input lakeapi.ImportChunkInput, prepared *lakeapi.PreparedImportChunk, authorize func(context.Context) error, commit func(context.Context) (lakeapi.NativeCommitEvidence, error)) (lakeapi.NativeCommitEvidence, error) {
+	var prior lakeapi.NativeCommitEvidence
+	var found bool
+	var err error
+	if prepared == nil {
+		prior, found, err = f.native.FindImportChunk(ctx, fence, input)
+	} else {
+		prior, found, err = f.native.FindPreparedImportChunk(ctx, fence, prepared)
+	}
 	if err != nil {
 		return prior, err
 	}

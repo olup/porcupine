@@ -473,7 +473,20 @@ func (s *DuckLakeStore) FindImportChunk(ctx context.Context, fence ProjectWriteF
 	if err != nil {
 		return NativeCommitEvidence{}, false, err
 	}
-	tx, state, err := s.beginHostedCommitRead(ctx, input.Key.Scope)
+	return s.findImportProof(ctx, input.Key, input.TenantID, fingerprint)
+}
+
+// A prepared chunk has already validated and hashed its logical input. The
+// final writer needs only the proof lookup, not another pass over payloads.
+func (s *DuckLakeStore) FindPreparedImportChunk(ctx context.Context, fence ProjectWriteFence, p *PreparedImportChunk) (NativeCommitEvidence, bool, error) {
+	if p == nil || p.released || p.store != s || !validProjectWriteFence(fence) || p.key.Scope.Key != fence.Key || p.key.Scope.StreamID != fence.StreamID {
+		return NativeCommitEvidence{}, false, ErrProjectWriteFenceStale
+	}
+	return s.findImportProof(ctx, p.key, p.tenant, p.fingerprint)
+}
+
+func (s *DuckLakeStore) findImportProof(ctx context.Context, key ImportChunkKey, tenant, fingerprint string) (NativeCommitEvidence, bool, error) {
+	tx, state, err := s.beginHostedCommitRead(ctx, key.Scope)
 	if err != nil {
 		return NativeCommitEvidence{}, false, err
 	}
@@ -484,8 +497,8 @@ func (s *DuckLakeStore) FindImportChunk(ctx context.Context, fence ProjectWriteF
 	if err = auditHostedProofs(ctx, tx, state.Scope, state.High); err != nil {
 		return NativeCommitEvidence{}, false, err
 	}
-	e, found, err := readHostedProof(ctx, tx, state.Scope, input.Key.ID())
-	if err == nil && found && (e.Kind != NativeCommitImport || e.TenantID != input.TenantID || e.InputFingerprint != fingerprint) {
+	e, found, err := readHostedProof(ctx, tx, state.Scope, key.ID())
+	if err == nil && found && (e.Kind != NativeCommitImport || e.TenantID != tenant || e.InputFingerprint != fingerprint) {
 		err = ErrImportChunkConflict
 	}
 	return e, found, err

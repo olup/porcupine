@@ -2,9 +2,13 @@ package lake
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,23 +38,29 @@ func TestDuckLakeS3SharedPostgresPreparedImportCommit(t *testing.T) {
 	// The later source row has an earlier occurrence timestamp. Physical order
 	// differs from source order while row outcomes retain their IDs and order.
 	input := nativeImportInput(t, a, scope, "job", "events", ImportFileCheckpoint{}, "bytes", ev, person, ev)
+	// A failure before authorizing uploads leaves no attempt. Use an already
+	// canceled context to force a true pre-upload interruption.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := a.PrepareImportChunk(canceled, input); err == nil {
+		t.Fatal("canceled preparation succeeded")
+	}
+	var staged int
+	if err := a.SharedCatalog.QueryRowContext(ctx, `SELECT count(*) FROM pc_native_direct_uploads WHERE source_id=$1 AND project_id=$2`, key.SourceID, key.ProjectID).Scan(&staged); err != nil || staged != 0 {
+		t.Fatal("pre-upload interruption left direct upload intents", staged, err)
+	}
 	prepared, err := a.PrepareImportChunk(ctx, input)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer prepared.Release()
-	// A runner that stops before upload has allocated no immutable data
-	// objects or catalog entries. Reconstruct the same logical unit.
-	prepared.Release()
-	var staged int
-	if err := a.SharedCatalog.QueryRowContext(ctx, `SELECT count(*) FROM pc_native_direct_uploads WHERE source_id=$1 AND project_id=$2`, key.SourceID, key.ProjectID).Scan(&staged); err != nil || staged != 0 {
-		t.Fatal("pre-upload interruption left direct upload intents", staged, err)
+	// No project writer session has been acquired yet. Every file must
+	// already have an uploaded, independently authorized attempt row.
+	if err := a.SharedCatalog.QueryRowContext(ctx, `SELECT count(*) FROM pc_native_direct_uploads
+WHERE attempt_id=$1 AND state='uploaded' AND NOT retired AND fence_epoch IS NULL AND fence_nonce IS NULL AND prepared_until>clock_timestamp()`,
+		prepared.upload.attempt).Scan(&staged); err != nil || staged == 0 || staged != len(prepared.upload.keys) {
+		t.Fatal("unfenced upload inventory", staged, err)
 	}
-	prepared, err = a.PrepareImportChunk(ctx, input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer prepared.Release()
 	var eventFiles int
 	for _, f := range prepared.files {
 		if f.table.name != "current_events" {
@@ -106,6 +116,15 @@ CREATE TRIGGER reject_import_install BEFORE INSERT ON `+schema+`.ducklake_snapsh
 	if err != nil || page.NativeHighWater != 0 || len(page.Evidence) != 0 {
 		t.Fatal("failed install recorded a native proof", page, err)
 	}
+	// Expiration prevents even a fully uploaded, otherwise current chunk
+	// from installing. The same abandoned keys are reconciled below.
+	abandoned := prepared.upload
+	if _, err := a.SharedCatalog.ExecContext(ctx, `UPDATE pc_native_direct_uploads SET prepared_until=clock_timestamp()-INTERVAL '1 second',next_check_at=clock_timestamp()-INTERVAL '1 second' WHERE attempt_id=$1`, abandoned.attempt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.CommitPreparedImportChunk(ctx, owner, fence, prepared, nil); !errors.Is(err, ErrImportPreparationStale) {
+		t.Fatal("accepted expired, fully uploaded preparation", err)
+	}
 	prepared.Release()
 	if err := owner.Release(); err != nil {
 		t.Fatal(err)
@@ -123,6 +142,61 @@ CREATE TRIGGER reject_import_install BEFORE INSERT ON `+schema+`.ducklake_snapsh
 	proof, err := b.CommitPreparedImportChunk(ctx, owner, fence, prepared, nil)
 	if err != nil || proof.Import.Delta.Accepted != 2 || proof.Import.Delta.Duplicates != 1 || proof.Import.Rows[0].EventID != proof.Import.Rows[2].EventID {
 		t.Fatalf("prepared import outcome: %+v (%v)", proof, err)
+	}
+	if err := owner.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.SharedCatalog.QueryRowContext(ctx, `SELECT count(*) FROM pc_native_direct_uploads WHERE attempt_id=$1`, prepared.upload.attempt).Scan(&staged); err != nil || staged != 0 {
+		t.Fatal("installed inventory was not settled atomically", staged, err)
+	}
+
+	// The inventory was abandoned by a real failed install. Its files are
+	// collected only after witnessing and the restore horizon. Simulate one
+	// additional PUT whose client disconnected before receiving a result.
+	registry := a.registry.(*postgresNativeRegistry)
+	lateKey, err := a.directUploadKey(scope, a.Remote.projectPath(key.ProjectID)+"main/heads/ducklake-0195e082-c000-7000-8000-000000000099.parquet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	late := preparedImportUpload{attempt: event.NewID(), keys: []string{lateKey}}
+	if err := registry.registerPreparedImportUpload(ctx, scope, input.TenantID, proof.Sequence, late); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.SharedCatalog.ExecContext(ctx, `UPDATE pc_native_direct_uploads SET prepared_until=clock_timestamp()-INTERVAL '1 second',next_check_at=clock_timestamp()-INTERVAL '1 second' WHERE attempt_id=$1`, late.attempt); err != nil {
+		t.Fatal(err)
+	}
+	owner = acquireFenceSession(t, coordinator, key)
+	fence = owner.Fence(scope.StreamID)
+	if err := a.AdvanceWriteFence(ctx, fence); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(time.Hour)
+	if n, _, err := a.reconcileDirectUploads(ctx, scope, fence, now, now); err != nil || n != 0 {
+		t.Fatal("cleanup must witness before removing", n, err)
+	}
+	var witness sql.NullTime
+	if err := a.SharedCatalog.QueryRowContext(ctx, `SELECT witnessed_at FROM pc_native_direct_uploads WHERE attempt_id=$1`, late.attempt).Scan(&witness); err != nil || witness.Valid {
+		t.Fatal("missing object was witnessed", witness, err)
+	}
+	fixture := nativeS3Fixture(t)
+	fixture.put(t, lateKey, "late PUT")
+	now = now.Add(2 * time.Minute)
+	if n, _, err := a.reconcileDirectUploads(ctx, scope, fence, now, now); err != nil || n != int64(len(abandoned.keys)) {
+		t.Fatal("abandoned uploaded files not collected", n, err)
+	}
+	var lateWitness time.Time
+	if err := a.SharedCatalog.QueryRowContext(ctx, `SELECT witnessed_at FROM pc_native_direct_uploads WHERE attempt_id=$1`, late.attempt).Scan(&lateWitness); err != nil {
+		t.Fatal("late PUT was not witnessed", err)
+	}
+	now = now.Add(2 * time.Minute)
+	if n, _, err := a.reconcileDirectUploads(ctx, scope, fence, now, lateWitness); err != nil || n != 0 {
+		t.Fatal("restore horizon removed late PUT too early", n, err)
+	}
+	if n, _, err := a.reconcileDirectUploads(ctx, scope, fence, now, now); err != nil || n != 1 {
+		t.Fatal("late PUT not reconciled after witness and grace", n, err)
+	}
+	if present, err := a.Remote.directUploadAppeared(ctx, lateKey); err != nil || present {
+		t.Fatal("late PUT object not removed", present, err)
 	}
 	if err := owner.Release(); err != nil {
 		t.Fatal(err)
@@ -202,5 +276,97 @@ CREATE TRIGGER reject_import_install BEFORE INSERT ON `+schema+`.ducklake_snapsh
 	var cursorCount int
 	if err := project.DB.QueryRowContext(ctx, "SELECT count(*) FROM lake.import_file_heads WHERE job_id='job'").Scan(&cursorCount); err != nil || cursorCount != 1 {
 		t.Fatal("cursor replacement was not exact", cursorCount, err)
+	}
+}
+
+func TestSharedNativePreparedImportUploadLifecycle(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store, registry := directUploadTestStore(t)
+	db := registry.db
+	scope, uri := directUploadTestProject(t, store, registry, "prepared")
+	neighbor, otherURI := directUploadTestProject(t, store, registry, "neighbor")
+	for _, p := range []HostedProjectScope{scope, neighbor} {
+		if _, err := db.ExecContext(ctx, `INSERT INTO pc_native_hosted_streams
+(source_id,project_id,catalog_id,stream_id,fence_epoch,fence_nonce,generation,state,next_effect_seq,ack_effect_seq,identity_ready)
+VALUES($1,$2,$3,$4,0,'',0,'open',0,0,true)`, p.Key.SourceID, p.Key.ProjectID, p.CatalogID, p.StreamID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	newAttempt := func(uri string, n int) preparedImportUpload {
+		t.Helper()
+		keys := make([]string, n)
+		for i := range keys {
+			key, err := store.directUploadKey(scope, strings.Replace(uri, "001.parquet", fmt.Sprintf("%03d.parquet", i+1), 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			keys[i] = key
+		}
+		return preparedImportUpload{attempt: event.NewID(), keys: keys}
+	}
+	attempt := newAttempt(uri, 3)
+	if err := registry.registerPreparedImportUpload(ctx, scope, "tenant", 0, attempt); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := registry.settlePreparedImportUpload(ctx, scope, attempt, attempt.keys[:1], attempt.keys[1:2]); err != nil || n != 1 {
+		t.Fatal("partial preparation settlement", n, err)
+	}
+	owner := acquireFenceSession(t, directLiveTestCoordinator(t, db), scope.Key)
+	defer owner.Release()
+	fence := owner.Fence(scope.StreamID)
+	now := time.Now().Add(time.Hour) // maintenance's supplied time cannot retire a DB-live prep
+	if rows, err := registry.retireDirectUploads(ctx, scope, fence, now, now); err != nil || len(rows) != 0 {
+		t.Fatal("retired active prepared inventory", rows, err)
+	}
+	// Expiration refuses installation and preserves all three cleanup states,
+	// including the ambiguous PUT that has not yet appeared.
+	if _, err := db.ExecContext(ctx, `UPDATE pc_native_direct_uploads SET prepared_until=clock_timestamp()-INTERVAL '1 second',next_check_at=clock_timestamp()-INTERVAL '1 second' WHERE attempt_id=$1`, attempt.attempt); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.RunControlTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return claimPreparedImportUpload(ctx, tx, scope, attempt)
+	}); !errors.Is(err, ErrImportPreparationStale) {
+		t.Fatal("expired prepared inventory was claimable", err)
+	}
+	rows, err := registry.retireDirectUploads(ctx, scope, fence, now, now)
+	if err != nil || len(rows) != 3 {
+		t.Fatal("expired prepared inventory was not retired", rows, err)
+	}
+	for _, row := range rows {
+		if row.witness.Valid {
+			t.Fatal("retirement alone witnessed an object", row)
+		}
+	}
+	if n, err := registry.settlePreparedImportUpload(ctx, scope, attempt, attempt.keys[2:], nil); err != nil || n != 0 {
+		t.Fatal("late upload authorized a retired inventory", n, err)
+	}
+	// No new upload authorization after sealing, even before deletion inventory.
+	if _, err := db.ExecContext(ctx, `UPDATE pc_native_hosted_streams SET state='sealed',sealed_effect_seq=0 WHERE source_id=$1 AND project_id=$2`, scope.Key.SourceID, scope.Key.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.registerPreparedImportUpload(ctx, scope, "tenant", 0, newAttempt(strings.Replace(uri, "001.parquet", "004.parquet", 1), 1)); !errors.Is(err, ErrImportPreparationStale) {
+		t.Fatal("sealed project authorized preparation", err)
+	}
+	key, err := store.directUploadKey(neighbor, otherURI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := preparedImportUpload{attempt: event.NewID(), keys: []string{key}}
+	if err := registry.registerPreparedImportUpload(ctx, neighbor, "tenant", 0, other); err != nil {
+		t.Fatal("sealed project impacted neighbor", err)
+	}
+	// A deletion inventory includes registered immutable keys; if a PUT is
+	// still unresolved, the tombstone leaves it owned by this exact ledger row.
+	if _, err := db.ExecContext(ctx, `UPDATE pc_native_hosted_streams SET state='sealed',sealed_effect_seq=0 WHERE source_id=$1 AND project_id=$2`, neighbor.Key.SourceID, neighbor.Key.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.authorizeHostedDeletion(ctx, HostedProjectSeal{Scope: neighbor}); err != nil {
+		t.Fatal(err)
+	}
+	var retired bool
+	var state string
+	if err := db.QueryRowContext(ctx, `SELECT retired,state FROM pc_native_direct_uploads WHERE attempt_id=$1`, other.attempt).Scan(&retired, &state); err != nil || !retired || state != "started" {
+		t.Fatal("deletion failed to retain ambiguous prepared PUT", retired, state, err)
 	}
 }
