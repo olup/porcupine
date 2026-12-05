@@ -1,0 +1,180 @@
+# Background work as jobs: compaction by period, imports and exports
+
+Status: proposed design, not a released API. Written on 5 December 2026 against `31ff396` (v0.32.0 plus #251). Measurements come from the OVH load-test bench and apply to the revisions tested.
+
+## Decision in one paragraph
+
+The hosted worker keeps three duties: capture, publication trains and interactive queries. Everything else that reads or rewrites large amounts of data runs as **jobs**: compaction, imports, asynchronous exports, layout backfills and object cleanup. A job is the same `porcupine` binary started with a job subcommand. It claims one small, resumable unit from PostgreSQL, prepares its output without holding any project lock, and installs it in a short commit under the existing project write fence. Compaction works per **project and time period**, so data on S3 ends up in time-bounded, sorted, typed files, in the spirit of ClickHouse's MergeTree, Druid segments and Cassandra's time-window compaction, written in Go around DuckDB. Self-hosting stays complete: a built-in launcher runs the same jobs locally; a hosted control plane may launch them elsewhere on demand.
+
+## Why: what the bench measured
+
+All numbers come from the OVH bench (worker d2-4: 2 vCPU, 2 GiB service cgroup, PostgreSQL on its own VM, Parquet on OVH S3).
+
+| Problem | Evidence |
+| --- | --- |
+| Compaction on the worker steals capture CPU | Continuous compaction (#253, `97d1b12`, 20 min): active files 3,538 → 2,857 and query p50 1,284 → 830 ms, but capture fell to 99.78 % silent and 98.22 % with 2 queries/s (target ≥ 99.9 %), and compaction exceeded its PostgreSQL budget. |
+| Files grow without continuous compaction | About 200 S3 objects per 30 s train for 100 projects; active files grew by 1,777 to 2,984 in every 5-minute window. |
+| Whole-project compaction does not fit the write deadline | Rewriting `heavy-1` (2 M events) into 32 MiB sorted files stopped on its third merge pass after 2 of 60 inputs: the 30 s hosted write deadline expired. The offline rewrite took 170 s and 57 CPU-s. |
+| Imports are slow | Durable background import (#246): about 1,150 events/s for two projects (90 M events would take about 22 h). Native batches are 8,192 rows with one batch in flight per process. |
+| The direct writer is slow for bulk | Bulk loading through the live writer: 2,756 events/s; preparation took 914 s of 1,214 s and timed out 29 times as the catalog grew. A bench-only generator writing final-layout Parquet registered with the compaction commit reached about 36,000 events/s on one VM. |
+| Layout decides query speed | Same query (daily `page_viewed` counts by `plan`, 2 M events): 15 event-sorted files spanning 90 days, 7 d warm 729 ms; 40 week-bounded files, 7 d warm **93 ms**, 30 d warm 243 ms; but 90 d cold got worse (14.5 s vs 10.9 s) with more files. |
+| JSON properties dominate long windows | Reference engines on 100 M events over a year, 2 vCPU / 2 GiB, local disk: DuckDB 6.1 s warm with JSON, **654 ms** with a typed column; ClickHouse 14.7 s vs 1.9 s; DataFusion 67.5 s vs 0.83 s. Porcupine with JSON over the same year: 19.6 s warm, 4.89 GB fetched cold. |
+| Cold reads are bandwidth-bound | The d2-4 link reaches 30.3 MB/s to S3 with 8 parallel GETs and no more with 64. A cold year in 5 s allows about 150 MB, about 1.5 bytes per event; today queries read about 49. |
+
+Visibility: a p95 of about 27 s on a heavily loaded worker is acceptable (bound 30 s, 60 s at most). A lightly loaded worker should publish faster. Trains stay on the worker; see [Publication cadence](#publication-cadence).
+
+## Roles
+
+| Role | Runs | Never does |
+| --- | --- | --- |
+| Worker | Capture into the SQLite journal, publication trains (L0 files), interactive queries, the job scheduler's cheap triggers | Rewrites of existing files, imports, exports, cleanup scans |
+| Job runner | Claimed units of compaction, import, export, backfill, cleanup | Capture, queries |
+| Launcher | Starts runners when the queue is non-empty and stops them when it drains | Data work |
+| PostgreSQL | Job queue, leases, period leases, DuckLake catalog, fences | Event payloads |
+
+A runner is stateless apart from a scratch directory. Any runner can take any unit; there are no fixed owners. Runners never accept HTTP traffic.
+
+## Data layout the jobs produce
+
+Files never cross a period boundary. Period size grows with age (tiers), so short windows prune to a few small files and long windows read few large ones.
+
+| Level | Period | Produced by | Trigger | Typical cadence, active project |
+| --- | --- | --- | --- | --- |
+| L0 | current hour | publication trains | each train | every 5–30 s |
+| L1 | hour | compaction | 10–16 L0 files in the hour, or 32–64 MiB, or the oldest L0 file older than 15 min | every 5–8 min |
+| L2 | day | compaction | day closed plus 1–2 h for late events | once a day |
+| L3 | week | compaction | week closed | once a week |
+| L4 | month | compaction | month closed; split above about 256 MiB | once a month |
+
+- **Small projects skip levels.** If a closed period holds less than a size threshold (for example 8 MiB), it is merged straight into the next level. A quiet project ends with one file per month instead of thirty per month.
+- **Late events** create a small file inside their (closed) period. The period is re-merged only when its small-file count passes a threshold, so a closed period is normally rewritten once.
+- **Write amplification** is bounded by the number of levels: each event is rewritten about four times in its life, never once per compaction pass over the whole history.
+- **Files seen by a one-year query**: about 11 months, 4 weeks, 7 days and today's hours, about 30 files.
+- **Inside a file**: sorted by `(event, event_time)` (the research also suggests a person bucket before time for funnels: to be measured), row groups of 100,000 to 1,000,000 rows, ZSTD, Parquet V2 encodings, per-row-group min/max statistics, and an identifier filter for deduplication checks.
+- **Typed property columns**: compaction at L1 and above writes, next to the unchanged `properties` JSON, one typed column for each of the project's frequent keys (for example present in at least 1–5 % of events, at most 50–100 keys per project). Each column holds exactly what `properties->>'key'` returns. The owned query path (#251) maps that expression to the column for files that have it and falls back to JSON for files that do not; results are identical. This is layout, not pre-aggregation: every row keeps its value and every query stays possible.
+
+The period, level, sort key and typed-column map of each file are recorded with its catalog entry, so the worker's owned metadata can prune files and route property access without reading S3.
+
+## Publication cadence
+
+Trains remain on the worker and produce L0. The departure interval adapts to load: short when the worker has spare CPU and few pending bytes (for example 5 s), stretching to the current 30 s under load, never above 60 s. The pressure departures and the 64 MiB byte cap stay. More frequent trains create more L0 files; L1 compaction absorbs them, and its trigger counts files, not time, so a fast cadence only makes L1 run sooner. Each train keeps its two PostgreSQL exchanges.
+
+## Query freshness by window
+
+A query does not need the same freshness for every window. The latest minutes of data are small but costly to read: they sit in many small L0 files (one GET each, no typed columns), while the rest of a long window is in a few large compacted files. A one-year trend does not change visibly if it ends a few minutes before the last train; a one-hour view does.
+
+Proposed rule: each query gets a **freshness bound proportional to its window**, and the owned query path selects files accordingly.
+
+| Window | Freshness bound (proposal) | Files read for the newest data |
+| --- | --- | --- |
+| up to 1 day | none: up to the last train | L0 and L1 |
+| up to 30 days | about 1–2 minutes | L1 and above, plus L0 files older than the bound |
+| longer, all time | up to the last L1 compaction, at most about 15 minutes | L1 and above only |
+
+- The result never silently drops a period. It ends at a stated point: the response carries the `as_of` time of the newest data included, so a client can show "data up to 14:02".
+- A caller can ask for full freshness on any window, at the cost of reading the L0 tail.
+- Skipping a whole week or more from a one-year query is not acceptable: the newest points are the ones users look at, and totals would change by several percent. The bound only trades minutes, the time compaction needs to absorb L0 files.
+- The same rule makes results over closed periods stable between compactions, which helps a transparent per-snapshot result cache filled only by real queries.
+
+## Job model
+
+### Units
+
+| Kind | Unit | Input | Output |
+| --- | --- | --- | --- |
+| `compact` | project, period, target level | the period's active files at claim time | one or a few files at the target level |
+| `backfill` | project, period | the period's files | the same rows rewritten with the current typed-column map or sort key |
+| `import` | import job, period | sealed source blocks from #246 | final-layout files for that period |
+| `export` | export job | a pinned snapshot | the customer's output objects |
+| `cleanup` | project | the upload ledger and catalog | deletion of unreferenced objects after the restore floor |
+
+Units are sized so that one fits in a d2-4 runner's memory and finishes in minutes: at most about 2 GiB of input per unit, merged as a streaming k-way merge of already sorted inputs.
+
+### Queue and leases
+
+One PostgreSQL table holds units: kind, project, period, state, lease owner, lease expiry, attempt, input reference and output manifest.
+
+- **Claim**: one statement (`UPDATE … WHERE id = (SELECT … FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING …`).
+- **Renew**: one statement every 15 s while preparing; an expired lease makes the unit claimable again.
+- **Finish**: inside the commit transaction below.
+
+Budget per unit: one claim, a few renewals, one commit. No statement per event or per file.
+
+### Who enqueues
+
+- **L1 triggers** are known by the worker when a train commits: it already counts the files it adds per project and hour. The train's existing commit transaction inserts the `compact` unit when a threshold is crossed: zero extra round trips.
+- **Closures** (day, week, month) and cleanup come from one scheduler loop per instance, held by an advisory lock, once a minute, reading the worker-owned metadata and enqueuing what is due.
+- **Imports** enqueue their period units when the source manifest is sealed (#246). **Exports** enqueue when submitted.
+
+### Period leases and the commit
+
+The user's requirement for imports applies to every rewriting job: lock the period you are going to change, prepare at leisure, insert quickly.
+
+1. **Period lease.** A rewriting job (compaction, backfill, import) first takes a lease on `(project, period)` in PostgreSQL, with an expiry and renewal like the unit lease. Two rewriters never prepare the same period at once. Trains take no period lease: they only append L0 files.
+2. **Prepare, holding no project lock.** Read inputs (from the runner's local cache or S3), merge, sort, extract typed columns, encode, upload under an attempt-specific prefix recorded in the upload ledger before the first PUT. This is the long phase.
+3. **Commit, seconds.** Take the existing project write fence (advisory lock, native fence), then in one DuckLake snapshot: check that the job's input files are still active (a compaction replaces exactly its input set; L0 files a train added meanwhile stay active and are merged next time), register the outputs, retire the inputs, record the proof, mark the unit done and release the period lease. The fence is held for the catalog commit only, so trains never wait behind a rewrite. This replaces today's design where whole-project compaction runs inside the write deadline.
+4. **Crash before commit** leaves only objects under the attempt prefix; `cleanup` reclaims them through the ledger. **Crash after commit** is the existing proof-and-publication recovery.
+
+### Imports as jobs
+
+The durable import design (#246) keeps its caller contract, source blocks on S3, sealed manifest and job state. Only processing changes:
+
+1. **Fetch and classify** source blocks into per-period buckets on the runner's scratch disk, deduplicating within the import.
+2. **Reserve event IDs in bulk**: one PostgreSQL exchange per period unit, not per 8,192-row batch.
+3. **Prepare** final-layout files for the period (sorted, typed columns, statistics, identifier filter), under the period lease.
+4. **Deduplicate against existing data** in that period: check identifiers against the period's files' filters, then exactly on candidate files. At commit, recheck only files added since preparation (L0 of the current period).
+5. **Commit** per period as above, applying the historical identity overlay and usage evidence from the existing import contract.
+
+#246 rejected client-generated Parquet because clients would make canonicalization and identity decisions. That reasoning holds: here the files are written by trusted server code that applies the same canonicalization, deduplication and identity rules, only in bulk.
+
+Expected bound: preparation CPU and the 30 MB/s upload link. Compacted output is a few tens of bytes per event, so one d2-4 runner could reach tens to hundreds of thousands of events per second, and several runners can import different periods in parallel. Proposed acceptance: 90 M events in under 30 minutes on two runners.
+
+### Exports as jobs
+
+Export jobs (`export_jobs` in PostgreSQL) and scheduled SQL pipelines currently share query permits on the worker. They move to runners: pin a reconciled snapshot, stream the query with the same SQL policy and project scope, publish through the existing manifest, cursor and usage rules. Interactive queries stop competing with long exports.
+
+## Placement and self-hosting
+
+| Deployment | Launcher | Runners |
+| --- | --- | --- |
+| Standalone | In-process runner, same job code | Low priority inside the single process |
+| Self-hosted, one VM | Built-in: the server spawns `porcupine job run` subprocesses | Separate cgroup with lower CPU weight, so capture keeps priority |
+| Self-hosted, several VMs | Built-in on any node, or `porcupine job run` as its own service | Any node |
+| Hosted | The control plane watches queue depth through the operator API and starts runner containers or VMs, scaling to zero | Dedicated runners; their own S3 bandwidth |
+
+The job queue contract (unit kinds, lease semantics, commit rules) is documented so an external launcher can replace the built-in one, following [control-plane contracts](control-plane-contracts.md): when replaced, the built-in launcher is disabled; no hosted-only hook.
+
+## PostgreSQL budget
+
+| Path | Exchanges |
+| --- | --- |
+| Capture request | 0 (unchanged) |
+| Train | 2 (unchanged); enqueuing L1 rides on the second |
+| Job unit | 1 claim + 1 renewal per 15 s + 1 period lease + 1 commit |
+| Scheduler | 1 per minute per instance |
+| Query | 0 on the owned path (unchanged) |
+
+## Query side this layout enables
+
+- **Pruning** on period and row-group statistics in the Go catalog before DuckDB opens a file (#251 already selects files).
+- **Typed columns** remove JSON decoding: the measured 8–80× on one-year queries.
+- **Column-only reads** when cold: fetch only the needed columns and row groups of the selected files, with DuckDB 2.0 asynchronous I/O, instead of staging whole files.
+- **Cache affinity**: route a project's queries preferably to the same worker (rendezvous hashing, no fixed owner), and prefetch files written by compaction there. Needed for one-year distinct persons and funnels, which cannot fit the cold byte budget.
+- Exact distinct counts and funnels through dense integer person IDs and person buckets need a separate design.
+
+## Phases
+
+1. **Queue, runner and launcher; move today's compaction off the worker** unchanged in logic, per period. Gate: capture ≥ 99.9 % with compaction running on another VM, active files stable over an hour, PostgreSQL within budget.
+2. **Time-tiered layout and typed columns in compaction; owned path maps property access to typed columns.** Gate: the single reference query on `year-1` meets 7 d / 30 d ≤ 300 ms warm, 1 year ≤ 1 s warm; parity tests on every public SQL relation.
+3. **Imports through period jobs.** Gate: 90 M events in under 30 minutes, exact counts, identity parity with the current importer, capture unaffected.
+4. **Exports and scheduled pipelines on runners.**
+5. **Adaptive train cadence, query freshness by window, column-only cold reads, cache affinity and prefetch.**
+
+## Open questions
+
+1. Typed-key selection: per project, from which statistics, recomputed when; behaviour when a key's type changes (column keeps the majority type, other values stay JSON-only, or the column is text).
+2. Sort key inside files: `(event, event_time)` or `(event, person bucket, event_time)`; measure on funnels and retention.
+3. Thresholds: L1 trigger, small-project merge size, period sizes for very large projects (split a month by event range?).
+4. Runner placement on a single self-hosted VM: is a lower-weight cgroup enough to keep capture at ≥ 99.9 %?
+5. Deletion and mutation requests: rewrite the affected periods as `backfill` units, or keep DuckDB's delete files until the next period merge.
+6. Standalone mode: keep compaction in-process with the same unit code, or keep its current SQLite-era path.

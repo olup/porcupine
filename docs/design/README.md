@@ -9,6 +9,7 @@ Start with the [product guides](../README.md) to use Porcupine. Measurements app
 - [Replaceable built-ins and the commercial control plane](control-plane-contracts.md)
 - [Tenant budgets](tenant-budget-design.md)
 - [Export design](export-design.md)
+- [Background jobs: compaction by period, imports and exports](background-jobs.md) (proposed)
 
 ## Experiments and measurements
 
