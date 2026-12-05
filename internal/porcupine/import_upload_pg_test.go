@@ -110,11 +110,28 @@ CREATE TRIGGER reject_async_import_checkpoint BEFORE UPDATE ON import_upload_fil
 	if err = db.QueryRow(`SELECT count(*) FROM pipeline_effect_jobs`).Scan(&outputJobs); err != nil || outputJobs != 0 {
 		t.Fatal("import created destinations", outputJobs, err)
 	}
-	result := sharedJourneyQuery(t, b.host.URL, project, adminToken, "SELECT count(*) AS n FROM events WHERE is_imported=1 AND timestamp='2020-01-02T03:04:05Z'", 200)
-	if result["result"].(map[string]any)["data"].([]any)[0].(map[string]any)["n"] != "1" {
-		t.Fatal("history/timestamp lost", result)
+	// B may have polled the empty catalog before A committed the import.
+	// Allow one catalog poll plus time for manifest refresh and query execution.
+	deadline := time.NewTimer(b.service.hosted.native.Config.QueryOwnedPollInterval + 10*time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		result := sharedJourneyQuery(t, b.host.URL, project, adminToken, "SELECT count(*) AS n FROM events WHERE is_imported=1 AND timestamp='2020-01-02T03:04:05Z'", 200)
+		n := result["result"].(map[string]any)["data"].([]any)[0].(map[string]any)["n"]
+		if n == "1" {
+			break
+		}
+		if n != "0" {
+			t.Fatal("unexpected historical event count", result)
+		}
+		select {
+		case <-deadline.C:
+			t.Fatal("history/timestamp lost", result)
+		case <-ticker.C:
+		}
 	}
-	result = sharedJourneyQuery(t, b.host.URL, other, foreign, "SELECT count(*) AS n FROM events", 200)
+	result := sharedJourneyQuery(t, b.host.URL, other, foreign, "SELECT count(*) AS n FROM events", 200)
 	if result["result"].(map[string]any)["data"].([]any)[0].(map[string]any)["n"] != "0" {
 		t.Fatal("cross-project import", result)
 	}
