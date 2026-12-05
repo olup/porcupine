@@ -190,7 +190,7 @@ SELECT (SELECT value FROM meta.ducklake_metadata WHERE scope IS NULL AND key='ve
        (SELECT value FROM meta.ducklake_metadata WHERE scope IS NULL AND key='data_inlining_row_limit') AS inlining,
        EXISTS(SELECT 1 FROM meta.ducklake_metadata
               WHERE (key='data_inlining_row_limit' AND value<>'0')
-                 OR (key='parquet_compression' AND lower(value)<>'snappy')
+                 OR key IN ('parquet_compression','parquet_compression_level')
                  OR (key='require_commit_message' AND lower(value)<>'false')
                  OR (key='write_deletion_vectors' AND lower(value)<>'false')
                  OR (key='hive_file_pattern' AND lower(value)<>'true')

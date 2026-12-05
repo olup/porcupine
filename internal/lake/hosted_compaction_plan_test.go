@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -78,6 +79,30 @@ INSERT INTO ` + schema + `.ducklake_partition_info VALUES(1,1,NULL);`)
 	seed(65, 1, 1, 60, 16_000, "2", "")
 	seed(128, 1, 3, 60, 16_000, "3", "")
 	seed(256, hostedCompactionTierTwoFiles+1, 1, 2000, 100_000, "4", "-compact-2")
+	// Explicit DuckLake compression overrides remain native-writer work,
+	// even if the override requests the same codec as the direct default.
+	const dataPath = "s3://fixture/project/"
+	exec(`INSERT INTO ` + schema + `.ducklake_metadata VALUES
+ ('version','1.1',NULL),('data_path','` + dataPath + `',NULL),('encrypted','false',NULL),('data_inlining_row_limit','0',NULL)`)
+	checkCompression := func(wantFallback bool) {
+		t.Helper()
+		var options directCatalogOptions
+		if err := db.QueryRowContext(ctx, strings.ReplaceAll(directCatalogOptionsSQL, "meta.", schema+".")).Scan(options.fields()...); err != nil {
+			t.Fatal(err)
+		}
+		if err := options.validate(dataPath); (err != nil) != wantFallback || (wantFallback && DirectLiveFallbackReason(err) != directFallbackOptions) {
+			t.Fatalf("direct compression fallback = %v, want %t", err, wantFallback)
+		}
+		if native, err := registry.hostedCompactionNeedsNative(ctx, catalog.CatalogID, false); err != nil || native != wantFallback {
+			t.Fatalf("native compression fallback = %t, %v, want %t", native, err, wantFallback)
+		}
+	}
+	checkCompression(false)
+	for _, option := range [][2]string{{"parquet_compression", "snappy"}, {"parquet_compression", "zstd"}, {"parquet_compression_level", "3"}} {
+		exec(`INSERT INTO `+schema+`.ducklake_metadata VALUES ($1,$2,NULL)`, option[0], option[1])
+		checkCompression(true)
+		exec(`DELETE FROM `+schema+`.ducklake_metadata WHERE key=$1`, option[0])
+	}
 	raw := plan(false, 0, 0, 0)
 	if !raw.pair.Equal(at.Add(time.Minute)) || !raw.singleton.Equal(at.Add(-2*time.Hour+hostedCompactionTierOneAge)) {
 		t.Fatal("wrong raw pair and singleton deadlines", raw)
