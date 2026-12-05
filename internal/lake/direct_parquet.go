@@ -95,6 +95,10 @@ func (c *directCatalog) stage(ctx context.Context, name string, rows [][]any) (d
 }
 
 func (c *directCatalog) stageParquet(ctx context.Context, table *directTable, columns []directColumn, rows [][]any, partitions []string, deletion bool) (directFile, error) {
+	return c.stageParquetWithProperties(ctx, table, columns, rows, partitions, deletion, nil)
+}
+
+func (c *directCatalog) stageParquetWithProperties(ctx context.Context, table *directTable, columns []directColumn, rows [][]any, partitions []string, deletion bool, props *parquet.WriterProperties) (directFile, error) {
 	limit := int64(maxDirectStagedBytes)
 	if c.bufferBudget != nil {
 		limit = min(limit, c.stageLimit)
@@ -105,7 +109,7 @@ func (c *directCatalog) stageParquet(ctx context.Context, table *directTable, co
 	if c.stats != nil && c.stats.timing != nil {
 		started = time.Now()
 	}
-	f, err := encodeDirectParquet(ctx, columns, rows, &buf)
+	f, err := encodeDirectParquet(ctx, columns, rows, &buf, props)
 	if !started.IsZero() {
 		c.stats.timing.Encode += time.Since(started)
 	}
@@ -221,33 +225,7 @@ func (c *directCatalog) releaseBuffers() {
 	}
 }
 
-func directParquetWriterProperties(columns []directColumn) *parquet.WriterProperties {
-	options := []parquet.WriterProperty{
-		parquet.WithCompression(compress.Codecs.Zstd),
-		parquet.WithCompressionLevel(1),
-		parquet.WithMaxRowGroupLength(100_000),
-		parquet.WithStats(true),
-	}
-	for _, col := range columns {
-		switch col.name {
-		case "uuid", "properties", "distinct_id", "message_id", "timestamp", "received_at":
-			options = append(options, parquet.WithDictionaryFor(col.name, false))
-		case "id", "event_id", "timestamp_ms", "received_at_ms", "event_time", "pos", directCompactionRowIDColumn.name:
-			if col.kind == "int64" || col.kind == "timestamptz" {
-				options = append(options,
-					parquet.WithDictionaryFor(col.name, false),
-					parquet.WithEncodingFor(col.name, parquet.Encodings.DeltaBinaryPacked))
-			}
-		}
-	}
-	return parquet.NewWriterProperties(options...)
-}
-
-func encodeDirectParquet(ctx context.Context, columns []directColumn, rows [][]any, buf *directParquetBuffer) (directFile, error) {
-	return encodeDirectParquetWithProperties(ctx, columns, rows, buf, directParquetWriterProperties(columns))
-}
-
-func encodeDirectParquetWithProperties(ctx context.Context, columns []directColumn, rows [][]any, buf *directParquetBuffer, props *parquet.WriterProperties) (directFile, error) {
+func encodeDirectParquet(ctx context.Context, columns []directColumn, rows [][]any, buf *directParquetBuffer, props *parquet.WriterProperties) (directFile, error) {
 	if len(rows) == 0 || len(columns) == 0 {
 		return directFile{}, errors.New("direct live writer must stage nonempty rows")
 	}
@@ -307,6 +285,9 @@ func encodeDirectParquetWithProperties(ctx context.Context, columns []directColu
 	// Arrow's constructor panics if it cannot write the four magic bytes.
 	if err := buf.reserve(4); err != nil {
 		return directFile{}, err
+	}
+	if props == nil {
+		props = parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))
 	}
 	writer, err := pqarrow.NewFileWriter(schema, buf, props, pqarrow.DefaultWriterProps())
 	if err != nil {

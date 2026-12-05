@@ -90,12 +90,23 @@ func TestDirectParquetRoundTrip(t *testing.T) {
 			want[i] = append(want[i], value)
 		}
 	}
-	props := directParquetWriterProperties(columns)
+	// Every live staged file uses this same stageParquet path. Compare the bytes
+	// and catalog metadata with the original Snappy/default encoder settings.
+	const dataPath = "s3://fixture/project/"
+	catalog := &directCatalog{dataPath: dataPath}
+	table := &directTable{name: "current_events", path: dataPath + "current_events/"}
+	live, err := catalog.stageParquet(t.Context(), table, columns, want, []string{"2026", "12"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertLiveParquetMatchesMain(t, live, columns, want)
+
+	props := directCompactionParquetWriterProperties(columns)
 	if props.MaxRowGroupLength() != 100_000 || props.CompressionLevel() != 1 {
 		t.Fatalf("writer row group limit=%d compression level=%d", props.MaxRowGroupLength(), props.CompressionLevel())
 	}
 	buf := directParquetBuffer{limit: maxDirectStagedBytes}
-	f, err := encodeDirectParquet(t.Context(), columns, want, &buf)
+	f, err := encodeDirectParquet(t.Context(), columns, want, &buf, props)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,6 +181,56 @@ FROM read_parquet(?)`, path).Scan(&count, &minID, &maxID, &minTimestamp, &maxTim
 		minTimestamp != before.UnixMicro() || maxTimestamp != after.UnixMicro() || properties != fixtures[5].values[0] {
 		t.Fatalf("DuckDB roundtrip: count=%d ids=%d..%d timestamps=%d..%d properties=%q error=%v", count, minID, maxID, minTimestamp, maxTimestamp, properties, err)
 	}
+}
+
+func assertLiveParquetMatchesMain(t *testing.T, live directFile, columns []directColumn, rows [][]any) {
+	t.Helper()
+	ref := directParquetBuffer{limit: maxDirectStagedBytes}
+	main, err := encodeDirectParquet(t.Context(), columns, rows, &ref, parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(live.data, ref.data) {
+		t.Fatal("live Parquet differs from the original Snappy/default writer")
+	}
+	if live.size != main.size || live.rows != main.rows || live.footer != main.footer || live.groups != main.groups || !reflect.DeepEqual(live.stats, main.stats) {
+		t.Fatal("live Parquet catalog metadata differs from the original writer")
+	}
+}
+
+func TestDirectParquetLiveAndCompactionRowGroups(t *testing.T) {
+	t.Parallel()
+	columns := []directColumn{{id: 1, name: "event_id", kind: "int64"}}
+	rows := make([][]any, 100_001)
+	for i := range rows {
+		rows[i] = []any{int64(i)}
+	}
+	const dataPath = "s3://fixture/project/"
+	table := &directTable{name: "heads", path: dataPath + "heads/", columns: columns}
+	catalog := &directCatalog{dataPath: dataPath, tables: map[string]*directTable{"heads": table}}
+	live, err := catalog.stage(t.Context(), "heads", rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertLiveParquetMatchesMain(t, live, columns, rows)
+
+	if live.groups != 1 {
+		t.Fatalf("live row groups = %d, want 1", live.groups)
+	}
+	compacted, err := catalog.stageParquetWithProperties(t.Context(), table, columns, rows, nil, false, directCompactionParquetWriterProperties(columns))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if compacted.groups != 2 {
+		t.Fatalf("compaction row groups = %d, want 2", compacted.groups)
+	}
+
+	deleteRows := [][]any{{live.uri, int64(0)}, {live.uri, int64(2)}}
+	deletion, err := catalog.stageParquet(t.Context(), table, directDeleteColumns, deleteRows, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertLiveParquetMatchesMain(t, deletion, directDeleteColumns, deleteRows)
 }
 
 func TestDirectParquetRejectsEncryptedCatalog(t *testing.T) {

@@ -141,6 +141,10 @@ type directDelete struct {
 }
 
 func openDirectCatalog(ctx context.Context, store *DuckLakeStore, scope HostedProjectScope, tx *sql.Tx, stats *DirectLiveCycleStats) (*directCatalog, error) {
+	return openDirectCatalogWithOptions(ctx, store, scope, tx, stats, directCatalogOptionsSQL)
+}
+
+func openDirectCatalogWithOptions(ctx context.Context, store *DuckLakeStore, scope HostedProjectScope, tx *sql.Tx, stats *DirectLiveCycleStats, optionsSQL string) (*directCatalog, error) {
 	if tx == nil {
 		return nil, fmt.Errorf("%w: requires a scoped unencrypted shared catalog", ErrDirectLiveUnsupported)
 	}
@@ -150,7 +154,7 @@ func openDirectCatalog(ctx context.Context, store *DuckLakeStore, scope HostedPr
 	}
 	c.tx = tx
 	var options directCatalogOptions
-	if err := c.queryRow(ctx, c.sql(directCatalogOptionsSQL)).Scan(options.fields()...); err != nil {
+	if err := c.queryRow(ctx, c.sql(optionsSQL)).Scan(options.fields()...); err != nil {
 		return nil, err
 	}
 	if err := options.validate(c.dataPath); err != nil {
@@ -183,18 +187,26 @@ func newDirectCatalog(store *DuckLakeStore, scope HostedProjectScope, stats *Dir
 	}, nil
 }
 
-const directCatalogOptionsSQL = `
+const directCatalogOptionsSQLPrefix = `
 SELECT (SELECT value FROM meta.ducklake_metadata WHERE scope IS NULL AND key='version') AS version,
        (SELECT value FROM meta.ducklake_metadata WHERE scope IS NULL AND key='data_path') AS data_path,
        (SELECT value FROM meta.ducklake_metadata WHERE scope IS NULL AND key='encrypted') AS encrypted,
        (SELECT value FROM meta.ducklake_metadata WHERE scope IS NULL AND key='data_inlining_row_limit') AS inlining,
        EXISTS(SELECT 1 FROM meta.ducklake_metadata
               WHERE (key='data_inlining_row_limit' AND value<>'0')
-                 OR key IN ('parquet_compression','parquet_compression_level')
-                 OR (key='require_commit_message' AND lower(value)<>'false')
+`
+
+const directCatalogOptionsSQLSuffix = `                 OR (key='require_commit_message' AND lower(value)<>'false')
                  OR (key='write_deletion_vectors' AND lower(value)<>'false')
                  OR (key='hive_file_pattern' AND lower(value)<>'true')
                  OR key='skip_stats_columns') AS unsupported`
+
+const directCatalogOptionsSQL = directCatalogOptionsSQLPrefix + `                 OR (key='parquet_compression' AND lower(value)<>'snappy')
+` + directCatalogOptionsSQLSuffix
+
+// Compaction defers to the native writer for explicit compression options.
+const directCompactionCatalogOptionsSQL = directCatalogOptionsSQLPrefix + `                 OR key IN ('parquet_compression','parquet_compression_level')
+` + directCatalogOptionsSQLSuffix
 
 type directCatalogOptions struct {
 	version, dataPath, encrypted, inlining sql.NullString

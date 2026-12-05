@@ -50,12 +50,12 @@ func TestDirectCompactionParquetPreservesSortedRows(t *testing.T) {
 	var sourced []directCompactionInput
 	for i, input := range inputs {
 		buf := directParquetBuffer{limit: maxDirectStagedBytes}
-		props := directParquetWriterProperties(input.columns)
+		props := directCompactionParquetWriterProperties(input.columns)
 		if i == 0 {
-			// Older live and compaction outputs used Snappy.
+			// Live files and older compaction outputs use Snappy.
 			props = parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))
 		}
-		f, err := encodeDirectParquetWithProperties(ctx, input.columns, input.rows, &buf, props)
+		f, err := encodeDirectParquet(ctx, input.columns, input.rows, &buf, props)
 		data := buf.data
 		if err != nil {
 			t.Fatal(err)
@@ -174,7 +174,7 @@ func TestDirectCompactionParquetUnsupportedInput(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
 			buf := directParquetBuffer{limit: maxDirectStagedBytes}
-			f, err := encodeDirectParquet(ctx, tt.source, tt.rows, &buf)
+			f, err := encodeDirectParquet(ctx, tt.source, tt.rows, &buf, parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy)))
 			data := buf.data
 			if err != nil {
 				t.Fatal(err)
@@ -275,10 +275,10 @@ func TestDirectCompactionParquetBoundsDictionaryExpansion(t *testing.T) {
 		rows[i] = []any{payload}
 	}
 	buf := directParquetBuffer{limit: maxDirectStagedBytes}
-	// Legacy and native writers can produce large dictionary expansion even
-	// when today's direct writer skips the dictionary for properties.
+	// Live and native writers can produce large dictionary expansion even
+	// when the compaction writer skips the dictionary for properties.
 	props := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))
-	f, err := encodeDirectParquetWithProperties(ctx, []directColumn{column}, rows, &buf, props)
+	f, err := encodeDirectParquet(ctx, []directColumn{column}, rows, &buf, props)
 	data := buf.data
 	if err != nil {
 		t.Fatal(err)
