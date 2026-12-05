@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"reflect"
 	"slices"
@@ -30,12 +31,12 @@ func TestDuckLakeS3SharedPostgresQueryOwnedRound7(t *testing.T) {
 		newCompactionTestProject(t, writer, config.SharedSourceID, project)
 		actors := 7 - i*3
 		for batch := range 3 - i {
-			writeQueryOwnedRound7(t, ctx, writer, project, queryOwnedRound7Seed, batch*seedBatch, seedBatch, actors, anchor, project)
+			writeQueryOwnedRound7(t, ctx, writer, project, queryOwnedRound7RangeSeed, batch*seedBatch, seedBatch, actors, anchor, project)
 		}
 		writeQueryOwnedRound7(t, ctx, writer, project, `INSERT INTO lake.identity_links VALUES ('round12-seed-user-0',?,1)`, project+"-person")
 		writeQueryOwnedRound7(t, ctx, writer, project, `INSERT INTO lake.identity_profiles (identified_id,version,traits,is_identified) VALUES (?,1,?,true)`, project+"-person", `{"fixture":"`+project+`"}`)
 	}
-	baseline, owned := openQueryOwnedRound7Reader(t, config, false), openQueryOwnedRound7Reader(t, config, true)
+	baseline, owned := openQueryOwnedRound7Reader(t, config, false), openQueryOwnedRound7RangeReader(t, config, projects...)
 	for _, project := range projects {
 		if _, err := owned.store.awaitQueryOwnedManifest(ctx, project); err != nil {
 			t.Fatalf("hydrate seed project %s: %v", project, err)
@@ -85,8 +86,17 @@ func TestDuckLakeS3SharedPostgresQueryOwnedRound7(t *testing.T) {
 		if err != nil || trace.phases["native_execute"] == 0 {
 			t.Fatalf("%s with window %s on %s: %v, phases %v", q.name, window, project, err, trace.phases)
 		}
-		if r == owned && !trace.has("query_owned_metadata_hit") {
-			t.Fatalf("%s did not use query-owned metadata: %v", q.name, trace.phases)
+		if r == owned {
+			if !trace.has("query_owned_metadata_hit") {
+				t.Fatalf("%s did not use query-owned metadata: %v", q.name, trace.phases)
+			}
+			// Empty selections have no event object to fetch. Every selected
+			// event file in this fixture exceeds the small range-test budget.
+			for _, file := range r.store.queryOwned.get(project).files {
+				if file.table == "current_events" && file.overlaps(limits.TimeRange) && !trace.has("query_owned_range") {
+					t.Fatalf("%s did not use range reads for event data: %v", q.name, trace.phases)
+				}
+			}
 		}
 		if trace.has("catalog_cache_fallback") {
 			t.Fatalf("%s fell back to PostgreSQL-backed DuckLake: %v", q.name, trace.phases)
@@ -228,7 +238,7 @@ FROM events GROUP BY project_id`,
 	if after := schemaVersion(); after <= beforeSchema {
 		t.Fatalf("schema version did not advance: %d to %d", beforeSchema, after)
 	}
-	writeQueryOwnedRound7(t, ctx, writer, selected, queryOwnedRound7Seed, 3*seedBatch, seedBatch, 7, anchor, selected)
+	writeQueryOwnedRound7(t, ctx, writer, selected, queryOwnedRound7RangeSeed, 3*seedBatch, seedBatch, 7, anchor, selected)
 	writeQueryOwnedRound7(t, ctx, writer, selected, `ALTER TABLE lake.current_events DROP COLUMN bench_unused`)
 	expected[0] += seedBatch
 	checkStage("schema change and append")
@@ -294,7 +304,7 @@ func TestDuckLakeS3SharedPostgresQueryOwnedEncryptedDelete(t *testing.T) {
 	const project = "encrypted"
 	scope := newCompactionTestProject(t, writer, config.SharedSourceID, project)
 	anchor := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
-	writeQueryOwnedRound7(t, ctx, writer, project, queryOwnedRound7Seed, 0, 120, 7, anchor, project)
+	writeQueryOwnedRound7(t, ctx, writer, project, queryOwnedRound7RangeSeed, 0, 120, 7, anchor, project)
 	writeQueryOwnedRound7(t, ctx, writer, project, `DELETE FROM lake.current_events WHERE id=2`)
 	schema := SharedNativeSchema(scope.CatalogID)
 	var deletes int
@@ -302,7 +312,7 @@ func TestDuckLakeS3SharedPostgresQueryOwnedEncryptedDelete(t *testing.T) {
 WHERE end_snapshot IS NULL AND encryption_key IS NOT NULL`).Scan(&deletes); err != nil || deletes == 0 {
 		t.Fatalf("encrypted delete file count = %d, error %v", deletes, err)
 	}
-	baseline, owned := openQueryOwnedRound7Reader(t, config, false), openQueryOwnedRound7Reader(t, config, true)
+	baseline, owned := openQueryOwnedRound7Reader(t, config, false), openQueryOwnedRound7RangeReader(t, config, project)
 	const statement = `SELECT count(*) AS total,count_if(uuid='encrypted-1') AS deleted FROM events`
 	var trace queryOwnedRound7Trace
 	want, err := baseline.Query(ctx, project, statement, nil, DefaultQueryExecutionLimits())
@@ -310,7 +320,7 @@ WHERE end_snapshot IS NULL AND encryption_key IS NOT NULL`).Scan(&deletes); err 
 		t.Fatalf("encrypted DuckLake baseline returned %v, error %v", want.Data, err)
 	}
 	got, err := owned.Query(WithHostedQueryTrace(ctx, trace.mark), project, statement, nil, DefaultQueryExecutionLimits())
-	if err != nil || !trace.has("query_owned_metadata_hit") || !reflect.DeepEqual(got.Meta, want.Meta) || !reflect.DeepEqual(got.Data, want.Data) {
+	if err != nil || !trace.has("query_owned_metadata_hit") || !trace.has("query_owned_range") || !reflect.DeepEqual(got.Meta, want.Meta) || !reflect.DeepEqual(got.Data, want.Data) {
 		t.Fatalf("encrypted query-owned result %v differs from DuckLake %v, error %v, phases %v", got.Data, want.Data, err, trace.phases)
 	}
 }
@@ -322,19 +332,20 @@ func TestDuckLakeS3SharedPostgresQueryOwnedDirectCompaction(t *testing.T) {
 	selected := newCompactionTestProject(t, writer, config.SharedSourceID, "direct-selected")
 	sibling := newCompactionTestProject(t, writer, config.SharedSourceID, "direct-sibling")
 	coordinator := directLiveTestCoordinator(t, writer.SharedCatalog)
-	checkpoint := appendCompactionTestEvents(t, writer, coordinator, selected, NativeEffectCheckpoint{}, 0, 1)
-	checkpoint = appendCompactionTestEvents(t, writer, coordinator, selected, checkpoint, 1, 1)
-	appendCompactionTestEvents(t, writer, coordinator, selected, checkpoint, 2, 1)
-	appendCompactionTestEvents(t, writer, coordinator, sibling, NativeEffectCheckpoint{}, 3, 1)
+	checkpoint := appendQueryOwnedRangeCompactionEvents(t, writer, coordinator, selected, NativeEffectCheckpoint{}, 0)
+	checkpoint = appendQueryOwnedRangeCompactionEvents(t, writer, coordinator, selected, checkpoint, 1)
+	appendQueryOwnedRangeCompactionEvents(t, writer, coordinator, selected, checkpoint, 2)
+	appendQueryOwnedRangeCompactionEvents(t, writer, coordinator, sibling, NativeEffectCheckpoint{}, 3)
 
-	reader := openQueryOwnedRound7Reader(t, config, true)
+	reader := openQueryOwnedRound7RangeReader(t, config, selected.Key.ProjectID, sibling.Key.ProjectID)
 	store := reader.store
 	limits := DefaultQueryExecutionLimits()
 	assertRead := func(project string, want ...string) {
 		t.Helper()
-		result, err := reader.Query(ctx, project, `SELECT project_id,uuid FROM events ORDER BY id`, nil, limits)
-		if err != nil || len(result.Data) != len(want) {
-			t.Fatalf("read %s returned %v, error %v", project, result.Data, err)
+		var trace queryOwnedRound7Trace
+		result, err := reader.Query(WithHostedQueryTrace(ctx, trace.mark), project, `SELECT project_id,uuid FROM events ORDER BY id`, nil, limits)
+		if err != nil || len(result.Data) != len(want) || !trace.has("query_owned_range") {
+			t.Fatalf("read %s returned %v, error %v, phases %v", project, result.Data, err, trace.phases)
 		}
 		for i, row := range result.Data {
 			if string(row["uuid"]) != fmt.Sprintf("%q", want[i]) || string(row["project_id"]) != fmt.Sprintf("%q", project) {
@@ -351,47 +362,142 @@ func TestDuckLakeS3SharedPostgresQueryOwnedDirectCompaction(t *testing.T) {
 	if before == nil || peer == nil {
 		t.Fatal("selected and sibling reads did not hydrate their manifests")
 	}
-	plan := compactionTestPlan(t, store, selected, "current_events", "1")
-	assertCompactionTestSuccess(t, store.compactHostedGroup(ctx, coordinator, nil, []hostedCompactionPlan{plan})[0], 3)
-	after := store.queryOwned.get(project)
-	if after == nil || after.head.snapshot != before.head.snapshot+1 || after.head.snapshot != compactionTestSnapshot(t, store, selected) {
-		t.Fatal("direct compaction did not publish its manifest before a poll")
-	}
-	for _, file := range plan.units[0].fileIDs {
-		if _, ok := after.files[file]; ok {
-			t.Fatalf("compaction retained retired file %d in its manifest", file)
+	var owner *ProjectWriteSession
+	var seal HostedProjectSeal
+	var oldRoute string
+	func() {
+		// Hold a real bound range lease while compaction publishes replacement
+		// objects, and later while sealing denies new query leases.
+		pinned, release, err := reader.leaseInteractive(ctx, project)
+		if err != nil || pinned.manifest != before {
+			t.Fatalf("lease old manifest: %v", err)
 		}
-		if _, ok := before.files[file]; !ok {
-			t.Fatalf("compaction changed the previous manifest for file %d", file)
+		defer release()
+		oldRoute = pinned.query.ownedDataPath
+		var trace queryOwnedRound7Trace
+		tx, unbind, err := pinned.beginAnalyticalRead(WithHostedQueryTrace(ctx, trace.mark))
+		if err != nil || !trace.has("query_owned_range") {
+			t.Fatalf("bind old range lease: %v, phases %v", err, trace.phases)
 		}
-	}
-	assertRead(project, want...)
+		defer unbind()
+		defer tx.Rollback()
+		checkPinned := func() {
+			t.Helper()
+			var count int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+queryOwnedEventsTable).Scan(&count); err != nil || count != len(want) {
+				t.Fatalf("old range lease returned %d rows, error %v", count, err)
+			}
+		}
+		checkPinned()
 
-	owner := acquireFenceSession(t, coordinator, selected.Key)
-	fence := owner.Fence(selected.StreamID)
-	if err := store.AdvanceWriteFence(ctx, fence); err != nil {
+		plan := compactionTestPlan(t, store, selected, "current_events", "1")
+		assertCompactionTestSuccess(t, store.compactHostedGroup(ctx, coordinator, nil, []hostedCompactionPlan{plan})[0], 3)
+		after := store.queryOwned.get(project)
+		if after == nil || after.head.snapshot != before.head.snapshot+1 || after.head.snapshot != compactionTestSnapshot(t, store, selected) {
+			t.Fatal("direct compaction did not publish its manifest before a poll")
+		}
+		for _, file := range plan.units[0].fileIDs {
+			if _, ok := after.files[file]; ok {
+				t.Fatalf("compaction retained retired file %d in its manifest", file)
+			}
+			if _, ok := before.files[file]; !ok {
+				t.Fatalf("compaction changed the previous manifest for file %d", file)
+			}
+		}
+		assertRead(project, want...)
+		checkPinned()
+
+		owner = acquireFenceSession(t, coordinator, selected.Key)
+		fence := owner.Fence(selected.StreamID)
+		if err := store.AdvanceWriteFence(ctx, fence); err != nil {
+			t.Fatal(err)
+		}
+		seal, err = store.SealHostedProject(ctx, fence)
+		if err != nil {
+			t.Fatal(err)
+		}
+		trace = queryOwnedRound7Trace{}
+		_, err = reader.Query(WithHostedQueryTrace(ctx, trace.mark), project, `SELECT uuid FROM events`, nil, limits)
+		if queryStatus(err) != 503 || trace.has("native_execute") || store.queryOwned.get(project) != nil {
+			t.Fatalf("sealed project retained query access: %v, phases %v", err, trace.phases)
+		}
+		checkPinned()
+	}()
+	cache := store.queryParquet
+	routeID := strings.TrimSuffix(strings.TrimPrefix(oldRoute, "http://"+cache.address+"/"), "/")
+	cache.mu.Lock()
+	_, retained := cache.routes[routeID]
+	cache.mu.Unlock()
+	if retained {
+		t.Fatal("sealed project retained its range route after the last query released")
+	}
+	if err := store.AcknowledgeNativeEffects(ctx, owner.Fence(selected.StreamID), selected, seal.FinalSequence); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.SealHostedProject(ctx, fence); err != nil {
+	if _, err := store.InventorySealedHostedProject(ctx, seal); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DropSealedHostedProject(ctx, seal); err != nil {
 		t.Fatal(err)
 	}
 	var trace queryOwnedRound7Trace
 	_, err := reader.Query(WithHostedQueryTrace(ctx, trace.mark), project, `SELECT uuid FROM events`, nil, limits)
 	if queryStatus(err) != 503 || trace.has("native_execute") || store.queryOwned.get(project) != nil {
-		t.Fatalf("sealed project retained query access: %v, phases %v", err, trace.phases)
+		t.Fatalf("dropped project retained query access: %v, phases %v", err, trace.phases)
+	}
+	if _, err := store.InitializeHostedProject(ctx, selected.Key); err == nil {
+		t.Fatal("dropped project unexpectedly reopened its tombstoned identity")
 	}
 	if store.queryOwned.get(sibling.Key.ProjectID) != peer {
-		t.Fatal("selected project commit or seal changed the sibling manifest")
+		t.Fatal("selected project commit or drop changed the sibling manifest")
 	}
 	assertRead(sibling.Key.ProjectID, "batch-3-first", "batch-3-second")
 }
 
+// Use two rows per direct batch as before, but with incompressible properties
+// so both live and compacted event files exceed the marker-sized cache.
+func appendQueryOwnedRangeCompactionEvents(t *testing.T, store *DuckLakeStore, coordinator *PostgresProjectCoordinator, scope HostedProjectScope, checkpoint NativeEffectCheckpoint, batchNumber int) NativeEffectCheckpoint {
+	t.Helper()
+	group := acquireDirectLiveTestGroup(t, coordinator, scope.Key)
+	defer releaseDirectLiveTestGroup(t, group)
+	fence := group.Session(scope.Key).Fence(scope.StreamID)
+	batch := compactionTestBatch(t, store, scope, batchNumber, 1)
+	for i := range batch.Inputs {
+		payload := make([]byte, 16<<10)
+		_, _ = rand.NewChaCha8([32]byte{byte(batchNumber), byte(i)}).Read(payload)
+		properties, err := json.Marshal(map[string]any{"rank": 2*batchNumber + i, "tag": "éclair", "payload": payload})
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch.Inputs[i].Event.Properties = properties
+	}
+	ids := int64(1000 + batchNumber*2 + 1)
+	reservation := EventIDReservation{fence: fence, batchID: batch.ID, ids: []int64{ids, ids + 1}}
+	result, err := commitDirectLiveTest(t.Context(), store, group, batch, reservation,
+		&liveProofStager{objects: store.Remote, attempt: fence.AcquisitionID}, checkpoint)
+	committed, ok := result.(CommittedLiveBatch)
+	if err != nil || !ok || !committed.Fresh || committed.Evidence.AcceptedLive != 2 {
+		t.Fatalf("commit range compaction fixture batch %s: %#v, %v", batch.ID, result, err)
+	}
+	return NativeEffectCheckpoint{Sequence: committed.Evidence.Sequence, Fingerprint: committed.Evidence.ProofFingerprint}
+}
+
 func openQueryOwnedRound7Reader(t *testing.T, config DuckLakeConfig, owned bool) *HostedReader {
+	t.Helper()
+	return openQueryOwnedRound7ReaderWithRanges(t, config, owned, nil)
+}
+
+func openQueryOwnedRound7RangeReader(t *testing.T, config DuckLakeConfig, projects ...string) *HostedReader {
+	t.Helper()
+	return openQueryOwnedRound7ReaderWithRanges(t, config, true, projects)
+}
+
+func openQueryOwnedRound7ReaderWithRanges(t *testing.T, config DuckLakeConfig, owned bool, rangedProjects []string) *HostedReader {
 	t.Helper()
 	config.Directory = t.TempDir()
 	config.Hosted = true
 	config.QueryParquetCacheMB = 8
-	config.QueryOwnedMetadata = &owned
+	config.QueryOwnedMetadata = new(owned && len(rangedProjects) == 0)
 	config.QueryOwnedPollInterval = time.Hour
 	store, err := NewDuckLake(config)
 	if err != nil {
@@ -402,6 +508,39 @@ func openQueryOwnedRound7Reader(t *testing.T, config DuckLakeConfig, owned bool)
 			t.Error(err)
 		}
 	})
+	if len(rangedProjects) > 0 {
+		// Force the range path with the unchanged tiny parity fixtures, using
+		// a real cache sized to the actual marker files (including encrypted
+		// markers and deletes). Hydration may pin both projects concurrently.
+		var budget int64
+		for _, project := range rangedProjects {
+			head, err := store.lookupHostedQueryHead(t.Context(), project)
+			if err != nil {
+				t.Fatal(err)
+			}
+			manifest, err := store.loadQueryOwnedManifest(t.Context(), head, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, file := range manifest.files {
+				if queryOwnedMarkerTable(file.table) {
+					budget += file.size
+					for _, ref := range file.deletes {
+						budget += ref.size
+					}
+				}
+			}
+		}
+		if err := store.queryParquet.Close(); err != nil {
+			t.Fatal(err)
+		}
+		store.queryParquet, err = newHostedQueryParquetCache(store.Root, store.Remote, budget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.Config.QueryOwnedMetadata = &owned
+		store.startQueryOwnedMetadata()
+	}
 	reader, err := NewHostedReader(store)
 	if err != nil {
 		t.Fatal(err)
@@ -435,6 +574,11 @@ SELECT offset_id+1,project,project || '-' || offset_id,
  occurred::VARCHAR,epoch_ms(occurred),occurred,anchor::VARCHAR,epoch_ms(anchor),0,'','','track','',0,'',''
 FROM journey
 ORDER BY offset_id`
+
+// The internal original snapshot is not exposed by the events view. Widen it
+// so a marker-sized cache selects ranges without changing the parity workload.
+var queryOwnedRound7RangeSeed = strings.Replace(queryOwnedRound7Seed, "0,'',''\nFROM journey", `0,'',md5(offset_id::VARCHAR) || md5('a' || offset_id) || md5('b' || offset_id) || md5('c' || offset_id)
+FROM journey`, 1)
 
 func writeQueryOwnedRound7(t *testing.T, ctx context.Context, writer *DuckLakeStore, project, statement string, args ...any) {
 	t.Helper()

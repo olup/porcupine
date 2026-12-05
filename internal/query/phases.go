@@ -52,6 +52,7 @@ const (
 	phaseOwnedMetadataHit
 	phaseOwnedMetadataMiss
 	phaseQueryOwnedBind
+	phaseQueryOwnedRange
 	phasePrepareSQL
 	phaseNativeConnection
 	phaseBindResultColumns
@@ -94,6 +95,7 @@ var queryPhaseNames = [queryPhaseCount]string{
 	phaseOwnedMetadataHit:       "query_owned_metadata_hit",
 	phaseOwnedMetadataMiss:      "query_owned_metadata_unavailable",
 	phaseQueryOwnedBind:         "query_owned_bind",
+	phaseQueryOwnedRange:        "query_owned_range",
 	phasePrepareSQL:             "prepare_sql",
 	phaseNativeConnection:       "native_connection",
 	phaseBindResultColumns:      "bind_result_columns",

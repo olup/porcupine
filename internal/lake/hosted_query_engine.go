@@ -21,13 +21,14 @@ type hostedQueryHead struct {
 }
 
 type hostedQueryEngine struct {
-	owned       bool
-	head        hostedQueryHead
-	catalog     *hostedQueryCatalog
-	image       *hostedQueryImage
-	idle        chan struct{}
-	revoke      func()
-	invalidated bool
+	owned         bool
+	ownedDataPath string
+	head          hostedQueryHead
+	catalog       *hostedQueryCatalog
+	image         *hostedQueryImage
+	idle          chan struct{}
+	revoke        func()
+	invalidated   bool
 }
 
 // PostgreSQL project IDs cannot contain NUL. Keep interactive engines and
@@ -323,6 +324,12 @@ func (s *DuckLakeStore) refreshHostedQueryEngine(ctx context.Context, p *Project
 			var err error
 			p, err = s.prepareHostedQueryEngine(ctx, head.scope.Key.ProjectID, true)
 			if err != nil {
+				return nil, err
+			}
+		}
+		if p.query.ownedDataPath == "" {
+			if err := s.attachQueryOwnedEngine(ctx, p, head.scope); err != nil {
+				_ = p.close()
 				return nil, err
 			}
 		}

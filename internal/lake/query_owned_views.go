@@ -14,7 +14,11 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-const queryOwnedEventsTable = "temp.main._pc_owned_current_events"
+const (
+	queryOwnedEventsTable     = "temp.main._pc_owned_current_events"
+	queryOwnedLocalLimit      = 128 << 20
+	queryOwnedRangeMinAverage = 4 << 20
+)
 
 func (p analyticalProject) bindQueryOwnedViews(ctx context.Context, conn *sql.Conn, window *QueryTimeRange, person, projectViews bool) (func(), error) {
 	s := p.sharedStore
@@ -29,7 +33,6 @@ func (p analyticalProject) bindQueryOwnedViews(ctx context.Context, conn *sql.Co
 	}
 	chosen := make(map[string][]queryOwnedFile, len(tables))
 	objects := make([]queryOwnedObject, 0, len(m.files))
-	var total int64
 	for _, id := range slices.Sorted(maps.Keys(m.files)) {
 		file := m.files[id]
 		if !slices.Contains(tables, file.table) || file.table == "current_events" && !file.overlaps(window) {
@@ -39,34 +42,48 @@ func (p analyticalProject) bindQueryOwnedViews(ctx context.Context, conn *sql.Co
 		objects = append(objects, file.queryOwnedObject)
 		objects = append(objects, file.deletes...)
 	}
-	for _, object := range objects {
-		if object.size > s.queryParquet.maxBytes-total {
-			return nil, errQueryOwnedMetadata
+	useRanges := queryOwnedUseRanges(objects, s.queryParquet.maxBytes)
+	var paths map[string]string
+	var releaseObjects func()
+	if !useRanges {
+		cacheFiles := make([]*hostedQueryParquetFile, len(objects))
+		group, download := errgroup.WithContext(ctx)
+		group.SetLimit(8)
+		for i, object := range objects {
+			group.Go(func() error {
+				file, err := s.queryParquet.pinQueryOwnedFile(download, m.head.scope, object)
+				cacheFiles[i] = file
+				return err
+			})
 		}
-		total += object.size
+		if err := group.Wait(); err != nil {
+			s.queryParquet.unpinQueryOwnedFiles(cacheFiles)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			// Other connection snapshots may pin part of the same cache.
+			// A range lease does not require reserving all selected objects.
+			useRanges = true
+		} else {
+			paths = make(map[string]string, len(cacheFiles))
+			for i, file := range cacheFiles {
+				paths[objects[i].path] = file.path
+			}
+			releaseObjects = func() { s.queryParquet.unpinQueryOwnedFiles(cacheFiles) }
+		}
 	}
-	cacheFiles := make([]*hostedQueryParquetFile, len(objects))
-	group, download := errgroup.WithContext(ctx)
-	group.SetLimit(8)
-	for i, object := range objects {
-		group.Go(func() error {
-			file, err := s.queryParquet.pinQueryOwnedFile(download, m.head.scope, object)
-			cacheFiles[i] = file
-			return err
-		})
-	}
-	if err := group.Wait(); err != nil {
-		s.queryParquet.unpinQueryOwnedFiles(cacheFiles)
-		return nil, err
-	}
-	localPaths := make(map[string]string, len(cacheFiles))
-	for i, file := range cacheFiles {
-		localPaths[objects[i].path] = file.path
+	if useRanges {
+		HostedQueryPhase(ctx, "query_owned_range", p.engineID)
+		var err error
+		paths, releaseObjects, err = s.queryParquet.bindOwnedRanges(p.query.ownedDataPath, m.head.scope, objects)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	created := make([]string, 0, len(tables)+1)
 	cleanup := func() {
-		defer s.queryParquet.unpinQueryOwnedFiles(cacheFiles)
+		defer releaseObjects()
 		for i := len(created) - 1; i >= 0; i-- {
 			dropCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 			_, err := conn.ExecContext(dropCtx, "DROP VIEW IF EXISTS temp.main."+created[i])
@@ -84,7 +101,7 @@ func (p analyticalProject) bindQueryOwnedViews(ctx context.Context, conn *sql.Co
 		return err
 	}
 	for _, name := range tables {
-		readSQL := queryOwnedTableSQL(m.tables[name], chosen[name], localPaths, m.head.snapshot)
+		readSQL := queryOwnedTableSQL(m.tables[name], chosen[name], paths, m.head.snapshot)
 		if name == "current_events" {
 			readSQL = "SELECT * FROM (" + readSQL + ") WHERE project_id=" + LakeLiteral(p.projectID)
 		}
@@ -105,6 +122,20 @@ func (p analyticalProject) bindQueryOwnedViews(ctx context.Context, conn *sql.Co
 		}
 	}
 	return cleanup, nil
+}
+
+// Small files benefit from one whole-object GET rather than several
+// round trips for footers and scattered columns. Prefer range reads for
+// selections too large to stage or predominantly larger compacted objects.
+func queryOwnedUseRanges(objects []queryOwnedObject, capacity int64) bool {
+	var total int64
+	for _, object := range objects {
+		if object.size > capacity-total || object.size > hostedQueryParquetObjectLimit {
+			return true
+		}
+		total += object.size
+	}
+	return total > queryOwnedLocalLimit && total/int64(len(objects)) >= queryOwnedRangeMinAverage
 }
 
 func queryOwnedTableSQL(table queryOwnedTable, files []queryOwnedFile, paths map[string]string, snapshot int64) string {
