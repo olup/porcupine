@@ -32,8 +32,11 @@ func TestDuckLakeCopyFIFOProbe(t *testing.T) {
 	t.Logf("native COPY streamed %d bytes", bytes)
 }
 
-func TestDuckLakeCopyFIFOQueryOwnedEngine(t *testing.T) {
+func TestDuckLakeS3CopyFIFOQueryOwnedEngine(t *testing.T) {
 	t.Parallel()
+	// The native S3 suite prepares httpfs; ordinary CI does not install it.
+	// Keep the actual cache route isolated on the in-process HTTP fixture.
+	nativeS3Fixture(t)
 	root := t.TempDir()
 	cache, _ := hostedQueryParquetFixture(t, root, 1<<20)
 	store := &DuckLakeStore{
