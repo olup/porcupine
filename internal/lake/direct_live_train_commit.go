@@ -19,10 +19,14 @@ var (
 )
 
 type directLiveTrainCommit struct {
-	Project         string                 `json:"project"`
-	Ticket          string                 `json:"ticket"`
-	Tenant          string                 `json:"tenant"`
-	Settlement      *directUploadIntent    `json:"settlement,omitempty"`
+	Project    string              `json:"project"`
+	Ticket     string              `json:"ticket"`
+	Tenant     string              `json:"tenant"`
+	Settlement *directUploadIntent `json:"settlement,omitempty"`
+	directLiveTrainWrite
+}
+
+type directLiveTrainWrite struct {
 	MutationSQL     string                 `json:"mutation_sql,omitempty"`
 	MutationArgs    []any                  `json:"mutation_args,omitempty"`
 	ExpectedObjects int                    `json:"expected_objects"`
@@ -31,7 +35,7 @@ type directLiveTrainCommit struct {
 
 // FinishDirectLiveTrain settles upload outcomes, commits ready members and
 // returns every reservation in one implicit PostgreSQL transaction.
-func (s *DuckLakeStore) commitDirectLiveTrain(ctx context.Context, group *ProjectWriteGroup, prepared []*directPreparedLive, stats *DirectLiveCycleStats, publish func(NativeCommitEvidence) (DirectLivePublication, error)) error {
+func (s *DuckLakeStore) commitDirectLiveTrain(ctx context.Context, group *ProjectWriteGroup, prepared []*directPreparedLive, stats *DirectLiveCycleStats) error {
 	ctx, cancel := context.WithTimeout(ctx, directLiveCommitTimeout)
 	defer cancel()
 	started := time.Now()
@@ -59,28 +63,11 @@ func (s *DuckLakeStore) commitDirectLiveTrain(ctx context.Context, group *Projec
 			if p != nil && p.outcome.Err == nil && p.outcome.Result == nil {
 				p.outcome.Err = context.Cause(p.ctx)
 				if p.outcome.Err == nil {
-					switch {
-					case p.duplicateFingerprint != "", publish == nil, p.trainUpload == nil,
-						p.catalog.preparedLiveStats == nil, len(p.deletes) != 0:
+					if p.trainUpload == nil {
 						p.outcome.Err = ErrDirectLiveTrainFallback
-					default:
-						mutation, count, err := prepareDirectLiveFileMutation(p)
-						if err == nil {
-							var publication DirectLivePublication
-							publication, err = publish(p.evidence)
-							if err == nil && publication.CheckpointCount != 1 {
-								err = ErrDirectLiveTrainFallback
-							}
-							if err == nil {
-								query := directLiveMutationSQL(p, p.catalog.snapshot.id+1, &mutation)
-								commit.MutationSQL = "WITH " + query.ctes + " SELECT * FROM (SELECT " + query.result +
-									") result(scope_id,uploaded,claimed)"
-								commit.MutationArgs, commit.ExpectedObjects = query.args, int(count)
-								commit.Publication = &publication
-								writing[key.ProjectID] = p
-							}
-						}
-						p.outcome.Err = err
+					} else {
+						commit.directLiveTrainWrite = p.trainWrite
+						writing[key.ProjectID] = p
 					}
 				}
 			}
@@ -139,8 +126,15 @@ func (s *DuckLakeStore) commitDirectLiveTrain(ctx context.Context, group *Projec
 	return nil
 }
 
-func (s *DuckLakeStore) prepareDirectLiveTrainUpload(p *directPreparedLive, m DirectLiveTrainMember) (*directGroupUpload, error) {
-	if len(p.deletes) > 0 {
+func (s *DuckLakeStore) prepareDirectLiveTrainUpload(p *directPreparedLive, m DirectLiveTrainMember, publish func(NativeCommitEvidence) (DirectLivePublication, error)) (*directGroupUpload, error) {
+	if publish == nil || p.catalog.preparedLiveStats == nil || len(p.deletes) > 0 {
+		return nil, ErrDirectLiveTrainFallback
+	}
+	publication, err := publish(p.evidence)
+	if err != nil {
+		return nil, err
+	}
+	if publication.CheckpointCount != 1 {
 		return nil, ErrDirectLiveTrainFallback
 	}
 	for i := range p.files {
@@ -160,10 +154,20 @@ func (s *DuckLakeStore) prepareDirectLiveTrainUpload(p *directPreparedLive, m Di
 		}
 		f.uri = dir + name
 	}
+	mutation, count, err := prepareDirectLiveFileMutation(p)
+	if err != nil {
+		return nil, err
+	}
 	upload, err := s.prepareDirectGroupUpload(p.ctx, p.catalog, p.evidence.Scope, p.fence, p.member.Session, p.files)
 	if err != nil {
 		return nil, err
 	}
 	upload.intent.AttemptID = m.attempt
+	p.attemptID = m.attempt
+	query := directLiveMutationSQL(p, p.catalog.snapshot.id+1, &mutation)
+	p.trainWrite = directLiveTrainWrite{
+		MutationSQL:  "WITH " + query.ctes + " SELECT * FROM (SELECT " + query.result + ") result(scope_id,uploaded,claimed)",
+		MutationArgs: query.args, ExpectedObjects: int(count), Publication: &publication,
+	}
 	return upload, nil
 }

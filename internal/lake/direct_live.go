@@ -49,9 +49,11 @@ type DirectLiveAuthorization struct {
 	TenantID string
 }
 
-// DirectLiveGroupHooks run on the transaction holding the project locks.
+// Authorize and Publish run in the transaction holding the project locks.
 // Authorize returns an error per request and can fail the group separately.
 // Publish receives only successful, fresh commits before the transaction commits.
+// TrainPublish builds the publication before upload and may run concurrently
+// across members.
 type DirectLiveGroupHooks struct {
 	Authorize    func(context.Context, *sql.Tx, []DirectLiveAuthorization) ([]error, error)
 	Publish      func(context.Context, *sql.Tx, []NativeCommitEvidence) error
@@ -94,6 +96,7 @@ type directPreparedLive struct {
 	fence                ProjectWriteFence
 	prefetch             *directLiveBookkeepingPrefetch
 	trainUpload          *directGroupUpload
+	trainWrite           directLiveTrainWrite
 	catalog              *directCatalog
 	stream               hostedStreamState
 	bookkeepingChange    string
@@ -185,7 +188,7 @@ func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *Projec
 		}
 	}
 	if train {
-		s.prepareAndUploadDirectLiveTrain(group, prepared, workDeadline, &stats, prepare)
+		s.prepareAndUploadDirectLiveTrain(group, prepared, workDeadline, &stats, prepare, groupHooks.TrainPublish)
 	} else {
 		prepareStarted := time.Now()
 		s.prefetchDirectLiveBookkeeping(ctx, prepared, workDeadline, groupHooks.Authorize != nil, &stats)
@@ -214,7 +217,7 @@ func (s *DuckLakeStore) CommitDirectLiveGroup(ctx context.Context, group *Projec
 	started := time.Now()
 	if !train {
 		s.commitPreparedDirectLive(ctx, group, prepared, &stats, groupHooks)
-	} else if err := s.commitDirectLiveTrain(ctx, group, prepared, &stats, groupHooks.TrainPublish); err != nil {
+	} else if err := s.commitDirectLiveTrain(ctx, group, prepared, &stats); err != nil {
 		if groupHooks.TrainError != nil {
 			*groupHooks.TrainError = err
 		}

@@ -322,8 +322,13 @@ WHERE `+readyHostedStream+` AND h.state='open' AND h.generation=$7 AND h.fence_e
 		return err
 	}
 	_, err = c.exec(ctx, c.sql(`
+WITH advanced_uuid_index AS (
+ UPDATE pc_native_direct_live_positions SET snapshot_id=$1
+ WHERE source_id=$4 AND project_id=$5 AND stream_id=$6 AND snapshot_id=$1-1
+)
 INSERT INTO meta.ducklake_snapshot_changes(snapshot_id,changes_made,author,commit_extra_info)
-VALUES($1,$2,'porcupine-bookkeeping-v1',$3)`), c.snapshot.id+1, strings.Join(directChanges("merge_adjacent:", tables), ","), change)
+VALUES($1,$2,'porcupine-bookkeeping-v1',$3)`), c.snapshot.id+1, strings.Join(directChanges("merge_adjacent:", tables), ","), change,
+		fence.Key.SourceID, fence.Key.ProjectID, fence.StreamID)
 	return err
 }
 

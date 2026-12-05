@@ -65,7 +65,7 @@ type directPUTJob struct {
 }
 
 func (s *DuckLakeStore) prepareAndUploadDirectLiveTrain(group *ProjectWriteGroup, prepared []*directPreparedLive, deadline time.Time,
-	stats *DirectLiveCycleStats, prepare func(context.Context, *directPreparedLive)) {
+	stats *DirectLiveCycleStats, prepare func(context.Context, *directPreparedLive), publish func(NativeCommitEvidence) (DirectLivePublication, error)) {
 	if len(prepared) == 0 {
 		return
 	}
@@ -97,14 +97,14 @@ func (s *DuckLakeStore) prepareAndUploadDirectLiveTrain(group *ProjectWriteGroup
 			return
 		}
 
-		// The train reserved every prospective key before encoding started.
-		// This member can upload while other members are still encoding.
-		upload, err := s.prepareDirectLiveTrainUpload(p, member)
+		// Validate the publication and catalog mutation before queueing this
+		// member's PUTs. Other members can still be encoding or uploading.
+		upload, err := s.prepareDirectLiveTrainUpload(p, member, publish)
 		if err != nil {
 			p.outcome.Err = err
 			return
 		}
-		p.attemptID, p.trainUpload = member.attempt, upload
+		p.trainUpload = upload
 		upload.train = true
 		upload.timing = p.member.Timing
 		upload.recordError = p.recordDirectUploadError

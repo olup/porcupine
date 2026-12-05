@@ -61,7 +61,7 @@ In the hosted profile, set `acceptance.flush_interval` or `PORCUPINE_ACCEPTANCE_
 
 For hosted durable mode with the direct writer, set `acceptance.adaptive_flush` to `true` or `PORCUPINE_ACCEPTANCE_ADAPTIVE_FLUSH=1` to vary the timer based on recent flush cycle duration. The interval starts at 8 seconds and increases up to `flush_interval`. If `flush_interval` is below 8 seconds, it also sets the minimum. The scheduler shortens the interval as cycles speed up and returns to the minimum after an empty timer tick. Queue pressure and work left over at the group byte limit can still trigger an earlier departure.
 
-With adaptive flush, a completed train can wake due maintenance. These wakeups are at least 5 seconds apart, or longer if `ducklake.maintenance_interval` sets a higher minimum. Idle workers use the longer of the configured flush and maintenance intervals, with the same 5-second minimum.
+A completed train can wake due maintenance. The compaction schedule also wakes idle workers and uses its own interval. [Hosted maintenance](ducklake-cleanup.md#hosted-profile)
 
 ### Choose the hosted live writer
 

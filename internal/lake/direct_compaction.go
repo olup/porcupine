@@ -32,7 +32,7 @@ func (s *DuckLakeStore) directCompactionMemory() (workers int, inputBytes int64)
 
 // HostedCompactionActivity keeps project deletion from draining a compaction
 // until its reads, upload and catalog transaction have returned.
-type HostedCompactionActivity func(context.Context, ProjectWriteKey) (finish func() error, err error)
+type HostedCompactionActivity func(context.Context, []ProjectWriteKey) (finish func() error, errors []error)
 
 type hostedCompactionOutcome struct {
 	stats DuckLakeMaintenanceStats
@@ -48,10 +48,9 @@ type preparedHostedCompaction struct {
 	session      *ProjectWriteSession
 	fence        ProjectWriteFence
 	upload       *directGroupUpload
-	finish       func() error
 }
 
-func (s *DuckLakeStore) compactHostedGroup(ctx context.Context, coordinator *PostgresProjectCoordinator, activity HostedCompactionActivity, plans []hostedCompactionPlan) []hostedCompactionOutcome {
+func (s *DuckLakeStore) compactHostedGroup(ctx context.Context, coordinator *PostgresProjectCoordinator, activity HostedCompactionActivity, plans []hostedCompactionPlan) (outcomes []hostedCompactionOutcome) {
 	started := time.Now()
 	ctx, cancelCycle := context.WithTimeout(ctx, hostedCompactionTimeout)
 	defer cancelCycle()
@@ -60,8 +59,28 @@ func (s *DuckLakeStore) compactHostedGroup(ctx context.Context, coordinator *Pos
 	preparing, cancelPrepare := context.WithDeadline(ctx, deadline.Add(-reserve))
 	defer cancelPrepare()
 
-	outcomes := make([]hostedCompactionOutcome, len(plans))
+	outcomes = make([]hostedCompactionOutcome, len(plans))
+	if len(plans) == 0 {
+		return outcomes
+	}
 	prepared := make([]preparedHostedCompaction, len(plans))
+	if activity != nil {
+		keys := make([]ProjectWriteKey, len(plans))
+		for i, plan := range plans {
+			keys[i] = plan.key
+		}
+		finish, activityErrors := activity(preparing, keys)
+		if finish != nil {
+			defer func() {
+				if err := finish(); err != nil {
+					outcomes[0].err = errors.Join(outcomes[0].err, err)
+				}
+			}()
+		}
+		for i := range outcomes {
+			outcomes[i].err = activityErrors[i]
+		}
+	}
 	defer func() {
 		for i := range prepared {
 			p := &prepared[i]
@@ -72,9 +91,6 @@ func (s *DuckLakeStore) compactHostedGroup(ctx context.Context, coordinator *Pos
 			p.catalog.releaseBuffers()
 		}
 		for i := range prepared {
-			if finish := prepared[i].finish; finish != nil {
-				outcomes[i].err = errors.Join(outcomes[i].err, finish())
-			}
 			outcomes[i].stats.CompactMS = float64(time.Since(started)) / float64(time.Millisecond)
 		}
 	}()
@@ -85,14 +101,12 @@ func (s *DuckLakeStore) compactHostedGroup(ctx context.Context, coordinator *Pos
 	for range min(prepareWorkers, len(plans)) {
 		workers.Go(func() {
 			for i := range jobs {
+				if outcomes[i].err != nil {
+					continue
+				}
 				p := &prepared[i]
 				member, cancel := context.WithTimeout(preparing, directCompactionPrepareBudget)
-				if activity != nil {
-					p.finish, outcomes[i].err = activity(member, plans[i].key)
-				}
-				if outcomes[i].err == nil {
-					outcomes[i].err = s.prepareHostedCompaction(member, plans[i], p)
-				}
+				outcomes[i].err = s.prepareHostedCompaction(member, plans[i], p)
 				cancel()
 			}
 		})

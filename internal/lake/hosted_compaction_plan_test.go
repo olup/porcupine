@@ -344,7 +344,7 @@ func TestSharedPostgresHostedCompactionAgeWake(t *testing.T) {
 
 func TestSharedPostgresHostedCompactionScheduleUpgrade(t *testing.T) {
 	t.Parallel()
-	for _, previousVersion := range []int{9, 10} {
+	for _, previousVersion := range []int{9, 10, len(nativeRegistrySteps) - 1} {
 		t.Run(strconv.Itoa(previousVersion), func(t *testing.T) {
 			t.Parallel()
 			db, _ := registryTestDB(t)
@@ -363,7 +363,7 @@ INSERT INTO pc_native_projects(source_id,project_id,catalog_id,ready,deleted)
 VALUES('upgraded','ready','catalog-ready',1,0),('upgraded','pending','catalog-pending',0,0),('upgraded','deleted','catalog-deleted',1,1);`); err != nil {
 				t.Fatal(err)
 			}
-			if previousVersion == 10 {
+			if previousVersion >= 10 {
 				if _, err := db.ExecContext(ctx, `
 INSERT INTO pc_native_compaction(source_id,project_id,attempt_id,next_attempt,last_attempt,state,sweep_after)
 SELECT source_id,project_id,'',$1,0,'ok',$1 FROM pc_native_projects`, time.Now().Add(time.Hour).UnixMilli()); err != nil {

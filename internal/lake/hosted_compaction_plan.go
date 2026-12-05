@@ -18,8 +18,8 @@ const (
 	hostedCompactionGroupFiles    = 256
 	hostedCompactionUnitBytes     = 32 << 20
 	hostedCompactionInputBytes    = hostedCompactionUnitBytes / 2
-	hostedCompactionTierOneFiles  = 16
-	hostedCompactionTierOneAge    = 10 * time.Minute
+	hostedCompactionTierOneFiles  = 12
+	hostedCompactionTierOneAge    = 4 * time.Minute
 	hostedCompactionTierTwoFiles  = 7
 	hostedCompactionEventsRows    = 100_000
 	hostedCompactionHeadsRows     = 300_000

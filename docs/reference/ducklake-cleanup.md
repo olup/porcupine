@@ -23,9 +23,9 @@ Each cleanup cycle flushes inlined rows, asks DuckLake to rewrite at most one gr
 
 ## Hosted profile
 
-Hosted workers check maintenance schedules at the longest of the configured maintenance interval, the live flush interval, and five seconds. Each pass can claim a compaction group and a history cleanup job. Live departures can wake maintenance when that interval has elapsed. The timer runs whether or not a worker receives events.
+Hosted workers wake on the next maintenance deadline or a notification. When compaction is due, a worker can start one group every eight seconds or at the configured maintenance interval if longer. The worker waits for a local live flush to finish before starting a group. History cleanup retains a separate interval.
 
-Hosted compaction groups up to 16 projects, 256 files, and 64 MiB of input per pass. Go merges clean Parquet within a table and partition. Each merge can read up to 32 MiB, with limits of 100,000 event rows or 300,000 head rows. The first tier combines up to 16 flush files. It can merge as few as two when the oldest is at least 10 minutes old. The second tier combines up to seven first-tier outputs. Live and import commits signal compaction at the thresholds, with up to one minute of spread across projects.
+Hosted compaction groups up to 16 projects, 256 files, and 64 MiB of input per pass. Go merges clean Parquet within a table and partition. Each merge can read up to 32 MiB, with limits of 100,000 event rows or 300,000 head rows. The first tier combines up to 12 flush files. It can merge as few as two when the oldest is at least four minutes old. The second tier combines up to seven first-tier outputs. Live and import commits signal compaction at the thresholds, with up to 30 seconds of spread across projects.
 
 A daily sweep combines small files across both tiers and includes raw flush files and compatible DuckLake outputs. It selects inputs whose newest row snapshot is at least one hour old. A sweep merge combines up to 32 inputs and 8 MiB, with limits of 48,000 event rows or 120,000 head rows. Each input must fit in half the byte and row limits. Event compaction sorts rows by event time within the output Parquet file.
 
