@@ -1,0 +1,84 @@
+# Offline heavy-query native profile and year fixture
+
+All operations are confined to the dedicated OVH bench. The opt-in harness
+builds only with the `benchload` tag. It must not run on a live service or a
+production data store.
+
+## Native query profile
+
+Use the same compiled DuckDB and hosted settings as the worker. Build the
+test binary on the generator, stop the worker, and run in a transient 2 CPU /
+2 GiB cgroup. The profile harness leases the actual query-owned reader, binds
+the validated SQL, project views, time window and normal result wrapper, then
+runs the query once with native profiling. If DuckDB locks the profiling
+setting, it uses a single `EXPLAIN (ANALYZE, FORMAT JSON)` instead. The latter
+returns operator statistics, not a result hash.
+
+Environment:
+
+- `HEAVY_QUERY_CONFIG=/var/lib/porcupine-bench/private/porcupine.json`
+- `HEAVY_QUERY_LAYOUT_CONFIRM=offline-heavy-1` or `offline-year-1`
+- `HEAVY_QUERY_PROJECT_ID`: exact project ID
+- `HEAVY_QUERY_PROFILE_PROJECT`: `heavy-1` (default) or `year-1`
+- `HEAVY_QUERY_PROFILE_QUERY`: `trend` (default); for the year fixture only,
+  `funnel`, `retention`, `distinct`, `url`, `latest`, or `group`
+- `HEAVY_QUERY_PROFILE_FROM` and `HEAVY_QUERY_PROFILE_TO`: optional RFC3339
+  window; omit both for all time
+- `HEAVY_QUERY_PROFILE_RUNS`: 1 or 2, a cold/warm pair when not prestaged
+- `HEAVY_QUERY_PROFILE_PRESTAGE=1`: stage scoped views without running the SQL
+- `HEAVY_QUERY_PROFILE_THREADS`, `HEAVY_QUERY_PROFILE_CACHE_MB`, and
+  `HEAVY_QUERY_PROFILE_MEMORY_MB`:
+  optional isolated diagnostic settings
+- `HEAVY_QUERY_PROFILE_TIMEOUT_SECONDS`: diagnostic only; the product's
+  five-second query deadline is unchanged
+
+Execute `go test -tags benchload ./cmd/porcupine -run '^TestHeavyQueryNativeProfile$' -v`
+on the designated worker with those settings. Only the explicit
+`HEAVY_QUERY_PROFILE` JSON records should leave the host. They exclude paths,
+SQL text, credentials and unbounded native error strings. The longer year
+trend and retention result sets use an explicit diagnostic row cap of 2,000.
+
+## Ready-made year seed
+
+The empty `year-1` project must belong to the bench's `heavy-bench` tenant.
+Use the same guarded configuration, project ID and
+`HEAVY_QUERY_LAYOUT_CONFIRM=offline-year-1`. Build
+`go test -tags benchload -c ./cmd/porcupine` on the generator.
+
+The `TestYearSeed` harness uses four phases selected via `YEAR_SEED_PHASE`:
+
+1. `export` on the stopped worker. Initialize an empty native catalog, reserve
+   real control-plane event IDs and write a protected scope/schema receipt.
+2. `generate` on the generator. Use the receipt and designated S3 configuration
+   to generate exact events, heads, identity links and profiles. Write immutable
+   product Parquet files directly with the direct writer's field IDs, Snappy
+   encoder, and exact statistics. The fixture uses the configured unencrypted
+   storage mode; the adapter refuses encrypted catalogs rather than inventing
+   another encryption format. Event-time sorting clusters event names then occurrence time within a seven-day
+   period anchored at the fixture end and split at existing month boundaries.
+   It packs smaller event tails together and uses 8,192-row groups. Files are
+   bounded by the product encoder's decoded input limit.
+3. `install` on the stopped worker. Check the receipt and catalog predecessor,
+   validate every immutable upload's size and ETag, and commit metadata using
+   the direct catalog snapshot/file/statistics helpers. Because this is a new
+   empty project, the final compacted files receive contiguous implicit row IDs
+   with a single append; there are no obsolete files or old row versions to
+   represent in explicit compaction row-ID/snapshot columns.
+4. `verify` on the stopped worker. Compare physical day/event counts and
+   visible event counts with generation totals and compare sample public SQL
+   results between the fallback DuckLake and query-owned readers,
+   including person resolution.
+
+Use absolute, protected paths via `YEAR_SEED_RECEIPT` and
+`YEAR_SEED_MANIFEST`. Copy these and any runtime credentials only between
+designated bench hosts; never include credentials in the evidence. The default
+is `YEAR_SEED_ROWS=100000000`, `YEAR_SEED_FILE_ROWS=65000`,
+`YEAR_SEED_WORKERS=2`, `YEAR_SEED_SORT=event-time`, `YEAR_SEED_PERIOD=week`,
+`YEAR_SEED_MINUTES=90`. The generated fields match the earlier heavy fixture
+shape, with session-correlated events, skewed actors, identities, weekday/hour
+variation, low-cardinality properties and realistic high-cardinality URLs.
+
+These fixtures do not exercise the product's live capture or import paths, or
+measure their throughput. They contain raw events, not pre-aggregates,
+rollups, or samples. Freeze only after correctness verification; retain the
+prior frozen manifest and PostgreSQL snapshot for recovery.

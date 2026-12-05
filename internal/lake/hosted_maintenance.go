@@ -96,10 +96,14 @@ func (s *DuckLakeStore) MaintainHostedProject(ctx context.Context, session *Proj
 // Work opens a private engine only when it needs a DuckLake command. Every native
 // transaction rereads the PostgreSQL fence and checks it at commit.
 func (s *DuckLakeStore) runHostedMaintenance(ctx context.Context, session *ProjectWriteSession, work func(context.Context, ProjectWriteFence, HostedProjectScope, func() (*ProjectLake, error)) error) error {
+	return s.runHostedMaintenanceBounded(ctx, session, hostedCompactionTimeout, work)
+}
+
+func (s *DuckLakeStore) runHostedMaintenanceBounded(ctx context.Context, session *ProjectWriteSession, timeout time.Duration, work func(context.Context, ProjectWriteFence, HostedProjectScope, func() (*ProjectLake, error)) error) error {
 	if session == nil || s.SharedCatalog == nil || session.key.SourceID != s.Config.SharedSourceID {
 		return ErrProjectWriteFenceStale
 	}
-	ctx, cancel := context.WithTimeout(ctx, hostedCompactionTimeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	return session.RunNative(ctx, func(nativeCtx context.Context) (err error) {
 		if err := s.cleanup.Lock(nativeCtx); err != nil {

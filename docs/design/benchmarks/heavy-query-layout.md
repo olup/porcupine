@@ -53,9 +53,10 @@ Each call merges one candidate group. A no-work call narrows the input-size
 filter to ¾, ½ and ¼ of the target to skip near-target singletons. Passes stop
 after the regular hosted maintenance time budget or when all filters are idle. A no-work result
 does not prove there are no potentially mergeable groups in later partitions;
-inspect the remaining file distribution. The normal engine memory and
-maintenance deadlines still apply, so a large sorted target may spill, time
-out or fail within the worker envelope.
+inspect the remaining file distribution. The normal engine memory limit still applies. The stopped-worker experiment
+allows up to five minutes for a maintenance pass, since no live writer can
+wait on the fence. Scheduled product maintenance keeps its original 30 s
+bound. Large sorted targets may still spill or fail within the worker envelope.
 
 The harness emits `HEAVY_LAYOUT` JSON records with before/after active event
 file counts, record counts, total/min/max bytes, total row group counts,

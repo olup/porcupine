@@ -57,7 +57,9 @@ func (s *DuckLakeStore) MaintainHostedProjectLayout(ctx context.Context, session
 	if !s.Config.Hosted {
 		return stats, errors.New("layout compaction requires hosted maintenance")
 	}
-	err = s.runHostedMaintenance(ctx, session, func(ctx context.Context, fence ProjectWriteFence, scope HostedProjectScope, open func() (*ProjectLake, error)) error {
+	// The stopped-worker experiment has no waiting live writer. A 30 s
+	// online unit deadline prevented larger layouts from reaching steady state.
+	err = s.runHostedMaintenanceBounded(ctx, session, 5*time.Minute, func(ctx context.Context, fence ProjectWriteFence, scope HostedProjectScope, open func() (*ProjectLake, error)) error {
 		p, err := open()
 		if err != nil {
 			return err
