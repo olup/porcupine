@@ -53,6 +53,9 @@ func TestDuckLakeS3SharedPostgresHostedCompactionLayout(t *testing.T) {
 	expected := compactionTestQuery(t, reader, selected, read)
 	otherSnapshot := compactionTestSnapshot(t, writer, other)
 	otherExpected := compactionTestQuery(t, reader, other, read)
+	const globalTarget = "SELECT value FROM ducklake_options('lake') WHERE option_name='target_file_size' AND scope='GLOBAL'"
+	const tableTarget = "SELECT value FROM ducklake_options('lake') WHERE option_name='target_file_size' AND scope='TABLE' AND ends_with(scope_entry,'current_events')"
+	originalTarget := compactionTestQuery(t, reader, selected, globalTarget)
 	config.Hosted = true
 	config.Directory = t.TempDir()
 	disabled := false
@@ -63,14 +66,24 @@ func TestDuckLakeS3SharedPostgresHostedCompactionLayout(t *testing.T) {
 	}
 	defer maintenance.Close()
 	owner := acquireFenceSession(t, coordinator, selected.Key)
-	stats, err := maintenance.MaintainHostedProjectLayout(ctx, owner, HostedCompactionLayout{
+	layout := HostedCompactionLayout{
 		TargetMiB: 32, Sort: "time", RowGroupRows: 491520,
-	}, true)
+	}
+	stats, err := maintenance.MaintainHostedProjectLayout(ctx, owner, layout, true)
 	if err != nil || !stats.Completed || stats.FilesProcessed != 3 || stats.FilesCreated != 1 {
 		t.Fatalf("layout pass: %+v, %v", stats, err)
 	}
 	if err := owner.Release(); err != nil {
 		t.Fatal(err)
+	}
+	if got := compactionTestQuery(t, reader, selected, tableTarget); !slices.Equal(got, []string{"33554432"}) {
+		t.Fatalf("missing experiment-local 32 MiB target: %v", got)
+	}
+	if got := compactionTestQuery(t, reader, selected, globalTarget); !slices.Equal(got, originalTarget) {
+		t.Fatalf("layout changed global target: %v, want %v", got, originalTarget)
+	}
+	if got := compactionTestQuery(t, reader, other, tableTarget); len(got) != 0 {
+		t.Fatalf("layout changed another project's table target: %v", got)
 	}
 	if got := compactionTestQuery(t, reader, selected, read); !slices.Equal(expected, got) {
 		t.Fatal("layout changed logical rows or DuckLake row IDs")

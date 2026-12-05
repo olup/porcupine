@@ -65,10 +65,12 @@ integration test checks full row and row-ID equivalence, physical time sort, and
 isolation from another project. Measure actual file bounds and Parquet pruning
 before attributing query effects to the target setting.
 
-The sort and explicit row-group option are experiment-local table metadata.
+The sort, target size and explicit row-group option are experiment-local table
+metadata. The target is set only on `current_events` through the fenced
+maintenance transaction, preserving the catalog default and the engine's
+configuration lock. Subsequent maintenance passes reuse the table settings.
 Restore the original seed before each variant and before resuming normal
-ingestion. The target size uses the private maintenance engine's session
-override and does not change the worker configuration.
+ingestion.
 
 References: [DuckLake merge adjacent files](https://ducklake.select/docs/stable/duckdb/maintenance/merge_adjacent_files),
 [DuckLake configuration](https://ducklake.select/docs/stable/duckdb/usage/configuration),

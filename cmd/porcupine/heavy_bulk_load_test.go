@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -11,7 +12,6 @@ import (
 	"math/rand"
 	"os"
 	"strconv"
-	"sync"
 	"testing"
 	"time"
 
@@ -151,10 +151,7 @@ func TestHeavyBulkLoad(t *testing.T) {
 	budget := time.Duration(heavyBulkInt(t, "HEAVY_BULK_MINUTES", 30, 30)) * time.Minute
 	targets := [2]int64{int64(heavyBulkInt(t, "HEAVY_BULK_ROWS_1", 90000000, 90000000)), int64(heavyBulkInt(t, "HEAVY_BULK_ROWS_2", 30000000, 30000000))}
 	ctx := t.Context()
-	var lock sync.Mutex
 	emit := func(value map[string]any) {
-		lock.Lock()
-		defer lock.Unlock()
 		raw, _ := json.Marshal(value)
 		fmt.Printf("HEAVY_BULK %s\n", raw)
 	}
@@ -172,90 +169,135 @@ func TestHeavyBulkLoad(t *testing.T) {
 	end := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
 	started := time.Now()
 	deadline := started.Add(budget)
-	var team sync.WaitGroup
-	for p := range projects {
-		project := p + 1
-		team.Go(func() {
-			resume, err := loader.Resume(ctx, project)
-			if err != nil || resume > targets[p] {
-				emit(map[string]any{"stage": "error", "phase": "resume", "project": project, "label": fmt.Sprint(err), "offset": resume})
-				t.Errorf("heavy-%d resume failed: %v", project, err)
-				return
-			}
-			emit(map[string]any{"stage": "start", "project": project, "resume": resume, "target": targets[p], "batch_rows": batchRows})
-			committed := resume
-			var loadedTracks, loadedIdentify int64
-			defer func() {
-				emit(map[string]any{"stage": "done", "project": project, "committed": committed, "loaded": committed - resume, "loaded_tracks": loadedTracks, "loaded_identify": loadedIdentify, "wall_seconds": time.Since(started).Seconds()})
-			}()
-			first, shard := int64(150000), int64(600000)
-			if project == 2 {
-				first, shard = 50000, 200000
-			}
-			for base := int64(0); base < targets[p] && time.Now().Before(deadline); {
-				n := shard
-				if base == 0 {
-					n = first
+	loadBudgetReached := errors.New("load budget reached")
+	type progress struct {
+		project, batchRows                          int
+		resume, committed, target, tracks, identify int64
+		stopped                                     bool
+	}
+	defer func() { emit(map[string]any{"stage": "metrics", "totals": loader.Metrics()}) }()
+	var state [2]progress
+	for i := range state {
+		p := &state[i]
+		p.project, p.target, p.batchRows = i+1, targets[i], batchRows
+		resume, err := loader.Resume(ctx, p.project)
+		if err != nil || resume > p.target {
+			emit(map[string]any{"stage": "error", "phase": "resume", "project": p.project, "label": fmt.Sprint(err), "offset": resume})
+			t.Errorf("heavy-%d resume failed: %v", p.project, err)
+			p.stopped = true
+			continue
+		}
+		p.resume, p.committed = resume, resume
+		emit(map[string]any{"stage": "start", "project": p.project, "resume": resume, "target": p.target, "batch_rows": p.batchRows})
+	}
+	defer func() {
+		for _, p := range state {
+			emit(map[string]any{"stage": "done", "project": p.project, "committed": p.committed, "loaded": p.committed - p.resume, "loaded_tracks": p.tracks, "loaded_identify": p.identify, "wall_seconds": time.Since(started).Seconds()})
+		}
+	}()
+	// One native writer at a time. Choose the project furthest behind its
+	// target fraction, catching heavy-1 up toward the intended 3:1 ratio.
+	eligible := func(p *progress) bool { return !p.stopped && p.committed < p.target }
+	loadShard := func(p *progress) error {
+		base, n := heavyBulkShard(p.project, p.committed, p.target)
+		messages := make([]ingest.Message, 0, p.batchRows)
+		flush := func() error {
+			attempts := 0
+			for len(messages) > 0 {
+				if time.Now().After(deadline) {
+					return loadBudgetReached
 				}
-				n = min(n, targets[p]-base)
-				if base+n <= resume {
-					base += n
-					continue
-				}
-				messages := make([]ingest.Message, 0, batchRows)
-				stop := fmt.Errorf("load budget reached")
-				flush := func() error {
-					if len(messages) == 0 {
-						return nil
-					}
-					if time.Now().After(deadline) {
-						return stop
-					}
-					writeStarted := time.Now()
-					if err := loader.BenchLoad(ctx, project, committed, messages); err != nil {
+				count := min(len(messages), p.batchRows)
+				chunk := messages[:count]
+				writeStarted := time.Now()
+				if err := loader.BenchLoad(ctx, p.project, p.committed, chunk); err != nil {
+					if !errors.Is(err, porcupine.ErrBenchLoadRetry) {
 						return err
 					}
-					committed += int64(len(messages))
-					var tracks, identify int64
-					for _, message := range messages {
-						if message.Type == "identify" {
-							identify++
-						} else {
-							tracks++
+					next := max(2500, count/2)
+					if next >= count {
+						attempts++
+						if attempts >= 3 {
+							return err
 						}
+					} else {
+						p.batchRows = next
+						attempts = 0
 					}
-					loadedTracks += tracks
-					loadedIdentify += identify
-					emit(map[string]any{"stage": "commit", "project": project, "committed": committed, "rows": len(messages), "tracks": tracks, "identify": identify, "commit_seconds": time.Since(writeStarted).Seconds(), "wall_seconds": time.Since(started).Seconds()})
-					clear(messages)
-					messages = messages[:0]
-					return nil
+					emit(map[string]any{"stage": "retry", "project": p.project, "committed": p.committed, "rows": count, "next_batch_rows": p.batchRows, "attempt_seconds": time.Since(writeStarted).Seconds(), "label": err.Error()})
+					continue
 				}
-				err := heavyBulkGenerate(project, base, n, end, func(ordinal int64, msg ingest.Message) error {
-					if ordinal < resume {
-						return nil
+				attempts = 0
+				p.committed += int64(count)
+				var tracks, identify int64
+				for _, message := range chunk {
+					if message.Type == "identify" {
+						identify++
+					} else {
+						tracks++
 					}
-					messages = append(messages, msg)
-					if len(messages) == batchRows {
-						return flush()
-					}
-					return nil
-				})
-				if err == nil {
-					err = flush()
 				}
-				if err != nil {
-					if err != stop {
-						emit(map[string]any{"stage": "error", "phase": "flush", "project": project, "label": err.Error(), "committed": committed})
-						t.Errorf("heavy-%d stopped at %d: %v", project, committed, err)
-					}
-					return
-				}
-				base += n
+				p.tracks += tracks
+				p.identify += identify
+				emit(map[string]any{"stage": "commit", "project": p.project, "committed": p.committed, "rows": count, "tracks": tracks, "identify": identify, "commit_seconds": time.Since(writeStarted).Seconds(), "wall_seconds": time.Since(started).Seconds()})
+				clear(chunk)
+				messages = messages[count:]
 			}
+			if cap(messages) < p.batchRows {
+				messages = make([]ingest.Message, 0, p.batchRows)
+			}
+			return nil
+		}
+		previous := p.committed
+		err := heavyBulkGenerate(p.project, base, n, end, func(ordinal int64, msg ingest.Message) error {
+			if ordinal < previous {
+				return nil
+			}
+			messages = append(messages, msg)
+			if len(messages) >= p.batchRows {
+				return flush()
+			}
+			return nil
 		})
+		if err != nil {
+			return err
+		}
+		return flush()
 	}
-	team.Wait()
+	for time.Now().Before(deadline) {
+		var p *progress
+		for i := range state {
+			candidate := &state[i]
+			if eligible(candidate) && (p == nil || candidate.committed*p.target < p.committed*candidate.target) {
+				p = candidate
+			}
+		}
+		if p == nil {
+			break
+		}
+		if err := loadShard(p); err != nil {
+			if errors.Is(err, loadBudgetReached) {
+				break
+			}
+			emit(map[string]any{"stage": "error", "phase": "flush", "project": p.project, "label": err.Error(), "committed": p.committed})
+			t.Errorf("heavy-%d stopped at %d: %v", p.project, p.committed, err)
+			p.stopped = true
+		}
+	}
+}
+
+// The legacy generator seeds each shard by its starting ordinal. Resuming
+// inside a shard restarts its exact PRNG stream and skips the committed prefix.
+func heavyBulkShard(project int, offset, target int64) (base, n int64) {
+	first, shard := int64(150000), int64(600000)
+	if project == 2 {
+		first, shard = 50000, 200000
+	}
+	if offset < first {
+		return 0, min(first, target)
+	}
+	base = first + (offset-first)/shard*shard
+	return base, min(shard, target-base)
 }
 
 func TestHeavyBulkGeneratorDeterminism(t *testing.T) {

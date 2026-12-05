@@ -3,6 +3,7 @@
 package porcupine
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -10,12 +11,14 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/olup/porcupine/internal/acceptance"
 	eventapi "github.com/olup/porcupine/internal/event"
 	"github.com/olup/porcupine/internal/ingest"
+	lakeapi "github.com/olup/porcupine/internal/lake"
 )
 
 const BenchLoadConfigPath = "/var/lib/porcupine-bench/private/porcupine.json"
@@ -78,6 +81,7 @@ WHERE p.id=$1 AND p.name=$2 AND p.ingestion_mode='mixed' AND t.name='heavy-bench
 	cfg.DBPath = ""
 	cfg.AcceptanceMode = AcceptanceModeBuffered
 	cfg.HostedLiveWriter = HostedLiveWriterDirect
+	cfg.MetricsEnabled = true
 	lake := *cfg.DuckLake
 	lake.Directory = scratch
 	lake.MaintenanceInterval = 24 * time.Hour
@@ -102,6 +106,32 @@ func (b *BenchLoader) Close() error {
 	return classifyBenchLoadError("close hosted service", b.service.Close())
 }
 
+// Metrics reports only fixed-name writer measurements and their numeric
+// totals, not arbitrary service logs or metadata.
+func (b *BenchLoader) Metrics() map[string]float64 {
+	var buffer bytes.Buffer
+	b.service.metrics.Registry.Write(&buffer, nil)
+	totals := make(map[string]float64)
+	for _, line := range strings.Split(buffer.String(), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+		metric, _, _ := strings.Cut(fields[0], "{")
+		switch metric {
+		case "porcupine_direct_live_phase_duration_seconds_sum", "porcupine_direct_live_phase_duration_seconds_count",
+			"porcupine_direct_live_phase_timeouts_total", "porcupine_direct_live_fallbacks_total",
+			"porcupine_flush_phase_duration_seconds_sum", "porcupine_flush_phase_duration_seconds_count",
+			"porcupine_direct_live_parquet_bytes_total", "porcupine_direct_live_puts_total",
+			"porcupine_direct_live_catalog_statements_total", "porcupine_direct_live_cycles_total":
+			if value, err := strconv.ParseFloat(fields[1], 64); err == nil {
+				totals[fields[0]] = value
+			}
+		}
+	}
+	return totals
+}
+
 func benchLoadOperation(project int, start int64, count int) string {
 	return fmt.Sprintf("live-bench-heavy-v1-%d-%012d-%06d", project, start, count)
 }
@@ -114,20 +144,21 @@ func (b *BenchLoader) Resume(ctx context.Context, project int) (int64, error) {
 		return 0, errors.New("invalid heavy project ordinal")
 	}
 	id := b.projects[project-1]
-	var pending bool
-	// Native acknowledgement may intentionally lag the last published commit.
-	// The pipeline effect checkpoint is the actual publication cursor.
-	err := b.service.control.QueryRowContext(ctx, `SELECT h.next_effect_seq<>coalesce(p.sequence,0)
-OR coalesce(p.proof_sha,'')<>coalesce(e.proof_fingerprint,'')
-FROM pc_native_hosted_streams h
-LEFT JOIN pipeline_effect_streams p ON p.source_id=h.source_id AND p.project_id=h.project_id AND p.catalog_id=h.catalog_id AND p.stream_id=h.stream_id
-LEFT JOIN pc_native_hosted_proofs e ON e.source_id=h.source_id AND e.project_id=h.project_id AND e.stream_id=h.stream_id AND e.effect_seq=h.next_effect_seq
-WHERE h.source_id=$1 AND h.project_id=$2`, b.source, id).Scan(&pending)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return 0, classifyBenchLoadError("read stream checkpoint", err)
+	pending, err := b.pendingPublication(ctx, id)
+	if err != nil {
+		return 0, err
 	}
 	if pending {
-		return 0, errors.New("native effects pending; allow the designated worker to reconcile before resuming")
+		if _, err := b.recoverAttempt(ctx, id, nil); err != nil {
+			return 0, err
+		}
+		pending, err = b.pendingPublication(ctx, id)
+		if err != nil {
+			return 0, err
+		}
+		if pending {
+			return 0, errors.New("native effects still pending after reconciliation")
+		}
 	}
 	rows, err := b.service.control.QueryContext(ctx, `SELECT operation_id,kind,(evidence_json::jsonb->>'AcceptedLive')::bigint,(evidence_json::jsonb->>'AcceptedImport')::bigint
 FROM pc_native_hosted_proofs WHERE source_id=$1 AND project_id=$2 ORDER BY effect_seq`, b.source, id)
@@ -151,6 +182,76 @@ FROM pc_native_hosted_proofs WHERE source_id=$1 AND project_id=$2 ORDER BY effec
 		return 0, classifyBenchLoadError("read resume proofs", err)
 	}
 	return offset, nil
+}
+
+// Native acknowledgement may intentionally lag the last published commit.
+// The pipeline effect checkpoint is the actual publication cursor.
+func (b *BenchLoader) pendingPublication(ctx context.Context, id string) (bool, error) {
+	var pending bool
+	err := b.service.control.QueryRowContext(ctx, `SELECT h.next_effect_seq<>coalesce(p.sequence,0)
+OR coalesce(p.proof_sha,'')<>coalesce(e.proof_fingerprint,'')
+FROM pc_native_hosted_streams h
+LEFT JOIN pipeline_effect_streams p ON p.source_id=h.source_id AND p.project_id=h.project_id AND p.catalog_id=h.catalog_id AND p.stream_id=h.stream_id
+LEFT JOIN pc_native_hosted_proofs e ON e.source_id=h.source_id AND e.project_id=h.project_id AND e.stream_id=h.stream_id AND e.effect_seq=h.next_effect_seq
+WHERE h.source_id=$1 AND h.project_id=$2`, b.source, id).Scan(&pending)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, classifyBenchLoadError("read stream checkpoint", err)
+	}
+	return pending, nil
+}
+
+// A retry may change the batch's boundaries only after the same normal
+// successor-fence protocol used by the production flusher before splitting:
+// reconcile durable effects and resolve the exact previous batch fingerprint.
+var ErrBenchLoadRetry = errors.New("retry after proven absence")
+
+func (b *BenchLoader) recoverAttempt(ctx context.Context, id string, attempt *acceptance.FlushBatch) (bool, error) {
+	work, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	f := b.service.hosted.flusher
+	key := lakeapi.ProjectWriteKey{SourceID: b.source, ProjectID: id}
+	session, err := f.coordinator.Acquire(work, key)
+	if err != nil {
+		return false, classifyBenchLoadError("acquire recovery session", err)
+	}
+	var committed bool
+	err = f.runActiveHostedProject(work, session, id, func(ctx context.Context) error {
+		var tenant string
+		if err := f.publisher.control.QueryRowContext(ctx, `SELECT tenant_id FROM projects WHERE id=$1`, id).Scan(&tenant); err != nil {
+			return err
+		}
+		scope, err := f.native.LookupHostedProjectExisting(ctx, key)
+		if err != nil {
+			return err
+		}
+		fence := session.Fence(scope.StreamID)
+		if err := f.native.AdvanceRecoveryFence(ctx, fence); err != nil {
+			return err
+		}
+		if err := f.reconcileHostedWrites(ctx, session, scope, fence, tenant); err != nil {
+			return err
+		}
+		if attempt == nil {
+			return nil
+		}
+		seq, hash, err := f.publisher.checkpoint(ctx, scope, tenant)
+		if err != nil {
+			return err
+		}
+		committed, err = f.native.PublishedLiveBatch(ctx, fence, hostedLiveCommitBatch(scope, *attempt, tenant),
+			lakeapi.NativeEffectCheckpoint{Sequence: seq, Fingerprint: hash})
+		return err
+	})
+	if err := errors.Join(err, session.Release()); err != nil {
+		return false, classifyBenchLoadError("reconcile native attempt", err)
+	}
+	return committed, nil
+}
+
+func benchLoadRetryable(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, acceptance.ErrNativeFlushTimeout) ||
+		errors.Is(err, acceptance.ErrFlushDeferred) || errors.Is(err, lakeapi.ErrProjectWriteBusy) ||
+		errors.Is(err, lakeapi.ErrDirectBufferBusy)
 }
 
 // BenchLoad converts the deterministic native protocol records using the actual
@@ -203,7 +304,17 @@ func (b *BenchLoader) BenchLoad(ctx context.Context, project int, start int64, m
 		return errors.New("invalid bulk load flush response")
 	}
 	if err := results[0]; err != nil {
-		return classifyBenchLoadError("flush native batch", err)
+		committed, recoveryErr := b.recoverAttempt(ctx, id, &batch)
+		if recoveryErr != nil {
+			return recoveryErr
+		}
+		if !committed {
+			classified := classifyBenchLoadError("flush native batch", err)
+			if benchLoadRetryable(err) {
+				return fmt.Errorf("%w: %s", ErrBenchLoadRetry, classified)
+			}
+			return classified
+		}
 	}
 	var accepted int64
 	err := b.service.control.QueryRowContext(ctx, `SELECT (evidence_json::jsonb->>'AcceptedLive')::bigint FROM pc_native_hosted_proofs

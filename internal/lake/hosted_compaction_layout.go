@@ -47,8 +47,8 @@ func layoutMergeStatement(maxBytes int64) string {
 // current_events in a stopped-worker benchmark fixture. The caller must own
 // the project write session and start each layout from the same restored seed.
 // On the first pass it records the experiment-local table options/sort order;
-// subsequent passes reuse that sort order. Restore the baseline before
-// restarting normal ingest. An idle pass reports no processed files; a
+// subsequent passes reuse those table options and sort order. Restore the
+// baseline before restarting normal ingest. An idle pass reports no processed files; a
 // non-idle pass can report More when the normal maintenance budget expires.
 func (s *DuckLakeStore) MaintainHostedProjectLayout(ctx context.Context, session *ProjectWriteSession, layout HostedCompactionLayout, configure bool) (stats DuckLakeMaintenanceStats, err error) {
 	if err := layout.validate(); err != nil {
@@ -69,17 +69,19 @@ func (s *DuckLakeStore) MaintainHostedProjectLayout(ctx context.Context, session
 			if err := p.hostedMaintenanceStatement(ctx, session, fence, layout.sortStatement(), true, &stats); err != nil {
 				return fmt.Errorf("configure layout sort: %w", err)
 			}
+			// The private maintenance engine has already locked its DuckDB
+			// configuration. Set the target on this table in the catalog
+			// instead of changing the connection's configuration.
+			statement := fmt.Sprintf("CALL ducklake_set_option('lake','target_file_size','%dMiB',table_name=>'current_events')", layout.TargetMiB)
+			if err := p.hostedMaintenanceStatement(ctx, session, fence, statement, true, &stats); err != nil {
+				return fmt.Errorf("configure layout target: %w", err)
+			}
 			if layout.RowGroupRows > 0 {
 				statement := fmt.Sprintf("CALL ducklake_set_option('lake','parquet_row_group_size','%d',table_name=>'current_events')", layout.RowGroupRows)
 				if err := p.hostedMaintenanceStatement(ctx, session, fence, statement, true, &stats); err != nil {
 					return fmt.Errorf("configure layout row groups: %w", err)
 				}
 			}
-		}
-		// The private maintenance engine uses one connection. The target is
-		// a connection override, not a durable catalog configuration change.
-		if _, err := p.DB.ExecContext(ctx, fmt.Sprintf("SET ducklake_target_file_size = '%dMiB'", layout.TargetMiB)); err != nil {
-			return fmt.Errorf("configure layout target: %w", err)
 		}
 		started := time.Now()
 		defer func() { stats.CompactMS = float64(time.Since(started)) / float64(time.Millisecond) }()

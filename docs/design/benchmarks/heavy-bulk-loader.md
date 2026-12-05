@@ -58,17 +58,33 @@ The worker's saved settings do not change.
 Optional environment variables:
 
 - `HEAVY_BULK_BATCH_ROWS`: 50,000 by default, maximum 100,000. The direct
-  writer imposes phase and staging limits; smaller batches may be necessary.
+  writer imposes phase and staging limits; the loader reduces this size on
+  proven-absent retryable failures (down to 2,500).
 - `HEAVY_BULK_MINUTES`: maximum 30 minutes, stop starting batches after this
   interval (an in-flight native commit can complete).
 - `HEAVY_BULK_ROWS_1` and `HEAVY_BULK_ROWS_2`: lower the default targets
   of 90 million and 30 million records, respectively.
 
+One native writer runs at a time. At each original generator shard boundary,
+the loader selects the project furthest behind its target fraction. This
+keeps the intended 3:1 ratio without competing for the writer's phase
+deadlines.
+
 Each committed batch must produce a native proof accounting for every
 record. Progress is JSON on `HEAVY_BULK` lines, including project ordinal,
-committed rows, track and identify counts, and wall time. A restart reads the
-native proof stream, rejects unrelated or noncontiguous history, requires the
-effect checkpoint to have caught up, and starts exactly after the last
+committed rows, track and identify counts, and wall time. The final metrics
+line reports the product writer's aggregate phase durations, timeouts and
+catalog/object requests.
+
+On a failed flush, the loader acquires a successor session, advances the
+normal recovery fence, reconciles effects and invokes the native published
+batch check with the original input fingerprint. A successfully recovered
+commit advances the original batch; only a proven absent, retryable batch
+may be split into smaller ranges, with bounded retries. An unresolved or
+nonretryable failure stops that project.
+
+A restart reads the native proof stream, rejects unrelated or noncontiguous
+history, reconciles pending publication and starts exactly after the last
 committed range. It never re-segments already committed records, even when
 the batch size changes. Any uncommitted generation work is disposable. The
 generator's shard boundaries and PRNG are unchanged after resume.
