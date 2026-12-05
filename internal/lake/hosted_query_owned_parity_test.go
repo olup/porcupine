@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -334,7 +335,7 @@ func TestDuckLakeS3SharedPostgresQueryOwnedDirectCompaction(t *testing.T) {
 	coordinator := directLiveTestCoordinator(t, writer.SharedCatalog)
 	checkpoint := appendQueryOwnedRangeCompactionEvents(t, writer, coordinator, selected, NativeEffectCheckpoint{}, 0)
 	checkpoint = appendQueryOwnedRangeCompactionEvents(t, writer, coordinator, selected, checkpoint, 1)
-	appendQueryOwnedRangeCompactionEvents(t, writer, coordinator, selected, checkpoint, 2)
+	checkpoint = appendQueryOwnedRangeCompactionEvents(t, writer, coordinator, selected, checkpoint, 2)
 	appendQueryOwnedRangeCompactionEvents(t, writer, coordinator, sibling, NativeEffectCheckpoint{}, 3)
 
 	reader := openQueryOwnedRound7RangeReader(t, config, selected.Key.ProjectID, sibling.Key.ProjectID)
@@ -362,6 +363,36 @@ func TestDuckLakeS3SharedPostgresQueryOwnedDirectCompaction(t *testing.T) {
 	if before == nil || peer == nil {
 		t.Fatal("selected and sibling reads did not hydrate their manifests")
 	}
+	pin := func(project string) *PinnedQuery {
+		t.Helper()
+		p, err := reader.PinQuery(ctx, project)
+		if err != nil || p == nil || !p.Current() {
+			t.Fatalf("pin %s: %v, %v", project, p, err)
+		}
+		return p
+	}
+	assertPinnedCount := func(p *PinnedQuery, count int) {
+		t.Helper()
+		var trace queryOwnedRound7Trace
+		got, err := p.Query(WithHostedQueryTrace(ctx, trace.mark), "SELECT count(*) AS total FROM events", nil, limits)
+		if err != nil || len(got.Data) != 1 || string(got.Data[0]["total"]) != fmt.Sprintf("%q", fmt.Sprint(count)) || !trace.has("query_owned_range") {
+			t.Fatalf("pinned query returned %v, %v, phases %v, want %d", got.Data, err, trace.phases, count)
+		}
+	}
+	assertStale := func(p *PinnedQuery) {
+		t.Helper()
+		if p.Current() {
+			t.Fatal("pin survived a committed manifest change")
+		}
+		_, err := p.Query(ctx, "SELECT count(*) FROM events", nil, limits)
+		if !errors.Is(err, ErrPinnedQueryStale) {
+			t.Fatalf("old pin returned %v", err)
+		}
+	}
+	beforePin, peerPin := pin(project), pin(sibling.Key.ProjectID)
+	assertPinnedCount(beforePin, len(want))
+	assertPinnedCount(peerPin, 2)
+	oldCount := len(want)
 	var owner *ProjectWriteSession
 	var seal HostedProjectSeal
 	var oldRoute string
@@ -384,7 +415,7 @@ func TestDuckLakeS3SharedPostgresQueryOwnedDirectCompaction(t *testing.T) {
 		checkPinned := func() {
 			t.Helper()
 			var count int
-			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+queryOwnedEventsTable).Scan(&count); err != nil || count != len(want) {
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+queryOwnedEventsTable).Scan(&count); err != nil || count != oldCount {
 				t.Fatalf("old range lease returned %d rows, error %v", count, err)
 			}
 		}
@@ -406,6 +437,23 @@ func TestDuckLakeS3SharedPostgresQueryOwnedDirectCompaction(t *testing.T) {
 		}
 		assertRead(project, want...)
 		checkPinned()
+		assertStale(beforePin)
+		compacted := pin(project)
+		assertPinnedCount(compacted, len(want))
+		if compacted.Key() == beforePin.Key() || !peerPin.Current() {
+			t.Fatal("compaction did not isolate pin invalidation")
+		}
+
+		// Train commits also publish a new key immediately, without a poll.
+		appendQueryOwnedRangeCompactionEvents(t, store, coordinator, selected, checkpoint, 4)
+		want = append(want, "batch-4-first", "batch-4-second")
+		assertStale(compacted)
+		afterTrain := pin(project)
+		assertPinnedCount(afterTrain, len(want))
+		if afterTrain.Key() == compacted.Key() || !peerPin.Current() {
+			t.Fatal("train did not isolate pin invalidation")
+		}
+		checkPinned()
 
 		owner = acquireFenceSession(t, coordinator, selected.Key)
 		fence := owner.Fence(selected.StreamID)
@@ -420,6 +468,10 @@ func TestDuckLakeS3SharedPostgresQueryOwnedDirectCompaction(t *testing.T) {
 		_, err = reader.Query(WithHostedQueryTrace(ctx, trace.mark), project, `SELECT uuid FROM events`, nil, limits)
 		if queryStatus(err) != 503 || trace.has("native_execute") || store.queryOwned.get(project) != nil {
 			t.Fatalf("sealed project retained query access: %v, phases %v", err, trace.phases)
+		}
+		assertStale(afterTrain)
+		if !peerPin.Current() {
+			t.Fatal("sealing selected project invalidated sibling pin")
 		}
 		checkPinned()
 	}()

@@ -43,6 +43,14 @@ func (r *Runtime) AppendGauges(gauges []observability.Gauge) []observability.Gau
 		gauges = append(gauges, observability.Gauge{Name: "porcupine_query_active", Value: float64(r.metrics.active[op].Load()),
 			Labels: []observability.Label{{Name: "operation", Value: name}}})
 	}
+	if r.results != nil {
+		entries, bytes, flights, waiters := r.results.stats()
+		gauges = append(gauges,
+			observability.Gauge{Name: "porcupine_hosted_query_result_cache_entries", Value: float64(entries)},
+			observability.Gauge{Name: "porcupine_hosted_query_result_cache_bytes", Value: float64(bytes)},
+			observability.Gauge{Name: "porcupine_hosted_query_result_flights", Value: float64(flights)},
+			observability.Gauge{Name: "porcupine_hosted_query_result_waiters", Value: float64(waiters)})
+	}
 	return gauges
 }
 

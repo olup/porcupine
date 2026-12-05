@@ -199,6 +199,10 @@ func (s settings) serviceConfig() (string, porcupine.Config, error) {
 	if err != nil {
 		return "", porcupine.Config{}, err
 	}
+	hostedResults, err := s.hostedResultSettings()
+	if err != nil {
+		return "", porcupine.Config{}, err
+	}
 	exportConfig, err := s.exportConfiguration()
 	if err != nil {
 		return "", porcupine.Config{}, err
@@ -287,6 +291,7 @@ func (s settings) serviceConfig() (string, porcupine.Config, error) {
 		Auth:                   authConfig,
 		NativeBackup:           backupConfig,
 		InteractiveQueries:     interactiveConfig,
+		HostedQueryResults:     hostedResults,
 		Shared:                 sharedConfig,
 	}, nil
 }

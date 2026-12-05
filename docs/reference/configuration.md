@@ -19,7 +19,7 @@ The generated file groups settings by purpose. Keep existing generated secrets w
 | `acceptance` | `mode` confirms the acknowledgment policy. Standalone defaults to `"durable"`. Hosted requires explicit `"durable"` or `"buffered"` and supports `flush_interval` (30s durable or 2s buffered) and `flush_concurrency` (8 per worker). [Hosted flush settings](shared-deployment.md#tune-the-hosted-flush-timer). Hosted can also set [`live_writer` and `live_dedup_window`](shared-deployment.md#choose-the-hosted-live-writer). |
 | `storage` | `journal`, `control`, `ducklake`: standalone paths. Hosted durable admission requires a private persistent `journal` path per worker. Hosted also accepts a disposable `ducklake` path. |
 | `queue` | `max_events`, `max_bytes`, and `receipt_retention`. Use `"0"` to keep local receipts (the default) or a duration such as `"720h"` for optional pruning. Standalone also supports `project_max_events` and `project_max_bytes`. [Queue limits](reliability.md#acceptance-and-queue-limits) |
-| `query` | `max_concurrent`, `timeout_ms`, `max_rows`, `max_result_bytes`: deployment ceilings |
+| `query` | `max_concurrent`, `timeout_ms`, `max_rows`, `max_result_bytes`: deployment ceilings; hosted also supports `coalesce`, `result_cache_mb`, and `result_cache_max_bytes` ([hosted query result reuse](#hosted-query-result-reuse)) |
 | `usage` | `retention_days` (365), `max_snapshots` (16), `max_snapshot_bytes` (134217728): [numerical history and report capacity](usage.md) |
 | `oauth` | `issuer`, `token_lifetime_seconds`, `restore_identity_bootstrap`. See [OAuth configuration](oauth.md#operator-configuration). |
 | `auth` | `mode` defaults to `builtin`; `external` selects a resource server with `public_url` and the explicit issuer, JWKS, audiences, algorithms, token types, clock tolerance, and token lifetime in `auth.external`. See the [external contract](external-auth.md). |
@@ -155,3 +155,15 @@ An unset value uses its default. The pool includes the slot used by [exports and
 Hosted workers default to three slots when startup `GOMAXPROCS` is at least two, the worker allocates at least 1 GiB to DuckDB engines, and its DuckDB settings allow one thread and at most 256 MiB per engine. An explicit `query.max_concurrent` takes precedence. The hosted worker reserves one analytical slot during live flushes.
 
 The hosted profile also has [metadata timeouts and worker supervision](shared-deployment.md#native-timeouts-and-worker-supervision). Those I/O allowances can extend native execution beyond a SQL deadline. Hosted workers retain execution-scoped reservations and quarantine affected interactive engines; automatic expiry can allow physical concurrency overshoot during a partition. Local mode has no shared reservation keeper.
+
+## Hosted query result reuse
+
+These settings apply to the worker, not to tenant policy. They affect only eligible interactive SQL reads of worker-owned manifests. They do not change available SQL, response limits, or snapshot visibility. [Hosted query caches](shared-deployment.md#hosted-query-caches)
+
+| JSON path | Environment equivalent | Hosted default | Accepted range |
+| --- | --- | --- | --- |
+| `query.coalesce` | `PORCUPINE_QUERY_COALESCE` | `true` | Boolean |
+| `query.result_cache_mb` | `PORCUPINE_QUERY_RESULT_CACHE_MB` | 16 | 0–256 MiB retained per worker |
+| `query.result_cache_max_bytes` | `PORCUPINE_QUERY_RESULT_CACHE_MAX_BYTES` | 262,144 | 256–1,048,576 bytes charged per completed cache entry |
+
+Set `coalesce: false` to run identical concurrent cache misses independently. Set `result_cache_mb: 0` to retain no completed results. Set both to disable result reuse entirely. The per-entry budget charges both the result payload and estimated Go storage overhead; results that exceed it can still be returned under the ordinary query response limits. Standalone deployments do not use either mechanism.

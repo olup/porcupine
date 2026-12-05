@@ -40,6 +40,11 @@ func (r *Runtime) EventCorrectionSelection(ctx context.Context, reader Reader, p
 }
 
 func (r *Runtime) sql(ctx context.Context, reader Reader, project, sql string, params map[string]string, timeRange *lake.QueryTimeRange, selection *lake.EventSelectionLimits, internalParameter string) (result lake.AnalyticsResult, bounds ResponseBounds, err error) {
+	if selection == nil && internalParameter == "" {
+		if shared, result, bounds, err := r.sharedSQL(ctx, reader, project, sql, params, timeRange); shared {
+			return result, bounds, err
+		}
+	}
 	bounds, err = r.run(ctx, project, opSQL, func(ctx context.Context, limits InteractiveQueryConfig) error {
 		execution := limits.executionLimits()
 		execution.TimeRange = timeRange

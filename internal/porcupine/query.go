@@ -150,7 +150,7 @@ func (s *Service) analyticsSchema(ctx context.Context, input *AnalyticsSchemaInp
 	policy, cached := cachedHostedQueryPolicy(ctx, project)
 	var tenant Tenant
 	if cached {
-		tenant = policy.tenant
+		tenant = policy.tenantSnapshot()
 	} else {
 		tenant, err = s.projectTenant(ctx, project)
 		if err != nil {

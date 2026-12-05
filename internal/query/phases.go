@@ -19,10 +19,11 @@ const (
 	PhaseFunnel
 	PhaseRetention
 	PhaseVisibility
+	phaseOperationSharedSQL
 	phaseOperationCount
 )
 
-var phaseOperationNames = [phaseOperationCount]string{"sql", "catalog", "profile", "trends", "funnel", "retention", "visibility"}
+var phaseOperationNames = [phaseOperationCount]string{"sql", "catalog", "profile", "trends", "funnel", "retention", "visibility", "shared_sql"}
 var defaultPhaseOperations = [...]PhaseOperation{opSQL: PhaseSQL, opCatalog: PhaseCatalog, opProfile: PhaseProfile}
 
 type QueryPhase uint8

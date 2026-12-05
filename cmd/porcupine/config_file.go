@@ -46,10 +46,13 @@ type FileConfig struct {
 		ReceiptRetention string `json:"receipt_retention,omitempty" env:"PORCUPINE_RECEIPT_RETENTION"`
 	} `json:"queue"`
 	Query struct {
-		MaxConcurrent  *int `json:"max_concurrent,omitempty" env:"PORCUPINE_QUERY_MAX_CONCURRENT"`
-		TimeoutMS      *int `json:"timeout_ms,omitempty" env:"PORCUPINE_QUERY_TIMEOUT_MS"`
-		MaxRows        *int `json:"max_rows,omitempty" env:"PORCUPINE_QUERY_MAX_ROWS"`
-		MaxResultBytes *int `json:"max_result_bytes,omitempty" env:"PORCUPINE_QUERY_MAX_RESULT_BYTES"`
+		MaxConcurrent       *int  `json:"max_concurrent,omitempty" env:"PORCUPINE_QUERY_MAX_CONCURRENT"`
+		TimeoutMS           *int  `json:"timeout_ms,omitempty" env:"PORCUPINE_QUERY_TIMEOUT_MS"`
+		MaxRows             *int  `json:"max_rows,omitempty" env:"PORCUPINE_QUERY_MAX_ROWS"`
+		MaxResultBytes      *int  `json:"max_result_bytes,omitempty" env:"PORCUPINE_QUERY_MAX_RESULT_BYTES"`
+		Coalesce            *bool `json:"coalesce,omitempty" env:"PORCUPINE_QUERY_COALESCE"`
+		ResultCacheMB       *int  `json:"result_cache_mb,omitempty" env:"PORCUPINE_QUERY_RESULT_CACHE_MB"`
+		ResultCacheMaxBytes *int  `json:"result_cache_max_bytes,omitempty" env:"PORCUPINE_QUERY_RESULT_CACHE_MAX_BYTES"`
 	} `json:"query"`
 	Usage struct {
 		RetentionDays    *int   `json:"retention_days,omitempty" env:"PORCUPINE_USAGE_RETENTION_DAYS"`

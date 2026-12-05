@@ -13,6 +13,7 @@ import (
 
 	lakeapi "github.com/olup/porcupine/internal/lake"
 	"github.com/olup/porcupine/internal/porcupine"
+	"github.com/olup/porcupine/internal/query"
 )
 
 func TestConfigFileStrictDecoding(t *testing.T) {
@@ -40,11 +41,14 @@ func TestConfigFileStrictDecoding(t *testing.T) {
 
 func TestConfigEnvironmentOverrideAndUnknownVariable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "porcupine.json")
-	if err := os.WriteFile(path, []byte(`{"listen":"127.0.0.1:7777","acceptance":{"flush_concurrency":4},"geoip_database":"/file-country.mmdb","query":{"max_rows":900},"ducklake":{"cleanup_enabled":false,"encrypted":true,"query_parquet_cache_mb":128,"query_owned_metadata":true}}`), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"listen":"127.0.0.1:7777","acceptance":{"flush_concurrency":4},"geoip_database":"/file-country.mmdb","query":{"max_rows":900,"coalesce":true,"result_cache_mb":16,"result_cache_max_bytes":262144},"ducklake":{"cleanup_enabled":false,"encrypted":true,"query_parquet_cache_mb":128,"query_owned_metadata":true}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PORCUPINE_ADDR", "127.0.0.1:8888")
 	t.Setenv("PORCUPINE_QUERY_MAX_ROWS", "800")
+	t.Setenv("PORCUPINE_QUERY_COALESCE", "false")
+	t.Setenv("PORCUPINE_QUERY_RESULT_CACHE_MB", "0")
+	t.Setenv("PORCUPINE_QUERY_RESULT_CACHE_MAX_BYTES", "65536")
 	t.Setenv("PORCUPINE_GEOIP_DATABASE", "/env-country.mmdb")
 	t.Setenv("PORCUPINE_DUCKLAKE_ENCRYPTED", "false")
 	t.Setenv("PORCUPINE_DUCKLAKE_QUERY_PARQUET_CACHE_MB", "0")
@@ -60,6 +64,10 @@ func TestConfigEnvironmentOverrideAndUnknownVariable(t *testing.T) {
 	_, cfg, err := s.serviceConfig()
 	if err != nil {
 		t.Fatal(err)
+	}
+	results := cfg.HostedQueryResults
+	if results.Coalesce == nil || *results.Coalesce || results.CacheMB == nil || *results.CacheMB != 0 || results.MaxResultBytes == nil || *results.MaxResultBytes != 65536 {
+		t.Fatalf("hosted query result settings did not reach configuration: %+v", results)
 	}
 	if cfg.GeoIPDatabase != "/env-country.mmdb" {
 		t.Fatalf("GeoIP database path did not reach server configuration: %q", cfg.GeoIPDatabase)
@@ -457,5 +465,52 @@ func TestListenDefaultFileAndEnvironmentPrecedence(t *testing.T) {
 	address, _, err := (settings{"PORCUPINE_ADDR": "127.0.0.1:9090"}).serviceConfig()
 	if err != nil || address != "0.0.0.0:9191" {
 		t.Fatalf("environment did not win: %q %v", address, err)
+	}
+}
+
+func TestConfigHostedQueryResults(t *testing.T) {
+	t.Parallel()
+	hosted := func(fields string) string {
+		return strings.Replace(hostedConfigurationJSON, "{", `{"query":{`+fields+`},`, 1)
+	}
+	for _, tc := range []struct {
+		name, body, wantError string
+		coalesce              bool
+		bytes, maxResultBytes int64
+	}{
+		{name: "standalone default", body: "{}"},
+		{name: "hosted default", body: hostedConfigurationJSON, coalesce: true, bytes: 16 << 20, maxResultBytes: 256 << 10},
+		{name: "hosted disabled", body: hosted(`"coalesce":false,"result_cache_mb":0`), maxResultBytes: 256 << 10},
+		{name: "hosted cache only", body: hosted(`"coalesce":false,"result_cache_mb":4,"result_cache_max_bytes":65536`), bytes: 4 << 20, maxResultBytes: 65536},
+		{name: "hosted coalesce only", body: hosted(`"result_cache_mb":0`), coalesce: true, maxResultBytes: 256 << 10},
+		{name: "standalone enabled", body: `{"query":{"coalesce":true}}`, wantError: "requires the hosted profile"},
+		{name: "standalone cache", body: `{"query":{"result_cache_mb":4}}`, wantError: "requires the hosted profile"},
+		{name: "invalid cache", body: hosted(`"result_cache_mb":257`), wantError: "PORCUPINE_QUERY_RESULT_CACHE_MB"},
+		{name: "invalid cap", body: hosted(`"result_cache_max_bytes":0`), wantError: "PORCUPINE_QUERY_RESULT_CACHE_MAX_BYTES"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, err := readSettings(strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, cfg, err := s.serviceConfig()
+			if err == nil {
+				err = porcupine.ValidateConfig(cfg)
+			}
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("expected %s, got %v", tc.wantError, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			results, err := query.NormalizeHostedResults(cfg.HostedQueryResults, cfg.Profile == porcupine.ProfileHosted)
+			if err != nil || results.Coalesce != tc.coalesce || results.MaxBytes != tc.bytes || results.MaxResultBytes != tc.maxResultBytes {
+				t.Fatalf("query settings are %+v, err %v", results, err)
+			}
+		})
 	}
 }

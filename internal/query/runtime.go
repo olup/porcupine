@@ -23,6 +23,7 @@ type Runtime struct {
 	keeper   keeper
 	hosted   *hostedQueries
 	recorder *usage.Recorder
+	results  *hostedResultCache
 	clock    func() time.Time
 	metrics  metrics
 }
@@ -54,14 +55,19 @@ type hostedAuthorityKey struct{}
 
 type hostedAuthority struct {
 	project, tenant, incarnation string
+	scope                        string
 	limits                       InteractiveQueryConfig
 	check                        func(context.Context) (InteractiveQueryConfig, error)
 }
 
 // WithHostedAuthority supplies the pre-queue policy and a guard that returns
 // the current tenant policy. New leases are granted by PostgreSQL.
-func WithHostedAuthority(ctx context.Context, project, tenant, incarnation string, limits InteractiveQueryConfig, check func(context.Context) (InteractiveQueryConfig, error)) context.Context {
-	return context.WithValue(ctx, hostedAuthorityKey{}, hostedAuthority{project: project, tenant: tenant, incarnation: incarnation, limits: limits, check: check})
+func WithHostedAuthority(ctx context.Context, project, tenant, incarnation string, limits InteractiveQueryConfig, check func(context.Context) (InteractiveQueryConfig, error), credentialScope ...string) context.Context {
+	var scope string
+	if len(credentialScope) == 1 {
+		scope = credentialScope[0]
+	}
+	return context.WithValue(ctx, hostedAuthorityKey{}, hostedAuthority{project: project, tenant: tenant, incarnation: incarnation, limits: limits, check: check, scope: scope})
 }
 
 func (r *Runtime) authority(ctx context.Context, project string) (hostedAuthority, bool) {
@@ -71,7 +77,13 @@ func (r *Runtime) authority(ctx context.Context, project string) (hostedAuthorit
 
 // run keeps worker and tenant capacity until the backend returns. The native
 // context may be canceled much earlier when an operation ignores interruption.
-func (r *Runtime) run(ctx context.Context, project string, operation operation, read func(context.Context, InteractiveQueryConfig) error) (bounds ResponseBounds, resultErr error) {
+func (r *Runtime) run(ctx context.Context, project string, operation operation, read func(context.Context, InteractiveQueryConfig) error) (ResponseBounds, error) {
+	return r.runExecution(ctx, project, operation, true, read)
+}
+
+// Shared result executions keep the native reservation, without starting an
+// extra usage record for work already accounted for by their requests.
+func (r *Runtime) runExecution(ctx context.Context, project string, operation operation, recordUsage bool, read func(context.Context, InteractiveQueryConfig) error) (bounds ResponseBounds, resultErr error) {
 	started := time.Now()
 	report := r.metrics.Registry != nil
 	var phases *phaseTiming
@@ -87,7 +99,7 @@ func (r *Runtime) run(ctx context.Context, project string, operation operation, 
 	}
 	native, limits, release, err := r.admit(ctx, project, operation)
 	var execution *usage.Execution
-	if err == nil && r.recorder != nil {
+	if err == nil && recordUsage && r.recorder != nil {
 		phases.enter(phaseUsageAdmission)
 		execution, err = r.recorder.StartExecution(native, release.tenant, project, operation.name())
 		if err != nil {

@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -34,11 +35,14 @@ type queryOwnedMetadata struct {
 }
 
 type queryOwnedEntry struct {
-	head     hostedQueryHead
-	manifest *queryOwnedManifest
-	checked  time.Time
-	err      error
+	head       hostedQueryHead
+	manifest   *queryOwnedManifest
+	checked    time.Time
+	err        error
+	generation uint64
 }
+
+var queryOwnedGenerations atomic.Uint64
 
 type queryOwnedHydration struct {
 	invalidated bool
@@ -316,6 +320,7 @@ func (c *queryOwnedMetadata) publishLocked(project string, entry *queryOwnedEntr
 			entry.manifest, entry.err = nil, errQueryOwnedCapacity
 		}
 	}
+	entry.generation = queryOwnedGenerations.Add(1)
 	c.projects[project] = entry
 	return entry.err
 }

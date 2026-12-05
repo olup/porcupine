@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -156,8 +158,15 @@ type hostedQueryPolicyKey struct{}
 
 type hostedQueryPolicy struct {
 	project string
+	mu      sync.Mutex
 	tenant  Tenant
 	check   func(context.Context) error
+}
+
+func (p *hostedQueryPolicy) tenantSnapshot() Tenant {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.tenant
 }
 
 func cachedHostedQueryPolicy(ctx context.Context, project string) (*hostedQueryPolicy, bool) {
@@ -178,6 +187,13 @@ type hostedQueryCredential struct {
 	actor         auth.Principal
 	expires       time.Time
 	generation    uint64
+}
+
+// Share results only for the exact same credential, resource and authority
+// generation. Never put credential material in a query result key.
+func (credential hostedQueryCredential) cacheScope() string {
+	key := hostedAuthorityKey(hostedQueryCredentialKind, credential.raw, credential.resource)
+	return fmt.Sprintf("%x:%x:%d", key.bearer, key.selector, credential.generation)
 }
 
 func (s *Service) authenticateHostedQuery(ctx context.Context, cache *hostedCaptureCache, raw, resource string) (hostedQueryCredential, error) {
@@ -260,6 +276,8 @@ func (s *Service) hostedQueryContext(ctx context.Context, cache *hostedCaptureCa
 	}
 	policy := &hostedQueryPolicy{project: project, tenant: tenant}
 	policy.check = func(ctx context.Context) error {
+		policy.mu.Lock()
+		defer policy.mu.Unlock()
 		if err := checkIncarnation(); err != nil {
 			return err
 		}
@@ -306,8 +324,8 @@ func (s *Service) hostedQueryContext(ctx context.Context, cache *hostedCaptureCa
 	ctx = context.WithValue(ctx, hostedQueryPolicyKey{}, policy)
 	return query.WithHostedAuthority(ctx, project, policy.tenant.ID, incarnation, hostedQueryLimits(policy.tenant), func(ctx context.Context) (query.InteractiveQueryConfig, error) {
 		err := policy.check(ctx)
-		return hostedQueryLimits(policy.tenant), err
-	}), nil
+		return hostedQueryLimits(policy.tenantSnapshot()), err
+	}, credential.cacheScope()), nil
 }
 
 func hostedQueryLimits(tenant Tenant) query.InteractiveQueryConfig {

@@ -25,6 +25,63 @@ func (r hostedAuthorityTestReader) Query(ctx context.Context, project, sql strin
 	return r.queryReadHook.Query(ctx, project, sql, parameters, limits)
 }
 
+func TestHostedQueryCredentialCacheScope(t *testing.T) {
+	t.Parallel()
+	credential := hostedQueryCredential{raw: "opaque-test-credential", resource: "https://example.test/api/v1", generation: 7}
+	scope := credential.cacheScope()
+	if scope == "" || strings.Contains(scope, credential.raw) || strings.Contains(scope, credential.resource) || scope != credential.cacheScope() {
+		t.Fatal("credential cache scope must be deterministic and contain only digests and generation")
+	}
+	for _, other := range []hostedQueryCredential{
+		{raw: "another-test-credential", resource: credential.resource, generation: credential.generation},
+		{raw: credential.raw, resource: "https://example.test/mcp", generation: credential.generation},
+		{raw: credential.raw, resource: credential.resource, generation: 8},
+	} {
+		if scope == other.cacheScope() {
+			t.Fatal("distinct credentials, audiences or generations shared a cache scope")
+		}
+	}
+}
+
+func TestHostedQueryPolicyRechecksEveryRequest(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := &Service{}
+	now := time.Now()
+	clock := func() time.Time { return now }
+	actor := auth.Principal{ID: "reader", Permissions: []string{"events:read"}, Projects: []string{"a"}}
+	const raw, audience = "test-credential", "api-resource"
+	credentialKey := hostedAuthorityKey(hostedQueryCredentialKind, raw, audience)
+	cache := &hostedCaptureCache{clock: clock, checked: now, entries: map[hostedCaptureKey]hostedCaptureAuthority{
+		credentialKey: {actor: actor, expires: now.Add(time.Minute)},
+		hostedAuthorityKey(hostedQueryProjectKind, "a", ""): {queryTenant: Tenant{ID: "one"}},
+	}}
+	access := auth.OperationAccess{Permission: "events:read", ProjectParameter: "id"}
+	var policies [2]*hostedQueryPolicy
+	for i := range policies {
+		credential, err := s.authenticateHostedQuery(ctx, cache, raw, audience)
+		if err != nil || !access.Allows(credential.actor, "a") {
+			t.Fatalf("request %d failed authentication: %v", i, err)
+		}
+		work, err := s.hostedQueryContext(ctx, cache, "a", credential, access)
+		if err != nil {
+			t.Fatal(err)
+		}
+		policies[i], _ = cachedHostedQueryPolicy(work, "a")
+	}
+	// An authority change can arrive after both requests authenticate but
+	// before either receives a result. Each guard must revalidate itself.
+	cache.mu.Lock()
+	cache.generation++
+	cache.entries[credentialKey] = hostedCaptureAuthority{actor: auth.Principal{ID: "reader", Permissions: []string{"events:read"}, Projects: []string{"b"}}, expires: now.Add(time.Minute)}
+	cache.mu.Unlock()
+	for i, policy := range policies {
+		if err := policy.check(ctx); queryStatus(err) != 403 {
+			t.Fatalf("request %d retained a removed project grant: %v", i, err)
+		}
+	}
+}
+
 func TestSharedHostedQueryAuthorityPrefill(t *testing.T) {
 	t.Parallel()
 	_, writer, reader := sharedQueryTestFixture(t)
