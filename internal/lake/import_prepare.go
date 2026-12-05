@@ -40,9 +40,9 @@ func (p *PreparedImportChunk) Release() {
 }
 
 // PrepareImportChunk pins one native snapshot. Reserve candidate IDs after
-// pinning it: installation is permitted only if the snapshot and high water
-// mark are still current, so a newer identity version cannot be overwritten
-// by a reservation made before an intervening write.
+// pinning it: installation requires the same logical high water mark and
+// either the pinned snapshot or a proven compaction-only advancement, so a
+// newer identity version cannot be overwritten by an earlier reservation.
 func (s *DuckLakeStore) PrepareImportChunk(ctx context.Context, input ImportChunkInput) (_ *PreparedImportChunk, err error) {
 	scope := input.Key.Scope
 	// Validation binds the logical input to its scope. This placeholder is
@@ -291,44 +291,36 @@ func (s *DuckLakeStore) CommitPreparedImportChunk(ctx context.Context, session *
 	}
 	scope := p.key.Scope
 	var result NativeCommitEvidence
-	validate := func(ctx context.Context, tx *sql.Tx) (hostedStreamState, bool, error) {
+	validate := func(ctx context.Context, tx *sql.Tx) (hostedStreamState, *directCatalog, bool, error) {
 		state, err := readHostedStream(ctx, tx, scope.Key)
 		if err != nil {
-			return state, false, err
+			return state, nil, false, err
 		}
 		if state.Scope != scope {
-			return state, false, ErrProjectWriteFenceStale
+			return state, nil, false, ErrProjectWriteFenceStale
 		}
 		prior, found, err := readHostedProof(ctx, tx, scope, p.key.ID())
 		if err != nil {
-			return state, false, err
+			return state, nil, false, err
 		}
 		if found {
 			if prior.Sequence > state.High || prior.Kind != NativeCommitImport || prior.InputFingerprint != p.fingerprint || prior.TenantID != p.tenant {
-				return state, false, ErrImportChunkConflict
+				return state, nil, false, ErrImportChunkConflict
 			}
 			if err := auditHostedProofs(ctx, tx, scope, state.High); err != nil {
-				return state, false, err
+				return state, nil, false, err
 			}
 			result = prior
-			return state, true, nil
+			return state, nil, true, nil
 		}
 		if _, err := validateHostedIngestionWrite(ctx, tx, state, fence, p.tenant, false); err != nil {
-			return state, false, err
+			return state, nil, false, err
 		}
 		if p.catalog == nil || p.high != state.High {
-			return state, false, ErrImportPreparationStale
+			return state, nil, false, ErrImportPreparationStale
 		}
-		c := *p.catalog
-		c.tx = tx
-		latest, err := c.latest(ctx)
-		if err != nil {
-			return state, false, err
-		}
-		if latest.id != c.snapshot.id || latest.schemaVersion != c.snapshot.schemaVersion || latest.nextCatalogID != c.snapshot.nextCatalogID || latest.nextFileID != c.snapshot.nextFileID || !latest.time.Equal(c.snapshot.time) {
-			return state, false, ErrImportPreparationStale
-		}
-		return state, false, nil
+		c, err := p.catalogForInstall(ctx, tx)
+		return state, c, false, err
 	}
 
 	// Validate once before asking policy about the prepared exceptions.
@@ -336,7 +328,7 @@ func (s *DuckLakeStore) CommitPreparedImportChunk(ctx context.Context, session *
 	// inventory on the backend that owns the project lock.
 	var found bool
 	err := session.RunControlTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		_, prior, err := validate(ctx, tx)
+		_, _, prior, err := validate(ctx, tx)
 		found = prior
 		return err
 	})
@@ -349,7 +341,7 @@ func (s *DuckLakeStore) CommitPreparedImportChunk(ctx context.Context, session *
 		}
 	}
 	err = session.RunControlTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		state, found, err := validate(ctx, tx)
+		state, c, found, err := validate(ctx, tx)
 		if err != nil || found {
 			return err
 		}
@@ -369,8 +361,6 @@ func (s *DuckLakeStore) CommitPreparedImportChunk(ctx context.Context, session *
 		if err != nil {
 			return err
 		}
-		c := *p.catalog
-		c.tx = tx
 		c.bookkeepingChange, err = encodeHostedBookkeepingChange(fence, state, &result, false)
 		if err != nil {
 			return err

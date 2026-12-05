@@ -173,6 +173,11 @@ FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p
 			defer prepared.Release()
 		}
 	}
+	// An intervening write may have invalidated preparation before upload.
+	// There is nothing to install or publish under the fence in this attempt.
+	if errors.Is(prepErr, lakeapi.ErrImportPreparationStale) {
+		return true, nil
+	}
 	// Reconcile again: a different import or live train may have committed
 	// during preparation. The source cursor must still be current.
 	session, err := f.coordinator.TryAcquire(ctx, key)
@@ -206,9 +211,6 @@ FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p
 			return nil
 		}
 		if prepErr != nil && !errors.Is(prepErr, lakeapi.ErrDirectLiveUnsupported) {
-			if errors.Is(prepErr, lakeapi.ErrImportPreparationStale) {
-				return nil
-			}
 			more, err = m.importQuantumFailure(ctx, job, prepErr, reason)
 			return err
 		}
