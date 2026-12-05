@@ -161,6 +161,19 @@ func TestHostedQueryParquetCacheRoutesAndRanges(t *testing.T) {
 	if value := result.header.Get("Content-Range"); value != "bytes 0-4/10" {
 		t.Fatalf("content range = %q", value)
 	}
+	scope := HostedProjectScope{
+		Key:       ProjectWriteKey{SourceID: cache.remote.sourceID, ProjectID: "first"},
+		CatalogID: SharedNativeCatalogID(cache.remote.sourceID, "first"),
+		StreamID:  "7e60570a-f9db-4fc6-9aa4-68fa80ddef40",
+	}
+	pinned, err := cache.pinQueryOwnedFile(t.Context(), scope, queryOwnedObject{path: file, size: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.unpinQueryOwnedFiles([]*hostedQueryParquetFile{pinned})
+	if filepath.Dir(pinned.path) != cache.projectDir(scope.CatalogID) {
+		t.Fatalf("loopback file is outside the directory allowed by the local reader: %s", pinned.path)
+	}
 	releaseA()
 	checkHostedParquetResponse(t, hostedParquetRequest(http.MethodGet, a+file, bearerA, ""), http.StatusNotFound, "404 page not found\n")
 	newA, newBearer, _ := registerHostedQueryParquet(t, cache, "first")
@@ -420,17 +433,20 @@ func TestHostedQueryParquetCacheSkipsLargeFilesAndUnavailableDisk(t *testing.T) 
 
 func hostedQueryParquetDiskBytes(t *testing.T, dir string) int64 {
 	t.Helper()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var result int64
-	for _, entry := range entries {
+	err := filepath.WalkDir(dir, func(_ string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
 		info, err := entry.Info()
 		if err != nil {
-			t.Fatal(err)
+			return err
 		}
 		result += info.Size()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 	return result
 }

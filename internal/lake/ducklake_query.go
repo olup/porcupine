@@ -18,7 +18,7 @@ import (
 )
 
 func (s *DuckLakeStore) Query(ctx context.Context, project, rawSQL string, parameters map[string]string, limits QueryExecutionLimits) (AnalyticsResult, error) {
-	return queryProject(ctx, s.LeaseProject, project, rawSQL, parameters, limits)
+	return queryProject(ctx, attachedProjectLease(s.LeaseProject), project, rawSQL, parameters, limits)
 }
 
 func queryProject(ctx context.Context, lease analyticalProjectLease, project, rawSQL string, parameters map[string]string, limits QueryExecutionLimits) (AnalyticsResult, error) {
@@ -76,7 +76,7 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 		HostedQueryPhase(ctx, "native_connection_close", p.engineID)
 		_ = conn.Close()
 	}()
-	if p.query != nil && p.query.owned {
+	if p.manifest != nil {
 		if statement.UsesEvents() {
 			unbind, err := p.bindQueryOwnedViews(ctx, conn, limits.TimeRange, statement.NeedsPerson(), true)
 			if err != nil {
@@ -297,7 +297,7 @@ func DuckLakeQueryError(ctx context.Context, err error) error {
 }
 
 func (s *DuckLakeStore) Catalog(ctx context.Context, input EventCatalogInput) (EventCatalog, error) {
-	return catalogProject(ctx, s.LeaseProject, input)
+	return catalogProject(ctx, attachedProjectLease(s.LeaseProject), input)
 }
 
 // The writers keep at most one link per anonymous_id and one profile per

@@ -70,7 +70,7 @@ func TestConfigEnvironmentOverrideAndUnknownVariable(t *testing.T) {
 	if cfg.DuckLake.QueryParquetCacheMB != lakeapi.DisableDuckLakeQueryParquetCache {
 		t.Fatal("environment did not disable the DuckLake query Parquet cache")
 	}
-	if cfg.DuckLake.QueryOwnedMetadata {
+	if cfg.DuckLake.QueryOwnedMetadataEnabled() {
 		t.Fatal("environment did not disable query-owned metadata")
 	}
 	if cfg.HostedFlushConcurrency != 8 {
@@ -129,10 +129,12 @@ func TestConfigHostedQueryOwnedMetadata(t *testing.T) {
 		name, body, wantError string
 		enabled               bool
 	}{
-		{name: "default", body: hostedConfigurationJSON},
+		{name: "default", body: hostedConfigurationJSON, enabled: true},
 		{name: "file opt-in", body: hosted, enabled: true},
+		{name: "file opt-out", body: strings.Replace(hosted, `"query_owned_metadata":true`, `"query_owned_metadata":false`, 1)},
 		{name: "standalone", body: `{"ducklake":{"query_owned_metadata":true}}`, wantError: "requires the hosted profile"},
-		{name: "disabled Parquet cache", body: strings.Replace(hosted, `"ducklake":{`, `"ducklake":{"query_parquet_cache_mb":0,`, 1), wantError: "a local Parquet cache"},
+		{name: "disabled Parquet cache", body: strings.Replace(hostedConfigurationJSON, `"ducklake":{`, `"ducklake":{"query_parquet_cache_mb":0,`, 1)},
+		{name: "explicit opt-in without Parquet cache", body: strings.Replace(hosted, `"ducklake":{`, `"ducklake":{"query_parquet_cache_mb":0,`, 1), wantError: "a local Parquet cache"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -153,7 +155,7 @@ func TestConfigHostedQueryOwnedMetadata(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := cfg.DuckLake.QueryOwnedMetadata; got != test.enabled {
+			if got := cfg.DuckLake.QueryOwnedMetadataEnabled(); got != test.enabled {
 				t.Fatalf("query-owned metadata enabled = %t, want %t", got, test.enabled)
 			}
 		})

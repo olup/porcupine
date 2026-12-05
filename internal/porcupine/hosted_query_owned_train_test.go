@@ -27,7 +27,6 @@ func TestDuckLakeS3SharedPostgresQueryOwnedDirectTrain(t *testing.T) {
 
 	config = hostedJourneyConfig(t, dsn, fixture)
 	config.HostedLiveWriter = HostedLiveWriterDirect
-	config.DuckLake.QueryOwnedMetadata = true
 	config.DuckLake.QueryParquetCacheMB = 8
 	worker, workerHTTP, _ := hostedCleanupWorkerWithBuffer(t, config, buffer)
 	read := func(want ...string) {

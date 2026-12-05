@@ -203,7 +203,13 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	buffer.FlushBytes = min(buffer.FlushBytes, buffer.ProjectMaxBytes)
 	lifetime, cancel := context.WithCancel(context.Background())
 	h.stopBuffer = cancel
-	h.capture = &hostedCaptureCache{db: control, metrics: s.metrics, clock: s.clock, dsn: c.Shared.DatabaseURL}
+	h.capture = &hostedCaptureCache{
+		db: control, metrics: s.metrics, clock: s.clock, dsn: c.Shared.DatabaseURL,
+		prefillLegacyKeys: s.resources == nil,
+	}
+	if s.resources != nil {
+		h.capture.queryAPIResource, h.capture.queryMCPResource = s.resources.apiResource, s.resources.mcpResource
+	}
 	if err := h.capture.refresh(ctx); err != nil {
 		return nil, fmt.Errorf("load hosted capture authority: %w", err)
 	}

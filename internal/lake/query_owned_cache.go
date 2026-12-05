@@ -4,14 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"time"
 )
-
-func (c *hostedQueryParquetCache) queryOwnedProjectDir(catalogID string) string {
-	return filepath.Join(c.dir, catalogID)
-}
 
 func (c *hostedQueryParquetCache) pinQueryOwnedFile(ctx context.Context, scope HostedProjectScope, obj queryOwnedObject) (*hostedQueryParquetFile, error) {
 	if scope.Key.SourceID != c.remote.sourceID || scope.Key.ProjectID == "" || scope.StreamID == "" ||
@@ -19,7 +13,7 @@ func (c *hostedQueryParquetCache) pinQueryOwnedFile(ctx context.Context, scope H
 		!safeHostedDeletionSuffix(obj.path) || obj.size <= 0 {
 		return nil, ErrProjectWriteFenceStale
 	}
-	key := hostedQueryParquetKey{object: c.remote.ProjectPrefix(scope.Key.ProjectID) + obj.path, stream: scope.StreamID}
+	key := hostedQueryParquetKey{catalogID: scope.CatalogID, object: c.remote.ProjectPrefix(scope.Key.ProjectID) + obj.path, stream: scope.StreamID}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var waited bool
@@ -46,13 +40,15 @@ func (c *hostedQueryParquetCache) pinQueryOwnedFile(ctx context.Context, scope H
 				return nil, ctx.Err()
 			}
 			c.mu.Lock()
-			waited = true
+			// A loopback reader may bypass the cache for a large file.
+			// A local view still needs its whole contents on disk.
+			waited = download.wholeFile || download.status != 0
 			continue
 		}
 		if waited {
 			return nil, errQueryOwnedMetadata
 		}
-		download = &hostedQueryParquetDownload{done: make(chan struct{})}
+		download = &hostedQueryParquetDownload{done: make(chan struct{}), wholeFile: true}
 		c.downloads[key] = download
 		c.mu.Unlock()
 		timeout := c.requestTimeout
@@ -60,11 +56,7 @@ func (c *hostedQueryParquetCache) pinQueryOwnedFile(ctx context.Context, scope H
 			timeout = min(timeout, time.Until(deadline))
 		}
 		bounded, cancel := context.WithTimeout(c.ctx, timeout)
-		download.status = http.StatusBadGateway
-		dir := c.queryOwnedProjectDir(scope.CatalogID)
-		if err := os.MkdirAll(dir, 0700); err == nil {
-			download.status = c.download(bounded, key, obj.size, dir)
-		}
+		download.status = c.download(bounded, key, obj.size, true)
 		cancel()
 		c.mu.Lock()
 		delete(c.downloads, key)

@@ -25,6 +25,173 @@ func (r hostedAuthorityTestReader) Query(ctx context.Context, project, sql strin
 	return r.queryReadHook.Query(ctx, project, sql, parameters, limits)
 }
 
+func TestSharedHostedQueryAuthorityPrefill(t *testing.T) {
+	t.Parallel()
+	_, writer, reader := sharedQueryTestFixture(t)
+	ctx := t.Context()
+	reader.eventRules = &eventRules{clock: time.Now}
+	reader.hostedReader = hostedAuthorityTestReader{}
+	cache := &hostedCaptureCache{db: reader.control, clock: reader.clock, prefillLegacyKeys: true}
+	reader.hosted = &hostedRuntime{capture: cache}
+	const key, sibling, serviceKey = "query-prefill-test", "sibling-prefill-test", serviceKeyPrefix + "prefill-test"
+	exec := func(statement string, args ...any) {
+		t.Helper()
+		if _, err := writer.control.ExecContext(ctx, statement, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO access_keys(id,name,token_hash,permissions,projects,created_at)
+VALUES('prefill-key','reader',$1,'["events:read"]','["a"]','now'),
+	  ('prefill-uppercase','invalid digest',$2,'["events:read"]','["c"]','now'),
+	  ('prefill-sibling','reader',$3,'["events:read"]','["c"]','now'),
+	  ('prefill-service','invalid native key',$4,'["events:read"]','["a"]','now')`,
+		hash(key), strings.ToUpper(hash(key)), hash(sibling), hash(serviceKey))
+	exec(`UPDATE tenants SET ingestion_monthly_events=90 WHERE id='one'`)
+	refresh := func() {
+		t.Helper()
+		if err := cache.refresh(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refresh()
+	mux := http.NewServeMux()
+	reader.registerManagement(mux)
+	call := func(project, token string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		work, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		req := httptest.NewRequestWithContext(work, http.MethodGet, "/api/v1/projects/"+project+"/schema", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		if w.Code != status {
+			t.Fatalf("schema for %s returned %d, want %d: %s", project, w.Code, status, w.Body)
+		}
+		return w
+	}
+	withoutControl := func(run func()) {
+		t.Helper()
+		reader.control.SetMaxOpenConns(1)
+		defer reader.control.SetMaxOpenConns(0)
+		conn, err := reader.control.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		run()
+	}
+	schemaRows := func(want int) {
+		t.Helper()
+		var schema AnalyticsSchema
+		w := call("a", key, http.StatusOK)
+		if err := json.Unmarshal(w.Body.Bytes(), &schema); err != nil || schema.Limits.MaxRows != want ||
+			schema.TenantBudgets.IngestionMonthlyEvents == nil || *schema.TenantBudgets.IngestionMonthlyEvents != 90 {
+			t.Fatalf("unexpected prefetched schema budgets: %+v, %v", schema.TenantBudgets, err)
+		}
+	}
+	withoutControl(func() {
+		schemaRows(1000)
+		call("c", key, http.StatusForbidden)
+		call("a", serviceKey, http.StatusUnauthorized)
+		call("c", sibling, http.StatusOK)
+	})
+	exec(`UPDATE tenants SET hot_query_max_rows=7 WHERE id='one'`)
+	refresh()
+	withoutControl(func() { schemaRows(7) })
+	exec(`UPDATE access_keys SET revoked_at='now' WHERE id='prefill-key'`)
+	exec(`INSERT INTO project_deletions(project_id,tenant_id,completed) VALUES('c','two',0)`)
+	refresh()
+	call("a", key, http.StatusUnauthorized)
+	call("c", sibling, http.StatusNotFound)
+}
+
+func TestSharedHostedQueryAuthorityServiceKeyPrefill(t *testing.T) {
+	t.Parallel()
+	dsn, writer, reader := sharedQueryTestFixture(t)
+	ctx := t.Context()
+	db, err := openSharedControl(ctx, SharedConfig{DatabaseURL: dsn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	reader.control = db
+	reader.eventRules = &eventRules{clock: time.Now}
+	const api, mcp = "https://example.test/api/v1", "https://example.test/mcp"
+	reader.resources = &resourceRuntime{apiResource: api, mcpResource: mcp}
+	cache := &hostedCaptureCache{db: db, clock: reader.clock, queryAPIResource: api, queryMCPResource: mcp}
+	apiKey, mcpKey := serviceKeyPrefix+strings.Repeat("a", 43), serviceKeyPrefix+strings.Repeat("m", 43)
+	exec := func(statement string, args ...any) {
+		t.Helper()
+		if _, err := writer.control.ExecContext(ctx, statement, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO access_keys(id,name,token_hash,permissions,projects,created_at)
+VALUES('prefill-parent','team reader','parent-hash','["events:read","management:read"]','["a"]','now'),
+	  ('prefill-api','team reader API',$1,'["events:read","management:read"]','["a"]','now'),
+	  ('prefill-mcp','team reader MCP',$2,'["events:read"]','["a"]','now'),
+	  ('prefill-short','wrong token length',$3,'["events:read"]','["a"]','now')`,
+		hash(apiKey), hash(mcpKey), hash(serviceKeyPrefix+"short"))
+	exec(`INSERT INTO oauth_clients(client_id,secret_hash,grant_types,redirect_uris,token_endpoint_auth_method)
+VALUES('prefill-parent','secret-hash','["client_credentials"]','[]','client_secret_basic');
+INSERT INTO service_api_keys(principal_id,client_id,audience) VALUES
+('prefill-api','prefill-parent','api'),('prefill-mcp','prefill-parent','mcp'),('prefill-short','prefill-parent','api');
+INSERT INTO tenant_credentials(principal_id,tenant_id) VALUES
+('prefill-api','one'),('prefill-mcp','one'),('prefill-short','one'),('prefill-parent','one')`)
+	refresh := func() {
+		t.Helper()
+		if err := cache.refresh(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refresh()
+	check := func(token, resource, wantID string, management bool) {
+		t.Helper()
+		work, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		credential, err := reader.authenticateHostedQuery(work, cache, token, resource)
+		if wantID == "" {
+			if err == nil {
+				t.Fatalf("unexpected grant for %s", resource)
+			}
+			return
+		}
+		actor := credential.actor
+		if err != nil || actor.ID != wantID || !actor.ServiceKey || !actor.CanAccessTenant("one") ||
+			!auth.Authorize(actor, "events:read", "a") || auth.Authorize(actor, "events:read", "c") ||
+			auth.Authorize(actor, "management:read", "a") != management {
+			t.Fatalf("unexpected prefetched grant for %s: %+v, %v", resource, actor, err)
+		}
+	}
+	func() {
+		// First uses must succeed with all control connections occupied.
+		db.SetMaxOpenConns(1)
+		defer db.SetMaxOpenConns(sharedControlMaxOpenConns)
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		check(apiKey, api, "prefill-api", true)
+		check(mcpKey, mcp, "prefill-mcp", false)
+		check(serviceKeyPrefix+"short", api, "", false)
+	}()
+	check(mcpKey, api, "", false)
+	check(apiKey, mcp, "", false)
+	exec(`UPDATE tenant_credentials SET tenant_id='two' WHERE principal_id='prefill-mcp'`)
+	refresh()
+	check(mcpKey, mcp, "", false)
+	check(apiKey, api, "prefill-api", true)
+	exec(`UPDATE tenant_credentials SET tenant_id='one' WHERE principal_id='prefill-mcp'`)
+	refresh()
+	check(mcpKey, mcp, "prefill-mcp", false)
+	// A parent's permission change revokes all of its current keys.
+	exec(`UPDATE access_keys SET permissions='["events:read"]' WHERE id='prefill-parent'`)
+	refresh()
+	check(apiKey, api, "", false)
+	check(mcpKey, mcp, "", false)
+}
+
 func TestSharedHostedQueryAuthorityCache(t *testing.T) {
 	t.Parallel()
 	_, a, b := sharedQueryTestFixture(t)

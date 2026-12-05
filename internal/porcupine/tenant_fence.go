@@ -12,9 +12,10 @@ import (
 	"github.com/olup/porcupine/internal/auth"
 )
 
-const activeProjectByID = `FROM projects p JOIN tenants t ON t.id=p.tenant_id
-WHERE p.id=$1 AND NOT EXISTS(SELECT 1 FROM project_deletions d WHERE d.project_id=p.id)
+const activeProjectFrom = ` FROM projects p JOIN tenants t ON t.id=p.tenant_id`
+const activeProjectFence = `NOT EXISTS(SELECT 1 FROM project_deletions d WHERE d.project_id=p.id)
 AND NOT EXISTS(SELECT 1 FROM tenant_deletions d WHERE d.tenant_id=t.id)`
+const activeProjectByID = activeProjectFrom + ` WHERE p.id=$1 AND ` + activeProjectFence
 
 func (s *Service) requireProjectActive(ctx context.Context, project string) error {
 	var active bool

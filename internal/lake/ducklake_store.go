@@ -220,22 +220,17 @@ func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
 	if config.Hosted && s.Remote != nil && config.QueryParquetCacheMB > 0 {
 		s.queryParquet, err = newHostedQueryParquetCache(root, s.Remote, int64(config.QueryParquetCacheMB)<<20)
 		if err != nil {
-			if config.QueryOwnedMetadata {
-				return fail(err)
-			}
 			slog.Warn("hosted query disk cache unavailable")
 		}
 	}
-	if config.Hosted && !config.QueryOwnedMetadata && s.SharedCatalog != nil && s.Remote != nil {
+	if config.Hosted && s.SharedCatalog != nil && s.Remote != nil {
 		s.queryImages, err = newHostedQueryImages(root, config.Encrypted)
 		if err != nil {
 			slog.Warn("hosted query catalog disk cache unavailable")
 		}
 	}
-	if config.QueryOwnedMetadata {
-		if err := s.startQueryOwnedMetadata(); err != nil {
-			return fail(err)
-		}
+	if config.QueryOwnedMetadataEnabled() && s.queryParquet != nil {
+		s.startQueryOwnedMetadata()
 	}
 	processExtensions.prepare(s.duckDBExtensions())
 	return s, nil

@@ -39,7 +39,7 @@ func validateDeploymentProfile(c Config) error {
 		if c.Shared != nil || c.DuckLake != nil && c.DuckLake.PostgresURL != "" {
 			return errors.New("PostgreSQL control and DuckLake metadata require the hosted profile")
 		}
-		if c.DuckLake != nil && c.DuckLake.QueryOwnedMetadata {
+		if c.DuckLake != nil && c.DuckLake.QueryOwnedMetadata != nil && *c.DuckLake.QueryOwnedMetadata {
 			return errors.New("ducklake.query_owned_metadata requires the hosted profile")
 		}
 		return validateAcceptanceMode(c.AcceptanceMode)
@@ -83,12 +83,10 @@ func validateDeploymentProfile(c Config) error {
 		if c.DuckLake.PostgresURL != c.Shared.DatabaseURL {
 			return errors.New("hosted profile requires the same PostgreSQL URL for control and DuckLake metadata")
 		}
-		if c.DuckLake.QueryOwnedMetadata {
-			native := *c.DuckLake
-			native.Hosted = true
-			if err := native.ApplyResourceDefaults(); err != nil {
-				return err
-			}
+		native := *c.DuckLake
+		native.Hosted = true
+		if err := native.ApplyResourceDefaults(); err != nil {
+			return err
 		}
 		if c.DuckLake.RestoreWindow <= 0 || c.DuckLake.RestoreMaxReaderTime <= 0 || c.DuckLake.RestoreSafetyMargin <= 0 {
 			return errors.New("hosted profile requires an explicit recovery window, maximum reader duration and recovery safety margin")

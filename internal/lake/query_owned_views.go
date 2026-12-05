@@ -16,9 +16,9 @@ import (
 
 const queryOwnedEventsTable = "temp.main._pc_owned_current_events"
 
-func (p *ProjectLake) bindQueryOwnedViews(ctx context.Context, conn *sql.Conn, window *QueryTimeRange, person, projectViews bool) (func(), error) {
+func (p analyticalProject) bindQueryOwnedViews(ctx context.Context, conn *sql.Conn, window *QueryTimeRange, person, projectViews bool) (func(), error) {
 	s := p.sharedStore
-	m := s.queryOwned.get(p.projectID)
+	m := p.manifest
 	if m == nil || m.head.scope != p.query.head.scope {
 		return nil, errQueryOwnedMetadata
 	}
@@ -171,15 +171,15 @@ var queryOwnedSQLTypes = map[string]string{
 	"timestamptz": "TIMESTAMPTZ", "uint64": "UBIGINT", "uint8": "UTINYINT",
 }
 
-func (p *ProjectLake) analyticalSQL(statement string) string {
-	if p.query != nil && p.query.owned {
+func (p analyticalProject) analyticalSQL(statement string) string {
+	if p.manifest != nil {
 		return strings.ReplaceAll(statement, "lake.current_events", queryOwnedEventsTable)
 	}
 	return statement
 }
 
-func (p *ProjectLake) beginAnalyticalRead(ctx context.Context) (*sql.Tx, func(), error) {
-	if p.query == nil || !p.query.owned {
+func (p analyticalProject) beginAnalyticalRead(ctx context.Context) (*sql.Tx, func(), error) {
+	if p.manifest == nil {
 		tx, err := p.DB.BeginTx(ctx, nil)
 		return tx, func() {}, err
 	}

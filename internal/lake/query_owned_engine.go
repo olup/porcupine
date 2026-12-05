@@ -2,29 +2,72 @@ package lake
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 )
 
-func (r *HostedReader) leaseQueryOwned(ctx context.Context, project string) (*ProjectLake, func(), error) {
-	manifest := r.store.queryOwned.get(project)
-	if manifest == nil {
+func (r *HostedReader) leaseInteractive(ctx context.Context, project string) (analyticalProject, func(), error) {
+	if r.store.queryOwned == nil {
+		return attachedProjectLease(r.leaseDuckLakeQuery)(ctx, project)
+	}
+	manifest, err := r.store.awaitQueryOwnedManifest(ctx, project)
+	if err != nil {
 		HostedQueryPhase(ctx, "query_owned_metadata_unavailable", 0)
-		return nil, nil, errQueryOwnedMetadata
+		if ctx.Err() != nil {
+			return analyticalProject{}, nil, ctx.Err()
+		}
+		switch {
+		case errors.Is(err, errQueryOwnedUnsupported):
+			return r.leaseQueryOwnedFallback(ctx, project, queryOwnedFallbackUnsupported)
+		case errors.Is(err, errQueryOwnedCapacity):
+			return r.leaseQueryOwnedFallback(ctx, project, queryOwnedFallbackCapacity)
+		case errors.Is(err, ErrHostedProjectNotReady):
+			return r.leaseQueryOwnedFallback(ctx, project, queryOwnedFallbackNotReady)
+		default:
+			return analyticalProject{}, nil, err
+		}
+	}
+	// DuckDB's local views pin all their files together. Keep the streamable
+	// DuckLake path available for projects that cannot fit on this worker.
+	if !manifest.fitsParquetCache(r.store.queryParquet.maxBytes) {
+		return r.leaseQueryOwnedFallback(ctx, project, queryOwnedFallbackParquetCapacity)
 	}
 	HostedQueryPhase(ctx, "query_owned_metadata_hit", 0)
 	HostedQueryPhase(ctx, "engine_lease", 0)
 	// The engine holds no catalog state. A query binds its own immutable
 	// manifest on the leased connection, and warm engines span commits.
-	p, release, err := r.store.leaseHostedQueryEngine(ctx, hostedQueryHead{scope: manifest.head.scope})
+	p, release, err := r.store.leaseHostedQueryEngine(ctx, hostedQueryHead{scope: manifest.head.scope}, true)
 	if err != nil {
-		return nil, nil, err
+		return analyticalProject{}, nil, err
 	}
-	return p, func() {
+	return analyticalProject{ProjectLake: p, manifest: manifest}, func() {
 		HostedQueryPhase(ctx, "engine_release", p.engineID)
 		release()
 	}, nil
+}
+
+func (r *HostedReader) leaseQueryOwnedFallback(ctx context.Context, project string, reason queryOwnedFallbackReason) (analyticalProject, func(), error) {
+	r.store.observeQueryOwnedFallback(reason)
+	HostedQueryPhase(ctx, "query_owned_metadata_fallback", 0)
+	return attachedProjectLease(r.leaseDuckLakeQuery)(ctx, project)
+}
+
+func (m *queryOwnedManifest) fitsParquetCache(remaining int64) bool {
+	for _, file := range m.files {
+		if file.size > remaining {
+			return false
+		}
+		remaining -= file.size
+		for _, ref := range file.deletes {
+			if ref.size > remaining {
+				return false
+			}
+			remaining -= ref.size
+		}
+	}
+	return true
 }
 
 func (s *DuckLakeStore) prepareQueryOwnedEngine(ctx context.Context, p *ProjectLake) (*ProjectLake, error) {
@@ -33,7 +76,7 @@ func (s *DuckLakeStore) prepareQueryOwnedEngine(ctx context.Context, p *ProjectL
 		return nil, err
 	}
 	catalogID := SharedNativeCatalogID(s.Config.SharedSourceID, p.projectID)
-	localDir := s.queryParquet.queryOwnedProjectDir(catalogID)
+	localDir := s.queryParquet.projectDir(catalogID)
 	if err := os.MkdirAll(localDir, 0700); err != nil {
 		return nil, err
 	}

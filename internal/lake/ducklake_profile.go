@@ -48,7 +48,7 @@ SELECT id,uuid,timestamp,timestamp_ms,received_at,
  ORDER BY timestamp_ms DESC,sort_id DESC`
 
 func (s *DuckLakeStore) Profile(ctx context.Context, project string, options EventProfileOptions, asOf time.Time) (EventProfileRead, error) {
-	return profileProject(ctx, s.LeaseProject, project, options, asOf)
+	return profileProject(ctx, attachedProjectLease(s.LeaseProject), project, options, asOf)
 }
 
 func profileProject(ctx context.Context, lease analyticalProjectLease, project string, options EventProfileOptions, asOf time.Time) (EventProfileRead, error) {

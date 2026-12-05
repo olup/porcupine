@@ -241,6 +241,8 @@ for labeling. Recognized values are `trends`, `funnel`, `retention`, and
 
 `porcupine_hosted_query_engines_total{outcome}` counts warm and cold engine leases, evictions, and completed background preparations. Its outcomes are `warm`, `cold`, `evicted`, and `preopened`.
 
+`porcupine_hosted_query_owned_fallbacks_total{reason}` counts reads routed from the in-memory manifest reader to DuckLake. The reasons are `unsupported_layout`, `manifest_capacity`, `parquet_cache_capacity`, and `project_not_ready`.
+
 `porcupine_query_watchdog_firings_total{operation}` counts execution scopes
 that reach their watchdog deadline. `porcupine_query_project_recoveries_total`
 counts quarantines that clear. `porcupine_query_unhealthy_projects` reports

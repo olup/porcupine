@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/olup/porcupine/internal/event"
+	"golang.org/x/sync/errgroup"
 )
 
 func TestDuckLakeS3SharedPostgresQueryOwnedRound7(t *testing.T) {
@@ -34,6 +35,11 @@ func TestDuckLakeS3SharedPostgresQueryOwnedRound7(t *testing.T) {
 		writeQueryOwnedRound7(t, ctx, writer, project, `INSERT INTO lake.identity_profiles (identified_id,version,traits,is_identified) VALUES (?,1,?,true)`, project+"-person", `{"fixture":"`+project+`"}`)
 	}
 	baseline, owned := openQueryOwnedRound7Reader(t, config, false), openQueryOwnedRound7Reader(t, config, true)
+	for _, project := range projects {
+		if _, err := owned.store.awaitQueryOwnedManifest(ctx, project); err != nil {
+			t.Fatalf("hydrate seed project %s: %v", project, err)
+		}
+	}
 	refresh := func() {
 		t.Helper()
 		if err := owned.store.refreshQueryOwnedMetadata(ctx); err != nil {
@@ -105,6 +111,22 @@ func TestDuckLakeS3SharedPostgresQueryOwnedRound7(t *testing.T) {
 	}
 
 	week := 7 * 24 * time.Hour
+	contract := readLakeSQLContract(t)
+	if len(contract.Tables) == 0 {
+		t.Fatal("public SQL contract has no tables")
+	}
+	checkPublicRelations := func(stage, project string) {
+		t.Helper()
+		for _, table := range contract.Tables {
+			q := queryOwnedRound7Query{
+				name:          "public relation " + table.Name,
+				statement:     `SELECT * FROM "` + strings.ReplaceAll(table.Name, `"`, `""`) + `"`,
+				unorderedTies: true,
+			}
+			got, _, _ := compare(stage, project, q, week, false)
+			assertSQLContractColumns(t, q.name, got.Meta, table.Columns)
+		}
+	}
 	for _, q := range queries {
 		for _, reader := range []*HostedReader{baseline, owned} {
 			if !reader.RecycleEngine(ctx, projects[0]) {
@@ -131,6 +153,7 @@ func TestDuckLakeS3SharedPostgresQueryOwnedRound7(t *testing.T) {
 		}
 	}
 	for _, project := range projects {
+		checkPublicRelations("seed", project)
 		for _, window := range []time.Duration{time.Hour, 24 * time.Hour, week} {
 			for _, q := range queries {
 				compare("seed", project, q, window, false)
@@ -167,6 +190,7 @@ FROM events GROUP BY project_id`,
 		refresh()
 		checkProjects(stage, expected)
 		for _, project := range projects {
+			checkPublicRelations(stage, project)
 			for _, q := range queries {
 				compare(stage, project, q, week, false)
 			}
@@ -211,6 +235,41 @@ FROM events GROUP BY project_id`,
 	writeQueryOwnedRound7(t, ctx, writer, selected, `DELETE FROM lake.current_events`)
 	expected[0] = 0
 	checkStage("whole-file retirement")
+}
+
+func TestDuckLakeS3SharedPostgresQueryOwnedColdPanelBurst(t *testing.T) {
+	t.Parallel()
+	skipInShort(t)
+	ctx, writer, _, config := sharedNativeStores(t)
+	reader := openQueryOwnedRound7Reader(t, config, true)
+	if err := reader.store.refreshQueryOwnedMetadata(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const project = "cold-panels"
+	newCompactionTestProject(t, writer, config.SharedSourceID, project)
+	anchor := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
+	writeQueryOwnedRound7(t, ctx, writer, project, queryOwnedRound7Seed, 0, 120, 7, anchor, project)
+	if reader.store.queryOwned.get(project) != nil {
+		t.Fatal("cold project already has a manifest")
+	}
+
+	var panels errgroup.Group
+	start := make(chan struct{})
+	for panel := range 8 {
+		panels.Go(func() error {
+			<-start
+			var trace queryOwnedRound7Trace
+			result, err := reader.Query(WithHostedQueryTrace(ctx, trace.mark), project, `SELECT count(*) AS total FROM events`, nil, DefaultQueryExecutionLimits())
+			if err != nil || len(result.Data) != 1 || string(result.Data[0]["total"]) != `"120"` || !trace.has("query_owned_metadata_hit") {
+				return fmt.Errorf("panel %d returned %v, error %v, phases %v", panel, result.Data, err, trace.phases)
+			}
+			return nil
+		})
+	}
+	close(start)
+	if err := panels.Wait(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestDuckLakeS3SharedPostgresQueryOwnedEncryptedDelete(t *testing.T) {
@@ -288,6 +347,9 @@ func TestDuckLakeS3SharedPostgresQueryOwnedDirectCompaction(t *testing.T) {
 	assertRead(sibling.Key.ProjectID, "batch-3-first", "batch-3-second")
 	before := store.queryOwned.get(project)
 	peer := store.queryOwned.get(sibling.Key.ProjectID)
+	if before == nil || peer == nil {
+		t.Fatal("selected and sibling reads did not hydrate their manifests")
+	}
 	plan := compactionTestPlan(t, store, selected, "current_events", "1")
 	assertCompactionTestSuccess(t, store.compactHostedGroup(ctx, coordinator, nil, []hostedCompactionPlan{plan})[0], 3)
 	after := store.queryOwned.get(project)
@@ -328,7 +390,7 @@ func openQueryOwnedRound7Reader(t *testing.T, config DuckLakeConfig, owned bool)
 	config.Directory = t.TempDir()
 	config.Hosted = true
 	config.QueryParquetCacheMB = 8
-	config.QueryOwnedMetadata = owned
+	config.QueryOwnedMetadata = &owned
 	config.QueryOwnedPollInterval = time.Hour
 	store, err := NewDuckLake(config)
 	if err != nil {

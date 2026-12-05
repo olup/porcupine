@@ -56,10 +56,13 @@ type hostedCaptureProject struct {
 type hostedCaptureUsage [2]int64
 
 type hostedCaptureCache struct {
-	db      *sql.DB
-	metrics *operationalMetrics
-	clock   func() time.Time
-	dsn     string
+	db                *sql.DB
+	metrics           *operationalMetrics
+	clock             func() time.Time
+	dsn               string
+	prefillLegacyKeys bool
+	queryAPIResource  string
+	queryMCPResource  string
 
 	mu            sync.RWMutex
 	version       int64
@@ -80,29 +83,47 @@ func (c *hostedCaptureCache) refresh(ctx context.Context) error {
 	month, _ := tenantMonth(started.UTC())
 	c.mu.RLock()
 	version, generation := c.version, c.generation
+	initial, legacy, serviceKeys := 0, 0, 0
+	if c.checked.IsZero() {
+		initial = 1
+	}
+	if c.prefillLegacyKeys {
+		legacy = 1
+	}
+	if c.queryAPIResource != "" || c.queryMCPResource != "" {
+		serviceKeys = 1
+	}
 	refreshUsage := 0
 	if c.usageMonth != month || started.Sub(c.usageAt) >= hostedPolicyRefreshInterval {
 		refreshUsage = 1
 	}
 	c.mu.RUnlock()
 
-	// The CASE keeps ordinary polls to one row. The same snapshot provides
-	// quota counters after a policy change or when the monthly sample is due.
-	var raw []byte
+	// The version, quotas and query prefill share one MVCC snapshot. Unchanged
+	// polls skip the prefill scans and read quotas only when due.
+	var usageJSON, projectsJSON, keysJSON, serviceKeysJSON []byte
 	var cookielessDay string
 	err := c.db.QueryRowContext(ctx, `SELECT v.version,coalesce((SELECT max(day) FROM shared_cookieless_keys),''),CASE WHEN $1 IS DISTINCT FROM v.version OR $2=1 THEN
 		(SELECT coalesce(jsonb_object_agg(t.id,jsonb_build_array(coalesce(u.accepted_events,0),coalesce(u.accepted_exceptions,0))),'{}')
 		 FROM tenants t LEFT JOIN tenant_usage u ON u.tenant_id=t.id AND u.period_start=$3
-		 WHERE t.ingestion_monthly_events IS NOT NULL OR t.ingestion_monthly_exceptions IS NOT NULL) END
-		FROM hosted_capture_version v WHERE id=1`, pgx.QueryExecModeExec, version, refreshUsage, month.Format(time.RFC3339)).Scan(&version, &cookielessDay, &raw)
+		 WHERE t.ingestion_monthly_events IS NOT NULL OR t.ingestion_monthly_exceptions IS NOT NULL) END,
+		CASE WHEN $4=1 OR $1 IS DISTINCT FROM v.version THEN `+hostedQueryProjectPrefillSQL+` END,
+		CASE WHEN $5=1 AND ($4=1 OR $1 IS DISTINCT FROM v.version) THEN `+hostedQueryLegacyKeyPrefillSQL+` END,
+		CASE WHEN $8=1 AND ($4=1 OR $1 IS DISTINCT FROM v.version) THEN `+hostedQueryServiceKeyPrefillSQL+` END
+		FROM hosted_capture_version v WHERE id=1`, pgx.QueryExecModeExec, version, refreshUsage, month.Format(time.RFC3339),
+		initial, legacy, hostedQueryPrefillProjects, hostedQueryPrefillKeys, serviceKeys).Scan(&version, &cookielessDay, &usageJSON, &projectsJSON, &keysJSON, &serviceKeysJSON)
 	if err != nil {
 		return err
 	}
 	var usage map[string]hostedCaptureUsage
-	if raw != nil {
-		if err := json.Unmarshal(raw, &usage); err != nil {
+	if usageJSON != nil {
+		if err := json.Unmarshal(usageJSON, &usage); err != nil {
 			return err
 		}
+	}
+	prefill, err := c.prefillQueryAuthority(projectsJSON, keysJSON, serviceKeysJSON)
+	if err != nil {
+		return err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -115,6 +136,9 @@ func (c *hostedCaptureCache) refresh(ctx context.Context) error {
 	if c.version != version {
 		c.generation++
 		clear(c.entries)
+	}
+	for key, authority := range prefill {
+		c.cacheAuthority(key, authority)
 	}
 	if usage != nil {
 		c.usage, c.usageAt, c.usageMonth = usage, started, month
@@ -276,18 +300,23 @@ func (c *hostedCaptureCache) resolveAuthority(ctx context.Context, key hostedCap
 		if cacheable {
 			c.mu.Lock()
 			if c.generation == lease.generation {
-				if _, alreadyCached := c.entries[key]; !alreadyCached && len(c.entries) == hostedCaptureCacheEntries {
-					for previous := range c.entries {
-						delete(c.entries, previous)
-						break
-					}
-				}
-				c.entries[key] = value
+				c.cacheAuthority(key, value)
 			}
 			c.mu.Unlock()
 		}
 	}
 	return value, lease, nil
+}
+
+// cacheAuthority is called with c.mu held.
+func (c *hostedCaptureCache) cacheAuthority(key hostedCaptureKey, value hostedCaptureAuthority) {
+	if _, alreadyCached := c.entries[key]; !alreadyCached && len(c.entries) == hostedCaptureCacheEntries {
+		for previous := range c.entries {
+			delete(c.entries, previous)
+			break
+		}
+	}
+	c.entries[key] = value
 }
 
 func earlierCaptureDeadline(a, b time.Time) time.Time {

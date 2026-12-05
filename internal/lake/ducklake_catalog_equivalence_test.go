@@ -180,7 +180,7 @@ func TestDuckLakeS3SharedPostgresHostedCatalogProjectIsolation(t *testing.T) {
 	assertCatalogIsolated(t, reader.Catalog, reader.lease, "catalog-b", "b-only", "a-only")
 }
 
-func assertCatalogIsolated(t *testing.T, catalog func(context.Context, EventCatalogInput) (EventCatalog, error), lease analyticalProjectLease, project, own, other string) {
+func assertCatalogIsolated(t *testing.T, catalog func(context.Context, EventCatalogInput) (EventCatalog, error), lease projectLakeLease, project, own, other string) {
 	t.Helper()
 	all := assertCatalogMatchesEventsView(t, catalog, lease, EventCatalogInput{ID: project})
 	if len(all.Events) != 1 || all.Events[0].Event != own {
@@ -192,7 +192,7 @@ func assertCatalogIsolated(t *testing.T, catalog func(context.Context, EventCata
 	}
 }
 
-func assertCatalogMatchesEventsView(t *testing.T, catalog func(context.Context, EventCatalogInput) (EventCatalog, error), lease analyticalProjectLease, input EventCatalogInput) EventCatalog {
+func assertCatalogMatchesEventsView(t *testing.T, catalog func(context.Context, EventCatalogInput) (EventCatalog, error), lease projectLakeLease, input EventCatalogInput) EventCatalog {
 	t.Helper()
 	want := legacyDuckLakeCatalog(t, lease, input)
 	got, err := catalog(t.Context(), input)
@@ -207,7 +207,7 @@ func assertCatalogMatchesEventsView(t *testing.T, catalog func(context.Context, 
 	return got
 }
 
-func legacyDuckLakeCatalog(t *testing.T, lease analyticalProjectLease, input EventCatalogInput) EventCatalog {
+func legacyDuckLakeCatalog(t *testing.T, lease projectLakeLease, input EventCatalogInput) EventCatalog {
 	t.Helper()
 	input, err := NormalizeCatalogInput(input)
 	if err != nil {

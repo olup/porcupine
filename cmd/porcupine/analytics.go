@@ -17,7 +17,9 @@ func (s settings) analyticsConfiguration() (*lakeapi.DuckLakeConfig, error) {
 	if directory == "" && s.get("PORCUPINE_PROFILE") != "hosted" {
 		directory = defaultAnalyticsDirectory(s.get("PORCUPINE_DB"))
 	}
-	config := &lakeapi.DuckLakeConfig{Directory: directory, S3: remote}
+	config := &lakeapi.DuckLakeConfig{
+		Directory: directory, S3: remote, Hosted: s.get("PORCUPINE_PROFILE") == "hosted",
+	}
 	if raw := s.get("PORCUPINE_DUCKLAKE_ENCRYPTED"); raw != "" {
 		encrypted, err := strconv.ParseBool(raw)
 		if err != nil {
@@ -31,7 +33,7 @@ func (s settings) analyticsConfiguration() (*lakeapi.DuckLakeConfig, error) {
 		if err != nil {
 			return nil, errors.New("invalid " + queryOwnedMetadataSetting)
 		}
-		config.QueryOwnedMetadata = enabled
+		config.QueryOwnedMetadata = &enabled
 	}
 	config.PostgresURL, err = s.secretSetting("PORCUPINE_DUCKLAKE_POSTGRES_URL")
 	if err != nil {
