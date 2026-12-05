@@ -94,7 +94,7 @@ func (c *directCatalog) stage(ctx context.Context, name string, rows [][]any) (d
 	return c.stageParquet(ctx, table, table.columns, rows, nil, false)
 }
 
-func (c *directCatalog) stageParquet(ctx context.Context, table *directTable, columns []directColumn, rows [][]any, partitions []string, deletion bool) (directFile, error) {
+func (c *directCatalog) stageParquet(ctx context.Context, table *directTable, columns []directColumn, rows [][]any, partitions []string, deletion bool, rowGroupRows ...int64) (directFile, error) {
 	limit := int64(maxDirectStagedBytes)
 	if c.bufferBudget != nil {
 		limit = min(limit, c.stageLimit)
@@ -105,7 +105,7 @@ func (c *directCatalog) stageParquet(ctx context.Context, table *directTable, co
 	if c.stats != nil && c.stats.timing != nil {
 		started = time.Now()
 	}
-	f, err := encodeDirectParquet(ctx, columns, rows, &buf)
+	f, err := encodeDirectParquet(ctx, columns, rows, &buf, rowGroupRows...)
 	if !started.IsZero() {
 		c.stats.timing.Encode += time.Since(started)
 	}
@@ -221,7 +221,10 @@ func (c *directCatalog) releaseBuffers() {
 	}
 }
 
-func encodeDirectParquet(ctx context.Context, columns []directColumn, rows [][]any, buf *directParquetBuffer) (directFile, error) {
+func encodeDirectParquet(ctx context.Context, columns []directColumn, rows [][]any, buf *directParquetBuffer, rowGroupRows ...int64) (directFile, error) {
+	if len(rowGroupRows) > 1 || len(rowGroupRows) == 1 && (rowGroupRows[0] < 1 || rowGroupRows[0] > 1_048_576) {
+		return directFile{}, errors.New("invalid direct Parquet row-group length")
+	}
 	if len(rows) == 0 || len(columns) == 0 {
 		return directFile{}, errors.New("direct live writer must stage nonempty rows")
 	}
@@ -282,7 +285,11 @@ func encodeDirectParquet(ctx context.Context, columns []directColumn, rows [][]a
 	if err := buf.reserve(4); err != nil {
 		return directFile{}, err
 	}
-	props := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))
+	options := []parquet.WriterProperty{parquet.WithCompression(compress.Codecs.Snappy)}
+	if len(rowGroupRows) == 1 {
+		options = append(options, parquet.WithMaxRowGroupLength(rowGroupRows[0]))
+	}
+	props := parquet.NewWriterProperties(options...)
 	writer, err := pqarrow.NewFileWriter(schema, buf, props, pqarrow.DefaultWriterProps())
 	if err != nil {
 		return directFile{}, err
