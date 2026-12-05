@@ -603,11 +603,19 @@ func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, i
 		"SET TimeZone='UTC'",
 		"SET temp_directory=" + LakeLiteral(filepath.Join(directory, "temp")),
 		"SET max_temp_directory_size='256MiB'",
-		attach,
 	} {
 		if _, err = db.ExecContext(ctx, statement); err != nil {
 			return fail(err)
 		}
+	}
+	if s.SharedCatalog != nil {
+		HostedQueryPhase(ctx, "engine_attach_postgres", engineID)
+	}
+	if _, err = db.ExecContext(ctx, attach); err != nil {
+		return fail(err)
+	}
+	if s.SharedCatalog != nil {
+		HostedQueryPhase(ctx, "engine_validate_catalog", engineID)
 	}
 	if existingOnly {
 		err = validateExistingHostedCatalog(ctx, db, catalogID)

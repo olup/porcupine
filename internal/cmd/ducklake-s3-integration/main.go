@@ -182,6 +182,7 @@ func run(ctx context.Context, useTLS bool, suite, pattern string, race bool, tim
 	arguments = []string{"test", "./internal/porcupine", "./internal/catalog", "./internal/lake", "./internal/auth", "./internal/output"}
 	if suite == testfixtures.Shared {
 		arguments = append(arguments, "./internal/usage")
+		arguments = append(arguments, testfixtures.SharedGoTestParallelFlags()...)
 	}
 	arguments = append(arguments, "-run", pattern, "-count=1", "-timeout="+timeout.String(), "-v")
 	if race {

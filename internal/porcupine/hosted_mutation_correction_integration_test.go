@@ -102,14 +102,26 @@ func TestDuckLakeS3SharedPostgresHostedCorrectionRecovery(t *testing.T) {
 	if err != nil || pending.State != "pending" || len(pending.Changes) != 0 {
 		t.Fatal("read pending correction on another worker", pending, err)
 	}
-	for _, uuid := range uuids {
+	for i, uuid := range uuids {
 		visible, pending, err := fb.currentHostedEvent(ctx, project, uuid)
 		if err != nil || !pending || visible.Revision != 1 || string(visible.Properties) != string(corrected) {
 			t.Fatal("pending event omitted the correction", visible, pending, err)
 		}
-		native, err := fb.native.LoadHostedEvent(ctx, scope, uuid)
-		if err != nil || native.Revision != 0 || string(native.Properties) != "{}" {
-			t.Fatal("acceptance changed an event before the native commit", native, err)
+		var phase string
+		var opened bool
+		traced := lakeapi.WithHostedQueryTrace(ctx, func(name string, _ uint64) {
+			phase = name
+			opened = opened || name == "engine_publish"
+		})
+		native, err := fb.native.LoadHostedEvent(traced, scope, uuid)
+		if err != nil {
+			t.Fatalf("read native event %s on the second worker before the commit (engine phase %q): %v", uuid, phase, err)
+		}
+		if i == 0 && !opened {
+			t.Fatalf("first native read did not open the second worker's engine (engine phase %q)", phase)
+		}
+		if native.Revision != 0 || string(native.Properties) != "{}" {
+			t.Fatalf("acceptance changed native event %s before the commit: revision=%d properties=%s", uuid, native.Revision, native.Properties)
 		}
 	}
 	other, pendingEvent, err := fb.currentHostedEvent(ctx, project, untouched)

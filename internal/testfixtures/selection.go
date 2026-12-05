@@ -26,6 +26,12 @@ var suites = [...]struct {
 	{Shared, regexp.MustCompile("^(TestShared|TestDuckLakeS3SharedPostgres)"), []Fixture{S3, Postgres}},
 }
 
+// SharedGoTestParallelFlags fixes the number of tests sharing the PostgreSQL
+// fixture independently of the runner's CPU count.
+func SharedGoTestParallelFlags() []string {
+	return []string{"-p=4", "-parallel=4"}
+}
+
 func Pattern(suite string) (string, error) {
 	for _, candidate := range suites {
 		if candidate.name == suite {
