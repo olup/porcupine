@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+## 0.33.0
+
+- Hosted interactive SQL, catalog, and profile queries use validated worker-owned file manifests and local Parquet by default when the Parquet cache is enabled. Once a manifest is ready, even a cold native query engine opens without a DuckLake attachment or PostgreSQL read. Concurrent first reads share hydration. Local commits update or refresh their manifest, and other workers reconcile at the live flush interval. Unsupported layouts and capacity limits fall back to DuckLake per project. Set `PORCUPINE_DUCKLAKE_QUERY_OWNED_METADATA=false` to use the DuckLake reader for every project. [Hosted query caches](docs/reference/shared-deployment.md#hosted-query-caches) · [PR #251](https://github.com/olup/porcupine/pull/251)
+- Hosted authority refreshes prefill eligible project policies, legacy keys, and native service credentials. Service credentials retain their API or MCP audience. Signed credentials retain normal verification. PostgreSQL still grants new tenant permits and project activity tickets.
+- Prometheus reports worker-owned manifest availability and view binding in query phase metrics, and counts DuckLake fallback attempts by reason. [Metrics](docs/reference/observability.md#read-the-dashboard)
+- Shared PostgreSQL integration tests use explicit concurrency and connection budgets, and verify replay UUIDs before switching live writers. [PR #252](https://github.com/olup/porcupine/pull/252)
+- The public SQL contract, storage schemas, and standalone defaults are unchanged. Drain and restart the hosted fleet. Mixed-version operation has not been verified. [Upgrade from v0.32.0](docs/hosting.md#upgrade-from-v0320)
+
+### Paired OVH benchmark measurements
+
+Each arm ran once on the same two-vCPU worker with a 2 GiB cgroup limit, a separate PostgreSQL VM, and OVH S3. Both arms verified a seed of 3.6 million events across 100 projects. After one minute of warm-up, the q2 workload offered 1,000 capture events/s and two scheduled queries/s for five minutes, with three additional eight-panel dashboard bursts. Query latencies cover successful scheduled requests. PostgreSQL statement rates include all measured worker activity.
+
+| q2 metric | Main `675acf9` | Candidate `78a78ff` |
+| --- | ---: | ---: |
+| Query success | 535/624 | 614/624 |
+| Query p50 | 985 ms | 442 ms |
+| Query p95 | 3,748 ms | 2,293 ms |
+| Dashboards under 2 s | 2/3 | 3/3 |
+| Query HTTP 503s | 0 | 0 |
+| PostgreSQL statements/s | 50.34 | 24.36 |
+| Capture acknowledged by cutoff | 296,234/300,000 | 297,731/300,000 |
+
+A separate ten-minute crowded dashboard run completed none of 500 dashboard openings on either build. The candidate returned zero scheduled query 503s but refused 3,800 of 4,300 queries with `worker_limited`. These are single paired runs, not throughput guarantees. [Measurement details](https://github.com/olup/porcupine/pull/251)
+
 ## 0.32.0
 
 - Hosted workers reuse capture authority in memory and group ready projects into flush trains. The durable default remains 30 seconds, with early departures under queue pressure. In the focused PostgreSQL and S3 fixture, warm capture used zero PostgreSQL exchanges. Warm ordinary trains with one or two projects used two exchanges on one connection to reserve work before S3 uploads and publish the catalog, UUID index, checkpoint, and usage afterward. Cold catalogs, recovery, identity work, and live outputs can require extra exchanges. Durable capture still acknowledges the complete SQLite journal commit. [Hosted writer settings](docs/reference/shared-deployment.md#choose-the-hosted-live-writer) · [PR #244](https://github.com/olup/porcupine/pull/244)
