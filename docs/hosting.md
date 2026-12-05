@@ -1,6 +1,6 @@
 # Host Porcupine
 
-Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.32.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
+Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.33.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
 
 <a id="choose-a-storage-mode"></a>
 
@@ -63,6 +63,21 @@ Review [persistent storage and memory settings](reference/hosting-options.md#per
 ## Upgrade
 
 Follow the steps for your installed version.
+
+### Upgrade from v0.32.0
+
+v0.33.0 applies no migrations. The control schemas, native registry, worker journals, analytical layouts, and public SQL contract are unchanged. Restart standalone instances on the new image.
+
+Hosted interactive queries use worker-owned metadata by default when the Parquet cache is enabled. Unsupported project catalogs still use the DuckLake reader. Remote writes may become visible on another worker only after catalog reconciliation. Set `ducklake.query_owned_metadata: false` or `PORCUPINE_DUCKLAKE_QUERY_OWNED_METADATA=false` to keep the previous query path. [Hosted query caches](reference/shared-deployment.md#hosted-query-caches)
+
+Use a fleet-wide restart rather than a rolling upgrade. Mixed-version operation has not been verified.
+
+1. Pause producers and drain every hosted worker. Verify accepted events in SQL and resolve any drain or recovery errors before continuing.
+2. Stop the v0.32.0 fleet. Take a complete recovery point covering PostgreSQL, S3, and persistent worker journals. Keep the old image and configuration. [Hosted recovery](reference/shared-deployment.md#recovery-and-retention)
+3. Run `porcupine config check` with the new image. Start v0.33.0 using the existing storage and, in durable mode, the same journal volumes.
+4. Wait for readiness. Verify ingestion, query visibility on each worker, and progress of existing import jobs before restoring normal traffic. [Verify delivery](reference/instance-status.md#verify-delivery-before-routing-traffic)
+
+To switch back to the DuckLake reader, disable worker-owned metadata and restart the workers. To return to v0.32.0, drain and stop the v0.33.0 fleet and restart on the previous image and configuration with the same storage. No schema restore is required. Remove the new query metadata setting and its environment override before starting an older server.
 
 ### Upgrade from v0.31.1
 

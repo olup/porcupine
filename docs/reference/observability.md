@@ -230,6 +230,8 @@ reached. Compare phase sums over the same scrape window.
 | `admission_queue_wait` | Time to acquire a worker slot, including time spent waiting before a refusal. |
 | `engine_open`, `engine_open_wait` | Time to open an analytical engine or wait for another request to open it. |
 | `catalog_cache_fill`, `catalog_cache_refresh` | Time to build or refresh the local DuckLake catalog copy. |
+| `query_owned_metadata_hit`, `query_owned_metadata_unavailable` | Worker-owned manifest available or unavailable for the read. |
+| `query_owned_bind` | Stage and pin local Parquet files and bind the query views. |
 | `native_execute` | DuckDB execution, including storage reads and any catalog I/O DuckDB performs during execution. |
 | `result_encoding` | Result size checks and HTTP response serialization. |
 
@@ -241,7 +243,7 @@ for labeling. Recognized values are `trends`, `funnel`, `retention`, and
 
 `porcupine_hosted_query_engines_total{outcome}` counts warm and cold engine leases, evictions, and completed background preparations. Its outcomes are `warm`, `cold`, `evicted`, and `preopened`.
 
-`porcupine_hosted_query_owned_fallbacks_total{reason}` counts reads routed from the in-memory manifest reader to DuckLake. The reasons are `unsupported_layout`, `manifest_capacity`, `parquet_cache_capacity`, and `project_not_ready`.
+`porcupine_hosted_query_owned_fallbacks_total{reason}` counts fallback attempts from the in-memory manifest reader to DuckLake, including attempts whose fallback read fails. The reasons are `unsupported_layout`, `manifest_capacity`, `parquet_cache_capacity`, and `project_not_ready`.
 
 `porcupine_query_watchdog_firings_total{operation}` counts execution scopes
 that reach their watchdog deadline. `porcupine_query_project_recoveries_total`

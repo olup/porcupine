@@ -6,6 +6,7 @@ Start with the [product guides](../README.md) to use Porcupine. Measurements app
 
 - [Native ownership boundaries](native-only-architecture.md)
 - [Hosted architecture](hosted-architecture.md)
+- [Worker-owned query metadata](query-owned-metadata.md)
 - [Replaceable built-ins and the commercial control plane](control-plane-contracts.md)
 - [Tenant budgets](tenant-budget-design.md)
 - [Export design](export-design.md)
