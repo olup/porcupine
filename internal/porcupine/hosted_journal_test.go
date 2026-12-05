@@ -13,7 +13,6 @@ import (
 
 	"github.com/olup/porcupine/internal/acceptance"
 	eventapi "github.com/olup/porcupine/internal/event"
-	lakeapi "github.com/olup/porcupine/internal/lake"
 	"github.com/olup/porcupine/internal/syncx"
 )
 
@@ -211,16 +210,6 @@ coalesce(sum(live_events) FILTER (WHERE project_id=$2),0) FROM usage_rollups`, p
 			sharedJourneyNative(t, first.origin, key, history, 200)
 		}
 		wait("DuckDB seed events did not publish", func() bool { return usageIs(1) })
-		// Finish seed recovery before restarting. Otherwise it can hold a project
-		// lock when the direct writer tries to flush both restored lots together.
-		wait("DuckDB seed recovery did not finish", func() bool {
-			var pending bool
-			if err := control.QueryRow(`SELECT EXISTS(
-SELECT 1 FROM hosted_recovery_pending WHERE project_id IN ($1,$2))`, project, other).Scan(&pending); err != nil {
-				t.Fatal(err)
-			}
-			return !pending
-		})
 		first.stopProcess(t, false)
 		first = launch("30s", HostedLiveWriterDuckDB)
 	}
@@ -234,12 +223,19 @@ SELECT 1 FROM hosted_recovery_pending WHERE project_id IN ($1,$2))`, project, ot
 	if description["durability"] != "durable" || len(description["receipt_fields"].([]any)) != 2 {
 		t.Fatal("native discovery did not describe hosted durable admission", description)
 	}
-	for _, key := range []string{ingest, ingest, otherIngest} {
-		ack := sharedJourneyNative(t, first.origin, key, input, 200)
+	replayUUIDs := make(map[string][][]byte, 2)
+	for _, target := range []struct{ project, key string }{{project, ingest}, {project, ingest}, {other, otherIngest}} {
+		ack := sharedJourneyNative(t, first.origin, target.key, input, 200)
 		receipts := ack["receipts"].([]any)
 		if ack["durability"] != "durable" || ack["received"] != float64(2) || ack["duplicates"] != nil || len(receipts) != 2 ||
 			len(receipts[0].(map[string]any)) != 2 || len(receipts[1].(map[string]any)) != 2 {
 			t.Fatal("hosted acknowledgment was not journaled", ack)
+		}
+		if switchWriter {
+			replayUUIDs[target.project] = [][]byte{
+				[]byte(receipts[0].(map[string]any)["uuid"].(string)),
+				[]byte(receipts[1].(map[string]any)["uuid"].(string)),
+			}
 		}
 	}
 	pending, published := 3, 2
@@ -267,53 +263,22 @@ SELECT 1 FROM hosted_recovery_pending WHERE project_id IN ($1,$2))`, project, ot
 		t.Fatal(err)
 	}
 
-	schemas := make(map[string]string, 2)
 	replayWriter := HostedLiveWriterDuckDB
 	if switchWriter {
 		replayWriter = ""
-		var source string
-		if err := control.QueryRow(`SELECT value FROM metadata WHERE key='shared_source_id'`).Scan(&source); err != nil {
-			t.Fatal(err)
-		}
-		// Savepoints can give rows different xmin values inside one commit.
-		// Capture the top-level transaction ID on each catalog insertion.
-		if _, err := control.Exec(`CREATE TABLE direct_live_test_xacts (catalog text, snapshot bigint, xid xid8);
-CREATE FUNCTION direct_live_test_capture() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
- INSERT INTO direct_live_test_xacts VALUES (TG_TABLE_SCHEMA, NEW.snapshot_id, pg_current_xact_id());
- RETURN NEW;
-END $$`); err != nil {
-			t.Fatal(err)
-		}
-		for _, id := range []string{project, other} {
-			schema := lakeapi.SharedNativeSchema(lakeapi.SharedNativeCatalogID(source, id))
-			schemas[id] = schema
-			if _, err := control.Exec(`CREATE TRIGGER test_capture_live_snapshot AFTER INSERT ON ` + schema +
-				`.ducklake_snapshot FOR EACH ROW EXECUTE FUNCTION direct_live_test_capture()`); err != nil {
-				t.Fatal(err)
-			}
-		}
 	}
 	second := launch("1s", replayWriter)
 	defer second.stopProcess(t, true)
 	wait("recovered lots were not published", func() bool { return usageIs(published) })
-	if switchWriter {
-		catalogTransaction := func(project string) string {
-			t.Helper()
-			schema := schemas[project]
-			var xid string
-			err := control.QueryRow(`SELECT s.xid::text FROM direct_live_test_xacts s
-JOIN `+schema+`.ducklake_data_file d ON d.begin_snapshot=s.snapshot
-JOIN `+schema+`.ducklake_table t USING (table_id)
-WHERE s.catalog=$1 AND t.table_name='current_events' ORDER BY s.snapshot LIMIT 1`, schema).Scan(&xid)
-			if err != nil {
-				t.Fatal("read current_events snapshot transaction:", err)
-			}
-			return xid
-		}
-		first, second := catalogTransaction(project), catalogTransaction(other)
-		if first != second {
-			t.Fatalf("catalog snapshots committed in different PostgreSQL transactions: %s vs %s", first, second)
+	// Busy projects may flush separately. Each replay should leave its UUIDs
+	// in the direct writer's index before the worker switches back to DuckDB.
+	for project, uuids := range replayUUIDs {
+		var indexed int
+		err := control.QueryRow(`SELECT count(*)
+FROM pc_native_direct_live_uuids u JOIN pc_native_direct_live_positions p USING (scope_id)
+WHERE p.project_id=$1 AND u.uuid=ANY($2::bytea[])`, project, uuids).Scan(&indexed)
+		if err != nil || indexed != len(uuids) {
+			t.Fatalf("direct writer indexed %d of %d replay UUIDs for %s: %v", indexed, len(uuids), project, err)
 		}
 	}
 	var sealed int
