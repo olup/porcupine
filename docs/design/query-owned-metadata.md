@@ -2,7 +2,7 @@
 
 Status: worker-owned metadata shipped in v0.33.0. Enabled by default in the hosted profile when the local Parquet cache is enabled. Cached range reads extend that reader. [Configuration and fallback](../reference/shared-deployment.md#hosted-query-caches)
 
-The hosted worker gives DuckDB a project-scoped snapshot using local Parquet files or cached byte ranges. DuckDB still binds and executes the original SQL. PostgreSQL and DuckLake remain the durable catalog and write path. The native reader uses neither during execution once its manifest is ready, even when DuckDB must open a new engine. Capture retains its profile-specific acknowledgment. Imports, exports, and write-side selection keep their existing storage paths.
+The hosted worker gives DuckDB a project-scoped snapshot using local Parquet files or cached byte ranges. DuckDB still binds and executes the original SQL. PostgreSQL and DuckLake remain the durable catalog and write path. The native reader uses neither during execution once its manifest is ready, even when DuckDB must open a new engine. Capture retains its profile-specific acknowledgment. Imports and write-side selection keep their existing storage paths.
 
 ## What the reader takes over
 
@@ -52,6 +52,10 @@ The worker admits up to 256 projects, prioritizing already tracked projects duri
 DuckDB requests the footer and the columns and row groups it needs. The worker aligns partial GETs to 1 MiB blocks, shortening the last block at the end of the object. It combines consecutive missing blocks into a single S3 GET of at most 8 MiB. Each block indexes its covering disk span, so requests with different offsets can reuse the same bytes. Concurrent requests share in-progress fills. Cache entries include the catalog ID, stream incarnation, object identity, and range bounds, and cache data remains ciphertext for encrypted files.
 
 Whole objects and range spans share the existing worker disk cache limit (2 GiB by default). Least-recently-used unpinned entries make room for new downloads. Reserved fills count against the same limit. When concurrent readers occupy the cache, a range request can stream the missing bytes directly from S3 without storing them. If whole-file staging cannot complete but the query still has time, the reader can retry binding with ranges. A worker with a cache smaller than two blocks reduces block size to fit. The worker starts with an empty cache after restart. No extra configuration setting is required.
+
+### Retained export snapshots
+
+Hosted exports and scheduled output windows can use the same worker-owned reader if a fresh manifest exactly matches the catalog identity and DuckLake version recorded at admission. The worker checks the active catalog head before waiting for a manifest. A cold manifest can hydrate on demand within the metadata timeout. If the exact manifest is unavailable, incompatible, or has changed, the export uses the existing DuckLake time-travel path at the recorded version. Failure to bind the worker-owned views can also fall back before streaming starts. A retry never substitutes a newer head. Both paths apply the same SQL policy and stream bounded rows without retaining the full result. Scheduled windows filter by receipt time, excluding imported events; file pruning by event occurrence time does not apply to them.
 
 ### Reusing query results
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -82,5 +83,178 @@ func TestDuckLakeScheduledWindowAtSnapshot(t *testing.T) {
 		})
 	if err != nil || result.Rows != 1 || len(seen) != 1 || seen[0] != "initial" {
 		t.Fatalf("retained window rows=%d seen=%q err=%v", result.Rows, seen, err)
+	}
+}
+
+func TestDuckLakeS3SharedPostgresRetainedExportOwnedSnapshot(t *testing.T) {
+	t.Parallel()
+	skipInShort(t)
+	ctx, writer, baseline, config := sharedNativeStores(t)
+	projects := []string{"export-selected", "export-sibling"}
+	start := time.Date(2026, 11, 13, 10, 0, 1, 0, time.UTC)
+	window := AnalyticalWindow{StartMS: start.UnixMilli(), EndMS: start.Add(time.Minute).UnixMilli()}
+	snapshots := make(map[string]ExportSnapshot)
+	for _, project := range projects {
+		newCompactionTestProject(t, writer, config.SharedSourceID, project)
+		writeQueryOwnedRound7(t, ctx, writer, project, queryOwnedRound7RangeSeed, 0, 120, 7, start, project)
+		writeQueryOwnedRound7(t, ctx, writer, project, "UPDATE lake.current_events SET is_imported=1 WHERE id=2")
+		writeQueryOwnedRound7(t, ctx, writer, project, "UPDATE lake.current_events SET received_at_ms=? WHERE id=3", window.StartMS-1)
+		writeQueryOwnedRound7(t, ctx, writer, project, "UPDATE lake.current_events SET received_at_ms=? WHERE id=4", window.EndMS)
+		writeQueryOwnedRound7(t, ctx, writer, project, "UPDATE lake.current_events SET identity_snapshot='hidden' WHERE id=5")
+		writeQueryOwnedRound7(t, ctx, writer, project, "DELETE FROM lake.current_events WHERE id=6")
+		writeQueryOwnedRound7(t, ctx, writer, project, "INSERT INTO lake.identity_links VALUES ('round12-seed-user-0',?,1)", project+"-person")
+		writeQueryOwnedRound7(t, ctx, writer, project, "INSERT INTO lake.identity_profiles (identified_id,version,traits,is_identified) VALUES (?,1,?,true)", project+"-person", `{"stage":"before"}`)
+		snapshot, err := writer.CaptureExportSnapshot(ctx, project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshots[project] = snapshot
+	}
+	owned := openQueryOwnedRound7RangeReader(t, config, projects...).store
+	if err := owned.refreshQueryOwnedMetadata(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Evict one publication after bootstrap, with polling suspended for an
+	// hour. Its first retained export must hydrate on demand, without a query.
+	owned.queryOwned.invalidate(projects[0])
+	if owned.queryOwned.get(projects[0]) != nil {
+		t.Fatal("expected cold project metadata before export")
+	}
+	type output struct {
+		result ExportStreamResult
+		rows   [][]json.RawMessage
+	}
+	read := func(store *DuckLakeStore, project string, pipeline, person, wantOwned bool) output {
+		t.Helper()
+		var out output
+		var trace queryOwnedRound7Trace
+		traced := WithHostedQueryTrace(ctx, trace.mark)
+		sql := "SELECT id, project_id, uuid"
+		if person {
+			sql += ", person_id, person_properties"
+		}
+		if pipeline {
+			sql += ", CAST($window_start AS BIGINT) AS start_ms, CAST($window_end AS BIGINT) AS end_ms"
+		}
+		sql += " FROM events WHERE event <> $excluded ORDER BY id"
+		callbacks := ExportStreamCallbacks{
+			Columns: func([]AnalyticsResultColumn) error { return nil },
+			Row: func(row []json.RawMessage) error {
+				out.rows = append(out.rows, row)
+				return nil
+			},
+		}
+		var err error
+		params := map[string]string{"excluded": "no-such-event"}
+		if pipeline {
+			out.result, err = store.ExportWindowAtSnapshot(traced, project, sql, params, window, snapshots[project], 4096, callbacks)
+		} else {
+			out.result, err = store.ExportAtSnapshot(traced, project, sql, params, snapshots[project], 4096, callbacks)
+		}
+		if err != nil {
+			t.Fatalf("export %s pipeline=%t person=%t: %v, phases %v", project, pipeline, person, err, trace.phases)
+		}
+		if trace.has("export_query_owned_snapshot") != wantOwned ||
+			trace.has("query_owned_range") != wantOwned || trace.has("export_ducklake_snapshot") == wantOwned {
+			t.Fatalf("wrong export reader: %v", trace.phases)
+		}
+		wantRows := int64(118)
+		if pipeline {
+			wantRows -= 3 // Imported, preceding and exclusive-end receipt rows.
+		}
+		if out.result.Rows != wantRows || len(out.rows) != int(wantRows) {
+			t.Fatalf("unexpected row count %d, want %d", out.result.Rows, wantRows)
+		}
+		for _, row := range out.rows {
+			if string(row[1]) != "\""+project+"\"" {
+				t.Fatalf("unexpected project %s", row[1])
+			}
+		}
+		if person && (string(out.rows[0][3]) != "\""+project+"-person\"" ||
+			string(out.rows[0][4]) != `"{\"stage\":\"before\"}"`) {
+			t.Fatalf("incorrect identity projection: %s %s", out.rows[0][3], out.rows[0][4])
+		}
+		return out
+	}
+	compare := func(project string, pipeline, person, wantOwned bool, expected output) {
+		t.Helper()
+		if got := read(owned, project, pipeline, person, wantOwned); !reflect.DeepEqual(got, expected) {
+			t.Fatalf("owned export differs from retained DuckLake, project=%s pipeline=%t person=%t", project, pipeline, person)
+		}
+	}
+	for _, project := range projects {
+		for _, pipeline := range []bool{false, true} {
+			for _, person := range []bool{false, true} {
+				compare(project, pipeline, person, true, read(baseline, project, pipeline, person, false))
+			}
+		}
+	}
+
+	selected := projects[0]
+	expected := read(baseline, selected, true, true, false)
+	// Force a connection-local view creation failure before any callback.
+	// The retained DuckLake fallback must still emit the admitted data once.
+	p, release, err := (&HostedReader{store: owned}).leaseQueryOwnedManifest(ctx, owned.queryOwned.get(selected))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.DB.SetMaxOpenConns(1)
+	p.DB.SetMaxIdleConns(1)
+	_, err = p.DB.ExecContext(ctx, "CREATE TEMP VIEW _pc_owned_current_events AS SELECT 1")
+	release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fallbackTrace queryOwnedRound7Trace
+	var fallbackCount string
+	var fallbackColumns, fallbackRows int
+	_, err = owned.ExportAtSnapshot(WithHostedQueryTrace(ctx, fallbackTrace.mark), selected,
+		"SELECT count(*) AS total FROM events", nil, snapshots[selected], 1024, ExportStreamCallbacks{
+			Columns: func([]AnalyticsResultColumn) error { fallbackColumns++; return nil },
+			Row: func(row []json.RawMessage) error {
+				fallbackRows++
+				return json.Unmarshal(row[0], &fallbackCount)
+			},
+		})
+	if err != nil || fallbackCount != "118" || fallbackColumns != 1 || fallbackRows != 1 ||
+		!fallbackTrace.has("export_query_owned_snapshot") || !fallbackTrace.has("export_ducklake_snapshot") {
+		t.Fatalf("view setup fallback: count=%q columns=%d rows=%d err=%v phases=%v",
+			fallbackCount, fallbackColumns, fallbackRows, err, fallbackTrace.phases)
+	}
+
+	// Abort during streaming. Cleanup must release the temporary views and
+	// range lease, and must not fall back or invoke the callbacks again.
+	var trace queryOwnedRound7Trace
+	stopped := errors.New("consumer stopped")
+	var columns, rows int
+	_, err = owned.ExportAtSnapshot(WithHostedQueryTrace(ctx, trace.mark), selected,
+		"SELECT uuid, person_id FROM events ORDER BY id", nil, snapshots[selected], 1024, ExportStreamCallbacks{
+			Columns: func([]AnalyticsResultColumn) error { columns++; return nil },
+			Row:     func([]json.RawMessage) error { rows++; return stopped },
+		})
+	if !errors.Is(err, stopped) || columns != 1 || rows != 1 ||
+		!trace.has("export_query_owned_snapshot") || trace.has("export_ducklake_snapshot") {
+		t.Fatalf("aborted export: columns=%d rows=%d err=%v phases=%v", columns, rows, err, trace.phases)
+	}
+	compare(selected, true, true, true, expected)
+
+	// A newer committed head must not substitute its events or identity
+	// projection for the admitted version, even before a poll refreshes it.
+	writeQueryOwnedRound7(t, ctx, writer, selected, "DELETE FROM lake.current_events WHERE id=1")
+	writeQueryOwnedRound7(t, ctx, writer, selected, "UPDATE lake.identity_profiles SET traits='{}'")
+	compare(selected, true, true, false, expected)
+	if err := owned.refreshQueryOwnedMetadata(ctx); err != nil {
+		t.Fatal(err)
+	}
+	compare(selected, true, true, false, expected)
+	compare(projects[1], true, true, true, read(baseline, projects[1], true, true, false))
+
+	// A different catalog's snapshot may never authorize a read of this project.
+	_, err = owned.ExportAtSnapshot(ctx, selected, "SELECT uuid FROM events", nil, snapshots[projects[1]], 1024, ExportStreamCallbacks{
+		Columns: func([]AnalyticsResultColumn) error { t.Fatal("cross-project export emitted columns"); return nil },
+		Row:     func([]json.RawMessage) error { t.Fatal("cross-project export emitted rows"); return nil },
+	})
+	if !errors.Is(err, ErrExportSnapshotUnavailable) {
+		t.Fatalf("cross-project snapshot accepted: %v", err)
 	}
 }

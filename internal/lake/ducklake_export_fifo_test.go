@@ -32,6 +32,45 @@ func TestDuckLakeCopyFIFOProbe(t *testing.T) {
 	t.Logf("native COPY streamed %d bytes", bytes)
 }
 
+func TestDuckLakeCopyFIFOQueryOwnedEngine(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	cache, _ := hostedQueryParquetFixture(t, root, 1<<20)
+	store := &DuckLakeStore{
+		Root: root, Remote: cache.remote, queryParquet: cache,
+		Config: DuckLakeConfig{MemoryLimitMB: 64, Threads: 1},
+	}
+	scope := HostedProjectScope{
+		Key:       ProjectWriteKey{SourceID: cache.remote.sourceID, ProjectID: "owned-export"},
+		CatalogID: SharedNativeCatalogID(cache.remote.sourceID, "owned-export"),
+		StreamID:  "owned-export-stream",
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	p, err := store.prepareHostedQueryEngine(ctx, scope.Key.ProjectID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	if err = store.attachQueryOwnedEngine(ctx, p, scope); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := p.DB.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var raw []byte
+	err = copyDuckLakeExport(ctx, conn, p.directory, "SELECT 42 AS result", nil, func(reader io.Reader) error {
+		var err error
+		raw, err = io.ReadAll(reader)
+		return err
+	})
+	if err != nil || string(raw) != "{\"result\":42}\n" {
+		t.Fatalf("sealed query-owned engine COPY streamed %q: %v", raw, err)
+	}
+}
+
 func TestDuckLakeCopyFIFOBlockedWriterCancellationProbe(t *testing.T) {
 	t.Parallel()
 	store := openLakeStorageTest(t, t.TempDir(), 1)
