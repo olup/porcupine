@@ -205,8 +205,11 @@ key list, encoded as URL-safe base64. It is part of the catalog's existing file
 path, so the owned reader knows which columns are present before requesting
 Parquet data. The extra VARCHAR fields use reserved private field IDs and
 names derived from the keys. They hold the results of DuckDB's original
-JSON string extraction, including SQL NULL. The writer can omit keys for
-memory, key-length or frequency limits. It also stores a private UTC day
+JSON string extraction, including SQL NULL. The writer validates the bare
+DuckDB path first: a JSON key such as `$current_url` is not necessarily a
+valid scalar arrow path. Invalid or list-valued paths do not prevent other
+keys from being materialized. The writer can omit keys for memory,
+key-length or frequency limits. It also stores a private UTC day
 timestamp to avoid repeated UTC truncation in supported queries. The base
 properties JSON and event timestamp remain authoritative.
 

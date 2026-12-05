@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -45,8 +46,8 @@ func TestDirectCompactionParquetPreservesSortedRows(t *testing.T) {
 		begin                  int64
 		rowIDStart, partialMax sql.NullInt64
 	}{
-		{[][]any{{later, `{"plan":"z"}`, "b"}, {at, `{"plan":"a"}`, "b"}, {at, nil, "c"}, {nextHour, `{"other":"late"}`, "a"}}, inputColumns, 15, sql.NullInt64{Int64: 100, Valid: true}, sql.NullInt64{}},
-		{[][]any{{later, `{"plan":"a"}`, "a", int64(21), int64(11)}, {at, `{"plan":"z"}`, "a", int64(18), int64(7)}}, columns, 7,
+		{[][]any{{later, `{"$current_url":"https://example.com","plan":"z"}`, "b"}, {at, `{"$current_url":"https://example.com","plan":"a"}`, "b"}, {at, nil, "c"}, {nextHour, `{"other":"late"}`, "a"}}, inputColumns, 15, sql.NullInt64{Int64: 100, Valid: true}, sql.NullInt64{}},
+		{[][]any{{later, `{"$current_url":"https://example.com","plan":"a"}`, "a", int64(21), int64(11)}, {at, `{"$current_url":"https://example.com","plan":"z"}`, "a", int64(18), int64(7)}}, columns, 7,
 			sql.NullInt64{Int64: 15, Valid: true}, sql.NullInt64{Int64: 11, Valid: true}},
 	}
 	objects := map[string][]byte{}
@@ -139,7 +140,7 @@ func TestDirectCompactionParquetPreservesSortedRows(t *testing.T) {
 			t.Fatalf("unexpected output stats for %s: %+v", inputColumns[i].name, stat)
 		}
 	}
-	if got := result.stats[1]; *got.min != `{"plan":"a"}` || *got.max != `{"plan":"z"}` {
+	if got := result.stats[1]; *got.min != `{"$current_url":"https://example.com","plan":"a"}` || *got.max != `{"$current_url":"https://example.com","plan":"z"}` {
 		t.Fatalf("unexpected properties range %q to %q", *got.min, *got.max)
 	}
 
@@ -168,10 +169,10 @@ func TestDirectCompactionParquetPreservesSortedRows(t *testing.T) {
 	})
 	day := directCompactionPeriod(at, 2)
 	want := [][]any{
-		{at, `{"plan":"z"}`, "a", int64(18), int64(7), day, "z"},
-		{later, `{"plan":"a"}`, "a", int64(21), int64(11), day, "a"},
-		{at, `{"plan":"a"}`, "b", int64(101), int64(15), day, "a"},
-		{later, `{"plan":"z"}`, "b", int64(100), int64(15), day, "z"},
+		{at, `{"$current_url":"https://example.com","plan":"z"}`, "a", int64(18), int64(7), day, "z"},
+		{later, `{"$current_url":"https://example.com","plan":"a"}`, "a", int64(21), int64(11), day, "a"},
+		{at, `{"$current_url":"https://example.com","plan":"a"}`, "b", int64(101), int64(15), day, "a"},
+		{later, `{"$current_url":"https://example.com","plan":"z"}`, "b", int64(100), int64(15), day, "z"},
 		{at, nil, "c", int64(102), int64(15), day, nil},
 	}
 	if err != nil || !reflect.DeepEqual(got, want) {
@@ -376,7 +377,12 @@ func TestDirectCompactionTypedPropertiesExact(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer materializer.close()
-	typed, gotKeys, err := materializer.materialize(ctx, rows, 0, keys, 1<<20)
+	candidates := append(slices.Clone(keys), "$current_url", "$.*")
+	valid, err := materializer.validateKeys(ctx, candidates)
+	if err != nil || !slices.Equal(valid, keys) {
+		t.Fatalf("unexpected validated exact paths %v, error %v", valid, err)
+	}
+	typed, gotKeys, err := materializer.materialize(ctx, rows, 0, valid, 1<<20)
 	if err != nil || !slices.Equal(keys, gotKeys) {
 		t.Fatalf("typed keys = %v, error = %v, want %v", gotKeys, err, keys)
 	}
@@ -615,5 +621,53 @@ func TestDirectCompactionInputBudgetIgnoresUnprojectedShadowPages(t *testing.T) 
 	}
 	if err := validateCompactionParquet(reader, input, base, &budget); !errors.Is(err, errDirectCompactionInputBudget) {
 		t.Fatalf("aggregate pages limit error=%v, want input budget sentinel", err)
+	}
+}
+
+func TestDirectCompactionTypedPropertiesYearFixture(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	const n = 2048
+	rows := make([][]any, n)
+	for i := range rows {
+		rows[i] = []any{fmt.Sprintf(`{"$current_url":"https://shop.example.com/products/%06d?variant=%d","amount":12.5,"browser":"Chrome","country":"FR","device":"Mobile","language":"fr","plan":"%s","referrer":"direct","screen_width":1920,"session_id":"year-1-%d"}`, i, i%4, []string{"free", "pro", "enterprise"}[i%3], i)}
+	}
+	keys := selectDirectTypedProperties(ctx, rows, 0, .01, 50)
+	m, err := openDirectPropertyMaterializer(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.close()
+	valid, err := m.validateKeys(ctx, keys)
+	if err != nil || slices.Contains(valid, "$current_url") || len(valid) != len(keys)-1 {
+		t.Fatalf("year-like fixture validated %v, selected %v, error %v", valid, keys, err)
+	}
+	typed, got, err := m.materialize(ctx, rows, 0, valid, 8<<20)
+	iPlan := slices.Index(got, "plan")
+	if err != nil || iPlan < 0 || !slices.Contains(got, "country") {
+		t.Fatalf("year-like fixture plan/country is absent: selected %v, materialized %v, error %v", keys, got, err)
+	}
+	for i := range typed {
+		if want := []string{"free", "pro", "enterprise"}[i%3]; typed[i][1+iPlan] != want {
+			t.Fatalf("row %d: plan = %v, want %q", i, typed[i][1+iPlan], want)
+		}
+	}
+}
+
+func TestDirectCompactionTypedPropertiesSystemError(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	m, err := openDirectPropertyMaterializer(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.close()
+	if _, err := m.conn.ExecContext(ctx, "DROP TABLE _pc_shred"); err != nil {
+		t.Fatal(err)
+	}
+	secret := "fixture-confidential-property"
+	rows := [][]any{{`{"plan":"` + secret + `"}`}}
+	if _, keys, err := m.materialize(ctx, rows, 0, []string{"plan"}, 1<<20); err == nil || len(keys) != 0 || strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), "typed property extract batch failed") {
+		t.Fatalf("system error silently swallowed or not sanitized: keys=%v error=%v", keys, err)
 	}
 }

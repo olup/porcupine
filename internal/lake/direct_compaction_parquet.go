@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 	"strconv"
@@ -198,11 +199,15 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 	if len(keys) > 0 {
 		var err error
 		materializer, err = openDirectPropertyMaterializer(ctx)
-		if err != nil && ctx.Err() != nil {
-			return nil, ctx.Err()
+		if err != nil {
+			return nil, err
+		}
+		defer materializer.close()
+		keys, err = materializer.validateKeys(ctx, keys)
+		if err != nil {
+			return nil, err
 		}
 	}
-	defer materializer.close()
 	var results []directFile
 	for _, period := range orderedPeriods {
 		periodRows := periods[period]
@@ -224,6 +229,9 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 			}
 			if properties >= 0 && len(keys) > 0 {
 				fitting := c.fitDirectPropertyKeys(table, partitions, suffix, keys)
+				if len(fitting) != len(keys) {
+					slog.Debug("typed property columns skipped", "reason", "object_key_budget", "count", len(keys)-len(fitting))
+				}
 				// The compact unit's decoded input and all staged output stay
 				// bounded. Typed values are optional; never lose their JSON
 				// fallback to squeeze more columns into a file.

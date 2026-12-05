@@ -6,7 +6,9 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"path"
 	"slices"
@@ -190,22 +192,98 @@ type directPropertyMaterializer struct {
 	conn *sql.Conn
 }
 
+func directPropertyEngineError(ctx context.Context, stage string, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// DuckDB may include property text or path fragments in errors. Never
+	// forward its raw message to maintenance or logs.
+	var engine *duckdb.Error
+	if errors.As(err, &engine) {
+		return fmt.Errorf("typed property %s failed (DuckDB error type %d)", stage, engine.Type)
+	}
+	return fmt.Errorf("typed property %s failed", stage)
+}
+
+func directPropertyErrorType(err error, kind duckdb.ErrorType, marker string) bool {
+	var engine *duckdb.Error
+	return errors.As(err, &engine) && engine.Type == kind &&
+		(marker == "" || strings.Contains(engine.Msg, marker))
+}
+
 func openDirectPropertyMaterializer(ctx context.Context) (*directPropertyMaterializer, error) {
 	db, err := sql.Open("duckdb", "?threads=1&async_threads=0&memory_limit=32MiB&"+noExtensionAutoload)
 	if err != nil {
-		return nil, err
+		return nil, directPropertyEngineError(ctx, "open", err)
 	}
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		_ = db.Close()
-		return nil, err
+		return nil, directPropertyEngineError(ctx, "connect", err)
 	}
 	m := &directPropertyMaterializer{db: db, conn: conn}
 	if _, err := conn.ExecContext(ctx, "SET temp_directory=''; SET enable_external_access=false; CREATE TEMP TABLE _pc_shred (pos BIGINT, properties VARCHAR)"); err != nil {
 		m.close()
-		return nil, err
+		return nil, directPropertyEngineError(ctx, "initialize", err)
 	}
 	return m, nil
+}
+
+// A top-level JSON member's spelling is not necessarily a valid DuckDB
+// JSON path. For example, the frequent PostHog key "$current_url" is a
+// binder error as a bare ->> argument. Validate each selected expression
+// before extraction. Common valid keys share a single bind; split only on
+// a JSON path error so an invalid path cannot suppress unrelated columns.
+func (m *directPropertyMaterializer) validateKeys(ctx context.Context, keys []string) ([]string, error) {
+	valid, err := m.validateKeyGroup(ctx, keys)
+	if err == nil && len(valid) != len(keys) {
+		slog.Debug("typed property paths skipped", "reason", "invalid_or_non_scalar_path", "count", len(keys)-len(valid))
+	}
+	return valid, err
+}
+
+func (m *directPropertyMaterializer) validateKeyGroup(ctx context.Context, keys []string) ([]string, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	expressions := make([]string, len(keys))
+	types := make([]string, len(keys))
+	values := make([]sql.NullString, len(keys))
+	args := make([]any, 0, len(keys)*2)
+	for i, key := range keys {
+		expression := "('{}'::VARCHAR->>" + LakeLiteral(key) + ")"
+		// Check the type and bind the exact expression. Cast its result to
+		// VARCHAR solely for validation; a list-valued path is not a
+		// scalar shadow and is left on the JSON fallback branch.
+		expressions[i] = "typeof(" + expression + ")," + expression + "::VARCHAR"
+		args = append(args, &types[i], &values[i])
+	}
+	err := m.conn.QueryRowContext(ctx, "SELECT "+strings.Join(expressions, ",")).Scan(args...)
+	if err == nil {
+		valid := make([]string, 0, len(keys))
+		for i, key := range keys {
+			if types[i] == "VARCHAR" {
+				valid = append(valid, key)
+			}
+		}
+		return valid, nil
+	}
+	if !directPropertyErrorType(err, duckdb.ErrorTypeBinder, "JSON path error") {
+		return nil, directPropertyEngineError(ctx, "validate path", err)
+	}
+	if len(keys) == 1 {
+		return nil, nil
+	}
+	middle := len(keys) / 2
+	left, err := m.validateKeyGroup(ctx, keys[:middle])
+	if err != nil {
+		return nil, err
+	}
+	right, err := m.validateKeyGroup(ctx, keys[middle:])
+	if err != nil {
+		return nil, err
+	}
+	return append(left, right...), nil
 }
 
 func (m *directPropertyMaterializer) close() {
@@ -216,24 +294,39 @@ func (m *directPropertyMaterializer) close() {
 }
 
 func (m *directPropertyMaterializer) materialize(ctx context.Context, rows [][]any, propertyIndex int, keys []string, extraBudget int64) ([][]any, []string, error) {
-	if m == nil || len(rows) == 0 || len(keys) == 0 || extraBudget <= 0 {
+	if len(rows) == 0 || len(keys) == 0 {
 		return rows, nil, nil
 	}
+	if extraBudget <= 0 {
+		slog.Debug("typed property columns skipped", "reason", "output_budget", "count", len(keys))
+		return rows, nil, nil
+	}
+	requested := len(keys)
 	keys = keys[:min(len(keys), int(extraBudget/int64(len(rows)*directParquetCellBytes)))]
+	reason := "output_budget"
 	for len(keys) > 0 {
 		typedRows, overflow, err := materializeDirectPropertiesWithKeys(ctx, m.conn, rows, propertyIndex, keys, extraBudget)
 		if err != nil {
-			// Malformed old JSON or unsupported paths keep their original
-			// extraction behavior, including errors, on the fallback branch.
 			if ctx.Err() != nil {
 				return nil, nil, ctx.Err()
 			}
-			// The same connection handles the next period. Discard any
-			// remaining batch before processing a different file.
-			if _, err := m.conn.ExecContext(ctx, "TRUNCATE _pc_shred"); err != nil {
-				return nil, nil, err
+			invalidJSON := directPropertyErrorType(err, duckdb.ErrorTypeInvalidInput, "Malformed JSON")
+			oom := directPropertyErrorType(err, duckdb.ErrorTypeOutOfMemory, "")
+			if !invalidJSON && !oom {
+				return nil, nil, directPropertyEngineError(ctx, "extract batch", err)
 			}
-			return rows, nil, nil
+			// Preserve malformed old JSON and its original query-time
+			// behavior. For the bounded extraction engine's memory limit,
+			// retry with fewer columns before falling back.
+			if _, err := m.conn.ExecContext(ctx, "TRUNCATE _pc_shred"); err != nil {
+				return nil, nil, directPropertyEngineError(ctx, "reset batch", err)
+			}
+			if invalidJSON {
+				slog.Debug("typed property columns skipped", "reason", "invalid_json", "count", requested)
+				return rows, nil, nil
+			}
+			reason = "memory_limit"
+			overflow = true
 		}
 		if !overflow {
 			for i := range rows {
@@ -243,10 +336,14 @@ func (m *directPropertyMaterializer) materialize(ctx context.Context, rows [][]a
 				rows[i] = row
 				typedRows[i] = nil
 			}
+			if len(keys) != requested {
+				slog.Debug("typed property columns skipped", "reason", reason, "count", requested-len(keys))
+			}
 			return rows, keys, nil
 		}
 		keys = keys[:len(keys)/2]
 	}
+	slog.Debug("typed property columns skipped", "reason", reason, "count", requested)
 	return rows, nil, nil
 }
 
