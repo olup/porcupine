@@ -185,6 +185,20 @@ INSERT INTO ` + schema + `.ducklake_partition_info VALUES(1,1,NULL);`)
 	plan(true, 0)
 	retire()
 
+	// A metadata fold must not multiply active file IDs when statistics are
+	// absent or ambiguous. Partition metadata still requires exactly year
+	// and month; malformed or historical entries cannot create candidates.
+	seed(280, 1, 1, 100, 1000, "11", "", "2026-11-01 00:00:00+00", "2026-11-28 01:00:00+00")
+	seed(281, 1, 1, 100, 1000, "11", "", "2026-11-01 00:00:00+00", "2026-11-28 01:00:00+00")
+	seed(282, 1, 1, 100, 1000, "11", "", "2026-11-01 00:00:00+00", "2026-11-28 01:00:00+00")
+	exec(`DELETE FROM ` + schema + `.ducklake_file_column_stats WHERE data_file_id=280`)
+	exec(`INSERT INTO ` + schema + `.ducklake_file_column_stats
+SELECT * FROM ` + schema + `.ducklake_file_column_stats WHERE data_file_id=281`)
+	exec(`UPDATE ` + schema + `.ducklake_file_partition_value SET partition_key_index=0
+WHERE data_file_id=282 AND partition_key_index=1`)
+	plan(false, 4, 280, 281)
+	retire()
+
 	// Partition boundaries and deletions must still isolate candidates.
 	seed(300, 1, 1, 500, 1000, "10", "", "2026-10-04 00:00:00+00", "2026-10-04 01:00:00+00")
 	seed(301, 1, 1, 500, 1000, "11", "", "2026-11-04 00:00:00+00", "2026-11-04 01:00:00+00")

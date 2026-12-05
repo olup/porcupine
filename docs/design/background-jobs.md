@@ -84,8 +84,14 @@ The current Go writer retains its existing memory limits. Units contain at
 most 100,000 event rows and 32 MiB of compressed input; decoded data, Arrow
 buffers and staged output have separate limits. The writer uses ZSTD-1 and
 row groups of up to 100,000 rows. It keeps each period together within
-a 56 MiB estimated decoded event-output budget where possible. This does not yet implement the proposed
-256 MiB monthly output target or streaming merge of large inputs.
+a 56 MiB estimated decoded event-output budget where possible. If a
+selected event unit exceeds the input memory limit before staging, the
+writer retries a smaller newest-input prefix and leaves the other inputs
+active for the next pass. This does not yet implement the proposed
+256 MiB monthly output target or streaming merge of large inputs. On the
+year-1 PostgreSQL catalog, the planner inventory aggregation executed in
+81 ms in an EXPLAIN diagnostic, down from 4.86 s when PostgreSQL repeatedly
+scanned partition metadata inside a nested loop.
 
 Each project-scoped rewrite counts property keys in its selected input rows.
 It materializes frequent keys as VARCHAR next to the unchanged JSON, with

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -218,8 +219,12 @@ func TestDirectCompactionParquetUnsupportedInput(t *testing.T) {
 			input := directCompactionInput{directFile: f, rowIDStart: tt.rowIDStart, partialMax: tt.partialMax}
 			var budget directCompactionReadBudget
 			budget.decoded.Store(tt.budgetUsed)
-			if _, err := readCompactionParquet(ctx, reader, input, columns, &budget); DirectLiveFallbackReason(err) != tt.want {
+			_, err = readCompactionParquet(ctx, reader, input, columns, &budget)
+			if DirectLiveFallbackReason(err) != tt.want {
 				t.Fatalf("error %v, want fallback reason %q", err, tt.want)
+			}
+			if errors.Is(err, errDirectCompactionInputBudget) != (tt.want == directFallbackFileSize) {
+				t.Fatalf("invalid classification of read error %v", err)
 			}
 		})
 	}
@@ -322,7 +327,7 @@ func TestDirectCompactionParquetBoundsDictionaryExpansion(t *testing.T) {
 	input := directCompactionInput{directFile: f, rowIDStart: sql.NullInt64{Valid: true}}
 	var budget directCompactionReadBudget
 	got, err := readCompactionParquet(ctx, reader, input, columns, &budget)
-	if len(got) != 0 || err != errDirectCompactionArrowBudget {
+	if len(got) != 0 || err != errDirectCompactionArrowBudget || !errors.Is(err, errDirectCompactionInputBudget) {
 		t.Fatalf("read %d rows from oversized Arrow batch, error %v", len(got), err)
 	}
 }
@@ -543,5 +548,72 @@ func TestDirectCompactionOutputChunkBudget(t *testing.T) {
 	headsEnd, headsSize := directCompactionOutputChunk(rows, 0, maxDirectParquetFileBytes, false)
 	if headsEnd <= end || headsSize > maxDirectParquetFileBytes || headsSize+directCompactionRowBytes(largeRow) <= maxDirectParquetFileBytes {
 		t.Fatalf("head output chunk unexpectedly changed = %d rows, %d bytes", headsEnd, headsSize)
+	}
+}
+
+func TestDirectCompactionInputBudgetClassification(t *testing.T) {
+	t.Parallel()
+	table := &directTable{name: "current_events", columns: []directColumn{{id: 1, name: "event", kind: "varchar"}}}
+	inputs := []directCompactionInput{
+		{directFile: directFile{table: table, rows: 2, size: 10}},
+		{directFile: directFile{table: table, rows: 2, size: 10}},
+	}
+	c := &directCatalog{compactionInputBytes: 144}
+	outputs, err := c.stageCompaction(t.Context(), inputs, 1)
+	if len(outputs) != 0 || c.stagedCapacity != 0 || !errors.Is(err, errDirectCompactionInputBudget) || DirectLiveFallbackReason(err) != directFallbackFileSize {
+		t.Fatalf("preflight output=%v memory=%d error=%v", outputs, c.stagedCapacity, err)
+	}
+	// A staging size error has the same fallback reason, but is not safe
+	// to retry as an input-set reduction.
+	buf := directParquetBuffer{limit: 1}
+	if err := buf.reserve(4); DirectLiveFallbackReason(err) != directFallbackFileSize || errors.Is(err, errDirectCompactionInputBudget) {
+		t.Fatalf("staged output budget misclassified as input failure: %v", err)
+	}
+}
+
+func TestDirectCompactionInputBudgetReaderConcurrency(t *testing.T) {
+	t.Parallel()
+	for workers := 1; workers <= directCompactionReadWorkers; workers++ {
+		budget := directCompactionReadBudget{inputBytes: maxDirectParquetFileBytes, readWorkers: workers}
+		if got, want := budget.arrowLimit(), maxDirectParquetFileBytes/workers; got != want {
+			t.Fatalf("%d readers get %d bytes, want %d", workers, got, want)
+		}
+	}
+}
+
+func TestDirectCompactionInputBudgetIgnoresUnprojectedShadowPages(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	base := []directColumn{{id: 1, name: "properties", kind: "varchar"}, directCompactionRowIDColumn, directDeleteSnapshotColumn}
+	columns := append(slices.Clone(base), directCompactionDayColumn, directTypedPropertyColumn(0, "plan"))
+	plan := strings.Repeat("x", 32<<10)
+	properties := `{"plan":"` + plan + `"}`
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	buf := directParquetBuffer{limit: maxDirectStagedBytes}
+	f, err := encodeDirectParquet(ctx, columns, [][]any{{properties, int64(1), int64(1), at, plan}}, &buf, directCompactionParquetWriterProperties(columns))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := file.NewParquetReader(bytes.NewReader(buf.data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	var projectedPages int64
+	for i := range base {
+		chunk, err := reader.MetaData().RowGroup(0).ColumnChunk(i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		projectedPages += chunk.TotalUncompressedSize()
+	}
+	f.path = "ducklake-0192d438-4775-7b8f-a5cc-113457906334" + directTypedPropertySuffix([]string{"plan"}) + "-period-4.parquet"
+	input := directCompactionInput{directFile: f, partialMax: sql.NullInt64{Int64: 1, Valid: true}}
+	budget := directCompactionReadBudget{inputBytes: projectedPages}
+	if err := validateCompactionParquet(reader, input, base, &budget); err != nil || budget.pages.Load() != projectedPages {
+		t.Fatalf("projected pages budget=%d, error=%v, want %d", budget.pages.Load(), err, projectedPages)
+	}
+	if err := validateCompactionParquet(reader, input, base, &budget); !errors.Is(err, errDirectCompactionInputBudget) {
+		t.Fatalf("aggregate pages limit error=%v, want input budget sentinel", err)
 	}
 }

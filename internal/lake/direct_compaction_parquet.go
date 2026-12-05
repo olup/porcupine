@@ -30,10 +30,23 @@ var directCompactionRowIDColumn = directColumn{id: 2147483540, name: "_ducklake_
 type directCompactionReadBudget struct {
 	decoded, pages atomic.Int64
 	inputBytes     int64
+	readWorkers    int
 }
 
 func (b *directCompactionReadBudget) limit() int64 {
 	return cmp.Or(b.inputBytes, maxDirectParquetFileBytes)
+}
+
+func (b *directCompactionReadBudget) arrowLimit() int {
+	return int(b.limit()) / cmp.Or(b.readWorkers, directCompactionReadWorkers)
+}
+
+// Only input failures are safe to retry against a smaller selected set.
+// Errors while staging outputs may already have reserved shared buffers.
+var errDirectCompactionInputBudget = errors.New("compaction input budget exceeded")
+
+func directCompactionInputBudget(details string) error {
+	return fmt.Errorf("%w: %w", errDirectCompactionInputBudget, directUnsupported(directFallbackFileSize, details))
 }
 
 func directCompactionParquetWriterProperties(columns []directColumn) *parquet.WriterProperties {
@@ -68,7 +81,8 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 	rowIDIndex := len(columns) - 2
 	columns[len(columns)-1].nullable = false
 	rowBytes := int64(directParquetCellBytes * len(columns))
-	budget := directCompactionReadBudget{inputBytes: c.compactionInputBytes}
+	workers := min(len(inputs), directCompactionReadWorkers)
+	budget := directCompactionReadBudget{inputBytes: c.compactionInputBytes, readWorkers: workers}
 	limit := budget.limit()
 	var rows, compressedBytes int64
 	begin, lastSnapshot := inputs[0].begin, inputs[0].begin
@@ -81,7 +95,7 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 		}
 		if input.rows <= 0 || input.rows > limit/rowBytes-rows ||
 			input.size <= 0 || input.size > limit-compressedBytes {
-			return nil, directUnsupported(directFallbackFileSize, "compaction exceeds the Parquet input limit")
+			return nil, directCompactionInputBudget("compaction exceeds the Parquet input limit")
 		}
 		rows += input.rows
 		compressedBytes += input.size
@@ -95,7 +109,7 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 	budget.decoded.Store(rows * rowBytes)
 	batches := make([][][]any, len(inputs))
 	group, readCtx := errgroup.WithContext(ctx)
-	group.SetLimit(directCompactionReadWorkers)
+	group.SetLimit(workers)
 	for i, input := range inputs {
 		group.Go(func() error {
 			if err := readCtx.Err(); err != nil {
@@ -103,6 +117,9 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 			}
 			reader, err := c.fetchParquet(readCtx, input.uri, input.size)
 			if err != nil {
+				if DirectLiveFallbackReason(err) == directFallbackFileSize {
+					return fmt.Errorf("%w: %w", errDirectCompactionInputBudget, err)
+				}
 				return err
 			}
 			defer reader.Close()
@@ -320,7 +337,7 @@ func readCompactionParquet(ctx context.Context, reader *file.Reader, input direc
 		maxSnapshot = input.partialMax.Int64
 	}
 	rows = make([][]any, 0, input.rows)
-	err = scanDirectParquet(ctx, reader, input.directFile, columns, nil, &directCompactionAllocator{limit: int(budget.limit()) / directCompactionReadWorkers}, func(row directReadRow) error {
+	err = scanDirectParquet(ctx, reader, input.directFile, columns, nil, &directCompactionAllocator{limit: budget.arrowLimit()}, func(row directReadRow) error {
 		if row.Values[rowIDIndex] == nil {
 			if row.Position > math.MaxInt64-input.rowIDStart.Int64 {
 				return directUnsupported(directFallbackParquet, "compaction input row ID overflows")
@@ -342,7 +359,7 @@ func readCompactionParquet(ctx context.Context, reader *file.Reader, input direc
 			}
 		}
 		if budget.decoded.Add(stringsBytes) > budget.limit() {
-			return directUnsupported(directFallbackFileSize, "decoded compaction input exceeds the Parquet input limit")
+			return directCompactionInputBudget("decoded compaction input exceeds the Parquet input limit")
 		}
 		for i, value := range row.Values {
 			if s, ok := value.(string); ok {
@@ -366,8 +383,10 @@ func readCompactionParquet(ctx context.Context, reader *file.Reader, input direc
 
 func validateCompactionParquet(reader *file.Reader, input directCompactionInput, columns []directColumn, budget *directCompactionReadBudget) error {
 	expected := make(map[int32]directColumn, len(columns))
+	projected := make(map[int32]bool, len(columns))
 	for _, column := range columns {
 		expected[column.id] = column
+		projected[column.id] = true
 	}
 	name := cmp.Or(input.path, input.uri)
 	if directCompactionPeriodTier(name) > 0 {
@@ -420,19 +439,28 @@ func validateCompactionParquet(reader *file.Reader, input directCompactionInput,
 				}
 			}
 			size := chunk.TotalUncompressedSize()
-			if size < 0 || size > budget.limit()-uncompressedBytes {
-				return directUnsupported(directFallbackFileSize, "compaction Parquet pages exceed the input limit")
+			if size < 0 {
+				return directUnsupported(directFallbackParquet, "negative compaction Parquet chunk size")
+			}
+			// Typed shadow columns and UTC-day are not decoded during
+			// compaction. Their compressed bytes have already been
+			// charged to the input object budget.
+			if !projected[meta.Schema.Column(j).SchemaNode().FieldID()] {
+				continue
+			}
+			if size > budget.limit()-uncompressedBytes {
+				return directCompactionInputBudget("compaction Parquet pages exceed the input limit")
 			}
 			uncompressedBytes += size
 		}
 	}
 	if budget.pages.Add(uncompressedBytes) > budget.limit() {
-		return directUnsupported(directFallbackFileSize, "compaction Parquet pages exceed the input limit")
+		return directCompactionInputBudget("compaction Parquet pages exceed the input limit")
 	}
 	return nil
 }
 
-var errDirectCompactionArrowBudget = directUnsupported(directFallbackFileSize, "compaction Arrow buffers exceed the input limit")
+var errDirectCompactionArrowBudget = directCompactionInputBudget("compaction Arrow buffers exceed the input limit")
 
 // Arrow's allocator interface cannot return an error. Catch the budget
 // sentinel at the reader boundary so a dictionary cannot expand unchecked.

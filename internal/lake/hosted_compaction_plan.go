@@ -201,6 +201,9 @@ func hostedCompactionInventoryError(err error) error {
 // Newest pending inputs are selected first. The output's partial_max marks
 // the planning frontier: older remaining files are backlog rather than late
 // arrivals. A period with no pending inputs never rewrites itself.
+// Fold each metadata stream by file ID in one aggregate rather than joining
+// several underestimated catalog relations: PostgreSQL can otherwise choose
+// a nested loop that scans per-file partition and column statistics repeatedly.
 const hostedCompactionPlanSQL = `
 WITH active AS MATERIALIZED (
  SELECT t.table_name,d.table_id,d.data_file_id,d.begin_snapshot,d.partial_max,d.file_size_bytes,d.record_count,d.partition_id,
@@ -255,41 +258,64 @@ WITH active AS MATERIALIZED (
  SELECT min(raw_oldest) FILTER (WHERE cardinality(files)>=2 AND raw_oldest>$6) + ($14::timestamptz-$6::timestamptz) AS pair_time,
    min(raw_oldest) FILTER (WHERE cardinality(files)=1) + ($14::timestamptz-$6::timestamptz) AS singleton_time
  FROM groups
+), event_tables AS MATERIALIZED (
+ SELECT table_id FROM meta.ducklake_table
+ WHERE end_snapshot IS NULL AND table_name='current_events'
 ), event_active AS MATERIALIZED (
- SELECT d.table_id,d.data_file_id,d.begin_snapshot,d.partition_id,d.file_size_bytes,d.record_count,d.path,d.partial_max
- FROM meta.ducklake_table t
+ SELECT d.table_id,d.data_file_id,d.begin_snapshot,d.partition_id,d.file_size_bytes,d.record_count,d.path,d.partial_max,
+        coalesce(s.snapshot_time,$12::timestamptz) AS written_at
+ FROM event_tables t
  JOIN meta.ducklake_data_file d USING(table_id)
- WHERE t.end_snapshot IS NULL AND t.table_name='current_events'
-   AND d.end_snapshot IS NULL AND d.file_size_bytes>0 AND d.record_count>0
+ LEFT JOIN meta.ducklake_snapshot s ON s.snapshot_id=coalesce(d.partial_max,d.begin_snapshot)
+ WHERE d.end_snapshot IS NULL AND d.file_size_bytes>0 AND d.record_count>0
    AND d.file_format='parquet' AND d.encryption_key IS NULL AND d.mapping_id IS NULL
    AND NOT EXISTS(SELECT 1 FROM meta.ducklake_delete_file x WHERE x.table_id=d.table_id AND x.data_file_id=d.data_file_id)
    AND EXISTS(SELECT 1 FROM meta.ducklake_partition_info i
      WHERE i.table_id=d.table_id AND i.partition_id=d.partition_id AND i.end_snapshot IS NULL)
-), event_partitions AS (
- SELECT v.table_id,v.data_file_id,array_agg(v.partition_value ORDER BY v.partition_key_index) AS parts,
-        array_agg(v.partition_key_index ORDER BY v.partition_key_index) AS indexes
- FROM meta.ducklake_file_partition_value v
- JOIN event_active a USING(table_id,data_file_id)
- GROUP BY v.table_id,v.data_file_id
+), event_time_columns AS MATERIALIZED (
+ SELECT col.table_id,col.column_id FROM meta.ducklake_column col
+ JOIN event_tables t USING(table_id)
+ WHERE col.column_name='event_time' AND col.end_snapshot IS NULL
+), event_metadata AS MATERIALIZED (
+ SELECT table_id,data_file_id,max(begin_snapshot) AS begin_snapshot,max(partition_id) AS partition_id,
+   max(file_size_bytes) AS file_size_bytes,max(record_count) AS record_count,max(path) AS path,
+   max(partial_max) AS partial_max,max(written_at) AS written_at,
+   max(partition_value) FILTER (WHERE partition_key_index=0) AS year_part,
+   max(partition_value) FILTER (WHERE partition_key_index=1) AS month_part,
+   CASE WHEN count(*) FILTER (WHERE kind=2)=1 THEN max(min_bound) END AS min_bound,
+   CASE WHEN count(*) FILTER (WHERE kind=2)=1 THEN max(max_bound) END AS max_bound
+ FROM (
+   SELECT d.table_id,d.data_file_id,0 AS kind,d.begin_snapshot,d.partition_id,d.file_size_bytes,d.record_count,
+     d.path,d.partial_max,d.written_at,NULL::bigint AS partition_key_index,NULL::text AS partition_value,
+     NULL::text AS min_bound,NULL::text AS max_bound
+   FROM event_active d
+   UNION ALL
+   SELECT v.table_id,v.data_file_id,1,NULL,NULL,NULL,NULL,NULL,NULL,NULL,v.partition_key_index,v.partition_value,NULL,NULL
+   FROM meta.ducklake_file_partition_value v JOIN event_tables t USING(table_id)
+   UNION ALL
+   SELECT st.table_id,st.data_file_id,2,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
+     CASE WHEN st.min_is_exact THEN st.min_value END,CASE WHEN st.max_is_exact THEN st.max_value END
+   FROM meta.ducklake_file_column_stats st JOIN event_time_columns c USING(table_id,column_id)
+ ) sources
+ GROUP BY table_id,data_file_id
+ HAVING count(*) FILTER (WHERE kind=0)=1
+    AND count(*) FILTER (WHERE kind=1)=2
+    AND count(*) FILTER (WHERE kind=1 AND partition_key_index=0)=1
+    AND count(*) FILTER (WHERE kind=1 AND partition_key_index=1)=1
 ), event_inventory AS MATERIALIZED (
- SELECT d.data_file_id,d.begin_snapshot,d.partition_id,d.file_size_bytes,d.record_count,
-   coalesce(d.partial_max,d.begin_snapshot) AS input_snapshot,
-   d.path ~ '-compact-[12]\.parquet$' AS legacy,
-   coalesce(substring(d.path FROM '-period-([1-4])\.parquet$')::integer,0) AS level,
-   make_date(p.parts[1]::integer,p.parts[2]::integer,1)::timestamp AS month_start,
-   CASE WHEN st.min_is_exact AND st.min_value ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2} ' THEN
-     st.min_value::timestamptz AT TIME ZONE 'UTC' END AS min_time,
-   CASE WHEN st.max_is_exact AND st.max_value ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2} ' THEN
-     st.max_value::timestamptz AT TIME ZONE 'UTC' END AS max_time,
-   coalesce(s.snapshot_time,$12) AS written_at
- FROM event_active d
- JOIN event_partitions p USING(table_id,data_file_id)
- LEFT JOIN meta.ducklake_column col ON col.table_id=d.table_id AND col.column_name='event_time' AND col.end_snapshot IS NULL
- LEFT JOIN meta.ducklake_file_column_stats st ON st.table_id=d.table_id AND st.data_file_id=d.data_file_id AND st.column_id=col.column_id
- LEFT JOIN meta.ducklake_snapshot s ON s.snapshot_id=coalesce(d.partial_max,d.begin_snapshot)
- WHERE p.indexes=ARRAY[0,1]::bigint[]
-   AND CASE WHEN p.parts[1] ~ '^[0-9]{1,4}$' THEN p.parts[1]::integer END BETWEEN 1 AND 9999
-   AND p.parts[2] ~ '^([1-9]|1[012])$'
+ SELECT data_file_id,begin_snapshot,partition_id,file_size_bytes,record_count,
+   coalesce(partial_max,begin_snapshot) AS input_snapshot,
+   path ~ '-compact-[12]\.parquet$' AS legacy,
+   coalesce(substring(path FROM '-period-([1-4])\.parquet$')::integer,0) AS level,
+   make_date(year_part::integer,month_part::integer,1)::timestamp AS month_start,
+   CASE WHEN min_bound ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2} ' THEN
+     min_bound::timestamptz AT TIME ZONE 'UTC' END AS min_time,
+   CASE WHEN max_bound ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2} ' THEN
+     max_bound::timestamptz AT TIME ZONE 'UTC' END AS max_time,
+   written_at
+ FROM event_metadata
+ WHERE CASE WHEN year_part ~ '^[0-9]{1,4}$' THEN year_part::integer END BETWEEN 1 AND 9999
+   AND month_part ~ '^([1-9]|1[012])$'
 ), event_bounds AS (
  SELECT *,month_start+interval '1 month' AS month_end,
    CASE WHEN min_time>=month_start AND max_time<month_start+interval '1 month' AND min_time<=max_time

@@ -131,3 +131,22 @@ func TestDirectCompactionPeriodOutputMetadata(t *testing.T) {
 		t.Fatal("accepted output crossing year/hour boundary")
 	}
 }
+
+func TestDirectCompactionShrinkInputPrefix(t *testing.T) {
+	t.Parallel()
+	// The planner orders the newest pending inputs first, while catalog
+	// revalidation orders IDs numerically. Prefer the planner's prefix.
+	ids := []int64{12, 5, 8, 2}
+	inputs := []directCompactionInput{
+		{directFile: directFile{id: 2}}, {directFile: directFile{id: 5}},
+		{directFile: directFile{id: 8}}, {directFile: directFile{id: 12}},
+	}
+	ids, inputs = shrinkDirectCompactionInputs(ids, inputs)
+	if !slices.Equal(ids, []int64{12, 5}) || len(inputs) != 2 || inputs[0].id != 5 || inputs[1].id != 12 {
+		t.Fatalf("wrong first prefix %v, %v", ids, inputs)
+	}
+	ids, inputs = shrinkDirectCompactionInputs(ids, inputs)
+	if !slices.Equal(ids, []int64{12}) || len(inputs) != 1 || inputs[0].id != 12 {
+		t.Fatalf("wrong singleton prefix %v, %v", ids, inputs)
+	}
+}

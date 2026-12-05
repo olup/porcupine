@@ -178,12 +178,34 @@ func (s *DuckLakeStore) prepareHostedCompaction(ctx context.Context, plan hosted
 	}
 	for i, unit := range plan.units {
 		replacement := &p.replacements[i]
-		replacement.outputs, err = catalog.stageCompaction(ctx, replacement.inputs, unit.tier)
-		if err != nil {
-			return err
+		for {
+			replacement.outputs, err = catalog.stageCompaction(ctx, replacement.inputs, unit.tier)
+			if err == nil {
+				break
+			}
+			// Compressed catalog sizes cannot predict decoded and Arrow memory
+			// exactly. Trim a failed event unit before staging any output, keep
+			// the newest pending file, and let the next plan handle the rest.
+			if ctx.Err() != nil || unit.table != "current_events" || !errors.Is(err, errDirectCompactionInputBudget) || len(unit.fileIDs) <= 1 {
+				return err
+			}
+			unit.fileIDs, replacement.inputs = shrinkDirectCompactionInputs(unit.fileIDs, replacement.inputs)
 		}
 	}
 	return nil
+}
+
+// Planner order is newest pending first. Catalog inputs remain ordered by
+// file ID for the existing revalidation, so filter rather than truncate them.
+func shrinkDirectCompactionInputs(ids []int64, inputs []directCompactionInput) ([]int64, []directCompactionInput) {
+	ids = ids[:(len(ids)+1)/2]
+	selected := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		selected[id] = true
+	}
+	return ids, slices.DeleteFunc(inputs, func(input directCompactionInput) bool {
+		return !selected[input.id]
+	})
 }
 
 func (s *DuckLakeStore) installHostedCompactionGroup(ctx context.Context, group *ProjectWriteGroup, prepared []preparedHostedCompaction, outcomes []hostedCompactionOutcome) {
