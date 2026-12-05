@@ -36,7 +36,7 @@ A runner is stateless apart from a scratch directory. Any runner can take any un
 
 ## Data layout the jobs produce
 
-Files never cross a period boundary. Period size grows with age (tiers), so short windows prune to a few small files and long windows read few large ones.
+The target layout uses period-bounded files. Period size grows with age (tiers), so short windows prune to overlapping periods and long windows read fewer files. The table below describes the design target; the implementation details follow.
 
 | Level | Period | Produced by | Trigger | Typical cadence, active project |
 | --- | --- | --- | --- | --- |
@@ -54,6 +54,52 @@ Files never cross a period boundary. Period size grows with age (tiers), so shor
 - **Typed property columns**: compaction at L1 and above writes, next to the unchanged `properties` JSON, one typed column for each of the project's frequent keys (for example present in at least 1–5 % of events, at most 50–100 keys per project). Each column holds exactly what `properties->>'key'` returns. The owned query path (#251) maps that expression to the column for files that have it and falls back to JSON for files that do not; results are identical. This is layout, not pre-aggregation: every row keeps its value and every query stays possible.
 
 The period, level, sort key and typed-column map of each file are recorded with its catalog entry, so the worker's owned metadata can prune files and route property access without reading S3.
+
+### Phase 2 implementation
+
+The hosted direct compactor now plans event files against UTC period boundaries
+and their catalog time bounds. A week starts on Monday and stops at a native
+calendar-month boundary. Legacy files may span several periods; the writer
+splits their rows before writing and sorts each output by `(event, event_time)`.
+Heads retain their size-based compaction policy. The live train format and
+native fallback are unchanged. L1 considers a group of at least two train
+files when the group reaches 16 files, hits its byte or row limit, or the
+oldest file is 15 minutes old. L2 becomes eligible two hours after the UTC
+day closes. L3 and L4 become eligible at week and month close. Closed day
+and week groups below 8 MiB wait for the next tier.
+
+Once a period has a current-tier output, a new late group waits for seven
+pending files or 8 MiB. Older backlog and lower-tier outputs can still
+advance. A group with no pending inputs is not rewritten merely because
+it contains many current-tier files.
+
+The existing worker maintenance calls the same bounded preparation step that a
+separate job runner can call. A replacement may have several output files.
+The existing fence, upload ledger and snapshot transaction validate and install
+the entire replacement together, preserving the original DuckLake row and
+snapshot IDs. This change does not implement the job queue, adaptive publication
+or window-dependent query freshness.
+
+The current Go writer retains its existing memory limits. Units contain at
+most 100,000 event rows and 32 MiB of compressed input; decoded data, Arrow
+buffers and staged output have separate limits. The writer uses ZSTD-1 and
+row groups of up to 100,000 rows. This does not yet implement the proposed
+256 MiB monthly output target or streaming merge of large inputs.
+
+Each project-scoped rewrite counts property keys in its selected input rows.
+It materializes frequent keys as VARCHAR next to the unchanged JSON, with
+a default minimum share of 1% and a maximum of 50 keys per file. Resource
+and object-key limits can reduce that count. Columns may differ between files
+as the key distribution changes. The private file name records the period tier
+and ordered key list in catalog metadata. The compact writer also records UTC
+midnight per row; the owned engine can use it for UTC day truncation.
+
+The owned reader uses typed columns only for supported, unambiguous expressions
+and evaluates the original JSON expression for files without the column.
+Other SQL shapes and the DuckLake fallback continue to use JSON. The
+[public SQL contract](../reference/analytics.md#sql-stability) is unchanged.
+See [Parquet layout](parquet-layout.md#phase-2-compaction-work) for the physical
+format and remaining work.
 
 ## Publication cadence
 

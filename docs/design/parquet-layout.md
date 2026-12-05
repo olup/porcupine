@@ -187,6 +187,47 @@ The [proposed optimistic commit](background-jobs.md#optimistic-commit-lock-only-
 
 Add typed property columns in this phase, but independently measure their size and query benefit. They hold exactly the existing JSON string extraction semantics for each key, including SQL NULL for missing keys or JSON null. A file can omit a typed key; that branch continues evaluating JSON. Only use a typed column where a tested expression rewrite is exact for the supported function, path syntax and result type. Keep the base properties string even when all known keys have typed columns. Layout is not pre-aggregation.
 
+### Implemented additive layout
+
+The phase-2 direct compactor retains all existing physical fields and their
+field IDs. It does not implement the proposed identifier, clock, context or
+heads encodings above. No DuckLake table schema changes are needed for this
+additive layout.
+
+Event outputs carry a period-tier suffix. Their unchanged native partition is
+the UTC calendar month. Within that partition the writer splits at the
+target UTC hour, day, Monday-start week or month, then sorts by event and
+occurrence time. It preserves row and snapshot IDs and uses the existing
+ZSTD-1 compression with at most 100,000 rows per row group.
+
+A versioned suffix in the immutable object name describes the ordered property
+key list, encoded as URL-safe base64. It is part of the catalog's existing file
+path, so the owned reader knows which columns are present before requesting
+Parquet data. The extra VARCHAR fields use reserved private field IDs and
+names derived from the keys. They hold the results of DuckDB's original
+JSON string extraction, including SQL NULL. The writer can omit keys for
+memory, key-length or frequency limits. It also stores a private UTC day
+timestamp to avoid repeated UTC truncation in supported queries. The base
+properties JSON and event timestamp remain authoritative.
+
+The reader only substitutes proven equivalent expressions on supported SQL
+shapes. It groups files by the extra fields they contain, uses those fields
+where available, and derives the values from the canonical event fields in
+other branches. The public views and result metadata retain their previous
+shape. DuckLake ignores the additive fields and continues to query the
+original schema.
+
+The earlier year-1 sample used ZSTD-1 with dictionaries on all columns.
+Increasing the row-group size from 100,000 to 1,000,000 reduced compressed
+bytes from 124.573 to 114.409 per event. The corresponding active-small
+sample fell from 66.894 to 60.016 bytes per event. This was an offline
+encoding experiment, not a query measurement of the current writer's
+selective dictionaries or typed columns. The bounded direct compaction
+unit cannot produce a million-row group today.
+
+The following acceptance gates still apply to the proposed lossless replacement
+encodings. This implementation does not remove any of the original fields.
+
 ## Acceptance gates before enabling v2
 
 - Compare decoded rows before and after compaction as typed multisets including **private** fields, not just aggregates or projected rows. Verify deterministic byte equality of VARCHARs including JSON, canonical clocks, and original snapshots.

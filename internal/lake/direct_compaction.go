@@ -4,9 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 )
@@ -25,7 +23,7 @@ func (s *DuckLakeStore) directCompactionMemory() (workers int, inputBytes int64)
 		return directCompactionPrepareWorkers, maxDirectParquetFileBytes
 	}
 	workspaceBytes := s.memoryBudget.GoBytes() - s.memoryBudget.QueueBytes() - s.memoryBudget.FlushBytes()
-	workers = min(directCompactionPrepareWorkers, max(1, int(workspaceBytes/(3*hostedCompactionUnitBytes))))
+	workers = min(directCompactionPrepareWorkers, max(1, int(workspaceBytes/(3*maxDirectParquetFileBytes))))
 	inputBytes = min(maxDirectParquetFileBytes, workspaceBytes/(3*int64(workers)))
 	return workers, inputBytes
 }
@@ -65,7 +63,9 @@ func (s *DuckLakeStore) compactHostedGroup(ctx context.Context, coordinator *Pos
 		for i := range prepared {
 			p := &prepared[i]
 			for j := range p.replacements {
-				p.replacements[j].output.data = nil
+				for k := range p.replacements[j].outputs {
+					p.replacements[j].outputs[k].data = nil
+				}
 			}
 			p.upload = nil
 			p.catalog.releaseBuffers()
@@ -168,6 +168,7 @@ func (s *DuckLakeStore) prepareHostedCompaction(ctx context.Context, plan hosted
 		if err != nil {
 			return err
 		}
+		p.replacements[i].tier = unit.tier
 		p.replacements[i].inputs = inputs
 	}
 	// Reads are pinned to immutable files. The install transaction rereads
@@ -177,16 +178,10 @@ func (s *DuckLakeStore) prepareHostedCompaction(ctx context.Context, plan hosted
 	}
 	for i, unit := range plan.units {
 		replacement := &p.replacements[i]
-		output, err := catalog.stageCompaction(ctx, replacement.inputs)
+		replacement.outputs, err = catalog.stageCompaction(ctx, replacement.inputs, unit.tier)
 		if err != nil {
 			return err
 		}
-		output.path = strings.TrimSuffix(output.path, ".parquet") + fmt.Sprintf("-compact-%d.parquet", unit.tier)
-		output.uri, err = catalog.objectURI(output.table.path, output.path, true)
-		if err != nil {
-			return err
-		}
-		replacement.output = output
 	}
 	return nil
 }
@@ -205,9 +200,9 @@ func (s *DuckLakeStore) installHostedCompactionGroup(ctx context.Context, group 
 			continue
 		}
 		p.fence = p.session.Fence(p.scope.StreamID)
-		files := make([]directFile, len(p.replacements))
-		for j := range p.replacements {
-			files[j] = p.replacements[j].output
+		var files []directFile
+		for _, replacement := range p.replacements {
+			files = append(files, replacement.outputs...)
 		}
 		p.upload, outcomes[i].err = s.prepareDirectGroupUpload(p.session.Context(), p.catalog, p.scope, p.fence, p.session, files)
 		if outcomes[i].err == nil {
@@ -271,7 +266,7 @@ func (s *DuckLakeStore) installHostedCompactionGroup(ctx context.Context, group 
 				s.publishQueryOwnedDelta(deltas[i])
 				for _, r := range prepared[i].replacements {
 					outcomes[i].stats.FilesProcessed += int64(len(r.inputs))
-					outcomes[i].stats.FilesCreated++
+					outcomes[i].stats.FilesCreated += int64(len(r.outputs))
 				}
 				outcomes[i].stats.Completed = true
 			}

@@ -66,6 +66,25 @@ func (s settings) analyticsConfiguration() (*lakeapi.DuckLakeConfig, error) {
 		}
 		config.QueryParquetCacheMB = value
 	}
+	const typedPropertyMinShareSetting = "PORCUPINE_DUCKLAKE_TYPED_PROPERTY_MIN_SHARE"
+	if raw := s.get(typedPropertyMinShareSetting); raw != "" {
+		value, err := strconv.ParseFloat(raw, 64)
+		if err != nil || !(value > 0 && value <= 1) {
+			return nil, errors.New("invalid " + typedPropertyMinShareSetting)
+		}
+		config.TypedPropertyMinShare = value
+	}
+	const typedPropertyMaxColumnsSetting = "PORCUPINE_DUCKLAKE_TYPED_PROPERTY_MAX_COLUMNS"
+	if raw := s.get(typedPropertyMaxColumnsSetting); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 0 || value > lakeapi.MaxDuckLakeTypedPropertyColumns {
+			return nil, errors.New("invalid " + typedPropertyMaxColumnsSetting)
+		}
+		if value == 0 {
+			value = lakeapi.DisableDuckLakeTypedPropertyColumns
+		}
+		config.TypedPropertyMaxColumns = value
+	}
 	if raw := s.get("PORCUPINE_DUCKLAKE_MAINTENANCE_INTERVAL"); raw != "" {
 		interval, err := time.ParseDuration(raw)
 		if err != nil || interval < time.Second || interval > 24*time.Hour {

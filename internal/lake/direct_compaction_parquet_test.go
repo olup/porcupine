@@ -28,9 +28,11 @@ func TestDirectCompactionParquetPreservesSortedRows(t *testing.T) {
 	defer cancel()
 	at := time.Date(2026, 12, 1, 0, 0, 0, 123000, time.UTC)
 	later := at.Add(time.Microsecond)
+	nextHour := at.Add(time.Hour)
 	inputColumns := []directColumn{
 		{id: 1, name: "event_time", kind: "timestamptz", nullable: true},
 		{id: 2, name: "properties", kind: "varchar", nullable: true},
+		{id: 3, name: "event", kind: "varchar"},
 	}
 	columns := append(slices.Clone(inputColumns), directCompactionRowIDColumn, directDeleteSnapshotColumn)
 	const dataPath = "s3://fixture/projects/a/"
@@ -42,8 +44,8 @@ func TestDirectCompactionParquetPreservesSortedRows(t *testing.T) {
 		begin                  int64
 		rowIDStart, partialMax sql.NullInt64
 	}{
-		{[][]any{{later, "z"}, {at, "a"}, {nil, nil}}, inputColumns, 15, sql.NullInt64{Int64: 100, Valid: true}, sql.NullInt64{}},
-		{[][]any{{later, "a", int64(21), int64(11)}, {at, "z", int64(18), int64(7)}}, columns, 7,
+		{[][]any{{later, `{"plan":"z"}`, "b"}, {at, `{"plan":"a"}`, "b"}, {at, nil, "c"}, {nextHour, `{"other":"late"}`, "a"}}, inputColumns, 15, sql.NullInt64{Int64: 100, Valid: true}, sql.NullInt64{}},
+		{[][]any{{later, `{"plan":"a"}`, "a", int64(21), int64(11)}, {at, `{"plan":"z"}`, "a", int64(18), int64(7)}}, columns, 7,
 			sql.NullInt64{Int64: 15, Valid: true}, sql.NullInt64{Int64: 11, Valid: true}},
 	}
 	objects := map[string][]byte{}
@@ -94,11 +96,30 @@ func TestDirectCompactionParquetPreservesSortedRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(transport.CloseIdleConnections)
-	catalog := &directCatalog{dataPath: dataPath, remote: &DuckLakeObjectStore{Config: cfg, client: client}}
-	result, err := catalog.stageCompaction(ctx, sourced)
+	catalog := &directCatalog{dataPath: dataPath, remote: &DuckLakeObjectStore{Config: cfg, client: client}, compactionPropertyMinShare: .5}
+	results, err := catalog.stageCompaction(ctx, sourced, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(results) != 2 {
+		t.Fatalf("got %d period outputs", len(results))
+	}
+	split := results[1]
+	if split.rows != 1 || !slices.Equal(split.partitions, partitions) || split.begin != 7 || split.partialMax.Int64 != 15 {
+		t.Fatalf("unexpected split file row count or metadata: %+v", split)
+	}
+	splitReader, err := file.NewParquetReader(bytes.NewReader(split.data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer splitReader.Close()
+	var splitBudget directCompactionReadBudget
+	splitRows, err := readCompactionParquet(ctx, splitReader, directCompactionInput{directFile: split, rowIDStart: split.rowIDStart, partialMax: split.partialMax}, columns, &splitBudget)
+	splitWant := [][]any{{nextHour, `{"other":"late"}`, "a", int64(103), int64(15)}}
+	if err != nil || !reflect.DeepEqual(splitRows, splitWant) {
+		t.Fatalf("recompaction of later period got %#v, want %#v (error=%v)", splitRows, splitWant, err)
+	}
+	result := results[0]
 	if result.rows != 5 || result.begin != 7 || result.rowIDStart.Valid || result.partialMax != (sql.NullInt64{Int64: 15, Valid: true}) {
 		t.Fatalf("unexpected output metadata, rows=%d begin=%d row_id_start=%v partial_max=%v", result.rows, result.begin, result.rowIDStart, result.partialMax)
 	}
@@ -109,11 +130,15 @@ func TestDirectCompactionParquetPreservesSortedRows(t *testing.T) {
 		t.Fatalf("unexpected output size, footer, stats or row groups")
 	}
 	for i, stat := range result.stats {
-		if stat.size <= 0 || stat.nulls != 1 || stat.min == nil || stat.max == nil {
+		var nulls int64
+		if i == 1 {
+			nulls = 1
+		}
+		if stat.size <= 0 || stat.nulls != nulls || stat.min == nil || stat.max == nil {
 			t.Fatalf("unexpected output stats for %s: %+v", inputColumns[i].name, stat)
 		}
 	}
-	if got := result.stats[1]; *got.min != "a" || *got.max != "z" {
+	if got := result.stats[1]; *got.min != `{"plan":"a"}` || *got.max != `{"plan":"z"}` {
 		t.Fatalf("unexpected properties range %q to %q", *got.min, *got.max)
 	}
 
@@ -131,17 +156,22 @@ func TestDirectCompactionParquetPreservesSortedRows(t *testing.T) {
 			t.Fatalf("compacted column %s encoded with %v, want Zstd", column.name, chunk.Compression())
 		}
 	}
+	if !slices.Equal(directTypedProperties(result.path), []string{"plan"}) || directCompactionPeriodTier(result.path) != 1 {
+		t.Fatalf("unexpected output marker %q", result.path)
+	}
+	outputColumns := append(slices.Clone(columns), directCompactionDayColumn, directTypedPropertyColumn(0, "plan"))
 	var got [][]any
-	err = scanDirectParquet(ctx, reader, result, columns, nil, memory.DefaultAllocator, func(row directReadRow) error {
+	err = scanDirectParquet(ctx, reader, result, outputColumns, nil, memory.DefaultAllocator, func(row directReadRow) error {
 		got = append(got, row.Values)
 		return nil
 	})
+	day := directCompactionPeriod(at, 2)
 	want := [][]any{
-		{at, "z", int64(18), int64(7)},
-		{at, "a", int64(101), int64(15)},
-		{later, "a", int64(21), int64(11)},
-		{later, "z", int64(100), int64(15)},
-		{nil, nil, int64(102), int64(15)},
+		{at, `{"plan":"z"}`, "a", int64(18), int64(7), day, "z"},
+		{later, `{"plan":"a"}`, "a", int64(21), int64(11), day, "a"},
+		{at, `{"plan":"a"}`, "b", int64(101), int64(15), day, "a"},
+		{later, `{"plan":"z"}`, "b", int64(100), int64(15), day, "z"},
+		{at, nil, "c", int64(102), int64(15), day, nil},
 	}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("compacted rows=%v, error=%v, want %v", got, err, want)
@@ -294,5 +324,186 @@ func TestDirectCompactionParquetBoundsDictionaryExpansion(t *testing.T) {
 	got, err := readCompactionParquet(ctx, reader, input, columns, &budget)
 	if len(got) != 0 || err != errDirectCompactionArrowBudget {
 		t.Fatalf("read %d rows from oversized Arrow batch, error %v", len(got), err)
+	}
+}
+
+func TestDirectCompactionPeriodBoundaries(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, time.December, 1, 5, 59, 59, 999999000, time.FixedZone("offset", 1800))
+	want := []time.Time{
+		time.Date(2026, time.December, 1, 5, 0, 0, 0, time.UTC),
+		time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC),
+	}
+	for i, expected := range want {
+		if got := directCompactionPeriod(at, i+1); got != expected {
+			t.Fatalf("tier %d period = %s, want %s", i+1, got, expected)
+		}
+	}
+	monday := time.Date(2026, time.December, 7, 0, 0, 0, 0, time.UTC)
+	if before := directCompactionPeriod(monday.Add(-time.Microsecond), 3); before != want[2] || directCompactionPeriod(monday, 3) != monday {
+		t.Fatalf("week transition at %s", monday)
+	}
+}
+
+func TestDirectCompactionTypedPropertiesExact(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	// The actual comparison includes SQL NULL, missing and null JSON,
+	// strings, exact numbers, booleans, nesting, unicode, pointer/path
+	// interpretations, duplicates and SQL-escaped property names.
+	properties := []any{
+		`{"plan":null,"nested":{"b": [1, 2], "a":false},"a.b":"literal","a":{"b":"nested"},"quoted'key":"café","$":"path","/a":"pointer","number":1e+03}`,
+		`{"plan":"\u0000\n\"","nested":[false,true],"quoted'key":true,"a.b":123.45,"number":-0}`,
+		`{"plan":"first","plan":"second","quoted'key":null,"number":9007199254740993}`,
+		`{"plan":false,"nested":null}`,
+		`{}`,
+		nil,
+	}
+	var rows [][]any
+	for _, raw := range properties {
+		rows = append(rows, []any{raw})
+	}
+	keys := []string{"plan", "nested", "a.b", "quoted'key", "number", "$", "/a"}
+	materializer, err := openDirectPropertyMaterializer(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer materializer.close()
+	typed, gotKeys, err := materializer.materialize(ctx, rows, 0, keys, 1<<20)
+	if err != nil || !slices.Equal(keys, gotKeys) {
+		t.Fatalf("typed keys = %v, error = %v, want %v", gotKeys, err, keys)
+	}
+	db, err := sql.Open("duckdb", "?threads=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for i, raw := range properties {
+		for j, key := range gotKeys {
+			var want sql.NullString
+			if err := db.QueryRowContext(ctx, "SELECT ?::VARCHAR->>?::VARCHAR", raw, key).Scan(&want); err != nil {
+				t.Fatal(err)
+			}
+			var expected any
+			if want.Valid {
+				expected = want.String
+			}
+			if got := typed[i][j+1]; got != expected {
+				t.Fatalf("property %q in row %v = %#v, want %#v", key, raw, got, expected)
+			}
+		}
+	}
+	if got := selectDirectTypedProperties(ctx, rows, 0, .5, 2); !slices.Equal(got, []string{"plan", "nested"}) {
+		t.Fatalf("frequent capped keys = %v", got)
+	}
+	if keys := selectDirectTypedProperties(ctx, rows, 0, .01, -1); len(keys) != 0 {
+		t.Fatalf("disabled typed properties returned %v", keys)
+	}
+	bad := [][]any{{`{bad json`}}
+	if _, keys, err := materializer.materialize(ctx, bad, 0, []string{"plan"}, 1<<20); err != nil || len(keys) > 0 {
+		t.Fatalf("malformed JSON must keep JSON fallback: keys=%v, err=%v", keys, err)
+	}
+}
+
+func TestDirectCompactionFilenameMetadata(t *testing.T) {
+	t.Parallel()
+	base := "year=2026/month=12/ducklake-0192d438-4775-7b8f-a5cc-113457906334"
+	keys := []string{"plan", "a.b", "quoted'key", "ça"}
+	name := base + directTypedPropertySuffix(keys) + "-period-3.parquet"
+	if got := directTypedProperties(name); !slices.Equal(got, keys) || directCompactionPeriodTier(name) != 3 {
+		t.Fatalf("decoded %q as %v", name, got)
+	}
+	for _, bad := range []string{
+		base + "-props-v2-cGxhbg-period-3.parquet",
+		base + "-props-v1-cGxhbg=.cGxhbg-period-3.parquet",
+		base + "-props-v1-cGxhbg.cGxhbg-period-3.parquet",
+		base + "-props-v1-AA-period-3.parquet",
+		base + "-period-5.parquet",
+		strings.ReplaceAll(name, "-7b8f-", "-4b8f-"),
+	} {
+		if got := directCompactionPeriodTier(bad); got != 0 {
+			t.Fatalf("recognized unsupported filename %q: tier %d", bad, got)
+		}
+	}
+}
+
+// Register a normal native file, replace its physical row representation with
+// the compact writer's extra fields, and read through DuckLake without using
+// the owned query view. This checks field-ID projection, not only read_parquet.
+func TestDirectCompactionNativeDuckLakeIgnoresExtraColumns(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db, err := openDuckDB(ctx, "?threads=1", "ducklake")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	dir := t.TempDir()
+	dataPath, metadataPath := filepath.Join(dir, "data")+string(os.PathSeparator), filepath.Join(dir, "meta.db")
+	exec := func(statement string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("LOAD ducklake")
+	attach := "ATTACH " + LakeLiteral("ducklake:"+metadataPath) + " AS lake (DATA_INLINING_ROW_LIMIT 0, DATA_PATH " + LakeLiteral(dataPath) + ")"
+	exec(attach)
+	exec("CREATE TABLE lake.current_events (event_time TIMESTAMPTZ, properties VARCHAR)")
+	exec(`INSERT INTO lake.current_events VALUES (TIMESTAMPTZ '2026-12-01 12:00:00.123456+00', '{"plan":"paid"}')`)
+	var nativePath string
+	if err := filepath.WalkDir(dataPath, func(name string, entry os.DirEntry, err error) error {
+		if err == nil && !entry.IsDir() && strings.HasSuffix(name, ".parquet") {
+			nativePath = name
+		}
+		return err
+	}); err != nil || nativePath == "" {
+		t.Fatalf("native Parquet path = %q, %v", nativePath, err)
+	}
+	data, err := os.ReadFile(nativePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := file.NewParquetReader(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	columns := []directColumn{}
+	for i := 0; i < p.MetaData().Schema.NumColumns(); i++ {
+		node := p.MetaData().Schema.Column(i).SchemaNode()
+		kind := map[string]string{"event_time": "timestamptz", "properties": "varchar"}[node.Name()]
+		if kind == "" {
+			t.Fatalf("unexpected native column %s", node.Name())
+		}
+		columns = append(columns, directColumn{id: node.FieldID(), name: node.Name(), kind: kind, nullable: true})
+	}
+	p.Close()
+	exec("DETACH lake")
+	exec("ATTACH " + LakeLiteral(metadataPath) + " AS meta")
+	var begin, rowID int64
+	if err := db.QueryRowContext(ctx, "SELECT begin_snapshot,row_id_start FROM meta.main.ducklake_data_file").Scan(&begin, &rowID); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 1, 12, 0, 0, 123456000, time.UTC)
+	columns = append(columns, directCompactionRowIDColumn, directDeleteSnapshotColumn, directCompactionDayColumn, directTypedPropertyColumn(0, "plan"))
+	buf := directParquetBuffer{limit: maxDirectStagedBytes}
+	output, err := encodeDirectParquet(ctx, columns, [][]any{{at, `{"plan":"paid"}`, rowID, begin, directCompactionPeriod(at, 2), "paid"}}, &buf, directCompactionParquetWriterProperties(columns))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nativePath, buf.data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE meta.main.ducklake_data_file SET file_size_bytes=?,footer_size=?,row_group_count=?,row_id_start=NULL,partial_max=?", output.size, output.footer, output.groups, begin); err != nil {
+		t.Fatal(err)
+	}
+	exec("DETACH meta")
+	exec(attach)
+	var gotTime time.Time
+	var plan, gotRaw string
+	if err := db.QueryRowContext(ctx, "SELECT event_time,properties,properties->>'plan' FROM lake.current_events").Scan(&gotTime, &gotRaw, &plan); err != nil || !gotTime.Equal(at) || gotRaw != `{"plan":"paid"}` || plan != "paid" {
+		t.Fatalf("native fallback = %s,%s,%s, error=%v", gotTime, gotRaw, plan, err)
 	}
 }

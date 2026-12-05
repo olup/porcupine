@@ -76,9 +76,14 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 		HostedQueryPhase(ctx, "native_connection_close", p.engineID)
 		_ = conn.Close()
 	}()
+	rewritten := ""
 	if p.manifest != nil {
 		if statement.UsesEvents() {
-			unbind, err := p.bindQueryOwnedViews(ctx, conn, limits.TimeRange, statement.NeedsPerson(), true)
+			var materialized []nativequery.MaterializedExpression
+			if selection == nil {
+				rewritten, materialized = p.rewriteQueryOwnedExpressions(ctx, conn, statement, limits.TimeRange)
+			}
+			unbind, err := p.bindQueryOwnedViews(ctx, conn, limits.TimeRange, statement.NeedsPerson(), true, materialized...)
 			if err != nil {
 				return AnalyticsResult{}, DuckLakeQueryError(ctx, err)
 			}
@@ -130,6 +135,9 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 	bytes := len(metadata) + 256
 	if bytes > limits.MaxResultBytes {
 		return AnalyticsResult{}, apierr.Detailed(429, "result_byte_limit", "analytics result byte limit reached", "Select fewer columns or use create-event-export for a larger result.", "")
+	}
+	if rewritten != "" {
+		canonical = rewritten
 	}
 	HostedQueryPhase(ctx, "native_execute", p.engineID)
 	rows, err := conn.QueryContext(ctx, prefix+"SELECT CAST(to_json("+alias+") AS VARCHAR) FROM ("+canonical+") AS "+alias+columnAliases+" LIMIT "+strconv.Itoa(maxRows+1), args...)

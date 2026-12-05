@@ -208,6 +208,29 @@ FROM events GROUP BY project_id`,
 			}
 		}
 	}
+	// Compact the seed into typed files, then append an ordinary file. The
+	// existing workload includes identity queries, joins, CTEs, and public
+	// schema discovery; those must retain their JSON-only semantics.
+	scope, err := writer.lookupHostedProjectScope(ctx, ProjectWriteKey{SourceID: config.SharedSourceID, ProjectID: selected}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator := directLiveTestCoordinator(t, writer.SharedCatalog)
+	plan := compactionTestPlan(t, writer, scope, "current_events", "11")
+	assertCompactionTestSuccess(t, writer.compactHostedGroup(ctx, coordinator, nil, []hostedCompactionPlan{plan})[0], 3)
+	writeQueryOwnedRound7(t, ctx, writer, selected, queryOwnedRound7RangeSeed, 3*seedBatch, seedBatch, 7, anchor, selected)
+	expected[0] += seedBatch
+	checkStage("typed and JSON-only files")
+	reference := queryOwnedRound7Query{name: "typed reference", statement: `SELECT date_trunc('day',event_time) AS day,json_extract_string(properties,'$.plan') AS plan,count(*) AS n
+FROM events WHERE event='page_viewed' GROUP BY day,plan ORDER BY day,plan`}
+	_, _, typedTrace := compare("mixed", selected, reference, week, false)
+	if !typedTrace.has("query_owned_materialized") {
+		t.Fatalf("typed reference did not use materialized columns: %v", typedTrace.phases)
+	}
+	_, _, siblingTrace := compare("mixed", projects[1], reference, week, false)
+	if siblingTrace.has("query_owned_materialized") {
+		t.Fatal("sibling unexpectedly selected another project's typed columns")
+	}
 	writeQueryOwnedRound7(t, ctx, writer, selected, `DELETE FROM lake.current_events WHERE id=2`)
 	expected[0]--
 	schema := SharedNativeSchema(SharedNativeCatalogID(config.SharedSourceID, selected))
@@ -239,7 +262,7 @@ FROM events GROUP BY project_id`,
 	if after := schemaVersion(); after <= beforeSchema {
 		t.Fatalf("schema version did not advance: %d to %d", beforeSchema, after)
 	}
-	writeQueryOwnedRound7(t, ctx, writer, selected, queryOwnedRound7RangeSeed, 3*seedBatch, seedBatch, 7, anchor, selected)
+	writeQueryOwnedRound7(t, ctx, writer, selected, queryOwnedRound7RangeSeed, 4*seedBatch, seedBatch, 7, anchor, selected)
 	writeQueryOwnedRound7(t, ctx, writer, selected, `ALTER TABLE lake.current_events DROP COLUMN bench_unused`)
 	expected[0] += seedBatch
 	checkStage("schema change and append")

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/olup/porcupine/internal/nativequery"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -20,7 +21,7 @@ const (
 	queryOwnedRangeMinAverage = 4 << 20
 )
 
-func (p analyticalProject) bindQueryOwnedViews(ctx context.Context, conn *sql.Conn, window *QueryTimeRange, person, projectViews bool) (func(), error) {
+func (p analyticalProject) bindQueryOwnedViews(ctx context.Context, conn *sql.Conn, window *QueryTimeRange, person, projectViews bool, materialized ...nativequery.MaterializedExpression) (func(), error) {
 	s := p.sharedStore
 	m := p.manifest
 	if m == nil || m.head.scope != p.query.head.scope {
@@ -101,7 +102,11 @@ func (p analyticalProject) bindQueryOwnedViews(ctx context.Context, conn *sql.Co
 		return err
 	}
 	for _, name := range tables {
-		readSQL := queryOwnedTableSQL(m.tables[name], chosen[name], paths, m.head.snapshot)
+		var expressions []nativequery.MaterializedExpression
+		if name == "current_events" {
+			expressions = materialized
+		}
+		readSQL := queryOwnedMaterializedTableSQL(m.tables[name], chosen[name], paths, m.head.snapshot, expressions)
 		if name == "current_events" {
 			readSQL = "SELECT * FROM (" + readSQL + ") WHERE project_id=" + LakeLiteral(p.projectID)
 		}
@@ -116,6 +121,13 @@ func (p analyticalProject) bindQueryOwnedViews(ctx context.Context, conn *sql.Co
 			selectSQL, name = duckLakeEventsSelect, "events"
 		}
 		selectSQL = strings.ReplaceAll(selectSQL, "lake.", "temp.main._pc_owned_")
+		if len(materialized) > 0 {
+			var names []string
+			for i := range materialized {
+				names = append(names, "e."+nativequery.MaterializedColumnName(i))
+			}
+			selectSQL = strings.Replace(selectSQL, "e.received_at_ms FROM", "e.received_at_ms,"+strings.Join(names, ",")+" FROM", 1)
+		}
 		if err := create(name, selectSQL); err != nil {
 			cleanup()
 			return nil, errQueryOwnedMetadata
@@ -139,21 +151,37 @@ func queryOwnedUseRanges(objects []queryOwnedObject, capacity int64) bool {
 }
 
 func queryOwnedTableSQL(table queryOwnedTable, files []queryOwnedFile, paths map[string]string, snapshot int64) string {
+	return queryOwnedMaterializedTableSQL(table, files, paths, snapshot, nil)
+}
+
+func queryOwnedMaterializedTableSQL(table queryOwnedTable, files []queryOwnedFile, paths map[string]string, snapshot int64, expressions []nativequery.MaterializedExpression) string {
 	schema, nulls, names := queryOwnedColumns(table.columns)
 	if len(files) == 0 {
+		for i, expression := range expressions {
+			typ := "VARCHAR"
+			if expression.UTCDay {
+				typ = "TIMESTAMPTZ"
+			}
+			nulls += ",NULL::" + typ + " AS " + nativequery.MaterializedColumnName(i)
+		}
 		return "SELECT " + nulls + " WHERE false"
 	}
-	// Files without deletes can share a multi-file scan. A position delete is
-	// interpreted only against the data file identified by its metadata link.
-	groups := make(map[string][]string)
+	// Files without deletes can share a multi-file scan of the same layout.
+	// Position deletes must apply to their original file row numbers.
+	type scanGroup struct {
+		key, schema, projection, layout string
+	}
+	groups := make(map[scanGroup][]string)
 	var branches []string
 	for _, file := range files {
 		local := paths[file.path]
+		fileSchema, projection, layout := queryOwnedMaterializedProjection(file, schema, names, expressions)
 		if len(file.deletes) == 0 {
-			groups[file.key] = append(groups[file.key], local)
+			group := scanGroup{file.key, fileSchema, projection, layout}
+			groups[group] = append(groups[group], local)
 			continue
 		}
-		data := queryOwnedParquetSQL([]string{local}, schema, file.key, true)
+		data := queryOwnedParquetSQL([]string{local}, fileSchema, file.key, true)
 		deleteColumns := append(slices.Clone(directDeleteColumns), directDeleteSnapshotColumn)
 		deleteSchema, _, _ := queryOwnedColumns(deleteColumns)
 		var deletes []string
@@ -162,10 +190,20 @@ func queryOwnedTableSQL(table queryOwnedTable, files []queryOwnedFile, paths map
 			deletes = append(deletes, fmt.Sprintf("SELECT CASE WHEN pos IS NULL OR pos<0 OR pos>=%d THEN error('invalid Parquet position delete') ELSE pos END AS pos FROM %s WHERE _ducklake_internal_snapshot_id IS NULL OR _ducklake_internal_snapshot_id<=%d",
 				file.rows, scan, snapshot))
 		}
-		branches = append(branches, "SELECT "+names+" FROM "+data+" AS data ANTI JOIN ("+strings.Join(deletes, " UNION ALL ")+") AS deleted ON data.file_row_number=deleted.pos")
+		branches = append(branches, "SELECT "+projection+" FROM "+data+" AS data ANTI JOIN ("+strings.Join(deletes, " UNION ALL ")+") AS deleted ON data.file_row_number=deleted.pos")
 	}
-	for _, key := range slices.Sorted(maps.Keys(groups)) {
-		branches = append(branches, "SELECT "+names+" FROM "+queryOwnedParquetSQL(groups[key], schema, key, false))
+	keys := slices.Collect(maps.Keys(groups))
+	slices.SortFunc(keys, func(a, b scanGroup) int {
+		if c := strings.Compare(a.key, b.key); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.layout, b.layout); c != 0 {
+			return c
+		}
+		return strings.Compare(a.projection, b.projection)
+	})
+	for _, group := range keys {
+		branches = append(branches, "SELECT "+group.projection+" FROM "+queryOwnedParquetSQL(groups[group], group.schema, group.key, false))
 	}
 	return strings.Join(branches, " UNION ALL ")
 }
@@ -175,7 +213,10 @@ func queryOwnedParquetSQL(paths []string, schema, key string, rowNumber bool) st
 	for i, path := range paths {
 		literals[i] = LakeLiteral(path)
 	}
-	statement := "read_parquet([" + strings.Join(literals, ",") + "], hive_partitioning=false, schema=" + schema
+	statement := "read_parquet([" + strings.Join(literals, ",") + "], hive_partitioning=false"
+	if schema != "" {
+		statement += ", schema=" + schema
+	}
 	if rowNumber {
 		statement += ", file_row_number=true"
 	}

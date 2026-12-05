@@ -41,7 +41,7 @@ func TestConfigFileStrictDecoding(t *testing.T) {
 
 func TestConfigEnvironmentOverrideAndUnknownVariable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "porcupine.json")
-	if err := os.WriteFile(path, []byte(`{"listen":"127.0.0.1:7777","acceptance":{"flush_concurrency":4},"geoip_database":"/file-country.mmdb","query":{"max_rows":900,"coalesce":true,"result_cache_mb":16,"result_cache_max_bytes":262144},"ducklake":{"cleanup_enabled":false,"encrypted":true,"query_parquet_cache_mb":128,"query_owned_metadata":true}}`), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"listen":"127.0.0.1:7777","acceptance":{"flush_concurrency":4},"geoip_database":"/file-country.mmdb","query":{"max_rows":900,"coalesce":true,"result_cache_mb":16,"result_cache_max_bytes":262144},"ducklake":{"cleanup_enabled":false,"encrypted":true,"query_parquet_cache_mb":128,"query_owned_metadata":true,"typed_property_min_share":0.02,"typed_property_max_columns":25}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PORCUPINE_ADDR", "127.0.0.1:8888")
@@ -53,6 +53,8 @@ func TestConfigEnvironmentOverrideAndUnknownVariable(t *testing.T) {
 	t.Setenv("PORCUPINE_DUCKLAKE_ENCRYPTED", "false")
 	t.Setenv("PORCUPINE_DUCKLAKE_QUERY_PARQUET_CACHE_MB", "0")
 	t.Setenv("PORCUPINE_DUCKLAKE_QUERY_OWNED_METADATA", "false")
+	t.Setenv("PORCUPINE_DUCKLAKE_TYPED_PROPERTY_MIN_SHARE", "0.04")
+	t.Setenv("PORCUPINE_DUCKLAKE_TYPED_PROPERTY_MAX_COLUMNS", "0")
 	t.Setenv("PORCUPINE_HOSTED_FLUSH_CONCURRENCY", "8")
 	s, err := loadSettings(path, true)
 	if err != nil {
@@ -81,6 +83,9 @@ func TestConfigEnvironmentOverrideAndUnknownVariable(t *testing.T) {
 	if cfg.DuckLake.QueryOwnedMetadataEnabled() {
 		t.Fatal("environment did not disable query-owned metadata")
 	}
+	if cfg.DuckLake.TypedPropertyMinShare != 0.04 || cfg.DuckLake.TypedPropertyMaxColumns != lakeapi.DisableDuckLakeTypedPropertyColumns {
+		t.Fatal("environment did not override typed property settings")
+	}
 	if cfg.HostedFlushConcurrency != 8 {
 		t.Fatalf("environment did not override the hosted flush concurrency: %d", cfg.HostedFlushConcurrency)
 	}
@@ -95,6 +100,37 @@ func TestConfigEnvironmentOverrideAndUnknownVariable(t *testing.T) {
 			var output bytes.Buffer
 			if err := run([]string{"config", "check", "--config", path}, nil, &output); err == nil || err.Error() != "unknown environment variable "+name || output.Len() != 0 {
 				t.Fatalf("unknown setting: %v", err)
+			}
+		})
+	}
+}
+
+func TestConfigDuckLakeTypedProperties(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		body    string
+		share   float64
+		columns int
+	}{
+		{`{}`, 0.01, 50},
+		{`{"ducklake":{"typed_property_min_share":0.005,"typed_property_max_columns":30}}`, 0.005, 30},
+		{`{"ducklake":{"typed_property_max_columns":0}}`, 0.01, lakeapi.DisableDuckLakeTypedPropertyColumns},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			t.Parallel()
+			s, err := readSettings(strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			lake, err := s.analyticsConfiguration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := lake.ApplyResourceDefaults(); err != nil {
+				t.Fatal(err)
+			}
+			if lake.TypedPropertyMinShare != tc.share || lake.TypedPropertyMaxColumns != tc.columns {
+				t.Fatalf("typed property settings = (%v, %d), want (%v, %d)", lake.TypedPropertyMinShare, lake.TypedPropertyMaxColumns, tc.share, tc.columns)
 			}
 		})
 	}

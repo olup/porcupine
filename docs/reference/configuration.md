@@ -25,7 +25,7 @@ The generated file groups settings by purpose. Keep existing generated secrets w
 | `auth` | `mode` defaults to `builtin`; `external` selects a resource server with `public_url` and the explicit issuer, JWKS, audiences, algorithms, token types, clock tolerance, and token lifetime in `auth.external`. See the [external contract](external-auth.md). |
 | `email` | `admin_email`, `host`, `port`, `tls`, `from`, `username`, `password_file` |
 | `oidc` | `issuer`, `client_id`, and either `client_secret` or `client_secret_file` |
-| `ducklake` | `encrypted`, `memory_mb`, `threads`, `max_open_projects` ([defaults by profile](hosting-options.md#persistent-storage-and-resources)), `query_owned_metadata` and `query_parquet_cache_mb` ([hosted query caches](shared-deployment.md#hosted-query-caches)), maintenance/cleanup settings, `postgres_url` or `postgres_url_file`, and analytical `s3` |
+| `ducklake` | `encrypted`, `memory_mb`, `threads`, `max_open_projects` ([defaults by profile](hosting-options.md#persistent-storage-and-resources)), `query_owned_metadata` and `query_parquet_cache_mb` ([hosted query caches](shared-deployment.md#hosted-query-caches)), [typed property settings](#hosted-compaction), maintenance/cleanup settings, `postgres_url` or `postgres_url_file`, and analytical `s3` |
 | `shared` | `control_database_url` or `control_database_url_file`: hosted PostgreSQL connection |
 | `pipeline` | `key` or `key_file` for destination encryption, plus allowed `s3_endpoints` |
 | `export` | Separate export-result `s3` settings and job/output limits |
@@ -48,6 +48,17 @@ In standalone the generated control path is the journal path plus `.control`. Se
 The hosted profile derives a memory budget from the worker's Linux memory cgroup. The budget uses 2 GiB when the process has no visible finite limit. `ducklake.memory_mb` and `ducklake.max_open_projects` remain upper bounds. The budget can reduce both effective limits. Hosted live admission also caps `queue.max_bytes` at one-eighth of the worker limit. The worker also sets a Go runtime soft limit and honors a lower `GOMEMLIMIT`. [Worker memory budget](shared-deployment.md#worker-memory-budget)
 
 For hosted direct uploads, `ducklake.s3.request_timeout_seconds` or `PORCUPINE_DUCKLAKE_S3_REQUEST_TIMEOUT_SECONDS` bounds each PUT after it gets an upload slot. The preset is 5 seconds. The flush deadline can end the request sooner. [Analytical S3 timeouts](ducklake-s3.md)
+
+## Hosted compaction
+
+Hosted compaction can store frequent event properties in additional VARCHAR columns. Capture still writes the original JSON. These settings affect new compacted files; they do not change existing files or the public SQL relations.
+
+| JSON key under `ducklake` | Environment equivalent | Default | Accepted range |
+| --- | --- | --- | --- |
+| `typed_property_min_share` | `PORCUPINE_DUCKLAKE_TYPED_PROPERTY_MIN_SHARE` | 0.01 (1%) | Greater than 0, at most 1 |
+| `typed_property_max_columns` | `PORCUPINE_DUCKLAKE_TYPED_PROPERTY_MAX_COLUMNS` | 50 | Integer 0 through 100; 0 disables new typed columns |
+
+The minimum share expresses the fraction of event rows in a project-scoped compaction unit in which a property key must occur to qualify. The cap limits the number of qualifying keys stored as extra columns. The original JSON remains available for all properties, including those that do not qualify.
 
 ## Import source storage
 

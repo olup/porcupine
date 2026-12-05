@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 )
 
 func TestDuckLakeS3SharedPostgresDirectCompactionConcurrentAppend(t *testing.T) {
@@ -23,7 +24,7 @@ func TestDuckLakeS3SharedPostgresDirectCompactionConcurrentAppend(t *testing.T) 
 		t.Helper()
 		group := acquireDirectLiveTestGroup(t, coordinator, key)
 		defer releaseDirectLiveTestGroup(t, group)
-		input := newLiveInput(t, key.ProjectID, "page", fmt.Sprintf("uuid-%d", i), "person", "{}")
+		input := newLiveInput(t, key.ProjectID, "page", fmt.Sprintf("uuid-%d", i), "person", fmt.Sprintf(`{"plan":"tier-%d"}`, i))
 		input.Event.Timestamp = fmt.Sprintf("2026-01-%02dT12:00:00Z", i)
 		input.AdmittedAt = writer.liveCommitTime()
 		batch := LiveCommitBatch{ID: input.Event.UUID, TenantID: "tenant", Scope: scope, Inputs: []LiveCommitInput{input}}
@@ -80,7 +81,7 @@ JOIN meta.ducklake_table t USING(table_id) WHERE t.table_name='current_events'`)
 	outcomes := make([]hostedCompactionOutcome, 1)
 	writer.installHostedCompactionGroup(ctx, group, []preparedHostedCompaction{prepared}, outcomes)
 	releaseDirectLiveTestGroup(t, group)
-	if got := outcomes[0]; got.err != nil || got.stats.FilesProcessed != 2 || got.stats.FilesCreated != 1 {
+	if got := outcomes[0]; got.err != nil || got.stats.FilesProcessed != 2 || got.stats.FilesCreated != 2 {
 		t.Fatalf("compaction after append = %+v", got)
 	}
 
@@ -91,7 +92,7 @@ JOIN meta.ducklake_table t USING(table_id) WHERE t.table_name='current_events'`)
 	remaining := directLiveTestRows(t, db, c.sql(`
 SELECT d.data_file_id::text FROM meta.ducklake_data_file d JOIN meta.ducklake_table t USING(table_id)
 WHERE t.table_name='current_events' AND d.end_snapshot IS NULL ORDER BY d.data_file_id`))
-	if len(remaining) != 2 || remaining[0] != fmt.Sprint(appendedID) {
+	if len(remaining) != 3 || remaining[0] != fmt.Sprint(appendedID) {
 		t.Fatal("compaction did not preserve the new append:", remaining)
 	}
 	retired := directLiveTestRows(t, db, c.sql(`
@@ -100,8 +101,33 @@ WHERE data_file_id=ANY($1::bigint[]) AND path_is_relative ORDER BY data_file_id`
 	if want := []string{fmt.Sprint(unit.fileIDs[0]), fmt.Sprint(unit.fileIDs[1])}; !slices.Equal(retired, want) {
 		t.Fatalf("retired inputs = %v, want %v", retired, want)
 	}
+	if rows := compactionTestQuery(t, reader, scope, "SELECT properties->>'plan' FROM lake.current_events ORDER BY event_time"); !slices.Equal(rows, []string{"tier-1", "tier-2", "tier-3"}) {
+		t.Fatalf("native fallback after multi-output compaction returned %v", rows)
+	}
 	page, err := reader.PendingNativeEffects(ctx, scope, before.Ack, 1)
 	if err != nil || len(page.Evidence) != 1 || page.Evidence[0].ProofFingerprint != checkpoint.Fingerprint {
 		t.Fatalf("pending append evidence after compaction = %+v, %v", page, err)
+	}
+}
+
+func TestDirectCompactionPeriodOutputMetadata(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 12, 31, 23, 0, 0, 0, time.UTC)
+	table := &directTable{name: "current_events", columns: []directColumn{{name: "event_time", kind: "timestamptz"}}}
+	f := directFile{
+		path:  "year=2026/month=12/ducklake-0195e082-c000-7000-8000-000000000001-period-1.parquet",
+		table: table, partitions: []string{"2026", "12"}, stats: make([]directColumnStats, 1),
+	}
+	f.stats[0].observe(at)
+	f.stats[0].observe(at.Add(time.Hour - time.Microsecond))
+	if !validDirectCompactionPeriod(f, 1) {
+		t.Fatal("rejected valid hour bounds")
+	}
+	if validDirectCompactionPeriod(f, 2) {
+		t.Fatal("accepted different tier than planned")
+	}
+	f.stats[0].observe(at.Add(time.Hour))
+	if validDirectCompactionPeriod(f, 1) {
+		t.Fatal("accepted output crossing year/hour boundary")
 	}
 }
