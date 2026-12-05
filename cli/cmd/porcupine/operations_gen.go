@@ -395,6 +395,10 @@ var operations = []operation{
 		Summary: "Read instance version, bounded storage checks, and optional service configuration without secrets or project data",
 	},
 	{
+		ID: "get-job-backlog", Method: "GET", Path: "/api/v1/jobs/backlog",
+		Summary: "Read hosted background job backlog and active data files across project catalogs; deployment operator only",
+	},
+	{
 		ID: "get-pipeline", Method: "GET", Path: "/api/v1/projects/{id}/pipelines/{pipeline_id}",
 		Summary: "Read project pipeline metadata",
 		Params: []parameter{

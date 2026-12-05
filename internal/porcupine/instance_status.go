@@ -100,7 +100,7 @@ func (s *Service) getInstanceStatus(ctx context.Context, _ *struct{}) (*Instance
 			result.QueryExecution = &health
 		}
 	}
-	if s.hosted != nil && principal(ctx).Admin() {
+	if s.hosted != nil && s.hosted.buffer != nil && principal(ctx).Admin() {
 		ingestion := s.hosted.buffer.Snapshot()
 		result.HostedIngestion = &HostedIngestionStatus{
 			DroppedRequests: ingestion.DroppedRequests, DroppedEvents: ingestion.DroppedEvents,
@@ -120,7 +120,7 @@ FROM hosted_recovery_pending WHERE quarantine_code IS NOT NULL`).Scan(&raw)
 			result.Status = "degraded"
 		}
 	}
-	if s.hosted != nil {
+	if s.hosted != nil && s.hosted.buffer != nil {
 		probe, cancel := context.WithTimeout(ctx, instanceProbeTimeout)
 		configured, err := s.hosted.buffer.CheckJournal(probe)
 		cancel()
