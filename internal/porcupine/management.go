@@ -193,7 +193,7 @@ func (s *Service) registerManagement(m *http.ServeMux) huma.API {
 	api := humago.New(m, config)
 	api.UseMiddleware(func(ctx huma.Context, next func(huma.Context)) {
 		req, w := humago.Unwrap(ctx)
-		if !s.roles.Has(RoleQuery) && hostedQueryAuthorityOperation(ctx.Operation().OperationID) {
+		if !s.roles.Has(RoleQuery) && queryRoleOperation(ctx.Operation().OperationID) {
 			problem(w, http.StatusServiceUnavailable, "query role disabled")
 			return
 		}

@@ -2,11 +2,15 @@ package porcupine
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	lakeapi "github.com/olup/porcupine/internal/lake"
 )
 
 func TestServerRoleSet(t *testing.T) {
@@ -61,6 +65,49 @@ func TestJobsOnlyDoesNotExposeHTTP(t *testing.T) {
 	}
 }
 
+func TestCaptureRoleRejectsQueryOperationsHTTPAndMCP(t *testing.T) {
+	t.Parallel()
+	s := service(t, 20)
+	projectID, _ := project(t, s)
+	// Use an initialized local fixture to exercise the shared HTTP and MCP
+	// dispatch gate without requiring a hosted database.
+	s.roles = RoleCapture
+	handler := s.Handler()
+	base := "/api/v1/projects/" + projectID
+	for _, route := range []struct{ method, path string }{
+		{"GET", "/events"},
+		{"GET", "/events/test-event"},
+		{"GET", "/schema"},
+		{"POST", "/query"},
+		{"GET", "/catalog"},
+		{"POST", "/catalog/refresh"},
+		{"GET", "/catalog/refresh"},
+		{"GET", "/event-profile"},
+		{"GET", "/error-groups"},
+		{"GET", "/error-groups/test-group"},
+		{"GET", "/error-issues/test-issue"},
+		{"GET", "/errors/1/stack"},
+		{"POST", "/error-groups/test-group/triage"},
+		{"POST", "/event-deletions"},
+		{"POST", "/event-corrections"},
+	} {
+		req := httptest.NewRequest(route.method, base+route.path, strings.NewReader("{}"))
+		req.Header.Set("Authorization", "Bearer "+adminToken)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "query role disabled") {
+			t.Errorf("%s %s: status %d body %s", route.method, route.path, w.Code, w.Body.String())
+		}
+	}
+	request(t, s, "GET", "/api/v1/projects", adminToken, "", 200)
+	host := httptest.NewServer(handler)
+	defer host.Close()
+	ctx, session := mcpTestSession(t, host.URL, adminToken, "2025-11-25")
+	mcpTestCall(t, ctx, session, mcpCallInput{OperationID: "list-project-events", Path: map[string]string{"id": projectID}}, 503)
+	mcpTestCall(t, ctx, session, mcpCallInput{OperationID: "list-projects"}, 200)
+}
+
 func TestDuckLakeS3SharedPostgresHostedSplitRoles(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)
@@ -74,10 +121,25 @@ func TestDuckLakeS3SharedPostgresHostedSplitRoles(t *testing.T) {
 	project, _ := sharedJourneyProject(t, host.URL, defaultTenantID, "capture role")
 	// A ready native project with queued work must not acquire an attempt
 	// on the capture role even through the old maintenance cadence.
-	hostedCleanupWrite(t, capture, project, "event")
-	queue := hostedJobQueue{control: capture.control}
-	if err := queue.enqueue(t.Context(), project, hostedJobCompact, "test-unit", "test-period", ""); err != nil {
+	for range 3 {
+		hostedCleanupWrite(t, capture, project, "event")
+	}
+	other, _ := sharedJourneyProject(t, host.URL, defaultTenantID, "unaffected role project")
+	hostedCleanupWrite(t, capture, other, "other event")
+	source := capture.lake.Config.SharedSourceID
+	schema := lakeapi.SharedNativeSchema(lakeapi.SharedNativeCatalogID(source, project))
+	if _, err := capture.control.ExecContext(t.Context(), "UPDATE "+schema+".ducklake_snapshot SET snapshot_time=clock_timestamp()-interval '20 minutes'"); err != nil {
 		t.Fatal(err)
+	}
+	// Cross the scheduler threshold in the target project only. Retain
+	// the same age-based planner as production and force the queue due.
+	now := time.Now()
+	if _, err := capture.control.ExecContext(t.Context(), `UPDATE pc_native_compaction SET pending_files=16,next_attempt=$3,sweep_after=$4 WHERE source_id=$1 AND project_id=$2`, source, project, now.Add(-time.Second).UnixMilli(), now.Add(time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	before, err := capture.lake.HostedActiveFileCounts(t.Context())
+	if err != nil || before[project] < 3 || before[other] == 0 {
+		t.Fatalf("expected multiple target files and other project data: %v %v", before, err)
 	}
 	if capture.hosted.jobWorker != nil {
 		t.Fatal("capture-only started a runner")
@@ -92,7 +154,7 @@ func TestDuckLakeS3SharedPostgresHostedSplitRoles(t *testing.T) {
 	}
 	var attempt int
 	var state string
-	if err := capture.control.QueryRowContext(t.Context(), "SELECT attempt,state FROM hosted_jobs WHERE project_id=$1 AND unit_key='test-unit'", project).Scan(&attempt, &state); err != nil || attempt != 0 || state != "pending" {
+	if err := capture.control.QueryRowContext(t.Context(), "SELECT attempt,state FROM hosted_jobs WHERE project_id=$1 AND unit_key='native-compaction'", project).Scan(&attempt, &state); err != nil || attempt != 0 || state != "pending" {
 		t.Fatalf("capture attempted queued work: %d %s %v", attempt, state, err)
 	}
 
@@ -129,5 +191,56 @@ func TestDuckLakeS3SharedPostgresHostedSplitRoles(t *testing.T) {
 		if err != nil || roles != service.roles.String() {
 			t.Fatalf("registered %s want %s: %v", roles, service.roles, err)
 		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	if err := jobs.RunHostedJobs(ctx, []string{"compact"}, 1, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	after, err := jobs.lake.HostedActiveFileCounts(ctx)
+	if err != nil || after[project] >= before[project] || after[other] != before[other] {
+		t.Fatalf("compaction did not reduce only target files: before=%v after=%v err=%v", before, after, err)
+	}
+	var manifest string
+	var inputRef string
+	if err := capture.control.QueryRowContext(ctx, `SELECT input_ref,output_manifest FROM hosted_jobs
+WHERE project_id=$1 AND kind='compact' AND state='done' AND output_manifest<>'' ORDER BY created_at LIMIT 1`, project).Scan(&inputRef, &manifest); err != nil {
+		t.Fatal("completed queue record unavailable:", err)
+	}
+	var result struct {
+		Snapshot int64    `json:"snapshot"`
+		Objects  []string `json:"objects"`
+	}
+	var input struct {
+		Snapshot int64   `json:"snapshot"`
+		FileIDs  []int64 `json:"file_ids"`
+	}
+	if err := json.Unmarshal([]byte(manifest), &result); err != nil || result.Snapshot <= 0 || len(result.Objects) != 1 {
+		t.Fatalf("completed queue did not record committed output: %s %v", manifest, err)
+	}
+	if err := json.Unmarshal([]byte(inputRef), &input); err != nil || input.Snapshot <= 0 || len(input.FileIDs) < 2 {
+		t.Fatalf("completed queue did not record selected input files: %s %v", inputRef, err)
+	}
+
+	config.Roles = RoleQuery
+	queryLake := *config.DuckLake
+	queryLake.Directory = t.TempDir()
+	config.DuckLake = &queryLake
+	query, queryHost, _ := hostedCleanupWorker(t, config)
+	if query.hosted.buffer != nil {
+		t.Fatal("query-only opened capture journal")
+	}
+	if _, err := capture.control.ExecContext(t.Context(), `INSERT INTO hosted_recovery_pending(project_id,quarantine_code)
+VALUES($1,'native_evidence_gap') ON CONFLICT(project_id) DO UPDATE SET quarantine_code=excluded.quarantine_code`, other); err != nil {
+		t.Fatal(err)
+	}
+	status := sharedJourneyHTTP(t, queryHost.URL, "GET", "/api/v1/status", adminToken, nil, nil, 200)
+	ingestion, ok := status["hosted_ingestion"].(map[string]any)
+	if !ok {
+		t.Fatalf("query-only status lacks shared ingestion information: %v", status)
+	}
+	quarantines, ok := ingestion["quarantined_projects"].(map[string]any)
+	if !ok || quarantines[other] != "native_evidence_gap" || status["status"] != "degraded" {
+		t.Fatalf("query-only status lost shared quarantine: %v", status)
 	}
 }

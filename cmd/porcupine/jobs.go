@@ -98,7 +98,36 @@ func parseJobKinds(raw string) []string {
 	return kinds
 }
 
-func runJobs(ctx context.Context, config porcupine.Config, untilIdle bool, paused func() bool) (result error) {
+const jobShutdownGrace = 5 * time.Second
+
+func runJobs(ctx context.Context, config porcupine.Config, untilIdle bool, paused func() bool) error {
+	return runJobProcess(ctx, jobShutdownGrace, func() error {
+		return runJobService(ctx, config, untilIdle, paused)
+	})
+}
+
+// The CLI process can exit on a native call that does not return after
+// cancellation. Do not close its storage concurrently or release the lease
+// until the call actually returns; the next process recovers expired leases.
+func runJobProcess(ctx context.Context, grace time.Duration, run func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- run() }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+	}
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		return &serverFailure{stage: "shutdown_jobs", err: context.DeadlineExceeded}
+	}
+}
+
+func runJobService(ctx context.Context, config porcupine.Config, untilIdle bool, paused func() bool) (result error) {
 	s, err := porcupine.Open(config)
 	if err != nil {
 		return &serverFailure{stage: "open_jobs", err: err}
@@ -136,7 +165,11 @@ func childJobRunner(ctx context.Context, config porcupine.Config, memoryMB int) 
 			paused.Store(state[0] != 0)
 		}
 	}()
-	limitJobMemory(ctx, memoryMB)
+	// Enforce the budget while draining too, not merely while accepting
+	// additional units.
+	memoryLifetime, stopMemory := context.WithCancel(context.Background())
+	defer stopMemory()
+	limitJobMemory(memoryLifetime, memoryMB)
 	return runJobs(ctx, config, false, paused.Load)
 }
 

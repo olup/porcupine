@@ -40,7 +40,13 @@ func residentBytes() int64 {
 }
 
 func cpuPressure() bool {
-	data, _ := os.ReadFile("/proc/pressure/cpu")
+	var data []byte
+	if group := jobCgroupPath(); group != "" {
+		data, _ = os.ReadFile(filepath.Join(group, "cpu.pressure"))
+	}
+	if len(data) == 0 {
+		data, _ = os.ReadFile("/proc/pressure/cpu")
+	}
 	for _, line := range strings.Split(string(data), "\n") {
 		if !strings.HasPrefix(line, "some ") {
 			continue
@@ -55,17 +61,20 @@ func cpuPressure() bool {
 	return false
 }
 
+func jobCgroupPath() string {
+	data, _ := os.ReadFile("/proc/self/cgroup")
+	for _, line := range strings.Split(string(data), "\n") {
+		if rel, ok := strings.CutPrefix(line, "0::"); ok {
+			return filepath.Join("/sys/fs/cgroup", filepath.Clean("/"+rel))
+		}
+	}
+	return ""
+}
+
 // Use an already delegated cgroup v2 subtree when available. Creating or
 // enabling controllers in the parent's group would alter capture's limits.
 func prepareJobCgroup(memoryMB int) (*os.File, func()) {
-	data, _ := os.ReadFile("/proc/self/cgroup")
-	var parent string
-	for _, line := range strings.Split(string(data), "\n") {
-		if rel, ok := strings.CutPrefix(line, "0::"); ok {
-			parent = filepath.Join("/sys/fs/cgroup", filepath.Clean("/"+rel))
-			break
-		}
-	}
+	parent := jobCgroupPath()
 	noop := func() {}
 	if parent == "" {
 		return nil, noop

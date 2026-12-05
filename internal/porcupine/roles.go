@@ -110,3 +110,19 @@ func (s *Service) JobsShouldPause() bool {
 		status.Bytes > status.CapacityBytes*3/4 ||
 		!status.Oldest.IsZero() && status.Inflight > 0 && s.clock().Sub(status.Oldest) > s.hosted.flushInterval+25*time.Second
 }
+
+// queryRoleOperation covers user-facing analytical reads and operations that
+// select data by SQL. The cached query-authority classifier has a different
+// purpose; keep these sets separate.
+func queryRoleOperation(operation string) bool {
+	switch operation {
+	case "query-events",
+		"list-project-events", "get-event", "get-event-schema",
+		"get-event-catalog", "refresh-event-catalog", "get-event-catalog-refresh",
+		"get-event-profile",
+		"list-error-groups", "get-error-group", "get-error-issue", "get-error-stack", "triage-error-group",
+		"edit-events", "delete-events":
+		return true
+	}
+	return false
+}

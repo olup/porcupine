@@ -100,11 +100,13 @@ func (s *Service) getInstanceStatus(ctx context.Context, _ *struct{}) (*Instance
 			result.QueryExecution = &health
 		}
 	}
-	if s.hosted != nil && s.hosted.buffer != nil && principal(ctx).Admin() {
-		ingestion := s.hosted.buffer.Snapshot()
-		result.HostedIngestion = &HostedIngestionStatus{
-			DroppedRequests: ingestion.DroppedRequests, DroppedEvents: ingestion.DroppedEvents,
-			QuarantinedProjects: ingestion.QuarantinedProjects,
+	if s.hosted != nil && principal(ctx).Admin() {
+		result.HostedIngestion = &HostedIngestionStatus{}
+		if s.hosted.buffer != nil {
+			ingestion := s.hosted.buffer.Snapshot()
+			result.HostedIngestion.DroppedRequests = ingestion.DroppedRequests
+			result.HostedIngestion.DroppedEvents = ingestion.DroppedEvents
+			result.HostedIngestion.QuarantinedProjects = ingestion.QuarantinedProjects
 		}
 		if s.shared != nil {
 			probe, cancel := context.WithTimeout(ctx, instanceProbeTimeout)

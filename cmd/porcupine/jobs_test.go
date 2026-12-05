@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -96,4 +98,44 @@ func TestColocatedJobCrashChild(t *testing.T) {
 	}
 	f.Close()
 	os.Exit(1)
+}
+
+func TestJobProcessShutdownGrace(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		started, release, returned := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		defer func() { close(release); <-returned }()
+		go func() {
+			<-started
+			cancel()
+		}()
+		err := runJobProcess(ctx, 5*time.Second, func() error {
+			close(started)
+			defer close(returned)
+			<-release // Native operation ignoring cancellation.
+			return nil
+		})
+		var failure *serverFailure
+		if !errors.As(err, &failure) || failure.stage != "shutdown_jobs" || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("unexpected shutdown result: %v", err)
+		}
+		select {
+		case <-returned:
+			t.Fatal("run returned before native work completed")
+		default:
+		}
+	})
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		err := runJobProcess(ctx, 5*time.Second, func() error {
+			cancel()
+			time.Sleep(time.Second)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
 }
