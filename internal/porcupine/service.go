@@ -68,6 +68,7 @@ type Config struct {
 	Auth                *AuthConfig
 	NativeBackup        *lakeapi.NativeBackupConfig
 	InteractiveQueries  *query.InteractiveQueryConfig
+	HostedQueryResults  query.HostedResultSettings
 	Shared              *SharedConfig
 	Usage               *usage.Config
 	HostedRecoveryFloor HostedRecoveryFloor

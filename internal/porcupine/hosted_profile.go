@@ -59,10 +59,15 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	if err != nil {
 		return nil, err
 	}
+	results, err := query.NormalizeHostedResults(c.HostedQueryResults, true)
+	if err != nil {
+		return nil, err
+	}
 	s, err := newServiceRuntime(c, config)
 	if err != nil {
 		return nil, err
 	}
+	s.queries.ConfigureHostedResults(results)
 	h := &hostedRuntime{recoveryFloor: c.HostedRecoveryFloor, nativeGrace: hostedNativeReturnGrace}
 	s.hosted = h
 	s.shared = &sharedRuntime{workerID: eventapi.NewID()}

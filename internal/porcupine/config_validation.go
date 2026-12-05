@@ -48,6 +48,9 @@ func validateConfig(c *Config) error {
 	if _, err := query.Normalize(c.InteractiveQueries); err != nil {
 		return err
 	}
+	if _, err := query.NormalizeHostedResults(c.HostedQueryResults, c.Profile == ProfileHosted); err != nil {
+		return err
+	}
 	if c.QueueMaxBytes < 0 {
 		return errors.New("queue byte limit must be nonnegative")
 	}

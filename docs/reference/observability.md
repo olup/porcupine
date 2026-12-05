@@ -238,6 +238,8 @@ reached. Compare phase sums over the same scrape window.
 
 The `engine` label is `warm`, `cold`, `open_wait`, or `none`. For example,
 a request refused before it reaches an engine reports `engine="none"`.
+For hosted result reuse, the `shared_sql` operation records only the detached native execution. Exclude this operation when aggregating request phase totals; the original request operation still records its wait and response. Query admissions, backend duration, and active query metrics describe native execution scopes, so cache hits and coalesced participants do not each increment them.
+
 The SQL endpoint accepts the optional `X-Porcupine-Query-Operation` header
 for labeling. Recognized values are `trends`, `funnel`, `retention`, and
 `visibility`. Other requests to the SQL endpoint report `operation="sql"`.
@@ -245,6 +247,22 @@ for labeling. Recognized values are `trends`, `funnel`, `retention`, and
 `porcupine_hosted_query_engines_total{outcome}` counts warm and cold engine leases, evictions, and completed background preparations. Its outcomes are `warm`, `cold`, `evicted`, and `preopened`.
 
 `porcupine_hosted_query_owned_fallbacks_total{reason}` counts fallback attempts from the in-memory manifest reader to DuckLake, including attempts whose fallback read fails. The reasons are `unsupported_layout`, `manifest_capacity`, and `project_not_ready`. The legacy `parquet_cache_capacity` label remains available; a selection larger than the disk cache now uses ranges.
+
+For hosted result reuse, `porcupine_hosted_query_result_cache_total{outcome}` counts the following events:
+
+| Outcome | Meaning |
+| --- | --- |
+| `hit` | A request found a completed result for the same publication and query key. |
+| `miss` | A request initiated a read instead of reusing a result or joining another request. |
+| `coalesced` | A request joined an in-flight query with the same key. |
+| `bypass` | A result-reuse attempt followed the ordinary read path. |
+| `evicted` | A completed entry was removed. |
+| `oversized` | A successful result exceeded a cache size limit and was not retained. |
+| `limited` | The result-sharing capacity was exhausted. |
+| `stale` | A pin was no longer current when attempting reuse. |
+| `cancelled` | A participant's context ended. |
+
+Compare `hit` and `coalesced` with the sum of `hit`, `miss` and `coalesced` to measure reuse among eligible requests. These counters describe reuse decisions, not successful HTTP responses. Other outcomes may count additional events for those requests. The gauges `porcupine_hosted_query_result_cache_entries` and `porcupine_hosted_query_result_cache_bytes` report retained entries and their estimated charge. `porcupine_hosted_query_result_flights` and `porcupine_hosted_query_result_waiters` report shared executions and admitted participants (including cache hits and cache-only reads), respectively.
 
 `porcupine_query_watchdog_firings_total{operation}` counts execution scopes
 that reach their watchdog deadline. `porcupine_query_project_recoveries_total`

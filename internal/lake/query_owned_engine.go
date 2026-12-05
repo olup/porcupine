@@ -29,6 +29,10 @@ func (r *HostedReader) leaseInteractive(ctx context.Context, project string) (an
 			return analyticalProject{}, nil, err
 		}
 	}
+	return r.leaseQueryOwnedManifest(ctx, manifest)
+}
+
+func (r *HostedReader) leaseQueryOwnedManifest(ctx context.Context, manifest *queryOwnedManifest) (analyticalProject, func(), error) {
 	HostedQueryPhase(ctx, "query_owned_metadata_hit", 0)
 	HostedQueryPhase(ctx, "engine_lease", 0)
 	// The engine holds no catalog state. A query binds its own immutable
