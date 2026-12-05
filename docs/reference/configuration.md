@@ -43,6 +43,27 @@ In standalone the generated control path is the journal path plus `.control`. Se
 
 `ducklake.s3`, `backup.s3`, and `export.s3` have distinct destinations. Common fields are `bucket`, `prefix`, `region`, `endpoint`, `path_style`, `access_key_id`, `secret_access_key`, and `session_token`. Empty explicit credentials use the configured AWS credential chain. Analytical and backup S3 also support `ca_cert_file` and `request_timeout_seconds`. A query destination does not configure analytical storage or backups.
 
+## Hosted background job roles
+
+The hosted server supports three roles: `capture`, `query`, and `jobs`. By default all three are enabled. Set `PORCUPINE_ROLES` to a comma-separated list or pass `--roles` to `porcupine serve`. A hosted worker that leaves compaction to other processes uses `porcupine serve --roles capture,query`.
+
+A dedicated runner uses `porcupine serve --roles jobs`. It shares the worker's PostgreSQL database and analytical S3 configuration, but does not receive capture or query traffic. The server binary also provides `porcupine job run --kinds compact --until-idle` for a runner that exits when no unit is claimable. Only `compact` is supported in this phase.
+
+When capture and jobs share a server, the server starts a separate process of the same binary for compaction. The child uses lower CPU priority and its own memory budget. It stops claiming jobs when capture reports pressure. The parent restarts the child after an unexpected exit. Use dedicated runners if the compaction backlog grows.
+
+| JSON key | Environment variable | Default |
+| --- | --- | --- |
+| `roles` | `PORCUPINE_ROLES` | `capture,query,jobs` |
+| `jobs.kinds` | `PORCUPINE_JOB_KINDS` | `compact` |
+| `jobs.concurrency` | `PORCUPINE_JOB_CONCURRENCY` | `1` (1–16 units per runner) |
+| `jobs.memory_mb` | `PORCUPINE_JOB_MEMORY_MB` | Derived from the worker's memory budget (192–512 MiB; accepted range 192–32768 MiB) |
+
+The JSON `roles` and `jobs.kinds` fields are arrays of strings. Environment variables use comma-separated lists. The memory setting bounds the colocated child, not the dedicated runner.
+
+Standalone mode continues to run its existing in-process maintenance. Split roles and the job runner require the hosted profile.
+
+An instance administrator can inspect the queue with `porcupine get-job-backlog` (the `GET /api/v1/jobs/backlog` operator operation). The response includes pending and running units by kind, the age of the oldest pending unit, and the active file count per project. The response also lists live worker incarnations and their roles. [Private metrics](observability.md#hosted-background-jobs) expose queue and file counts sampled once per minute. Their sample timestamps indicate staleness.
+
 ## Hosted worker memory
 
 The hosted profile derives a memory budget from the worker's Linux memory cgroup. The budget uses 2 GiB when the process has no visible finite limit. `ducklake.memory_mb` and `ducklake.max_open_projects` remain upper bounds. The budget can reduce both effective limits. Hosted live admission also caps `queue.max_bytes` at one-eighth of the worker limit. The worker also sets a Go runtime soft limit and honors a lower `GOMEMLIMIT`. [Worker memory budget](shared-deployment.md#worker-memory-budget)

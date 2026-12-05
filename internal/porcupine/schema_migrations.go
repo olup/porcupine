@@ -171,6 +171,9 @@ var hostedCaptureNotifyV37 string
 //go:embed hosted_direct_train_v38.sql
 var hostedDirectTrainV38 string
 
+//go:embed hosted_jobs_v41.sql
+var hostedJobsSchemaV41 string
+
 const hostedQueryAuthoritySchemaV39 = `CREATE CONSTRAINT TRIGGER hosted_query_tenant_policy
 AFTER UPDATE OF hot_query_max_concurrent,hot_query_timeout_ms,hot_query_max_rows,hot_query_max_result_bytes ON tenants
 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
@@ -209,6 +212,7 @@ EXECUTE FUNCTION invalidate_hosted_capture();`
 // 38: reserve and commit grouped direct live writes.
 // 39: invalidate worker query authority on tenant query budget changes.
 // 40: support worker tenant query leases with separate project activity tickets.
+// 41: durable background units and worker role registration.
 var sharedControlSteps = []string{
 	controlSchema + sharedControlSchema,
 	tenantDeletionSchema,
@@ -264,6 +268,7 @@ FOR EACH ROW WHEN (OLD.generation IS DISTINCT FROM NEW.generation) EXECUTE FUNCT
 	hostedDirectTrainV38,
 	hostedQueryAuthoritySchemaV39,
 	`ALTER TABLE shared_query_permits ALTER COLUMN project_id DROP NOT NULL`,
+	hostedJobsSchemaV41,
 }
 
 // sqliteMetadataHas reports whether metadata holds key, and value when one is given.

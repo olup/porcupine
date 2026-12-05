@@ -36,12 +36,15 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 	config := hostedJourneyConfig(t, dsn, fixture)
 	// This wire budget isolates capture and train publication from query hydration.
 	config.DuckLake.QueryOwnedMetadata = new(false)
+	config.Roles = RoleCapture | RoleQuery
 	config.AcceptanceMode = AcceptanceModeDurable
 	config.HostedLiveWriter = HostedLiveWriterDirect
 	config.DBPath = filepath.Join(t.TempDir(), "acceptance.db")
 	buffer := acceptance.DefaultBufferConfig()
 	buffer.FlushInterval = time.Hour
 	service, host, _ := hostedCleanupWorkerWithBuffer(t, config, buffer)
+	service.hosted.jobScheduler.stop()
+	<-service.hosted.jobScheduler.done
 	service.pipelines.Stop()
 	service.exports.Stop()
 	service.stopUsage()
@@ -55,6 +58,15 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 	for i := range projects {
 		projectIDs[i], keys[i] = sharedJourneyProject(t, host.URL, defaultTenantID, fmt.Sprintf("wire count %d", i))
 		warmUUIDs[i] = hostedCleanupWrite(t, service, projectIDs[i], "warm direct writer")
+		// Place each project one publication below the existing native count
+		// threshold. The next train must enqueue in its commit transaction.
+		if _, err := service.control.ExecContext(t.Context(), `UPDATE pc_native_compaction SET pending_files=15,next_attempt=$2 WHERE project_id=$1`, projectIDs[i], time.Now().Add(time.Hour).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		var queued int
+		if err := service.control.QueryRowContext(t.Context(), `SELECT count(*) FROM hosted_jobs WHERE project_id=$1 AND kind='compact'`, projectIDs[i]).Scan(&queued); err != nil || queued != 0 {
+			t.Fatalf("below the publication threshold, expected no compact job: got %d, %v", queued, err)
+		}
 	}
 	// Observe the version that includes project creation before the cold lookup.
 	waitHostedCaptureRefresh(t, service)
@@ -122,6 +134,12 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 	if trainExchanges != 2 || flush.statements != 2 {
 		t.Errorf("drain made %d train exchanges and %d statements, want two of each: %v",
 			trainExchanges, flush.statements, flush.exchanges)
+	}
+	for _, project := range projectIDs {
+		var queued int
+		if err := service.control.QueryRowContext(t.Context(), `SELECT count(*) FROM hosted_jobs WHERE project_id=$1 AND kind='compact' AND state='pending'`, project).Scan(&queued); err != nil || queued != 1 {
+			t.Fatalf("train threshold must enqueue one compact job for %s, got %d: %v", project, queued, err)
+		}
 	}
 	if projects == 2 {
 		at := time.Now().UTC()

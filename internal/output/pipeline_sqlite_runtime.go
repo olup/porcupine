@@ -238,7 +238,11 @@ func (s *PipelineJobs) Wake() {
 
 const pipelinePollInterval = time.Second
 
-func (s *PipelineJobs) Start() {
+func (s *PipelineJobs) Start() { s.start(true) }
+
+func (s *PipelineJobs) StartWebhookOnly() { s.start(false) }
+
+func (s *PipelineJobs) start(queryWork bool) {
 	rt := s
 	if !s.Enabled() {
 		return
@@ -280,7 +284,7 @@ func (s *PipelineJobs) Start() {
 		if s.pg.step != nil {
 			start("webhook", rt.webhookWake, s.hostedWebhookPoll())
 		}
-		if s.pg.scheduled.ready() {
+		if queryWork && s.pg.scheduled.ready() {
 			start("s3", rt.s3Wake, s.hostedPipelinePoll(hostedScheduledPresence, s.RunS3))
 			start("retired-s3", s.pg.retiredS3Wake, s.hostedPipelinePoll(hostedScheduledRetirementPresence, s.cleanHostedScheduledRetirement))
 		}

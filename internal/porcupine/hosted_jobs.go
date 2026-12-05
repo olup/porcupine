@@ -1,0 +1,207 @@
+package porcupine
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+
+	eventapi "github.com/olup/porcupine/internal/event"
+)
+
+type hostedJobKind string
+
+const (
+	hostedJobCompact  hostedJobKind = "compact"
+	hostedJobImport   hostedJobKind = "import"
+	hostedJobExport   hostedJobKind = "export"
+	hostedJobBackfill hostedJobKind = "backfill"
+	hostedJobCleanup  hostedJobKind = "cleanup"
+)
+
+type hostedJob struct {
+	ID, ProjectID, UnitKey   string
+	Kind                     hostedJobKind
+	PeriodKey                string
+	Attempt                  int64
+	LeaseOwner               string
+	LeaseExpiresAt           time.Time
+	InputRef, OutputManifest string
+}
+
+var errHostedJobLeaseLost = errors.New("hosted job attempt lease is no longer current")
+
+type hostedJobQueue struct {
+	control *sql.DB
+}
+
+func (q hostedJobQueue) enqueue(ctx context.Context, project string, kind hostedJobKind, unitKey, periodKey, inputRef string) error {
+	tx, err := q.control.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := q.enqueueTx(ctx, tx, project, kind, unitKey, periodKey, inputRef); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (q hostedJobQueue) enqueueTx(ctx context.Context, tx *sql.Tx, project string, kind hostedJobKind, unitKey, periodKey, inputRef string) error {
+	if _, err := lockActiveHostedProject(ctx, tx, project); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO hosted_jobs(id,project_id,kind,unit_key,period_key,input_ref)
+VALUES($1,$2,$3,$4,NULLIF($5,''),$6)
+ON CONFLICT(project_id,kind,unit_key) WHERE state<>'done' DO NOTHING`, eventapi.NewID(), project, kind, unitKey, periodKey, inputRef)
+	return err
+}
+
+func (q hostedJobQueue) claim(ctx context.Context, kind hostedJobKind, owner string, lease time.Duration) (hostedJob, bool, error) {
+	if owner == "" || lease.Milliseconds() <= 0 {
+		return hostedJob{}, false, errors.New("hosted job claim requires a worker incarnation and positive lease")
+	}
+	var job hostedJob
+	var period sql.NullString
+	err := q.control.QueryRowContext(ctx, `UPDATE hosted_jobs j SET state='running',lease_owner=$2,
+ lease_expires_at=clock_timestamp()+$3::bigint*interval '1 millisecond',started_at=clock_timestamp(),
+ attempt=j.attempt+1
+WHERE j.id=(
+ SELECT candidate.id FROM hosted_jobs candidate
+ JOIN projects p ON p.id=candidate.project_id
+ WHERE candidate.kind=$1 AND ((candidate.state='pending' AND candidate.available_at<=statement_timestamp())
+  OR (candidate.state='running' AND candidate.lease_expires_at<=statement_timestamp()))
+ AND NOT EXISTS(SELECT 1 FROM project_deletions d WHERE d.project_id=p.id)
+ AND NOT EXISTS(SELECT 1 FROM tenant_deletions d WHERE d.tenant_id=p.tenant_id)
+ AND EXISTS(SELECT 1 FROM hosted_worker_incarnations w WHERE w.incarnation_id=$2 AND w.expires_at>clock_timestamp())
+ ORDER BY candidate.created_at,candidate.id
+ FOR UPDATE OF candidate SKIP LOCKED LIMIT 1
+)
+RETURNING j.id,j.project_id,j.kind,j.unit_key,j.period_key,j.attempt,j.lease_owner,
+ j.lease_expires_at,j.input_ref,j.output_manifest`, kind, owner, lease.Milliseconds()).Scan(
+		&job.ID, &job.ProjectID, &job.Kind, &job.UnitKey, &period, &job.Attempt, &job.LeaseOwner,
+		&job.LeaseExpiresAt, &job.InputRef, &job.OutputManifest)
+	if errors.Is(err, sql.ErrNoRows) {
+		return hostedJob{}, false, nil
+	}
+	job.PeriodKey = period.String
+	return job, err == nil, err
+}
+
+// A row lock protects an attempt through the native catalog transaction. Take
+// the active project locks first, in the same order as project deletion.
+func (q hostedJobQueue) assertTx(ctx context.Context, tx *sql.Tx, job hostedJob) error {
+	if _, err := lockActiveHostedProject(ctx, tx, job.ProjectID); err != nil {
+		return err
+	}
+	var id string
+	err := tx.QueryRowContext(ctx, `SELECT id FROM hosted_jobs WHERE `+hostedJobCurrent+` FOR UPDATE`,
+		job.ID, job.ProjectID, job.Kind, job.Attempt, job.LeaseOwner).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errHostedJobLeaseLost
+	}
+	return err
+}
+
+const hostedJobCurrent = `id=$1 AND project_id=$2 AND kind=$3 AND attempt=$4 AND lease_owner=$5
+AND state='running' AND lease_expires_at>clock_timestamp()
+AND EXISTS(SELECT 1 FROM hosted_worker_incarnations w WHERE w.incarnation_id=$5 AND w.expires_at>clock_timestamp())`
+
+// recordInputTx binds the prepared unit to its immutable input reference
+// before the first externally visible write. The caller holds the attempt lock.
+func (q hostedJobQueue) recordInputTx(ctx context.Context, tx *sql.Tx, job hostedJob, ref string) error {
+	result, err := tx.ExecContext(ctx, `UPDATE hosted_jobs SET input_ref=$6 WHERE `+hostedJobCurrent,
+		job.ID, job.ProjectID, job.Kind, job.Attempt, job.LeaseOwner, ref)
+	return hostedJobTransition(result, err)
+}
+
+func (q hostedJobQueue) renew(ctx context.Context, job hostedJob, lease time.Duration) error {
+	if lease.Milliseconds() <= 0 {
+		return errors.New("hosted job renewal requires a positive lease")
+	}
+	result, err := q.control.ExecContext(ctx, `UPDATE hosted_jobs SET lease_expires_at=clock_timestamp()+$6::bigint*interval '1 millisecond'
+WHERE `+hostedJobCurrent, job.ID, job.ProjectID, job.Kind, job.Attempt, job.LeaseOwner, lease.Milliseconds())
+	return hostedJobTransition(result, err)
+}
+
+func (q hostedJobQueue) finish(ctx context.Context, job hostedJob, manifest string) error {
+	tx, err := q.control.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := q.finishTx(ctx, tx, job, manifest); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (q hostedJobQueue) finishTx(ctx context.Context, tx *sql.Tx, job hostedJob, manifest string) error {
+	if err := q.assertTx(ctx, tx, job); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE hosted_jobs SET state='done',lease_owner=NULL,lease_expires_at=NULL,
+ finished_at=clock_timestamp(),output_manifest=$6 WHERE `+hostedJobCurrent,
+		job.ID, job.ProjectID, job.Kind, job.Attempt, job.LeaseOwner, manifest)
+	return hostedJobTransition(result, err)
+}
+
+func (q hostedJobQueue) requeue(ctx context.Context, job hostedJob, delay time.Duration) error {
+	if delay < 0 {
+		return errors.New("hosted job retry delay must not be negative")
+	}
+	result, err := q.control.ExecContext(ctx, `UPDATE hosted_jobs SET state='pending',lease_owner=NULL,lease_expires_at=NULL,
+ started_at=NULL,available_at=clock_timestamp()+$6::bigint*interval '1 millisecond'
+WHERE `+hostedJobCurrent, job.ID, job.ProjectID, job.Kind, job.Attempt, job.LeaseOwner, delay.Milliseconds())
+	return hostedJobTransition(result, err)
+}
+
+func hostedJobTransition(result sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return errHostedJobLeaseLost
+	}
+	return nil
+}
+
+type hostedJobBacklog struct {
+	Kind            hostedJobKind
+	Pending         int64
+	Running         int64
+	OldestPendingAt time.Time
+}
+
+func (q hostedJobQueue) backlog(ctx context.Context) ([]hostedJobBacklog, error) {
+	rows, err := q.control.QueryContext(ctx, `WITH units AS (
+ SELECT kind,created_at,state='pending' OR lease_expires_at<=statement_timestamp() AS pending
+ FROM hosted_jobs WHERE state<>'done'
+), totals AS (
+ SELECT kind,count(*) FILTER(WHERE pending) AS pending,
+ count(*) FILTER(WHERE NOT pending) AS running,min(created_at) FILTER(WHERE pending) AS oldest
+ FROM units GROUP BY kind
+)
+SELECT kinds.kind,coalesce(t.pending,0),coalesce(t.running,0),t.oldest
+FROM (VALUES ('compact'),('import'),('export'),('backfill'),('cleanup')) AS kinds(kind)
+LEFT JOIN totals t ON t.kind=kinds.kind ORDER BY kinds.kind`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []hostedJobBacklog
+	for rows.Next() {
+		var entry hostedJobBacklog
+		var oldest sql.NullTime
+		if err := rows.Scan(&entry.Kind, &entry.Pending, &entry.Running, &oldest); err != nil {
+			return nil, err
+		}
+		entry.OldestPendingAt = oldest.Time
+		result = append(result, entry)
+	}
+	return result, rows.Err()
+}

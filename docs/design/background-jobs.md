@@ -2,6 +2,16 @@
 
 Status: proposed design, not a released API. Written on 5 December 2026 against `31ff396` (v0.32.0 plus #251). Measurements come from the OVH load-test bench and apply to the revisions tested.
 
+## Phase 1 implementation status
+
+The initial implementation is for the hosted PostgreSQL profile. Standalone mode retains its current SQLite-backed, in-process maintenance path. Period-bounded tiers, typed columns, import and export jobs, adaptive trains, and external orchestrator integrations remain proposals below.
+
+Phase 1 uses the existing hosted compaction planner rather than introducing time tiers. Train commits enqueue work at the existing file and byte thresholds; a source-wide minute scheduler recovers due work. A queue entry leases one project and selects one existing compaction group. Direct Go compaction records the selected input manifest before upload, then validates those inputs and finishes the unit in the same PostgreSQL transaction as the catalog replacement. New files alone do not invalidate the unit.
+
+The DuckDB fallback for incompatible layouts retains its existing bounded write fence and does not yet finish the job in the same transaction as its catalog change. It can retry maintenance after an interrupted queue completion. Direct compaction also needs metadata reads and a pre-upload ledger transaction in addition to the lease and installation transactions. The exchange budget later in this design remains a target. Completed unit records currently remain in PostgreSQL, until project deletion. A bounded history retention policy remains open.
+
+The phase 1 acceptance criteria remain open until the colocated and dedicated runner measurements are available. See the [configuration reference](../reference/configuration.md#hosted-background-job-roles) for the implemented operator settings.
+
 ## Decision in one paragraph
 
 The hosted worker keeps three duties: capture, publication trains and interactive queries. Everything else that reads or rewrites large amounts of data runs as **jobs**: compaction, imports, asynchronous exports, layout backfills and object cleanup. A job is the same `porcupine` binary started with a job subcommand. It claims one small, resumable unit from PostgreSQL, prepares its output without holding any project lock, and installs it with an optimistic commit: the existing project write fence is taken only once the data is ready, for a short validation of what changed and the catalog commit. Compaction works per **project and time period**, so data on S3 ends up in time-bounded, sorted, typed files, in the spirit of ClickHouse's MergeTree, Druid segments and Cassandra's time-window compaction, written in Go around DuckDB. Roles are optional: by default one process runs everything, which suits a small node; jobs can also run on separate runners started by any orchestrator.

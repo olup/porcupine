@@ -1,0 +1,303 @@
+package porcupine
+
+import (
+	"database/sql"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/olup/porcupine/internal/query"
+)
+
+func hostedJobsFixture(t *testing.T) hostedJobQueue {
+	t.Helper()
+	db, _ := sharedControlFixture(t)
+	limits, _ := query.Normalize(nil)
+	if err := initializeSharedControl(t.Context(), db, adminToken, limits, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(), `
+INSERT INTO projects(id,tenant_id,name,created_at)
+VALUES('one','default','One','now'),('two','default','Two','now');
+INSERT INTO hosted_worker_incarnations(incarnation_id,expires_at,reclaim_after,roles)
+VALUES('a',clock_timestamp()+interval '10 minutes',clock_timestamp()+interval '11 minutes','jobs'),
+      ('b',clock_timestamp()+interval '10 minutes',clock_timestamp()+interval '11 minutes','jobs');`); err != nil {
+		t.Fatal(err)
+	}
+	return hostedJobQueue{control: db}
+}
+
+func TestSharedHostedJobLeaseAndRetry(t *testing.T) {
+	t.Parallel()
+	q := hostedJobsFixture(t)
+	ctx := t.Context()
+	for range 2 {
+		if err := q.enqueue(ctx, "one", hostedJobCompact, "hour-1", "2026-12-05T08", "s3-reference"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := q.enqueue(ctx, "two", hostedJobImport, "import-1", "", "source-ref"); err != nil {
+		t.Fatal(err)
+	}
+	claim := func(owner string) hostedJob {
+		t.Helper()
+		job, ok, err := q.claim(ctx, hostedJobCompact, owner, time.Minute)
+		if err != nil || !ok {
+			t.Fatalf("claim for %s: %v %v", owner, ok, err)
+		}
+		return job
+	}
+	first := claim("a")
+	if first.ProjectID != "one" || first.UnitKey != "hour-1" || first.PeriodKey != "2026-12-05T08" ||
+		first.InputRef != "s3-reference" || first.Attempt != 1 || first.LeaseOwner != "a" {
+		t.Fatalf("unexpected job: %+v", first)
+	}
+	if _, ok, err := q.claim(ctx, hostedJobCompact, "b", time.Minute); err != nil || ok {
+		t.Fatalf("duplicate claim: %v %v", ok, err)
+	}
+	if err := q.renew(ctx, first, 2*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	var deadline time.Time
+	if err := q.control.QueryRowContext(ctx, `SELECT lease_expires_at FROM hosted_jobs WHERE id=$1`, first.ID).Scan(&deadline); err != nil || !deadline.After(first.LeaseExpiresAt) {
+		t.Fatalf("lease did not extend: %s %v", deadline, err)
+	}
+	if _, err := q.control.ExecContext(ctx, `UPDATE hosted_jobs SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1`, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.renew(ctx, first, time.Minute); !errors.Is(err, errHostedJobLeaseLost) {
+		t.Fatalf("expired renewal: %v", err)
+	}
+	second := claim("b")
+	if second.ID != first.ID || second.Attempt != 2 {
+		t.Fatalf("expired lease was not reclaimed: %+v", second)
+	}
+	for _, err := range []error{
+		q.renew(ctx, first, time.Minute), q.finish(ctx, first, "stale"), q.requeue(ctx, first, 0),
+	} {
+		if !errors.Is(err, errHostedJobLeaseLost) {
+			t.Fatalf("stale attempt unexpectedly transitioned: %v", err)
+		}
+	}
+	if err := q.requeue(ctx, second, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := q.claim(ctx, hostedJobCompact, "a", time.Minute); ok || err != nil {
+		t.Fatalf("delayed retry was claimed: %v %v", ok, err)
+	}
+	if _, err := q.control.ExecContext(ctx, `UPDATE hosted_jobs SET available_at=clock_timestamp() WHERE id=$1`, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	third := claim("a")
+	if third.ID != first.ID || third.Attempt != 3 {
+		t.Fatalf("retry attempt: %+v", third)
+	}
+	// Finishing in a transaction does not survive rollback of its native work.
+	tx, err := q.control.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.finishTx(ctx, tx, third, "rolled-back"); err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.finish(ctx, third, "immutable-manifest"); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.finish(ctx, third, "already-done"); !errors.Is(err, errHostedJobLeaseLost) {
+		t.Fatalf("repeated finish: %v", err)
+	}
+	if err := q.enqueue(ctx, "one", hostedJobCompact, "hour-1", "", "new-input"); err != nil {
+		t.Fatal(err)
+	}
+	fourth := claim("b")
+	if fourth.ID == first.ID || fourth.Attempt != 1 {
+		t.Fatalf("next unit did not get a new ID: %+v", fourth)
+	}
+	var manifest, state string
+	if err := q.control.QueryRowContext(ctx, `SELECT output_manifest,state FROM hosted_jobs WHERE id=$1`, first.ID).Scan(&manifest, &state); err != nil || manifest != "immutable-manifest" || state != "done" {
+		t.Fatalf("completed unit evidence changed: %q %q %v", manifest, state, err)
+	}
+}
+
+func TestSharedHostedJobClaimsAndProjectFence(t *testing.T) {
+	t.Parallel()
+	q := hostedJobsFixture(t)
+	ctx := t.Context()
+	for _, p := range []string{"one", "two"} {
+		if err := q.enqueue(ctx, p, hostedJobCompact, "compaction", "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var group sync.WaitGroup
+	claims := make(chan hostedJob, 2)
+	failures := make(chan error, 2)
+	for _, owner := range []string{"a", "b"} {
+		group.Go(func() {
+			job, ok, err := q.claim(ctx, hostedJobCompact, owner, time.Minute)
+			if err != nil {
+				failures <- err
+			} else if !ok {
+				failures <- errors.New("eligible job missing")
+			} else {
+				claims <- job
+			}
+		})
+	}
+	group.Wait()
+	close(claims)
+	close(failures)
+	for err := range failures {
+		t.Fatal(err)
+	}
+	byProject := make(map[string]hostedJob)
+	for job := range claims {
+		byProject[job.ProjectID] = job
+	}
+	if len(byProject) != 2 {
+		t.Fatalf("concurrent claims did not isolate projects: %+v", byProject)
+	}
+	// The same project row locked by admission is held while the deletion
+	// tombstone is written, exactly as in project deletion.
+	tx, err := q.control.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `SELECT id FROM projects WHERE id='one' FOR UPDATE;
+INSERT INTO project_deletions(project_id,tenant_id,completed) VALUES('one','default',0)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.renew(ctx, byProject["one"], time.Minute); !errors.Is(err, errHostedJobLeaseLost) {
+		t.Fatalf("fenced job still renewable: %v", err)
+	}
+	if err := q.finish(ctx, byProject["one"], ""); !errors.Is(err, errHostedProjectFenced) {
+		t.Fatalf("fenced job still finishable: %v", err)
+	}
+	if err := q.enqueue(ctx, "one", hostedJobCompact, "new", "", ""); !errors.Is(err, errHostedProjectFenced) {
+		t.Fatalf("fenced project accepted new job: %v", err)
+	}
+	if err := q.finish(ctx, byProject["two"], ""); err != nil {
+		t.Fatalf("other project's work fenced: %v", err)
+	}
+	if _, err := q.control.ExecContext(ctx, `UPDATE hosted_worker_incarnations SET expires_at=clock_timestamp()-interval '1 second' WHERE incarnation_id='a'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.enqueue(ctx, "two", hostedJobCompact, "other", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := q.claim(ctx, hostedJobCompact, "a", time.Minute); ok || err != nil {
+		t.Fatalf("expired worker still claimed: %v %v", ok, err)
+	}
+}
+
+func TestSharedHostedJobBacklogAndStateConstraints(t *testing.T) {
+	t.Parallel()
+	q := hostedJobsFixture(t)
+	ctx := t.Context()
+	for _, unit := range []string{"active", "pending", "expired"} {
+		if err := q.enqueue(ctx, "one", hostedJobCompact, unit, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if _, ok, err := q.claim(ctx, hostedJobCompact, "a", time.Minute); err != nil || !ok {
+			t.Fatalf("claim: %v %v", ok, err)
+		}
+	}
+	if _, err := q.control.ExecContext(ctx, `UPDATE hosted_jobs SET lease_expires_at=clock_timestamp()-interval '1 second'
+WHERE id=(SELECT id FROM hosted_jobs WHERE state='running' LIMIT 1)`); err != nil {
+		t.Fatal(err)
+	}
+	backlog, err := q.backlog(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(backlog) != 5 {
+		t.Fatalf("missing kinds: %+v", backlog)
+	}
+	for _, item := range backlog {
+		if item.Kind == hostedJobCompact {
+			if item.Pending != 2 || item.Running != 1 || item.OldestPendingAt.IsZero() {
+				t.Fatalf("unexpected compact backlog: %+v", item)
+			}
+		} else if item.Pending != 0 || item.Running != 0 || !item.OldestPendingAt.IsZero() {
+			t.Fatalf("unexpected unused kind backlog: %+v", item)
+		}
+	}
+	for _, stmt := range []string{
+		`UPDATE hosted_jobs SET attempt=-1 WHERE state='running'`,
+		`UPDATE hosted_jobs SET lease_owner=NULL WHERE state='running'`,
+		`UPDATE hosted_jobs SET lease_expires_at=clock_timestamp() WHERE state='pending'`,
+		`UPDATE hosted_jobs SET finished_at=clock_timestamp() WHERE state='running'`,
+		`UPDATE hosted_jobs SET kind='invalid'`,
+	} {
+		if _, err := q.control.ExecContext(ctx, stmt); err == nil {
+			t.Fatalf("invalid state accepted: %s", stmt)
+		}
+	}
+	var role string
+	if err := q.control.QueryRowContext(ctx, `INSERT INTO hosted_worker_incarnations(incarnation_id,expires_at,reclaim_after)
+VALUES('legacy',clock_timestamp()+interval '1 hour',clock_timestamp()+interval '2 hours') RETURNING roles`).Scan(&role); err != nil || role != "capture,query,jobs" {
+		t.Fatalf("legacy worker role default: %s %v", role, err)
+	}
+	var missing sql.NullString
+	if err := q.control.QueryRowContext(ctx, `SELECT period_key FROM hosted_jobs LIMIT 1`).Scan(&missing); err != nil || missing.Valid {
+		t.Fatalf("absent period storage: %v %v", missing, err)
+	}
+}
+
+func TestSharedHostedJobMigration(t *testing.T) {
+	t.Parallel()
+	fresh := hostedJobsFixture(t).control
+	upgraded, _ := sharedControlFixture(t)
+	ctx := t.Context()
+	for _, step := range sharedControlSteps[:40] {
+		if _, err := upgraded.ExecContext(ctx, step); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := upgraded.ExecContext(ctx, `
+INSERT INTO metadata(key,value) VALUES('schema_version','40');
+INSERT INTO hosted_worker_incarnations(incarnation_id,expires_at,reclaim_after)
+VALUES('before-upgrade',clock_timestamp()+interval '1 hour',clock_timestamp()+interval '2 hours');`); err != nil {
+		t.Fatal(err)
+	}
+	limits, _ := query.Normalize(nil)
+	if err := initializeSharedControl(ctx, upgraded, adminToken, limits, false); err != nil {
+		t.Fatal(err)
+	}
+	var role string
+	if err := upgraded.QueryRowContext(ctx, `SELECT roles FROM hosted_worker_incarnations WHERE incarnation_id='before-upgrade'`).Scan(&role); role != "capture,query,jobs" || err != nil {
+		t.Fatalf("migration did not preserve incarnation: %s %v", role, err)
+	}
+	shape := func(db *sql.DB) string {
+		t.Helper()
+		var result string
+		err := db.QueryRowContext(ctx, `WITH definitions AS (
+ SELECT table_name||':'||column_name||':'||data_type||':'||is_nullable||':'||coalesce(column_default,'') AS def
+ FROM information_schema.columns WHERE table_schema=current_schema() AND table_name IN ('hosted_jobs','hosted_worker_incarnations')
+ UNION ALL
+ SELECT conname||':'||pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='hosted_jobs'::regclass
+ UNION ALL
+ SELECT indexdef FROM pg_indexes WHERE schemaname=current_schema() AND tablename='hosted_jobs'
+ UNION ALL
+ SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid='project_deletions'::regclass AND tgname='hosted_jobs_project_fence'
+)
+SELECT string_agg(def,E'\\n' ORDER BY def) FROM definitions`).Scan(&result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	if got, want := shape(upgraded), shape(fresh); got != want {
+		t.Fatalf("upgraded schema differs from fresh schema\n%s\nwant\n%s", got, want)
+	}
+}

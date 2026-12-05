@@ -27,8 +27,8 @@ func (h *hostedRuntime) wakeMaintenance() {
 	}
 }
 
-// A departure can wake maintenance once per scheduled interval. The timer
-// keeps compaction and cleanup running when there are no departures.
+// A departure can wake cleanup once per scheduled interval. The timer
+// keeps cleanup running when there are no departures.
 func (s *Service) startHostedMaintenance(spacing time.Duration) *hostedMaintenance {
 	h := s.hosted
 	spacing = max(spacing, 5*time.Second)
@@ -99,20 +99,12 @@ func (s *Service) startHostedMaintenance(spacing time.Duration) *hostedMaintenan
 
 func (s *Service) runDueHostedMaintenance(ctx context.Context, now time.Time) time.Time {
 	h := s.hosted
-	compaction, cleanup, err := h.native.HostedMaintenanceDeadlines(ctx)
+	_, cleanup, err := h.native.HostedMaintenanceDeadlines(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
 			slog.Warn("hosted maintenance schedule deferred", "error_code", hostedMaintenanceErrorCode(err))
 		}
 		return now.Add(time.Minute)
-	}
-	if !compaction.IsZero() && !now.Before(compaction) {
-		write, cancel := h.flusher.incarnation.writeContext(ctx)
-		err := h.native.CompactHostedGroupsDue(write, now, h.flusher.coordinator, s.beginHostedCompactionActivity, s.compactHostedProject)
-		cancel()
-		if err != nil && ctx.Err() == nil {
-			slog.Warn("hosted project compaction deferred", "error_code", hostedMaintenanceErrorCode(err))
-		}
 	}
 	if !cleanup.IsZero() && !now.Before(cleanup) {
 		if err := h.native.CleanupHostedDue(ctx, now, h.flusher.coordinator, s.cleanupHostedHistory); err != nil && ctx.Err() == nil {
@@ -120,12 +112,10 @@ func (s *Service) runDueHostedMaintenance(ctx context.Context, now time.Time) ti
 		}
 	}
 	// A due schedule can have more work after one bounded pass. Recheck on
-	// the next tick. When both are quiet, also recover missed notifications.
+	// the next tick. When quiet, also recover missed notifications.
 	next := now.Add(time.Minute)
-	for _, at := range []time.Time{compaction, cleanup} {
-		if !at.IsZero() && at.Before(next) {
-			next = at
-		}
+	if !cleanup.IsZero() && cleanup.Before(next) {
+		next = cleanup
 	}
 	return next
 }
@@ -176,6 +166,12 @@ func (s *Service) cleanupHostedHistory(ctx context.Context, session *lakeapi.Pro
 // Log only known categories and typed database codes, never their messages.
 func hostedMaintenanceErrorCode(err error) string {
 	switch {
+	case err == nil:
+		return "none"
+	case errors.Is(err, lakeapi.ErrHostedCompactionConflict):
+		return "compaction_conflict"
+	case errors.Is(err, errHostedJobLeaseLost):
+		return "job_lease_lost"
 	case errors.Is(err, lakeapi.ErrHostedEngineMemory):
 		return "engine_memory"
 	case errors.Is(err, context.DeadlineExceeded):

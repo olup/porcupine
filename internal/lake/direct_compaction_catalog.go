@@ -223,6 +223,17 @@ func (s *DuckLakeStore) validateDirectCompactionInstall(ctx context.Context, tx 
 }
 
 func (s *DuckLakeStore) writeDirectCompaction(ctx context.Context, install directCompactionInstall, stream hostedStreamState, fence ProjectWriteFence, attemptID string) (queryOwnedDelta, error) {
+	delta, err := writeDirectCompactionMetadata(ctx, install, stream, fence)
+	if err != nil {
+		return queryOwnedDelta{}, err
+	}
+	if err := s.finishDirectCompactionUploads(ctx, install.catalog.tx, stream.Scope, fence, attemptID, install.objectKeys); err != nil {
+		return queryOwnedDelta{}, err
+	}
+	return delta, nil
+}
+
+func writeDirectCompactionMetadata(ctx context.Context, install directCompactionInstall, stream hostedStreamState, fence ProjectWriteFence) (queryOwnedDelta, error) {
 	c := install.catalog
 	// Recheck the head after reading the inputs. Another writer must claim
 	// that same head before changing any of the validated metadata.
@@ -237,9 +248,6 @@ func (s *DuckLakeStore) writeDirectCompaction(ctx context.Context, install direc
 		return queryOwnedDelta{}, err
 	}
 	if err := c.registerCompactionOutputs(ctx, install.outputs); err != nil {
-		return queryOwnedDelta{}, err
-	}
-	if err := s.finishDirectCompactionUploads(ctx, c.tx, stream.Scope, fence, attemptID, install.objectKeys); err != nil {
 		return queryOwnedDelta{}, err
 	}
 	return queryOwnedDelta{scope: stream.Scope, before: c.snapshot, after: next, writes: install.outputs, retired: install.retired}, nil
