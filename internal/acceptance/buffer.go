@@ -472,28 +472,45 @@ func (b *Buffer) pendingFlushWork(p *bufferedProject) (flushWork, int) {
 	return prefix, requests
 }
 
-func (b *Buffer) sealPending(project string, p *bufferedProject) error {
+type pendingSeal struct {
+	batch    *FlushBatch
+	prefix   flushWork
+	requests int
+}
+
+func (b *Buffer) prepareSeal(project string, p *bufferedProject) pendingSeal {
 	prefix, requests := b.pendingFlushWork(p)
 	batch := &FlushBatch{ID: newLiveBatchID(), ProjectID: project, Events: p.pending[:prefix.rows:prefix.rows], oldest: p.oldest, bytes: prefix.bytes}
+	return pendingSeal{batch: batch, prefix: prefix, requests: requests}
+}
+
+func (b *Buffer) sealPending(seals []pendingSeal) error {
+	if len(seals) == 0 {
+		return nil
+	}
 	if b.journal != nil {
-		if err := b.journal.seal(b.ctx, batch, requests); err != nil {
+		if err := b.journal.seal(b.ctx, seals); err != nil {
 			return err
 		}
 	}
-	p.ready = []*FlushBatch{batch}
-	if prefix.rows == len(p.pending) {
-		p.pending = nil
-		p.oldest = time.Time{}
-	} else {
-		// Release the shared backing array so a long-lived tail cannot retain
-		// a batch's payload after publication.
-		tail := append([]BufferedEvent(nil), p.pending[prefix.rows:]...)
-		clear(p.pending[prefix.rows:])
-		p.pending = tail
-		p.oldest = p.pending[0].AdmittedAt
+	for _, seal := range seals {
+		p := b.projects[seal.batch.ProjectID]
+		prefix := seal.prefix
+		p.ready = []*FlushBatch{seal.batch}
+		if prefix.rows == len(p.pending) {
+			p.pending = nil
+			p.oldest = time.Time{}
+		} else {
+			// Release the shared backing array so a long-lived tail cannot retain
+			// a batch's payload after publication.
+			tail := append([]BufferedEvent(nil), p.pending[prefix.rows:]...)
+			clear(p.pending[prefix.rows:])
+			p.pending = tail
+			p.oldest = p.pending[0].AdmittedAt
+		}
+		p.pendingBytes -= prefix.bytes
+		p.pendingCommands -= prefix.commands
 	}
-	p.pendingBytes -= prefix.bytes
-	p.pendingCommands -= prefix.commands
 	return nil
 }
 
@@ -584,7 +601,7 @@ func (b *Buffer) due(p *bufferedProject, now time.Time, flushEvents int, wait *t
 
 func (b *Buffer) makeReady(project string, p *bufferedProject, wait *time.Duration) bool {
 	if len(p.ready) == 0 {
-		if err := b.sealPending(project, p); err != nil {
+		if err := b.sealPending([]pendingSeal{b.prepareSeal(project, p)}); err != nil {
 			b.retryJournal(p, "seal")
 			*wait = min(*wait, p.retryDelay)
 			return false

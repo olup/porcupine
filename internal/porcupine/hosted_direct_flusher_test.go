@@ -43,6 +43,17 @@ func TestHostedDirectFlushMemberRetriesTimeout(t *testing.T) {
 	}
 }
 
+func TestHostedDirectFlushMemberDefersTransientPUT(t *testing.T) {
+	t.Parallel()
+	member := hostedDirectFlushMember{prepared: &preparedHostedLiveCommit{canSplit: true}}
+	err := errors.Join(lakeapi.ErrDirectUploadDeferred, context.DeadlineExceeded)
+	got := member.finish(t.Context(), lakeapi.DirectLiveOutcome{Err: err})
+	if !errors.Is(got, acceptance.ErrFlushDeferred) || !errors.Is(got, context.DeadlineExceeded) ||
+		errors.Is(got, acceptance.ErrNativeFlushTimeout) {
+		t.Fatalf("failed pre-commit PUT must defer the original batch without splitting: %v", got)
+	}
+}
+
 func TestDuckLakeS3SharedPostgresDirectFlusherSkipsOccupiedProject(t *testing.T) {
 	t.Parallel()
 	checkDirectFlusherGroup(t, false)

@@ -135,6 +135,7 @@ func (b *Buffer) scheduleGrouped(now time.Time, s *groupedSchedule, wait *time.D
 	}
 
 	var group []FlushBatch
+	var seals []pendingSeal
 	waitingForSlot := false
 	departure := FlushDeparture{Trigger: trigger, Closure: "time", Interval: interval}
 	for _, c := range candidates {
@@ -158,13 +159,17 @@ func (b *Buffer) scheduleGrouped(now time.Time, s *groupedSchedule, wait *time.D
 			departure.LeftBehind++
 			continue
 		}
-		if !b.makeReady(c.project, p, wait) {
-			continue
+		var batch *FlushBatch
+		if len(p.ready) > 0 {
+			batch = p.ready[0]
+		} else {
+			seal := b.prepareSeal(c.project, p)
+			seals = append(seals, seal)
+			batch = seal.batch
 		}
 		if len(group) == 0 {
 			slots--
 		}
-		batch := p.ready[0]
 		group = append(group, *batch)
 		departure.Bytes += batch.bytes
 		departure.Events += len(batch.Events)
@@ -180,6 +185,19 @@ func (b *Buffer) scheduleGrouped(now time.Time, s *groupedSchedule, wait *time.D
 		s.more = departure.LeftBehind > 0
 	}
 	if len(group) > 0 && b.ctx.Err() == nil {
+		// A single durable commit seals the newly selected members before any
+		// of them leave the pending queue or reach the grouped writer.
+		if err := b.sealPending(seals); err != nil {
+			for _, seal := range seals {
+				p := b.projects[seal.batch.ProjectID]
+				b.retryJournal(p, "seal")
+				*wait = min(*wait, p.retryDelay)
+			}
+			return
+		}
+		if b.ctx.Err() != nil {
+			return
+		}
 		if s.more {
 			departure.Closure = groupBytes
 		}
