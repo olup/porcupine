@@ -206,98 +206,9 @@ func (s *DuckLakeStore) CommitImportChunk(ctx context.Context, fence ProjectWrit
 			return err
 		}
 		at := s.liveCommitTime()
-		outcome := ImportChunkOutcome{Key: input.Key, ManifestSHA256: input.ManifestSHA256, SourceID: input.SourceID, Format: input.Format, InputSHA256: input.InputSHA256, Previous: input.Previous, AccountedAt: at, Delta: input.Parsed, Rows: []ImportRowOutcome{}, Samples: append([]importer.ImportRowSample(nil), input.Samples...)}
-		outcome.Next = ImportFileCheckpoint{Generation: input.Previous.Generation + 1, Offset: input.Key.ExpectedEnd, LineNumber: input.LineNumber, Completed: input.Key.Phase != "bytes", Parser: input.Parser, Samples: append([]importer.ImportRowSample(nil), input.Previous.Samples...)}
-		var exceptions int64
-		accepted := make([]PreparedLakeProjection, 0, len(input.Candidates))
-		knownIDs, err := loadNativeImportHeads(ctx, tx, input.Candidates)
+		outcome, accepted, identities, exceptions, err := prepareHistoricalImport(ctx, tx, input, ids, at)
 		if err != nil {
 			return err
-		}
-		stateIDs, retained, err := historicalBatchInputs(input.Candidates)
-		if err != nil {
-			return err
-		}
-		eligible := make([]ImportCandidate, 0, len(input.Candidates))
-		for _, c := range input.Candidates {
-			if knownIDs[c.Row.Event.UUID] == 0 && c.InvalidReason == "" {
-				eligible = append(eligible, c)
-			}
-		}
-		stateIDs, _, err = historicalBatchInputs(eligible)
-		if err != nil {
-			return err
-		}
-		identities, err := loadHistoricalBatchStateRetained(ctx, tx, stateIDs, retained)
-		if err != nil {
-			return err
-		}
-		for position, c := range input.Candidates {
-			rowResult := ImportRowOutcome{Position: c.Position, UUID: c.Row.Event.UUID, ReceivedAt: at, Counts: importer.ImportCounts{Rows: 1}}
-			// Canonical writes are deferred, but later rows still deduplicate against
-			// accepted predecessors in this transaction.
-			existing, found := knownIDs[c.Row.Event.UUID]
-			switch {
-			case found:
-				rowResult.EventID = existing
-				rowResult.Counts.Duplicates = 1
-			case c.InvalidReason != "":
-				rowResult.Counts.Invalid = 1
-				rowResult.Reason = c.InvalidReason
-				outcome.Samples = appendImportSample(outcome.Samples, input.Key.FileID, c.Position, c.InvalidReason)
-			default:
-				target, anonymous := importer.HistoricalStateIDs(c.Row)
-				state := identities.State(target, anonymous)
-				decision, e := importer.ReduceHistorical(c.Row, state, at)
-				if errors.Is(e, importer.ErrRow) {
-					rowResult.Counts.Invalid = 1
-					rowResult.Reason = "invalid_row"
-					outcome.Samples = appendImportSample(outcome.Samples, input.Key.FileID, c.Position, "invalid_row")
-					break
-				}
-				if e != nil {
-					return e
-				}
-				rowResult.Counts.Accepted, rowResult.Counts.Ignored, rowResult.Counts.Unresolved = decision.Accepted, decision.Ignored, decision.Unresolved
-				if decision.Accepted > 0 {
-					canonical := decision.Event
-					canonical.ID = ids.ids[position]
-					canonical.ReceivedAt = at.Format(time.RFC3339Nano)
-					canonical, err = identities.Apply(canonical, decision)
-					if err != nil {
-						return err
-					}
-					prepared, e := PrepareLakeProjection(EventProjection{Event: EventWithMetadata(canonical)})
-					if e != nil {
-						return e
-					}
-					accepted = append(accepted, prepared)
-					knownIDs[canonical.UUID] = canonical.ID
-					if canonical.Event == "$exception" {
-						exceptions++
-					}
-					rowResult.EventID = canonical.ID
-				} else if decision.Person != nil {
-					if err = identities.savePerson(target, *decision.Person, 0); err != nil {
-						return err
-					}
-				}
-				if decision.Unresolved > 0 {
-					rowResult.Reason = "unresolved_identity"
-					outcome.Samples = appendImportSample(outcome.Samples, input.Key.FileID, c.Position, "unresolved_identity")
-				} else if decision.Ignored > 0 {
-					rowResult.Reason = "ignored_row"
-					outcome.Samples = appendImportSample(outcome.Samples, input.Key.FileID, c.Position, "ignored_row")
-				}
-			}
-			// Parsed.Rows already includes every candidate; only its classification is new.
-			delta := rowResult.Counts
-			delta.Rows = 0
-			outcome.Delta, err = addImportCounts(outcome.Delta, delta)
-			if err != nil {
-				return err
-			}
-			outcome.Rows = append(outcome.Rows, rowResult)
 		}
 		if err = identities.Write(ctx, tx); err != nil {
 			return err
@@ -310,21 +221,6 @@ func (s *DuckLakeStore) CommitImportChunk(ctx context.Context, fence ProjectWrit
 				return err
 			}
 		}
-		for _, failure := range input.Failures {
-			outcome.Rows = append(outcome.Rows, ImportRowOutcome{Position: failure.Position, Reason: failure.Reason, Counts: importer.ImportCounts{Rows: 1, Invalid: 1}, ReceivedAt: at})
-		}
-		sort.Slice(outcome.Rows, func(i, j int) bool { return outcome.Rows[i].Position < outcome.Rows[j].Position })
-		outcome.Next.Counts, err = addImportCounts(input.Previous.Counts, outcome.Delta)
-		if err != nil {
-			return err
-		}
-		budget, err := importSampleBudget(ctx, tx, input.Key.JobID)
-		if err != nil {
-			return err
-		}
-		outcome.Samples = outcome.Samples[:min(len(outcome.Samples), budget)]
-		sort.Slice(outcome.Samples, func(i, j int) bool { return outcome.Samples[i].RowNumber < outcome.Samples[j].RowNumber })
-		outcome.Next.Samples = append(outcome.Next.Samples, outcome.Samples...)
 		totals, err := readHostedTotals(ctx, bookkeeping, input.Key.Scope, sequence, at, 0, outcome.Delta.Accepted)
 		if err != nil {
 			return err
@@ -353,6 +249,120 @@ func (s *DuckLakeStore) CommitImportChunk(ctx context.Context, fence ProjectWrit
 		return NativeCommitEvidence{}, err
 	}
 	return result, nil
+}
+
+// prepareHistoricalImport reduces rows in source order; sorting output files must
+// never change the UUID or identity decisions recorded in this outcome.
+func prepareHistoricalImport(ctx context.Context, tx *sql.Tx, input ImportChunkInput, ids EventIDReservation, at time.Time) (ImportChunkOutcome, []PreparedLakeProjection, *historicalBatchState, int64, error) {
+	outcome := ImportChunkOutcome{Key: input.Key, ManifestSHA256: input.ManifestSHA256, SourceID: input.SourceID, Format: input.Format, InputSHA256: input.InputSHA256, Previous: input.Previous, AccountedAt: at, Delta: input.Parsed, Rows: []ImportRowOutcome{}, Samples: append([]importer.ImportRowSample(nil), input.Samples...)}
+	outcome.Next = ImportFileCheckpoint{Generation: input.Previous.Generation + 1, Offset: input.Key.ExpectedEnd, LineNumber: input.LineNumber, Completed: input.Key.Phase != "bytes", Parser: input.Parser, Samples: append([]importer.ImportRowSample(nil), input.Previous.Samples...)}
+	var exceptions int64
+	accepted := make([]PreparedLakeProjection, 0, len(input.Candidates))
+	knownIDs, err := loadNativeImportHeads(ctx, tx, input.Candidates)
+	if err != nil {
+		return ImportChunkOutcome{}, nil, nil, 0, err
+	}
+	stateIDs, retained, err := historicalBatchInputs(input.Candidates)
+	if err != nil {
+		return ImportChunkOutcome{}, nil, nil, 0, err
+	}
+	eligible := make([]ImportCandidate, 0, len(input.Candidates))
+	for _, c := range input.Candidates {
+		if knownIDs[c.Row.Event.UUID] == 0 && c.InvalidReason == "" {
+			eligible = append(eligible, c)
+		}
+	}
+	stateIDs, _, err = historicalBatchInputs(eligible)
+	if err != nil {
+		return ImportChunkOutcome{}, nil, nil, 0, err
+	}
+	identities, err := loadHistoricalBatchStateRetained(ctx, tx, stateIDs, retained)
+	if err != nil {
+		return ImportChunkOutcome{}, nil, nil, 0, err
+	}
+	for position, c := range input.Candidates {
+		rowResult := ImportRowOutcome{Position: c.Position, UUID: c.Row.Event.UUID, ReceivedAt: at, Counts: importer.ImportCounts{Rows: 1}}
+		// Canonical writes are deferred, but later rows still deduplicate against
+		// accepted predecessors in this transaction.
+		existing, found := knownIDs[c.Row.Event.UUID]
+		switch {
+		case found:
+			rowResult.EventID = existing
+			rowResult.Counts.Duplicates = 1
+		case c.InvalidReason != "":
+			rowResult.Counts.Invalid = 1
+			rowResult.Reason = c.InvalidReason
+			outcome.Samples = appendImportSample(outcome.Samples, input.Key.FileID, c.Position, c.InvalidReason)
+		default:
+			target, anonymous := importer.HistoricalStateIDs(c.Row)
+			state := identities.State(target, anonymous)
+			decision, e := importer.ReduceHistorical(c.Row, state, at)
+			if errors.Is(e, importer.ErrRow) {
+				rowResult.Counts.Invalid = 1
+				rowResult.Reason = "invalid_row"
+				outcome.Samples = appendImportSample(outcome.Samples, input.Key.FileID, c.Position, "invalid_row")
+				break
+			}
+			if e != nil {
+				return ImportChunkOutcome{}, nil, nil, 0, e
+			}
+			rowResult.Counts.Accepted, rowResult.Counts.Ignored, rowResult.Counts.Unresolved = decision.Accepted, decision.Ignored, decision.Unresolved
+			if decision.Accepted > 0 {
+				canonical := decision.Event
+				canonical.ID = ids.ids[position]
+				canonical.ReceivedAt = at.Format(time.RFC3339Nano)
+				canonical, err = identities.Apply(canonical, decision)
+				if err != nil {
+					return ImportChunkOutcome{}, nil, nil, 0, err
+				}
+				prepared, e := PrepareLakeProjection(EventProjection{Event: EventWithMetadata(canonical)})
+				if e != nil {
+					return ImportChunkOutcome{}, nil, nil, 0, e
+				}
+				accepted = append(accepted, prepared)
+				knownIDs[canonical.UUID] = canonical.ID
+				if canonical.Event == "$exception" {
+					exceptions++
+				}
+				rowResult.EventID = canonical.ID
+			} else if decision.Person != nil {
+				if err = identities.savePerson(target, *decision.Person, 0); err != nil {
+					return ImportChunkOutcome{}, nil, nil, 0, err
+				}
+			}
+			if decision.Unresolved > 0 {
+				rowResult.Reason = "unresolved_identity"
+				outcome.Samples = appendImportSample(outcome.Samples, input.Key.FileID, c.Position, "unresolved_identity")
+			} else if decision.Ignored > 0 {
+				rowResult.Reason = "ignored_row"
+				outcome.Samples = appendImportSample(outcome.Samples, input.Key.FileID, c.Position, "ignored_row")
+			}
+		}
+		// Parsed.Rows already includes every candidate; only its classification is new.
+		delta := rowResult.Counts
+		delta.Rows = 0
+		outcome.Delta, err = addImportCounts(outcome.Delta, delta)
+		if err != nil {
+			return ImportChunkOutcome{}, nil, nil, 0, err
+		}
+		outcome.Rows = append(outcome.Rows, rowResult)
+	}
+	for _, failure := range input.Failures {
+		outcome.Rows = append(outcome.Rows, ImportRowOutcome{Position: failure.Position, Reason: failure.Reason, Counts: importer.ImportCounts{Rows: 1, Invalid: 1}, ReceivedAt: at})
+	}
+	sort.Slice(outcome.Rows, func(i, j int) bool { return outcome.Rows[i].Position < outcome.Rows[j].Position })
+	outcome.Next.Counts, err = addImportCounts(input.Previous.Counts, outcome.Delta)
+	if err != nil {
+		return ImportChunkOutcome{}, nil, nil, 0, err
+	}
+	budget, err := importSampleBudget(ctx, tx, input.Key.JobID)
+	if err != nil {
+		return ImportChunkOutcome{}, nil, nil, 0, err
+	}
+	outcome.Samples = outcome.Samples[:min(len(outcome.Samples), budget)]
+	sort.Slice(outcome.Samples, func(i, j int) bool { return outcome.Samples[i].RowNumber < outcome.Samples[j].RowNumber })
+	outcome.Next.Samples = append(outcome.Next.Samples, outcome.Samples...)
+	return outcome, accepted, identities, exceptions, nil
 }
 
 func loadNativeImportHeads(ctx context.Context, tx *sql.Tx, candidates []ImportCandidate) (map[string]int64, error) {

@@ -355,6 +355,30 @@ func authorizeHostedLiveCommit(ctx context.Context, tx *sql.Tx, project, tenant 
 }
 
 func (f *hostedLiveFlusher) commitImportHeld(ctx context.Context, session *lakeapi.ProjectWriteSession, fence lakeapi.ProjectWriteFence, input lakeapi.ImportChunkInput, authorize func(context.Context) error) (lakeapi.NativeCommitEvidence, error) {
+	return f.commitImportHeldWith(ctx, fence, input, authorize, func(ctx context.Context) (lakeapi.NativeCommitEvidence, error) {
+		var ids lakeapi.EventIDReservation
+		var err error
+		if len(input.Candidates) > 0 {
+			ids, err = session.ReserveEventIDs(ctx, input.Key.Scope.StreamID, input.Key.ID(), len(input.Candidates))
+			if err != nil {
+				return lakeapi.NativeCommitEvidence{}, err
+			}
+		}
+		return f.native.CommitImportChunk(ctx, fence, input, ids, func(ctx context.Context, exceptions int64) error {
+			return f.policy.admit(ctx, input.TenantID, exceptions)
+		})
+	})
+}
+
+func (f *hostedLiveFlusher) commitPreparedImportHeld(ctx context.Context, session *lakeapi.ProjectWriteSession, fence lakeapi.ProjectWriteFence, input lakeapi.ImportChunkInput, prepared *lakeapi.PreparedImportChunk, authorize func(context.Context) error) (lakeapi.NativeCommitEvidence, error) {
+	return f.commitImportHeldWith(ctx, fence, input, authorize, func(ctx context.Context) (lakeapi.NativeCommitEvidence, error) {
+		return f.native.CommitPreparedImportChunk(ctx, session, fence, prepared, func(ctx context.Context, exceptions int64) error {
+			return f.policy.admit(ctx, input.TenantID, exceptions)
+		})
+	})
+}
+
+func (f *hostedLiveFlusher) commitImportHeldWith(ctx context.Context, fence lakeapi.ProjectWriteFence, input lakeapi.ImportChunkInput, authorize func(context.Context) error, commit func(context.Context) (lakeapi.NativeCommitEvidence, error)) (lakeapi.NativeCommitEvidence, error) {
 	prior, found, err := f.native.FindImportChunk(ctx, fence, input)
 	if err != nil {
 		return prior, err
@@ -379,21 +403,12 @@ func (f *hostedLiveFlusher) commitImportHeld(ctx context.Context, session *lakea
 	}); err != nil {
 		return lakeapi.NativeCommitEvidence{}, err
 	}
-	var ids lakeapi.EventIDReservation
-	if len(input.Candidates) > 0 {
-		ids, err = session.ReserveEventIDs(ctx, input.Key.Scope.StreamID, input.Key.ID(), len(input.Candidates))
-		if err != nil {
-			return lakeapi.NativeCommitEvidence{}, err
-		}
-	}
 	if authorize != nil {
 		if err := authorize(ctx); err != nil {
 			return lakeapi.NativeCommitEvidence{}, err
 		}
 	}
-	result, err := f.native.CommitImportChunk(ctx, fence, input, ids, func(ctx context.Context, exceptions int64) error {
-		return f.policy.admit(ctx, input.TenantID, exceptions)
-	})
+	result, err := commit(ctx)
 	if err != nil {
 		return lakeapi.NativeCommitEvidence{}, err
 	}

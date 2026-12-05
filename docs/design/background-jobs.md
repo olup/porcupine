@@ -131,6 +131,16 @@ To avoid wasted rewrites, compaction and backfill may still take an advisory **p
 
 ### Imports as jobs
 
+**Implementation status:** the hosted import runner can now prepare a bounded source-order chunk without taking the project write fence. Both the original writer and the direct writer use the same historical reducer. The direct writer reserves candidate IDs in one sequence query and prepares sorted, ZSTD Parquet files by calendar month, with the existing catalog statistics. It also prepares the import cursor and historical identity changes against the pinned snapshot.
+
+The final commit reconciles pending proofs, rechecks the job revision and execution authority, and requires the prepared snapshot to remain current. It uses the existing upload ledger and commits the canonical files, identity changes, and proof together. A conflict discards the prepared files and leaves the durable source cursor unchanged. Unsupported catalog layouts use the original import writer. Project deletion drains preparation through the hosted activity ticket.
+
+This is a first step toward period jobs, not the period protocol below. The source-order chunk limit is still 8,192 rows. UUID ownership is project-wide, including deleted events, and historical identity reduction can depend on an earlier source row in another period. A period-only lookup or a reorder of those decisions would change import results. The current writer still uses exact global receipt checks through DuckLake. It does not yet use identifier filters or validate only changed identifiers and identity heads. The existing direct-upload ledger requires a held fence, so uploads remain inside that fence.
+
+The `porcupine_hosted_import_fence_hold_seconds` histogram measures the final held phase per chunk, including upload and proof publication. No 30 M event comparison was run on this branch: the two ready benches had no eligible queue slot or sufficient time for the baseline, and the additional benches were not ready. The benchmark harness is in the external artifacts directory `artifacts/import-jobs-2026-12-05/BENCHMARK.md`. The earlier 1,150 events/s measurement is context only. The throughput and capture targets remain unverified.
+
+**Target protocol:**
+
 The durable import design (#246) keeps its caller contract, source blocks on S3, sealed manifest and job state. Only processing changes:
 
 1. **Fetch and classify** source blocks into per-period buckets on the runner's scratch disk, deduplicating within the import.

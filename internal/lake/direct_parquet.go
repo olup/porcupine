@@ -2,6 +2,7 @@ package lake
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -33,6 +34,10 @@ const (
 )
 
 func (c *directCatalog) stageDirectEvents(ctx context.Context, events []PreparedLakeProjection) ([]directFile, error) {
+	return c.stageDirectEventsLayout(ctx, events, false)
+}
+
+func (c *directCatalog) stageDirectEventsLayout(ctx context.Context, events []PreparedLakeProjection, historical bool) ([]directFile, error) {
 	if len(events) == 0 {
 		return nil, nil
 	}
@@ -57,7 +62,19 @@ func (c *directCatalog) stageDirectEvents(ctx context.Context, events []Prepared
 			liveEventText(string(e.Context)), boolToUint8(e.Imported), liveEventText(e.IdentitySnapshot), "",
 		})
 	}
-	headFile, err := c.stage(ctx, "heads", heads)
+	if historical {
+		slices.SortFunc(heads, func(a, b []any) int {
+			return strings.Compare(a[0].(string), b[0].(string))
+		})
+	}
+	var headFile directFile
+	var err error
+	if historical {
+		table := c.tables["heads"]
+		headFile, err = c.stageParquetWithProperties(ctx, table, table.columns, heads, nil, false, directCompactionParquetWriterProperties(table.columns))
+	} else {
+		headFile, err = c.stage(ctx, "heads", heads)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -77,7 +94,18 @@ func (c *directCatalog) stageDirectEvents(ctx context.Context, events []Prepared
 	})
 	files := []directFile{headFile}
 	for _, month := range partitions {
-		f, err := c.stageParquet(ctx, eventsTable, eventsTable.columns, byMonth[month], month[:], false)
+		rows := byMonth[month]
+		var props *parquet.WriterProperties
+		if historical {
+			slices.SortFunc(rows, func(a, b []any) int {
+				if t := a[8].(time.Time).Compare(b[8].(time.Time)); t != 0 {
+					return t
+				}
+				return cmp.Compare(a[0].(int64), b[0].(int64))
+			})
+			props = directCompactionParquetWriterProperties(eventsTable.columns)
+		}
+		f, err := c.stageParquetWithProperties(ctx, eventsTable, eventsTable.columns, rows, month[:], false, props)
 		if err != nil {
 			return nil, err
 		}

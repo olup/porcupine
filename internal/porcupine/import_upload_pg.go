@@ -11,15 +11,14 @@ import (
 
 	"github.com/olup/porcupine/internal/apierr"
 	"github.com/olup/porcupine/internal/auth"
+	eventapi "github.com/olup/porcupine/internal/event"
 	"github.com/olup/porcupine/internal/importer"
 	lakeapi "github.com/olup/porcupine/internal/lake"
 )
 
-type heldImportProject struct {
-	session *lakeapi.ProjectWriteSession
-	scope   lakeapi.HostedProjectScope
-	fence   lakeapi.ProjectWriteFence
-	tenant  string
+type importProject struct {
+	scope  lakeapi.HostedProjectScope
+	tenant string
 }
 
 const hostedImportAdmissionLock int64 = 50938433701251924
@@ -57,7 +56,7 @@ type hostedImportParser struct {
 	Discarding                     bool
 }
 
-func (m *importManager) openHostedImportParser(ctx context.Context, p heldImportProject, job *storedImportJob) error {
+func (m *importManager) openHostedImportParser(ctx context.Context, p importProject, job *storedImportJob) error {
 	checkpoint := job.Progress.Checkpoint
 	if checkpoint.Generation == 0 {
 		return nil
@@ -82,68 +81,163 @@ func (m *importManager) openHostedImportParser(ctx context.Context, p heldImport
 	}
 	return errors.New("import parser file missing")
 }
+
+var errImportNeedsInitialization = errors.New("import project needs native initialization")
+
+// Existing projects normally take the fence only after preparation. A fresh
+// project needs a separate bootstrap cut; a recovery-only call must still
+// settle existing proofs even if there is no new source work.
 func (m *importManager) runHostedImportQuantum(ctx context.Context, project string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, importChunkCommitTimeout)
 	defer cancel()
 	f := m.hosted
 	key := lakeapi.ProjectWriteKey{SourceID: f.native.Config.SharedSourceID, ProjectID: project}
+	more, err := m.prepareHostedImportQuantum(ctx, key, false)
+	if !errors.Is(err, errImportNeedsInitialization) && (more || err != nil) {
+		return more, err
+	}
 	session, err := f.coordinator.TryAcquire(ctx, key)
 	if err != nil {
 		return true, err
 	}
-	defer session.Release()
-	more := false
 	err = f.runActiveHostedProject(ctx, session, project, func(ctx context.Context) error {
-		var p heldImportProject
-		p.session = session
-		if err := m.db.QueryRowContext(ctx, `SELECT tenant_id FROM projects WHERE id=$1`, project).Scan(&p.tenant); err != nil {
+		var tenant string
+		if err := m.db.QueryRowContext(ctx, `SELECT tenant_id FROM projects WHERE id=$1`, project).Scan(&tenant); err != nil {
 			return err
 		}
-		// Source submission can be the first write to an untouched project.
-		var err error
-		p.scope, err = f.importRecoveryScope(ctx, key)
-		if err != nil {
-			return err
-		}
-		p.fence = session.Fence(p.scope.StreamID)
-		if err = f.native.AdvanceRecoveryFence(ctx, p.fence); err != nil {
-			return err
-		}
-		if err = f.reconcileAndSettle(ctx, session, p.scope, p.fence, p.tenant); err != nil {
-			return err
-		}
-		more, err = m.runHostedImportHeld(ctx, p)
-		return err
+		return f.reconcileRecoveryProject(ctx, session, key, tenant)
 	})
-	return more, err
+	if err = errors.Join(err, session.Release()); err != nil {
+		return true, err
+	}
+	return m.prepareHostedImportQuantum(ctx, key, false)
 }
 
-// Caller owns the project coordinator and has already reconciled native proofs.
-// This serialization caps analytical import work at one batch per process.
-func (m *importManager) runHostedImportHeld(ctx context.Context, p heldImportProject) (bool, error) {
+// Keep an activity ticket during source reads and analytical preparation so
+// deletion drains this attempt, without blocking capture on the write fence.
+func (m *importManager) prepareHostedImportQuantum(ctx context.Context, key lakeapi.ProjectWriteKey, recovery bool) (more bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, importChunkCommitTimeout)
 	defer cancel()
 	if err := m.quantum.Lock(ctx); err != nil {
 		return true, err
 	}
 	defer m.quantum.Unlock()
-	job, found, err := m.nextRunnableJob(ctx, p.scope.Key.ProjectID)
+	job, found, err := m.nextRunnableJob(ctx, key.ProjectID)
 	if err != nil || !found {
 		return false, err
 	}
-	if err = m.openHostedImportParser(ctx, p, &job); err != nil {
+	f := m.hosted
+	var generation int64
+	if recovery {
+		// A sweep candidate may have been selected before another worker
+		// deferred recovery. Respect that backoff before starting source work.
+		var deferred bool
+		if err := m.db.QueryRowContext(ctx, `SELECT coalesce(r.generation,0),coalesce(r.retry_at>clock_timestamp(),false)
+FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p.id=$1`, key.ProjectID).Scan(&generation, &deferred); err != nil {
+			return false, err
+		}
+		if deferred {
+			return false, nil
+		}
+	}
+	ctx, stop := f.incarnation.writeContext(ctx)
+	defer stop()
+	ticket := eventapi.NewID()
+	defer func() { err = errors.Join(err, f.finishProjectActivity(ctx, key.ProjectID, ticket)) }()
+	if err := f.beginNativeActivity(ctx, key, ticket); err != nil {
 		return true, err
 	}
-	batch, err := m.buildImportBatch(ctx, job)
+	scope, err := f.native.LookupHostedProjectExisting(ctx, key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, errImportNeedsInitialization
+	}
 	if err != nil {
-		return m.importQuantumFailure(ctx, job, err, "source")
+		return true, err
 	}
-	if err = m.commitHostedBatch(ctx, p, job, batch); err != nil {
-		return m.importQuantumFailure(ctx, job, err, "storage")
+	p := importProject{scope: scope, tenant: job.TenantID}
+	var input lakeapi.ImportChunkInput
+	var prepared *lakeapi.PreparedImportChunk
+	reason := "source"
+	prepErr := m.openHostedImportParser(ctx, p, &job)
+	if prepErr == nil {
+		var batch importer.Batch
+		batch, prepErr = m.buildImportBatch(ctx, job)
+		if prepErr == nil {
+			reason = "storage"
+			input, prepErr = m.prepareHostedBatch(ctx, p, job, batch)
+		}
 	}
-	return true, nil
+	if prepErr == nil {
+		prepared, prepErr = f.native.PrepareImportChunk(ctx, input)
+		if prepared != nil {
+			defer prepared.Release()
+		}
+	}
+	// Reconcile again: a different import or live train may have committed
+	// during preparation. The source cursor must still be current.
+	session, err := f.coordinator.TryAcquire(ctx, key)
+	if err != nil {
+		return true, err
+	}
+	lockedAt := time.Now()
+	defer func() {
+		err = errors.Join(err, session.Release())
+		if f.metrics != nil {
+			f.metrics.ObserveDuration("porcupine_hosted_import_fence_hold_seconds", time.Since(lockedAt))
+		}
+	}()
+	more = true
+	err = session.RunNative(ctx, func(ctx context.Context) error {
+		fence := session.Fence(scope.StreamID)
+		if err := f.native.AdvanceRecoveryFence(ctx, fence); err != nil {
+			return err
+		}
+		if err := f.reconcileAndSettle(ctx, session, scope, fence, p.tenant); err != nil {
+			if recovery && ctx.Err() == nil && session.Context().Err() == nil && !errors.Is(err, lakeapi.ErrProjectWriteFenceStale) && !errors.Is(err, errHostedProjectFenced) {
+				return errors.Join(err, deferHostedRecovery(ctx, session, key.ProjectID, generation))
+			}
+			return err
+		}
+		current, err := m.loadJob(ctx, job.ProjectID, job.ID)
+		if err != nil {
+			return err
+		}
+		if current.Revision != job.Revision || current.State != "queued" && current.State != "processing" {
+			return nil
+		}
+		if prepErr != nil && !errors.Is(prepErr, lakeapi.ErrDirectLiveUnsupported) {
+			if errors.Is(prepErr, lakeapi.ErrImportPreparationStale) {
+				return nil
+			}
+			more, err = m.importQuantumFailure(ctx, job, prepErr, reason)
+			return err
+		}
+		authorize := func(ctx context.Context) error {
+			if err := m.checkImportExecution(ctx, current); err != nil {
+				return err
+			}
+			if len(input.Candidates) > 0 {
+				return f.policy.admit(ctx, p.tenant, 0)
+			}
+			return nil
+		}
+		if errors.Is(prepErr, lakeapi.ErrDirectLiveUnsupported) {
+			_, err = f.commitImportHeld(ctx, session, fence, input, authorize)
+		} else {
+			_, err = f.commitPreparedImportHeld(ctx, session, fence, input, prepared, authorize)
+		}
+		if errors.Is(err, lakeapi.ErrImportPreparationStale) {
+			return nil
+		}
+		if err != nil {
+			more, err = m.importQuantumFailure(ctx, job, err, "storage")
+		}
+		return err
+	})
+	return more, err
 }
-func (m *importManager) commitHostedBatch(ctx context.Context, p heldImportProject, job storedImportJob, batch importer.Batch) error {
+
+func (m *importManager) prepareHostedBatch(ctx context.Context, p importProject, job storedImportJob, batch importer.Batch) (lakeapi.ImportChunkInput, error) {
 	phase := "bytes"
 	if batch.Final {
 		phase = "final-bytes"
@@ -159,11 +253,11 @@ func (m *importManager) commitHostedBatch(ctx context.Context, p heldImportProje
 	}
 	raw, err := json.Marshal(parser)
 	if err != nil {
-		return err
+		return lakeapi.ImportChunkInput{}, err
 	}
 	ref, err := m.hosted.native.Remote.PutImmutableImportCheckpoint(ctx, p.scope, job.ID, key.FileID, raw)
 	if err != nil {
-		return err
+		return lakeapi.ImportChunkInput{}, err
 	}
 	delta := importer.ImportCounts{Rows: batch.State.Counts.Rows - job.Progress.Checkpoint.Counts.Rows, Invalid: batch.State.Counts.Invalid - job.Progress.Checkpoint.Counts.Invalid}
 	slices.SortFunc(batch.Failures, func(a, b importer.RowFailure) int { return cmp.Compare(a.Position, b.Position) })
@@ -173,23 +267,7 @@ func (m *importManager) commitHostedBatch(ctx context.Context, p heldImportProje
 		row.Event.SourceID = job.SourceID
 		input.Candidates = append(input.Candidates, lakeapi.ImportCandidate{Position: batch.Positions[i], Row: row})
 	}
-	_, err = m.hosted.commitImportHeld(ctx, p.session, p.fence, input, func(ctx context.Context) error {
-		current, err := m.loadJob(ctx, job.ProjectID, job.ID)
-		if err != nil {
-			return err
-		}
-		if current.Revision != job.Revision || current.State != "queued" && current.State != "processing" {
-			return apierr.New(409, "import job changed")
-		}
-		if err = m.checkImportExecution(ctx, current); err != nil {
-			return err
-		}
-		if len(input.Candidates) > 0 {
-			return m.hosted.policy.admit(ctx, p.tenant, 0)
-		}
-		return nil
-	})
-	return err
+	return input, nil
 }
 
 func (m *importManager) markImportWaiting(ctx context.Context, job storedImportJob, reason string) error {

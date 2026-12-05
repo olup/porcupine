@@ -154,6 +154,17 @@ func (s *Service) startHostedRecovery(interval time.Duration) {
 }
 
 func (f *hostedLiveFlusher) recoverProject(ctx context.Context, key lakeapi.ProjectWriteKey) error {
+	initializeImport := false
+	if f.imports != nil {
+		more, err := f.imports.prepareHostedImportQuantum(ctx, key, true)
+		initializeImport = errors.Is(err, errImportNeedsInitialization)
+		if !initializeImport && (more || err != nil) {
+			if more && err == nil {
+				f.imports.wake()
+			}
+			return err
+		}
+	}
 	session, err := f.coordinator.TryAcquire(ctx, key)
 	if err != nil {
 		return err
@@ -172,7 +183,20 @@ OR EXISTS(SELECT 1 FROM import_uploads WHERE project_id=$1 AND state IN ('queued
 		}
 		return err
 	}
-	return f.recoverProjectHeld(ctx, session, key, tenant, generation)
+	if err = f.recoverProjectHeld(ctx, session, key, tenant, generation); err != nil {
+		return err
+	}
+	if err := session.Release(); err != nil {
+		return err
+	}
+	if initializeImport {
+		more, err := f.imports.prepareHostedImportQuantum(ctx, key, true)
+		if more && err == nil {
+			f.imports.wake()
+		}
+		return err
+	}
+	return nil
 }
 
 func (f *hostedLiveFlusher) recoverProjectHeld(ctx context.Context, session *lakeapi.ProjectWriteSession, key lakeapi.ProjectWriteKey, tenant string, generation int64) error {
@@ -184,24 +208,10 @@ func (f *hostedLiveFlusher) recoverProjectHeld(ctx context.Context, session *lak
 			}
 			return errors.Join(err, deferHostedRecovery(ctx, session, key.ProjectID, generation))
 		}
-		if f.imports != nil {
-			scope, err := f.native.LookupHostedProjectExisting(ctx, key)
-			if err != nil {
-				return err
-			}
-			more, err := f.imports.runHostedImportHeld(ctx, heldImportProject{session: session, scope: scope, fence: session.Fence(scope.StreamID), tenant: tenant})
-			if err != nil {
-				return errors.Join(err, deferHostedRecovery(ctx, session, key.ProjectID, generation))
-			}
-			if more {
-				f.imports.wake()
-				return nil
-			} // Preserve the durable enqueue for the next fair sweep.
-		}
 		// Reservation-only work reads generation zero. A concurrent enqueue
 		// creates or advances a positive generation that stays queued.
 		return session.RunControlTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-			_, err := tx.ExecContext(ctx, `DELETE FROM hosted_recovery_pending WHERE project_id=$1 AND generation=$2`, key.ProjectID, generation)
+			_, err := tx.ExecContext(ctx, `DELETE FROM hosted_recovery_pending WHERE project_id=$1 AND generation=$2 AND NOT EXISTS(SELECT 1 FROM import_uploads WHERE project_id=$1 AND state IN ('queued','processing') AND source_generation<>'')`, key.ProjectID, generation)
 			return err
 		})
 	})
