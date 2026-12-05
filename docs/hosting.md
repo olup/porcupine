@@ -1,6 +1,6 @@
 # Host Porcupine
 
-Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.33.1). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
+Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.34.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
 
 <a id="choose-a-storage-mode"></a>
 
@@ -63,6 +63,14 @@ Review [persistent storage and memory settings](reference/hosting-options.md#per
 ## Upgrade
 
 Follow the steps for your installed version.
+
+### Upgrade from v0.33.1
+
+v0.34.0 applies no migrations. The control schemas, native registry, worker journals, analytical layouts, and public SQL contract are unchanged. Restart standalone instances on the new image.
+
+Hosted workers now share identical concurrent SQL reads and keep small successful results per published snapshot, by default. Each request is still authorized and counted on its own, and a new snapshot invalidates its cached results. Set `query.coalesce: false` and `query.result_cache_mb: 0` (or `PORCUPINE_QUERY_COALESCE=false` and `PORCUPINE_QUERY_RESULT_CACHE_MB=0`) to keep the previous behaviour. [Hosted query result reuse](reference/configuration.md#hosted-query-result-reuse)
+
+Drain and restart the hosted fleet as for v0.33.1. To return to v0.33.1, drain and stop the fleet, remove the new `query` settings and their environment overrides, and restart on the previous image with the same storage.
 
 ### Upgrade from v0.33.0
 
