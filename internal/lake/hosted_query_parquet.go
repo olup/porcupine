@@ -42,6 +42,7 @@ type hostedQueryParquetCache struct {
 	closed    bool
 	routes    map[string]hostedQueryParquetRoute
 	files     map[hostedQueryParquetKey]*list.Element
+	blocks    map[hostedQueryParquetKey]*list.Element
 	downloads map[hostedQueryParquetKey]*hostedQueryParquetDownload
 	lru       list.List
 	usedBytes int64 // Includes reserved download bytes and files held by readers.
@@ -59,12 +60,17 @@ type hostedQueryParquetRoute struct {
 	stream    string
 	bearer    string
 	sizes     map[string]int64
+	// A non-nil leases map makes this an owned reader route. Every
+	// request must name a currently leased, manifest-listed object.
+	leases map[string]map[string]queryOwnedObject
 }
 
 type hostedQueryParquetKey struct {
 	catalogID string
 	object    string
 	stream    string
+	// Zero rangeSize identifies a whole-object cache entry.
+	rangeStart, rangeSize, objectSize int64
 }
 
 type hostedQueryParquetFile struct {
@@ -103,6 +109,7 @@ func newHostedQueryParquetCache(root string, remote *DuckLakeObjectStore, maxByt
 		requestTimeout: time.Duration(remote.Config.RequestTimeoutSeconds) * time.Second,
 		routes:         make(map[string]hostedQueryParquetRoute), files: make(map[hostedQueryParquetKey]*list.Element),
 		downloads: make(map[hostedQueryParquetKey]*hostedQueryParquetDownload),
+		blocks:    make(map[hostedQueryParquetKey]*list.Element),
 	}
 	c.server = &http.Server{
 		Handler: http.HandlerFunc(c.serveHTTP), BaseContext: func(net.Listener) context.Context { return ctx },
@@ -113,6 +120,15 @@ func newHostedQueryParquetCache(root string, remote *DuckLakeObjectStore, maxByt
 }
 
 func (c *hostedQueryParquetCache) register(scope HostedProjectScope) (dataPath string, bearer string, release func(), publishSizes func(map[string]int64), err error) {
+	return c.registerRoute(scope, false)
+}
+
+func (c *hostedQueryParquetCache) registerOwned(scope HostedProjectScope) (string, string, func(), error) {
+	dataPath, bearer, release, _, err := c.registerRoute(scope, true)
+	return dataPath, bearer, release, err
+}
+
+func (c *hostedQueryParquetCache) registerRoute(scope HostedProjectScope, owned bool) (dataPath string, bearer string, release func(), publishSizes func(map[string]int64), err error) {
 	if scope.Key.SourceID != c.remote.sourceID || scope.Key.ProjectID == "" || scope.StreamID == "" ||
 		scope.CatalogID != SharedNativeCatalogID(scope.Key.SourceID, scope.Key.ProjectID) {
 		return "", "", nil, nil, ErrProjectWriteFenceStale
@@ -123,7 +139,11 @@ func (c *hostedQueryParquetCache) register(scope HostedProjectScope) (dataPath s
 	if c.closed {
 		return "", "", nil, nil, net.ErrClosed
 	}
-	c.routes[id] = hostedQueryParquetRoute{catalogID: scope.CatalogID, prefix: c.remote.ProjectPrefix(scope.Key.ProjectID), stream: scope.StreamID, bearer: bearer}
+	route := hostedQueryParquetRoute{catalogID: scope.CatalogID, prefix: c.remote.ProjectPrefix(scope.Key.ProjectID), stream: scope.StreamID, bearer: bearer}
+	if owned {
+		route.leases = make(map[string]map[string]queryOwnedObject)
+	}
+	c.routes[id] = route
 	release = func() {
 		c.mu.Lock()
 		delete(c.routes, id)
@@ -175,12 +195,23 @@ func (c *hostedQueryParquetCache) serveHTTP(w http.ResponseWriter, r *http.Reque
 		http.NotFound(w, r)
 		return
 	}
+	size := route.sizes[relative]
+	owned := route.leases != nil
+	if owned {
+		lease, alias, ok := strings.Cut(relative, "/")
+		object, exists := route.leases[lease][alias]
+		if !ok || !exists {
+			c.mu.Unlock()
+			http.NotFound(w, r)
+			return
+		}
+		relative, size = object.path, object.size
+	}
 	c.requests.Add(1)
 	c.mu.Unlock()
 	defer c.requests.Done()
 
 	key := hostedQueryParquetKey{catalogID: route.catalogID, object: route.prefix + relative, stream: route.stream}
-	size := route.sizes[relative]
 	if value := r.Header.Get("Range"); value != "" && (!strings.HasPrefix(value, "bytes=") || strings.Contains(value, ",")) {
 		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 		return
@@ -192,6 +223,10 @@ func (c *hostedQueryParquetCache) serveHTTP(w http.ResponseWriter, r *http.Reque
 	r = r.WithContext(ctx)
 	if r.Method == http.MethodHead {
 		c.serveHead(w, r, key, size)
+		return
+	}
+	if owned {
+		c.serveOwnedRange(w, r, key, size)
 		return
 	}
 	c.serveGet(w, r, key, size)
@@ -284,6 +319,9 @@ func (c *hostedQueryParquetCache) projectDir(catalogID string) string {
 
 func (c *hostedQueryParquetCache) download(ctx context.Context, key hostedQueryParquetKey, size int64, wholeFile bool) int {
 	input := &s3.GetObjectInput{Bucket: aws.String(c.remote.Config.Bucket), Key: aws.String(key.object)}
+	if key.rangeSize > 0 {
+		input.Range = aws.String(queryOwnedRangeHeader(key.rangeStart, key.rangeSize))
+	}
 	if size <= 0 {
 		head, status := c.head(ctx, key.object)
 		if status != 0 {
@@ -324,7 +362,14 @@ func (c *hostedQueryParquetCache) download(ctx context.Context, key hostedQueryP
 		return hostedQueryObjectStatus(err)
 	}
 	defer obj.Body.Close()
-	if obj.ContentLength == nil || *obj.ContentLength != size || obj.ContentRange != nil {
+	if obj.ContentLength == nil || *obj.ContentLength != size {
+		return http.StatusBadGateway
+	}
+	if key.rangeSize > 0 {
+		if aws.ToString(obj.ContentRange) != queryOwnedContentRange(key.rangeStart, key.rangeSize, key.objectSize) {
+			return http.StatusBadGateway
+		}
+	} else if obj.ContentRange != nil {
 		return http.StatusBadGateway
 	}
 
@@ -341,13 +386,21 @@ func (c *hostedQueryParquetCache) download(ctx context.Context, key hostedQueryP
 	if copyErr != nil || written != size || eof != io.EOF {
 		return http.StatusBadGateway
 	}
-	digest := sha256.Sum256([]byte(key.stream + "\x00" + key.object))
+	digestInput := key.stream + "\x00" + key.object
+	if key.rangeSize > 0 {
+		digestInput += "\x00" + queryOwnedContentRange(key.rangeStart, key.rangeSize, key.objectSize)
+	}
+	digest := sha256.Sum256([]byte(digestInput))
 	filename := filepath.Join(localDir, hex.EncodeToString(digest[:]))
 	if err := os.Rename(temp.Name(), filename); err != nil {
 		return 0
 	}
 	c.mu.Lock()
-	c.files[key] = c.lru.PushFront(&hostedQueryParquetFile{key: key, path: filename, size: size})
+	elem := c.lru.PushFront(&hostedQueryParquetFile{key: key, path: filename, size: size})
+	c.files[key] = elem
+	c.eachOwnedBlock(key, func(block hostedQueryParquetKey) {
+		c.blocks[block] = elem
+	})
 	c.mu.Unlock()
 	keepReservation = true
 	return 0
@@ -366,6 +419,9 @@ func (c *hostedQueryParquetCache) reserve(size int64) bool {
 			if err := os.Remove(file.path); err == nil || errors.Is(err, os.ErrNotExist) {
 				c.usedBytes -= file.size
 				delete(c.files, file.key)
+				c.eachOwnedBlock(file.key, func(block hostedQueryParquetKey) {
+					delete(c.blocks, block)
+				})
 				c.lru.Remove(elem)
 			}
 		}
