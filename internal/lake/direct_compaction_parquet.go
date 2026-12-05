@@ -190,22 +190,7 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 	for _, period := range orderedPeriods {
 		periodRows := periods[period]
 		for start := 0; start < len(periodRows); {
-			end := start
-			var sourceBytes int64
-			// Leave half the file input cap for typed columns. A single larger
-			// row still fits the existing file limit and can be encoded as-is.
-			target := limit
-			if eventTime >= 0 {
-				target = min(int64(maxDirectParquetFileBytes/2), limit)
-			}
-			for end < len(periodRows) {
-				next := directCompactionRowBytes(periodRows[end])
-				if end > start && next > target-sourceBytes {
-					break
-				}
-				sourceBytes += next
-				end++
-			}
+			end, sourceBytes := directCompactionOutputChunk(periodRows, start, limit, eventTime >= 0)
 			outputRows := periodRows[start:end]
 			outputColumns := columns
 			var suffix string
@@ -219,7 +204,6 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 				for i, row := range outputRows {
 					outputRows[i] = append(row, directCompactionPeriod(row[eventTime].(time.Time), 2))
 				}
-				sourceBytes += int64(len(outputRows) * directParquetCellBytes)
 			}
 			if properties >= 0 && len(keys) > 0 {
 				fitting := c.fitDirectPropertyKeys(table, partitions, suffix, keys)
@@ -263,6 +247,29 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 func directSortEvent(value any) string {
 	name, _ := value.(string)
 	return name
+}
+
+// Keep a period in one file where possible: splitting at half of the
+// input budget makes small files more prevalent and can disable range reads.
+// Leave eight MiB under the 64 MiB file cap for optional typed properties.
+func directCompactionOutputChunk(rows [][]any, start int, limit int64, events bool) (end int, sourceBytes int64) {
+	target := limit
+	if events {
+		target = min(target, int64(56<<20))
+	}
+	end = start
+	for end < len(rows) {
+		next := directCompactionRowBytes(rows[end])
+		if events {
+			next += directParquetCellBytes // private UTC-day value
+		}
+		if end > start && next > target-sourceBytes {
+			break
+		}
+		sourceBytes += next
+		end++
+	}
+	return end, sourceBytes
 }
 
 func directCompactionRowBytes(row []any) int64 {

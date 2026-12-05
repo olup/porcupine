@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/olup/porcupine/internal/event"
+	"github.com/olup/porcupine/internal/nativequery"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -58,6 +59,11 @@ func TestDuckLakeS3SharedPostgresQueryOwnedRound7(t *testing.T) {
 		refresh()
 	}
 	queries := queryOwnedRound7Workload(t)
+	hintDB, err := sql.Open("duckdb", "?threads=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hintDB.Close()
 
 	run := func(r *HostedReader, project string, q queryOwnedRound7Query, window time.Duration, sample bool) (AnalyticsResult, queryOwnedRound7Trace) {
 		t.Helper()
@@ -93,9 +99,18 @@ func TestDuckLakeS3SharedPostgresQueryOwnedRound7(t *testing.T) {
 			}
 			// Empty selections have no event object to fetch. Every selected
 			// event file in this fixture exceeds the small range-test budget.
-			for _, file := range r.store.queryOwned.get(project).files {
-				if file.table == "current_events" && file.overlaps(limits.TimeRange) && !trace.has("query_owned_range") {
-					t.Fatalf("%s did not use range reads for event data: %v", q.name, trace.phases)
+			if !trace.has("query_owned_range") {
+				_, _, statement, err := nativequery.PrepareQuery(ctx, hintDB, q.statement, params)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if statement.UsesEvents() {
+					event := statement.RequiredEvent()
+					for _, file := range r.store.queryOwned.get(project).files {
+						if file.table == "current_events" && file.overlaps(limits.TimeRange) && file.matchesEvent(event) {
+							t.Fatalf("%s did not use range reads for event data: %v", q.name, trace.phases)
+						}
+					}
 				}
 			}
 		}

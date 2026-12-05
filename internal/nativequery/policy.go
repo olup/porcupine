@@ -25,6 +25,7 @@ var functionSet = func() map[string]bool {
 type sqlGuard struct {
 	parameters      map[string]bool
 	eventSources    int
+	queryNodes      int
 	nodes           int
 	rowNames        map[string]bool
 	referencedNames []string
@@ -91,6 +92,15 @@ func prepareQuery(ctx context.Context, db *sql.DB, raw string, parameters map[st
 	if len(canonical) == 0 || len(canonical) > MaxSQLBytes {
 		return "", nil, Statement{}, policyError("invalid_sql", "Canonical analytics query exceeds the supported size", "Use a shorter SELECT of at most 16384 bytes after formatting.", "")
 	}
+	if statement.eventEquality != nil {
+		value := statement.eventEquality.value
+		if statement.eventEquality.parameter != "" {
+			value = parameters[statement.eventEquality.parameter]
+		}
+		if utf8.ValidString(value) && !strings.ContainsRune(value, 0) {
+			statement.requiredEvent = &value
+		}
+	}
 	return canonical, arguments, statement, nil
 }
 
@@ -151,15 +161,27 @@ func unsupportedSQL() error {
 // Statement holds a checked AST. Its SQL and mutable parameter inventory stay
 // private so callers cannot change the policy decision before binding.
 type Statement struct {
-	serialized  string
-	parameters  map[string]bool
-	usesEvents  bool
-	needsPerson bool
+	serialized    string
+	parameters    map[string]bool
+	usesEvents    bool
+	needsPerson   bool
+	eventEquality *eventEquality
+	requiredEvent *string
 }
 
 func (s Statement) UsesEvents() bool              { return s.usesEvents }
 func (s Statement) HasParameter(name string) bool { return s.parameters[name] }
 func (s Statement) NeedsPerson() bool             { return s.needsPerson }
+
+// RequiredEvent is an optional file-pruning hint for a prepared query, not a
+// substitute for executing the checked SQL predicate.
+func (s Statement) RequiredEvent() *string {
+	if s.requiredEvent == nil {
+		return nil
+	}
+	value := *s.requiredEvent
+	return &value
+}
 
 // Inspect checks every AST node, including CTEs and nested expressions. The
 // supplied database must already expose only this project's analytical views.
@@ -208,7 +230,103 @@ func inspectSelect(parsed parsedSelect, serialized string) (Statement, error) {
 	for _, name := range guard.referencedNames {
 		guard.needsPerson = guard.needsPerson || guard.rowNames[name]
 	}
-	return Statement{serialized: serialized, parameters: guard.parameters, usesEvents: guard.eventSources > 0, needsPerson: guard.needsPerson}, nil
+	statement := Statement{serialized: serialized, parameters: guard.parameters, usesEvents: guard.eventSources > 0, needsPerson: guard.needsPerson}
+	if guard.queryNodes == 1 && guard.eventSources == 1 {
+		statement.eventEquality = directEventEquality(parsed.Statements[0])
+	}
+	return statement, nil
+}
+
+type eventEquality struct {
+	value, parameter string
+}
+
+func directEventEquality(statement map[string]any) *eventEquality {
+	node, _ := statement["node"].(map[string]any)
+	source, _ := node["from_table"].(map[string]any)
+	name, _ := source["table_name"].(string)
+	if node["type"] != "SELECT_NODE" || source["type"] != "BASE_TABLE" ||
+		!strings.EqualFold(name, "events") || source["alias"] != "" ||
+		nonemptyList(source["column_name_alias"]) || !unqualified(source, "schema_name", "catalog_name") {
+		return nil
+	}
+	// Do not infer a binding through an output alias, even though DuckDB
+	// usually prefers source columns to SELECT aliases in WHERE.
+	projections, _ := node["select_list"].([]any)
+	for _, projection := range projections {
+		expression, _ := projection.(map[string]any)
+		alias, _ := expression["alias"].(string)
+		if strings.EqualFold(alias, "event") {
+			return nil
+		}
+	}
+	where, _ := node["where_clause"].(map[string]any)
+	hint := positiveEventEquality(where)
+	if hint != nil && hint.parameter != "" && parameterOccurrences(node, hint.parameter) != 1 {
+		// A second occurrence may impose a different parameter type.
+		return nil
+	}
+	return hint
+}
+
+func positiveEventEquality(node map[string]any) *eventEquality {
+	if node["class"] == "CONJUNCTION" && node["type"] == "CONJUNCTION_AND" {
+		children, _ := node["children"].([]any)
+		for _, child := range children {
+			expression, _ := child.(map[string]any)
+			if hint := positiveEventEquality(expression); hint != nil {
+				return hint
+			}
+		}
+	}
+	if node["class"] != "COMPARISON" || node["type"] != "COMPARE_EQUAL" {
+		return nil
+	}
+	left, _ := node["left"].(map[string]any)
+	right, _ := node["right"].(map[string]any)
+	column, _ := left["column_names"].([]any)
+	if left["class"] != "COLUMN_REF" || len(column) != 1 {
+		return nil
+	}
+	name, _ := column[0].(string)
+	if !strings.EqualFold(name, "event") {
+		return nil
+	}
+	if right["class"] == "PARAMETER" {
+		parameter, _ := right["identifier"].(string)
+		if parameterName.MatchString(parameter) {
+			return &eventEquality{parameter: parameter}
+		}
+	}
+	if right["class"] == "CONSTANT" {
+		literal, _ := right["literal"].(map[string]any)
+		value, ok := literal["text"].(string)
+		if ok && literal["kind"] == "STRING" && right["type"] == "VALUE_CONSTANT" {
+			return &eventEquality{value: value}
+		}
+	}
+	return nil
+}
+
+func parameterOccurrences(value any, name string) int {
+	count := 0
+	switch node := value.(type) {
+	case map[string]any:
+		if node["class"] == "PARAMETER" {
+			identifier, _ := node["identifier"].(string)
+			if strings.EqualFold(identifier, name) {
+				count++
+			}
+		}
+		for _, child := range node {
+			count += parameterOccurrences(child, name)
+		}
+	case []any:
+		for _, child := range node {
+			count += parameterOccurrences(child, name)
+		}
+	}
+	return count
 }
 
 func (g *sqlGuard) walk(value any, sources map[string]bool, depth int) error {
@@ -274,6 +392,7 @@ func (g *sqlGuard) walk(value any, sources map[string]bool, depth int) error {
 }
 
 func (g *sqlGuard) queryNode(node map[string]any, inherited map[string]bool, depth int) error {
+	g.queryNodes++
 	sources := make(map[string]bool, len(inherited))
 	for name, allowed := range inherited {
 		sources[name] = allowed

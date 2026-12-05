@@ -211,7 +211,10 @@ timestamp to avoid repeated UTC truncation in supported queries. The base
 properties JSON and event timestamp remain authoritative.
 
 The reader only substitutes proven equivalent expressions on supported SQL
-shapes. It groups files by the extra fields they contain, uses those fields
+shapes. For UTC-day-aligned bounds on a query that uses the materialized
+day, the same day column provides an exact time filter. It can also prune
+files by exact catalog event-name bounds when the SQL proves one
+required event name. It groups files by the extra fields they contain, uses those fields
 where available, and derives the values from the canonical event fields in
 other branches. The public views and result metadata retain their previous
 shape. DuckLake ignores the additive fields and continues to query the

@@ -507,3 +507,41 @@ func TestDirectCompactionNativeDuckLakeIgnoresExtraColumns(t *testing.T) {
 		t.Fatalf("native fallback = %s,%s,%s, error=%v", gotTime, gotRaw, plan, err)
 	}
 }
+
+func TestDirectCompactionOutputChunkBudget(t *testing.T) {
+	t.Parallel()
+	// Shared synthetic rows exercise decoded-byte accounting without
+	// allocating or writing a 65k-row physical file on the test machine.
+	const n = 65_000
+	row := []any{strings.Repeat("x", 768)}
+	rows := make([][]any, n)
+	for i := range rows {
+		rows[i] = row
+	}
+	end, size := directCompactionOutputChunk(rows, 0, maxDirectParquetFileBytes, true)
+	want := int64(n) * (directCompactionRowBytes(row) + directParquetCellBytes)
+	if end != n || size != want {
+		t.Fatalf("period output chunk = %d rows, %d bytes; want %d rows, %d bytes", end, size, n, want)
+	}
+	// The private day is included in the budget, leaving room for the
+	// frequent plan column even on a period near the desired file size.
+	if extra := min(int64(maxDirectParquetFileBytes)-size, int64(maxDirectParquetFileBytes/4)); extra < int64(n)*int64(directParquetCellBytes+len("paid")) {
+		t.Fatalf("typed property budget = %d, insufficient for plan", extra)
+	}
+	end, size = directCompactionOutputChunk(rows, 0, 32<<20, true)
+	if end == n || size > 32<<20 || size+directCompactionRowBytes(row)+directParquetCellBytes <= 32<<20 {
+		t.Fatalf("restricted output chunk = %d rows, %d bytes", end, size)
+	}
+	largeRow := []any{strings.Repeat("x", 1024)}
+	for i := range rows {
+		rows[i] = largeRow
+	}
+	end, size = directCompactionOutputChunk(rows, 0, maxDirectParquetFileBytes, true)
+	if end == n || size > 56<<20 || size+directCompactionRowBytes(largeRow)+directParquetCellBytes <= 56<<20 {
+		t.Fatalf("large output chunk = %d rows, %d bytes", end, size)
+	}
+	headsEnd, headsSize := directCompactionOutputChunk(rows, 0, maxDirectParquetFileBytes, false)
+	if headsEnd <= end || headsSize > maxDirectParquetFileBytes || headsSize+directCompactionRowBytes(largeRow) <= maxDirectParquetFileBytes {
+		t.Fatalf("head output chunk unexpectedly changed = %d rows, %d bytes", headsEnd, headsSize)
+	}
+}

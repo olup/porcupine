@@ -22,6 +22,10 @@ const (
 )
 
 func (p analyticalProject) bindQueryOwnedViews(ctx context.Context, conn *sql.Conn, window *QueryTimeRange, person, projectViews bool, materialized ...nativequery.MaterializedExpression) (func(), error) {
+	return p.bindQueryOwnedViewsForEvent(ctx, conn, window, nil, person, projectViews, materialized...)
+}
+
+func (p analyticalProject) bindQueryOwnedViewsForEvent(ctx context.Context, conn *sql.Conn, window *QueryTimeRange, event *string, person, projectViews bool, materialized ...nativequery.MaterializedExpression) (func(), error) {
 	s := p.sharedStore
 	m := p.manifest
 	if m == nil || m.head.scope != p.query.head.scope {
@@ -36,7 +40,7 @@ func (p analyticalProject) bindQueryOwnedViews(ctx context.Context, conn *sql.Co
 	objects := make([]queryOwnedObject, 0, len(m.files))
 	for _, id := range slices.Sorted(maps.Keys(m.files)) {
 		file := m.files[id]
-		if !slices.Contains(tables, file.table) || file.table == "current_events" && !file.overlaps(window) {
+		if !slices.Contains(tables, file.table) || file.table == "current_events" && (!file.overlaps(window) || !file.matchesEvent(event)) {
 			continue
 		}
 		chosen[file.table] = append(chosen[file.table], file)

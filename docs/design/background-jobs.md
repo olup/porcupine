@@ -83,7 +83,8 @@ or window-dependent query freshness.
 The current Go writer retains its existing memory limits. Units contain at
 most 100,000 event rows and 32 MiB of compressed input; decoded data, Arrow
 buffers and staged output have separate limits. The writer uses ZSTD-1 and
-row groups of up to 100,000 rows. This does not yet implement the proposed
+row groups of up to 100,000 rows. It keeps each period together within
+a 56 MiB estimated decoded event-output budget where possible. This does not yet implement the proposed
 256 MiB monthly output target or streaming merge of large inputs.
 
 Each project-scoped rewrite counts property keys in its selected input rows.
@@ -96,6 +97,10 @@ midnight per row; the owned engine can use it for UTC day truncation.
 
 The owned reader uses typed columns only for supported, unambiguous expressions
 and evaluates the original JSON expression for files without the column.
+When a compatible query truncates in UTC and both range endpoints are at
+UTC midnight, the owned reader can filter by the materialized day rather
+than the original occurrence time. A proven single-event equality can
+also exclude files with exact event-name bounds outside that value.
 Other SQL shapes and the DuckLake fallback continue to use JSON. The
 [public SQL contract](../reference/analytics.md#sql-stability) is unchanged.
 See [Parquet layout](parquet-layout.md#phase-2-compaction-work) for the physical

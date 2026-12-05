@@ -80,14 +80,23 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 	if p.manifest != nil {
 		if statement.UsesEvents() {
 			var materialized []nativequery.MaterializedExpression
+			var event *string
 			if selection == nil {
+				event = statement.RequiredEvent()
 				rewritten, materialized = p.rewriteQueryOwnedExpressions(ctx, conn, statement, limits.TimeRange)
 			}
-			unbind, err := p.bindQueryOwnedViews(ctx, conn, limits.TimeRange, statement.NeedsPerson(), true, materialized...)
+			unbind, err := p.bindQueryOwnedViewsForEvent(ctx, conn, limits.TimeRange, event, statement.NeedsPerson(), true, materialized...)
 			if err != nil {
 				return AnalyticsResult{}, DuckLakeQueryError(ctx, err)
 			}
 			defer unbind()
+			if day := queryOwnedAlignedDayColumn(limits.TimeRange, materialized); day != "" {
+				source := "_pc_events_core"
+				if statement.NeedsPerson() {
+					source = "events"
+				}
+				prefix = eventQueryCTEForColumn(source, limits.TimeRange, day)
+			}
 			prefix = strings.ReplaceAll(prefix, "FROM main.", "FROM temp.main.")
 			if prefix == "" {
 				prefix = "WITH events AS NOT MATERIALIZED (SELECT * FROM temp.main.events) "
@@ -209,9 +218,32 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 // CTE supplies that relation to every user query node without changing the
 // project view or the connection. Keep it inline so scans can push filters down.
 func eventQueryCTE(source string, window *QueryTimeRange) string {
+	return eventQueryCTEForColumn(source, window, "")
+}
+
+func queryOwnedAlignedDayColumn(window *QueryTimeRange, expressions []nativequery.MaterializedExpression) string {
+	if window == nil || !window.From.Equal(window.From.UTC().Truncate(24*time.Hour)) ||
+		!window.To.Equal(window.To.UTC().Truncate(24*time.Hour)) {
+		return ""
+	}
+	for i, expression := range expressions {
+		if expression.UTCDay {
+			return nativequery.MaterializedColumnName(i)
+		}
+	}
+	return ""
+}
+
+func eventQueryCTEForColumn(source string, window *QueryTimeRange, day string) string {
 	query := "WITH events AS NOT MATERIALIZED (SELECT * FROM main." + source
 	if window != nil {
-		query += " WHERE " + eventTimeBound(window.From, true) + " AND " + eventTimeBound(window.To, false)
+		if day != "" {
+			// Only exact UTC-midnight bounds may use the equivalent day column.
+			query += " WHERE " + day + " >= make_timestamptz(" + strconv.FormatInt(window.From.UnixMicro(), 10) + ") AND " +
+				day + " < make_timestamptz(" + strconv.FormatInt(window.To.UnixMicro(), 10) + ")"
+		} else {
+			query += " WHERE " + eventTimeBound(window.From, true) + " AND " + eventTimeBound(window.To, false)
+		}
 	}
 	return query + ") "
 }

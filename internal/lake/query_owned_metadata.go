@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -47,7 +48,13 @@ type queryOwnedFile struct {
 	table            string
 	rows             int64
 	minTime, maxTime time.Time
+	eventBounds      queryOwnedEventBounds
 	deletes          []queryOwnedObject
+}
+
+type queryOwnedEventBounds struct {
+	min, max string
+	exact    bool
 }
 
 var queryOwnedTableColumns = map[string]string{
@@ -258,20 +265,25 @@ func (m *queryOwnedManifest) loadFiles(ctx context.Context, c *directCatalog, en
 	}
 	events := m.tables["current_events"]
 	timeColumn := events.columns[slices.IndexFunc(events.columns, func(col directColumn) bool { return col.name == "event_time" })]
+	eventColumn := events.columns[slices.IndexFunc(events.columns, func(col directColumn) bool { return col.name == "event" })]
 	rows, err := c.query(ctx, c.sql(`
 SELECT d.table_id,d.data_file_id,d.path,d.path_is_relative,d.record_count,d.file_size_bytes,d.begin_snapshot,
        d.file_format,d.encryption_key,d.mapping_id,d.partial_max,
        CASE WHEN st.min_is_exact THEN st.min_value END,
        CASE WHEN st.max_is_exact THEN st.max_value END,
+       CASE WHEN es.min_is_exact THEN es.min_value END,
+       CASE WHEN es.max_is_exact THEN es.max_value END,
        df.delete_file_id,df.path,df.path_is_relative,df.file_size_bytes,df.format,df.encryption_key,df.begin_snapshot,df.delete_count,df.partial_max
 FROM meta.ducklake_data_file d
 LEFT JOIN meta.ducklake_file_column_stats st
    ON st.data_file_id=d.data_file_id AND st.table_id=$3 AND st.table_id=d.table_id AND st.column_id=$4
+LEFT JOIN meta.ducklake_file_column_stats es
+   ON es.data_file_id=d.data_file_id AND es.table_id=$3 AND es.table_id=d.table_id AND es.column_id=$5
 LEFT JOIN meta.ducklake_delete_file df ON df.table_id=d.table_id AND df.data_file_id=d.data_file_id
    AND (df.end_snapshot IS NULL OR df.end_snapshot>$1)
 WHERE d.table_id=ANY($2::bigint[]) AND (d.end_snapshot IS NULL OR d.end_snapshot>$1)
 ORDER BY d.data_file_id,df.delete_file_id
-LIMIT $5`), m.head.snapshot, ids, events.id, timeColumn.id, queryOwnedFileLimit+1)
+LIMIT $6`), m.head.snapshot, ids, events.id, timeColumn.id, eventColumn.id, queryOwnedFileLimit+1)
 	if err != nil {
 		return err
 	}
@@ -282,11 +294,11 @@ LIMIT $5`), m.head.snapshot, ids, events.id, timeColumn.id, queryOwnedFileLimit+
 		var tableID, id, size, rowCount, begin int64
 		var filePath string
 		var relative bool
-		var format, key, minBound, maxBound, deletePath, deleteFormat, deleteKey sql.NullString
+		var format, key, minBound, maxBound, minEvent, maxEvent, deletePath, deleteFormat, deleteKey sql.NullString
 		var mapping, partial, deleteID, deleteSize, deleteBegin, deleteCount, deletePartial sql.NullInt64
 		var deleteRelative sql.NullBool
 		if err := rows.Scan(&tableID, &id, &filePath, &relative, &rowCount, &size, &begin, &format, &key, &mapping, &partial,
-			&minBound, &maxBound, &deleteID, &deletePath, &deleteRelative, &deleteSize, &deleteFormat, &deleteKey,
+			&minBound, &maxBound, &minEvent, &maxEvent, &deleteID, &deletePath, &deleteRelative, &deleteSize, &deleteFormat, &deleteKey,
 			&deleteBegin, &deleteCount, &deletePartial); err != nil {
 			return err
 		}
@@ -318,7 +330,10 @@ LIMIT $5`), m.head.snapshot, ids, events.id, timeColumn.id, queryOwnedFileLimit+
 			paths[obj.path] = true
 			f = queryOwnedFile{queryOwnedObject: obj, table: name, rows: rowCount}
 			f.minTime, f.maxTime = queryOwnedTimeBounds(minBound.String, maxBound.String)
-			m.bytes += queryOwnedObjectBytes(obj)
+			if minEvent.Valid && maxEvent.Valid {
+				f.eventBounds = exactQueryOwnedEventBounds(minEvent.String, maxEvent.String)
+			}
+			m.bytes += f.metadataBytes()
 		} else if f.table != name || !deleteID.Valid {
 			return errQueryOwnedMetadata
 		}
@@ -355,6 +370,27 @@ LIMIT $5`), m.head.snapshot, ids, events.id, timeColumn.id, queryOwnedFileLimit+
 }
 
 func queryOwnedObjectBytes(obj queryOwnedObject) int { return len(obj.path) + len(obj.key) + 256 }
+
+func (f queryOwnedFile) metadataBytes() int {
+	return queryOwnedObjectBytes(f.queryOwnedObject) + len(f.eventBounds.min) + len(f.eventBounds.max)
+}
+
+func exactQueryOwnedEventBounds(minimum, maximum string) queryOwnedEventBounds {
+	valid := func(s string) bool {
+		return len(s) <= 1024 && utf8.ValidString(s) && !strings.ContainsRune(s, 0)
+	}
+	if !valid(minimum) || !valid(maximum) || minimum > maximum {
+		return queryOwnedEventBounds{}
+	}
+	return queryOwnedEventBounds{min: minimum, max: maximum, exact: true}
+}
+
+func (f queryOwnedFile) matchesEvent(event *string) bool {
+	bounds := f.eventBounds
+	// DuckDB's default VARCHAR comparison and the direct writer's VARCHAR
+	// statistics both use binary order (Go compares string bytes).
+	return event == nil || !bounds.exact || bounds.min <= *event && *event <= bounds.max
+}
 
 func queryOwnedObjectPath(c *directCatalog, table queryOwnedTable, name string, relative bool, size int64, key sql.NullString, encrypted bool) (queryOwnedObject, error) {
 	uri, err := c.objectURI(table.path, name, relative)
