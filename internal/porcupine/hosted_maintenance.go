@@ -52,10 +52,17 @@ func (s *Service) startHostedMaintenance(wakeSpacing, idleSpacing time.Duration)
 		initialDelay := min(idleSpacing, compactionSpacing)
 		timer := time.NewTimer(initialDelay)
 		defer timer.Stop()
+		var retiredTimer *time.Timer
+		var retiredWake <-chan time.Time
+		if h.recoveryFloor != nil && !h.native.Config.DisableCleanup {
+			retiredTimer = time.NewTimer(idleSpacing)
+			retiredWake = retiredTimer.C
+			defer retiredTimer.Stop()
+		}
 		nextProbe := time.Now().Add(initialDelay)
 		probeAfter := nextProbe
 		nextCompaction := time.Now().Add(compactionSpacing)
-		var nextCleanup, nextRetiredSweep time.Time
+		var nextCleanup time.Time
 		for {
 			reason := "idle"
 			select {
@@ -72,6 +79,9 @@ func (s *Service) startHostedMaintenance(wakeSpacing, idleSpacing time.Duration)
 				}
 				reason = "capture"
 			case <-timer.C:
+			case <-retiredWake:
+				retiredTimer.Reset(s.runHostedRetiredUploadCleanup(ctx, idleSpacing))
+				continue
 			}
 			wall := time.Now()
 			now := s.clock()
@@ -111,25 +121,27 @@ func (s *Service) startHostedMaintenance(wakeSpacing, idleSpacing time.Duration)
 					nextProbe = maxTime(nextProbe, probeAfter)
 				}
 			}
-			if h.recoveryFloor != nil && !h.native.Config.DisableCleanup && !now.Before(nextRetiredSweep) {
-				var more bool
-				floor, err := h.recoveryFloor(ctx)
-				if err == nil {
-					more, err = h.native.CleanupHostedRetiredDirectUploads(ctx, now, floor)
-				}
-				// Claimed uploads already wait a minute before rechecking.
-				// After a partial sweep, check for peer work on that cadence.
-				if err == nil && !more || errors.Is(err, lakeapi.ErrHostedCleanupGuard) {
-					nextRetiredSweep = now.Add(time.Minute)
-				}
-				if err != nil && !errors.Is(err, lakeapi.ErrHostedCleanupGuard) && ctx.Err() == nil {
-					slog.Warn("hosted direct upload cleanup deferred", "error_code", hostedMaintenanceErrorCode(err))
-				}
-			}
 			timer.Reset(time.Until(nextProbe))
 		}
 	}()
 	return worker
+}
+
+func (s *Service) runHostedRetiredUploadCleanup(ctx context.Context, spacing time.Duration) time.Duration {
+	h := s.hosted
+	now := s.clock()
+	floor, err := h.recoveryFloor(ctx)
+	var more bool
+	if err == nil {
+		more, err = h.native.CleanupHostedRetiredDirectUploads(ctx, now, floor)
+	}
+	if err == nil && !more || errors.Is(err, lakeapi.ErrHostedCleanupGuard) {
+		return max(spacing, time.Minute)
+	}
+	if err != nil && ctx.Err() == nil {
+		slog.Warn("hosted direct upload cleanup deferred", "error_code", hostedMaintenanceErrorCode(err))
+	}
+	return spacing
 }
 
 func earlierHostedProbe(current, candidate time.Time) time.Time {

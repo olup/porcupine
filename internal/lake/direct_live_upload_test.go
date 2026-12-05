@@ -46,7 +46,10 @@ func TestDirectTrainUploadsOnlyPreparedMutations(t *testing.T) {
 			}
 			t.Cleanup(remote.transport.CloseIdleConnections)
 			scope := HostedProjectScope{Key: key, CatalogID: SharedNativeCatalogID(key.SourceID, key.ProjectID), StreamID: "stream"}
-			store := &DuckLakeStore{Remote: remote, registry: &postgresNativeRegistry{source: key.SourceID}}
+			store := &DuckLakeStore{
+				Remote: remote, registry: &postgresNativeRegistry{source: key.SourceID},
+				directPUTSlots: make(chan struct{}, directTrainUploadWorkers),
+			}
 			session := &ProjectWriteSession{ctx: ctx, key: key, epoch: 1, acquisition: "acquisition"}
 			fence := session.Fence(scope.StreamID)
 			dataPath := remote.projectPath(key.ProjectID)
@@ -91,7 +94,7 @@ func TestDirectTrainUploadsOnlyPreparedMutations(t *testing.T) {
 					return DirectLivePublication{CheckpointCount: tt.checkpoints}, nil
 				})
 			if puts.Load() != tt.wantPUTs || stats.AttemptedPUTs != int64(tt.wantPUTs) {
-				t.Fatalf("PUTs = %d, attempts = %d, want %d", puts.Load(), stats.AttemptedPUTs, tt.wantPUTs)
+				t.Fatalf("PUTs = %d, attempts = %d, want %d, member error = %v", puts.Load(), stats.AttemptedPUTs, tt.wantPUTs, p.outcome.Err)
 			}
 			if tt.wantPUTs > 0 {
 				if p.outcome.Err != nil || p.trainUpload == nil || p.trainWrite.ExpectedObjects != int(tt.wantPUTs) {
