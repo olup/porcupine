@@ -35,7 +35,7 @@ func (b *directCompactionReadBudget) limit() int64 {
 	return cmp.Or(b.inputBytes, maxDirectParquetFileBytes)
 }
 
-func directCompactionParquetWriterProperties(columns []directColumn) *parquet.WriterProperties {
+func directCompactionParquetWriterProperties(table string, columns []directColumn) *parquet.WriterProperties {
 	options := []parquet.WriterProperty{
 		parquet.WithCompression(compress.Codecs.Zstd),
 		parquet.WithCompressionLevel(1),
@@ -46,6 +46,9 @@ func directCompactionParquetWriterProperties(columns []directColumn) *parquet.Wr
 		switch col.name {
 		case "uuid", "properties", "distinct_id", "message_id", "timestamp", "received_at":
 			options = append(options, parquet.WithDictionaryFor(col.name, false))
+			if table == "heads" && col.name == "received_at" && col.kind == "varchar" {
+				options = append(options, parquet.WithEncodingFor(col.name, parquet.Encodings.DeltaByteArray))
+			}
 		case "id", "event_id", "timestamp_ms", "received_at_ms", "event_time", "pos", directCompactionRowIDColumn.name:
 			if col.kind == "int64" || col.kind == "timestamptz" {
 				options = append(options,
@@ -152,7 +155,7 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 		}
 		return cmp.Compare(a[rowIDIndex].(int64), b[rowIDIndex].(int64))
 	})
-	result, err := c.stageParquetWithProperties(ctx, table, columns, merged, partitions, false, directCompactionParquetWriterProperties(columns))
+	result, err := c.stageParquetWithProperties(ctx, table, columns, merged, partitions, false, directCompactionParquetWriterProperties(table.name, columns))
 	if err != nil {
 		return directFile{}, err
 	}
@@ -267,6 +270,12 @@ func validateCompactionParquet(reader *file.Reader, input directCompactionInput,
 				switch encoding {
 				case parquet.Encodings.Plain, parquet.Encodings.PlainDict, parquet.Encodings.RLE, parquet.Encodings.RLEDict,
 					parquet.Encodings.DeltaBinaryPacked, parquet.Encodings.DeltaLengthByteArray, parquet.Encodings.ByteStreamSplit:
+				case parquet.Encodings.DeltaByteArray:
+					// Only the short receipt strings written by heads compaction
+					// use prefix encoding. Do not widen the decoder to payloads.
+					if input.table == nil || input.table.name != "heads" || meta.Schema.Column(j).SchemaNode().Name() != "received_at" {
+						return directUnsupported(directFallbackParquet, "unsupported compaction DELTA_BYTE_ARRAY column")
+					}
 				default:
 					return directUnsupported(directFallbackParquet, fmt.Sprintf("unsupported compaction Parquet encoding %v", encoding))
 				}

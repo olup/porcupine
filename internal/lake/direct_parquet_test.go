@@ -101,7 +101,7 @@ func TestDirectParquetRoundTrip(t *testing.T) {
 	}
 	assertLiveParquetMatchesMain(t, live, columns, want)
 
-	props := directCompactionParquetWriterProperties(columns)
+	props := directCompactionParquetWriterProperties(table.name, columns)
 	if props.MaxRowGroupLength() != 100_000 || props.CompressionLevel() != 1 {
 		t.Fatalf("writer row group limit=%d compression level=%d", props.MaxRowGroupLength(), props.CompressionLevel())
 	}
@@ -217,7 +217,7 @@ func TestDirectParquetLiveAndCompactionRowGroups(t *testing.T) {
 	if live.groups != 1 {
 		t.Fatalf("live row groups = %d, want 1", live.groups)
 	}
-	compacted, err := catalog.stageParquetWithProperties(t.Context(), table, columns, rows, nil, false, directCompactionParquetWriterProperties(columns))
+	compacted, err := catalog.stageParquetWithProperties(t.Context(), table, columns, rows, nil, false, directCompactionParquetWriterProperties(table.name, columns))
 	if err != nil {
 		t.Fatal(err)
 	}
