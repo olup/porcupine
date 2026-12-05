@@ -1,0 +1,173 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: porcupine-worker
+  labels:
+    app.kubernetes.io/name: porcupine
+    app.kubernetes.io/component: worker
+data:
+  PORCUPINE_PROFILE: hosted
+  PORCUPINE_ACCEPTANCE_MODE: durable
+  PORCUPINE_ADDR: 0.0.0.0:8080
+  PORCUPINE_DB: /journal/worker/events.sqlite
+  PORCUPINE_DUCKLAKE_DIR: /scratch/ducklake
+  PORCUPINE_METRICS_ENABLED: "true"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: porcupine-worker
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: porcupine
+    app.kubernetes.io/component: worker
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: porcupine
+spec:
+  selector:
+    app.kubernetes.io/name: porcupine
+    app.kubernetes.io/component: worker
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: porcupine-metrics
+spec:
+  selector:
+    app.kubernetes.io/name: porcupine
+    app.kubernetes.io/component: worker
+  ports:
+    - name: metrics
+      port: 9091
+      targetPort: metrics
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: porcupine-worker
+  labels:
+    app.kubernetes.io/name: porcupine
+    app.kubernetes.io/component: worker
+spec:
+  serviceName: porcupine-worker
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: porcupine
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: porcupine
+        app.kubernetes.io/component: worker
+    spec:
+      nodeSelector:
+        porcupine-role: worker
+      # The binary rejects unknown PORCUPINE_* environment variables, including
+      # the service links that Kubernetes would otherwise generate.
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 75
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: porcupine
+          image: ghcr.io/olup/porcupine:0.33.1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: PORCUPINE_METRICS_LISTEN
+              value: "$(POD_IP):9091"
+          envFrom:
+            - configMapRef:
+                name: porcupine-worker
+            - configMapRef:
+                name: porcupine-storage
+            - secretRef:
+                name: porcupine-secrets
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: metrics
+              containerPort: 9091
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: "1"
+              memory: 1536Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 36
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 1
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          volumeMounts:
+            - name: journal
+              mountPath: /journal
+            - name: scratch
+              mountPath: /scratch
+            - name: tmp
+              mountPath: /tmp
+            - name: restore
+              mountPath: /run/porcupine/restore
+              readOnly: true
+      volumes:
+        - name: scratch
+          emptyDir:
+            sizeLimit: 8Gi
+        - name: tmp
+          emptyDir: {}
+        - name: restore
+          configMap:
+            name: porcupine-restore
+            optional: true
+  volumeClaimTemplates:
+    - metadata:
+        name: journal
+      spec:
+        storageClassName: local-path
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 10Gi

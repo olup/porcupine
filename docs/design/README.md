@@ -11,6 +11,7 @@ Start with the [product guides](../README.md) to use Porcupine. Measurements app
 - [Tenant budgets](tenant-budget-design.md)
 - [Export design](export-design.md)
 - [Background jobs: compaction by period, imports and exports](background-jobs.md) (proposed)
+- [Kubernetes job runners](kubernetes-job-runner.md) (proposed)
 - [Lossless Parquet layout for hosted events](parquet-layout.md) (proposed)
 
 ## Experiments and measurements
