@@ -3,11 +3,152 @@ package lake
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/olup/porcupine/internal/event"
 )
+
+func TestSharedNativeDirectLiveUUIDPrunePlan(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db, _ := registryTestDB(t)
+	if err := migrateNativeRegistry(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 2, 14, 0, 0, 0, time.UTC)
+	window := 48 * time.Hour
+	cutoff := now.Add(-window)
+	scope := HostedProjectScope{Key: ProjectWriteKey{SourceID: "source", ProjectID: "one"}, CatalogID: "catalog-one", StreamID: "stream"}
+	if _, err := db.ExecContext(ctx, `INSERT INTO pc_native_sources(source_id,fingerprint) VALUES('source','binding');
+INSERT INTO pc_native_projects(source_id,project_id,catalog_id) VALUES('source','one','catalog-one'),('source','two','catalog-two');
+INSERT INTO pc_native_direct_live_positions(source_id,project_id,stream_id,snapshot_id,retention_ns)
+VALUES('source','one','stream',17,172800000000000),('source','two','stream',17,172800000000000)`); err != nil {
+		t.Fatal(err)
+	}
+	// Neither a large same-scope live window nor expired rows in peer scopes
+	// should cause the outer DELETE or the candidate lookup to scan the catalog.
+	if _, err := db.ExecContext(ctx, `INSERT INTO pc_native_direct_live_uuids(scope_id,uuid,admitted_at)
+SELECT scope_id,convert_to(g::text,'UTF8'),
+ CASE WHEN project_id='one' THEN $1::timestamptz ELSE $2::timestamptz END
+FROM pc_native_direct_live_positions CROSS JOIN generate_series(1,20000) g`, now, cutoff.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	maintenanceArgs := []any{scope.Key.SourceID, scope.Key.ProjectID, scope.StreamID, now, now.Nanosecond(), 1}
+	run := func(query string, args []any, pruned, remainingExpired, refreshed int) {
+		t.Helper()
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		var raw []byte
+		if err := tx.QueryRowContext(ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+query, directCatalogArgs(args)...).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		assertBoundedUUIDPrunePlan(t, raw, pruned)
+		var expired, recent, peer int
+		if err := tx.QueryRowContext(ctx, `SELECT
+ (SELECT count(*) FROM pc_native_direct_live_uuids u JOIN pc_native_direct_live_positions p USING(scope_id)
+  WHERE project_id='one' AND admitted_at<$1),
+ (SELECT count(*) FROM pc_native_direct_live_uuids u JOIN pc_native_direct_live_positions p USING(scope_id)
+  WHERE project_id='one' AND uuid=convert_to('refresh','UTF8') AND admitted_at=$2),
+ (SELECT count(*) FROM pc_native_direct_live_uuids u JOIN pc_native_direct_live_positions p USING(scope_id)
+  WHERE project_id='two' AND admitted_at<$1)`, cutoff, now).Scan(&expired, &recent, &peer); err != nil {
+			t.Fatal(err)
+		}
+		if expired != remainingExpired || recent != refreshed || peer != 20000 {
+			t.Fatalf("prune changed wrong rows: expired=%d, refreshed=%d, peer=%d", expired, recent, peer)
+		}
+	}
+	prepared := directPreparedLive{
+		member: DirectLiveMember{Batch: LiveCommitBatch{Scope: scope}}, now: now, window: window,
+		effective: []LiveCommitInput{{Event: event.Event{UUID: "refresh"}, AdmittedAt: now}},
+	}
+	live := func(pruned, remainingExpired int) {
+		t.Helper()
+		mutation := directLiveMutationSQL(&prepared, 18, nil)
+		run("WITH "+mutation.ctes+" SELECT "+mutation.result, mutation.args, pruned, remainingExpired, 1)
+	}
+	if _, err := db.ExecContext(ctx, `ANALYZE pc_native_direct_live_uuids`); err != nil {
+		t.Fatal(err)
+	}
+	run(pruneDirectLiveUUIDsSQL, maintenanceArgs, 0, 0, 0)
+	live(0, 0)
+
+	// When the selected scope also has a substantial expiry backlog, work
+	// must stay bounded and the live statement must not delete its refreshed UUID.
+	const expired = 4097
+	if _, err := db.ExecContext(ctx, `INSERT INTO pc_native_direct_live_uuids(scope_id,uuid,admitted_at)
+SELECT scope_id,convert_to('expired-'||g,'UTF8'),$1::timestamptz
+FROM pc_native_direct_live_positions CROSS JOIN generate_series(1,4096) g WHERE project_id='one'
+UNION ALL SELECT scope_id,convert_to('refresh','UTF8'),$2::timestamptz
+FROM pc_native_direct_live_positions WHERE project_id='one'`, cutoff.Add(-time.Hour), cutoff.Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `ANALYZE pc_native_direct_live_uuids`); err != nil {
+		t.Fatal(err)
+	}
+	run(pruneDirectLiveUUIDsSQL, maintenanceArgs, 1, expired-1, 0)
+	live(directLiveUUIDPruneLimit, expired-directLiveUUIDPruneLimit-1)
+	for i := 0; i < 600; i++ {
+		prepared.effective = append(prepared.effective, LiveCommitInput{Event: event.Event{UUID: fmt.Sprintf("new-%d", i)}, AdmittedAt: now})
+	}
+	limit := 2 * len(prepared.effective)
+	live(limit, expired-limit-1)
+}
+
+func assertBoundedUUIDPrunePlan(t *testing.T, raw []byte, pruned int) {
+	t.Helper()
+	type node struct {
+		Kind     string  `json:"Node Type"`
+		Relation string  `json:"Relation Name"`
+		Alias    string  `json:"Alias"`
+		Index    string  `json:"Index Name"`
+		Rows     float64 `json:"Actual Rows"`
+		Loops    int     `json:"Actual Loops"`
+		Hit      int     `json:"Shared Hit Blocks"`
+		Read     int     `json:"Shared Read Blocks"`
+		Plans    []node
+	}
+	var explained []struct{ Plan node }
+	if err := json.Unmarshal(raw, &explained); err != nil || len(explained) != 1 {
+		t.Fatalf("invalid EXPLAIN output: %v\n%s", err, raw)
+	}
+	targets, candidates := 0, 0
+	var visit func(node)
+	visit = func(n node) {
+		if n.Relation == "pc_native_direct_live_uuids" {
+			switch n.Alias {
+			case "u":
+				// ModifyTable also names the target; inspect its scan child.
+				if n.Kind != "ModifyTable" {
+					targets++
+					if n.Kind != "Tid Scan" || n.Loops != 1 || n.Rows != float64(pruned) || n.Hit+n.Read > 8*pruned+128 {
+						t.Fatalf("UUID delete target was not a bounded TID scan:\n%s", raw)
+					}
+				}
+			case "pc_native_direct_live_uuids":
+				if n.Kind != "ModifyTable" {
+					candidates++
+					if n.Kind != "Index Scan" || n.Index != "pc_native_direct_live_uuids_age" || n.Loops != 1 ||
+						n.Rows != float64(pruned) || n.Hit+n.Read > 4*pruned+64 {
+						t.Fatalf("UUID candidate selection was not one bounded age-index scan:\n%s", raw)
+					}
+				}
+			}
+		}
+		for _, child := range n.Plans {
+			visit(child)
+		}
+	}
+	visit(explained[0].Plan)
+	if targets != 1 || candidates != 1 {
+		t.Fatalf("expected one target and one candidate scan, got %d and %d:\n%s", targets, candidates, raw)
+	}
+}
 
 func TestSharedNativeDirectLiveUUIDWindow(t *testing.T) {
 	t.Parallel()
