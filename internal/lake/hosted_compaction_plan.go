@@ -169,7 +169,7 @@ WITH tables AS (
   WHERE (scope IS NULL AND key='version' AND value<>'1.1')
     OR (key='encrypted' AND value='true')
     OR (key='data_inlining_row_limit' AND value<>'0')
-    OR (key='parquet_compression' AND lower(value)<>'snappy')
+    OR key IN ('parquet_compression','parquet_compression_level')
     OR (key='require_commit_message' AND lower(value)<>'false')
     OR (key='write_deletion_vectors' AND lower(value)<>'false')
     OR (key='hive_file_pattern' AND lower(value)<>'true')
