@@ -106,7 +106,7 @@ func TestDirectParquetStagingReservesBufferCapacity(t *testing.T) {
 	blocked := directParquetBuffer{budget: credits, limit: 8192}
 	columns := []directColumn{{id: 1, name: "value", kind: "varchar"}}
 	rows := [][]any{{"small value"}}
-	if _, err := encodeDirectParquet(t.Context(), columns, rows, &blocked); !errors.Is(err, ErrDirectBufferBusy) {
+	if _, err := encodeDirectParquet(t.Context(), columns, rows, &blocked, nil); !errors.Is(err, ErrDirectBufferBusy) {
 		t.Fatalf("encoding with all staging memory occupied = %v", err)
 	}
 	a.release()
@@ -118,7 +118,7 @@ func TestDirectParquetStagingReservesBufferCapacity(t *testing.T) {
 		t.Fatalf("oversized file error = %v", err)
 	}
 	bounded := directParquetBuffer{limit: 100}
-	if _, err := encodeDirectParquet(t.Context(), columns, rows, &bounded); DirectLiveFallbackReason(err) != directFallbackFileSize {
+	if _, err := encodeDirectParquet(t.Context(), columns, rows, &bounded, nil); DirectLiveFallbackReason(err) != directFallbackFileSize {
 		t.Fatalf("encoding with oversized footer = %v", err)
 	}
 }

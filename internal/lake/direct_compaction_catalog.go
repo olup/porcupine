@@ -165,7 +165,7 @@ func (s *DuckLakeStore) validateDirectCompactionInstall(ctx context.Context, tx 
 	if latest.id > c.snapshot.id {
 		// An unrelated append can advance the catalog during the object reads.
 		// Validate the current contract and recheck all selected files below.
-		c, err = openDirectCatalog(ctx, s, scope, tx, c.stats)
+		c, err = openDirectCatalogWithOptions(ctx, s, scope, tx, c.stats, directCompactionCatalogOptionsSQL)
 		if err != nil {
 			return directCompactionInstall{}, err
 		}

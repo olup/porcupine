@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/parquet"
+	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/apache/arrow-go/v18/parquet/file"
 )
 
@@ -48,7 +50,12 @@ func TestDirectCompactionParquetPreservesSortedRows(t *testing.T) {
 	var sourced []directCompactionInput
 	for i, input := range inputs {
 		buf := directParquetBuffer{limit: maxDirectStagedBytes}
-		f, err := encodeDirectParquet(ctx, input.columns, input.rows, &buf)
+		props := directCompactionParquetWriterProperties(input.columns)
+		if i == 0 {
+			// Live files and older compaction outputs use Snappy.
+			props = parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))
+		}
+		f, err := encodeDirectParquet(ctx, input.columns, input.rows, &buf, props)
 		data := buf.data
 		if err != nil {
 			t.Fatal(err)
@@ -115,6 +122,15 @@ func TestDirectCompactionParquetPreservesSortedRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reader.Close()
+	for i, column := range columns {
+		chunk, err := reader.MetaData().RowGroup(0).ColumnChunk(i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if chunk.Compression() != compress.Codecs.Zstd {
+			t.Fatalf("compacted column %s encoded with %v, want Zstd", column.name, chunk.Compression())
+		}
+	}
 	var got [][]any
 	err = scanDirectParquet(ctx, reader, result, columns, nil, memory.DefaultAllocator, func(row directReadRow) error {
 		got = append(got, row.Values)
@@ -158,7 +174,7 @@ func TestDirectCompactionParquetUnsupportedInput(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
 			buf := directParquetBuffer{limit: maxDirectStagedBytes}
-			f, err := encodeDirectParquet(ctx, tt.source, tt.rows, &buf)
+			f, err := encodeDirectParquet(ctx, tt.source, tt.rows, &buf, parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy)))
 			data := buf.data
 			if err != nil {
 				t.Fatal(err)
@@ -259,7 +275,10 @@ func TestDirectCompactionParquetBoundsDictionaryExpansion(t *testing.T) {
 		rows[i] = []any{payload}
 	}
 	buf := directParquetBuffer{limit: maxDirectStagedBytes}
-	f, err := encodeDirectParquet(ctx, []directColumn{column}, rows, &buf)
+	// Live and native writers can produce large dictionary expansion even
+	// when the compaction writer skips the dictionary for properties.
+	props := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))
+	f, err := encodeDirectParquet(ctx, []directColumn{column}, rows, &buf, props)
 	data := buf.data
 	if err != nil {
 		t.Fatal(err)

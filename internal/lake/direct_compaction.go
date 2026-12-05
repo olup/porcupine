@@ -156,7 +156,7 @@ func (s *DuckLakeStore) prepareHostedCompaction(ctx context.Context, plan hosted
 	if err != nil {
 		return err
 	}
-	catalog, err := openDirectCatalog(ctx, s, scope, tx, nil)
+	catalog, err := openDirectCatalogWithOptions(ctx, s, scope, tx, nil, directCompactionCatalogOptionsSQL)
 	if err != nil {
 		return err
 	}

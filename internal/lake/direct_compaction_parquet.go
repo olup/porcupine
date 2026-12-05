@@ -35,6 +35,28 @@ func (b *directCompactionReadBudget) limit() int64 {
 	return cmp.Or(b.inputBytes, maxDirectParquetFileBytes)
 }
 
+func directCompactionParquetWriterProperties(columns []directColumn) *parquet.WriterProperties {
+	options := []parquet.WriterProperty{
+		parquet.WithCompression(compress.Codecs.Zstd),
+		parquet.WithCompressionLevel(1),
+		parquet.WithMaxRowGroupLength(100_000),
+		parquet.WithStats(true),
+	}
+	for _, col := range columns {
+		switch col.name {
+		case "uuid", "properties", "distinct_id", "message_id", "timestamp", "received_at":
+			options = append(options, parquet.WithDictionaryFor(col.name, false))
+		case "id", "event_id", "timestamp_ms", "received_at_ms", "event_time", "pos", directCompactionRowIDColumn.name:
+			if col.kind == "int64" || col.kind == "timestamptz" {
+				options = append(options,
+					parquet.WithDictionaryFor(col.name, false),
+					parquet.WithEncodingFor(col.name, parquet.Encodings.DeltaBinaryPacked))
+			}
+		}
+	}
+	return parquet.NewWriterProperties(options...)
+}
+
 func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directCompactionInput) (directFile, error) {
 	if len(inputs) < 2 || inputs[0].table == nil {
 		return directFile{}, directUnsupported(directFallbackLayout, "compaction requires at least two files of one table")
@@ -130,7 +152,7 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 		}
 		return cmp.Compare(a[rowIDIndex].(int64), b[rowIDIndex].(int64))
 	})
-	result, err := c.stageParquet(ctx, table, columns, merged, partitions, false)
+	result, err := c.stageParquetWithProperties(ctx, table, columns, merged, partitions, false, directCompactionParquetWriterProperties(columns))
 	if err != nil {
 		return directFile{}, err
 	}

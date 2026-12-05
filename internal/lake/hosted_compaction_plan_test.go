@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -78,6 +79,47 @@ INSERT INTO ` + schema + `.ducklake_partition_info VALUES(1,1,NULL);`)
 	seed(65, 1, 1, 60, 16_000, "2", "")
 	seed(128, 1, 3, 60, 16_000, "3", "")
 	seed(256, hostedCompactionTierTwoFiles+1, 1, 2000, 100_000, "4", "-compact-2")
+	// Compaction with explicit DuckLake compression options remains native
+	// work; the live writer keeps its original option contract.
+	const dataPath = "s3://fixture/project/"
+	exec(`INSERT INTO ` + schema + `.ducklake_metadata VALUES
+ ('version','1.1',NULL),('data_path','` + dataPath + `',NULL),('encrypted','false',NULL),('data_inlining_row_limit','0',NULL)`)
+	checkCompression := func(wantLiveFallback, wantCompactionFallback bool) {
+		t.Helper()
+		for _, mode := range []struct {
+			name, query  string
+			wantFallback bool
+		}{
+			{"live", directCatalogOptionsSQL, wantLiveFallback},
+			{"compaction", directCompactionCatalogOptionsSQL, wantCompactionFallback},
+		} {
+			var options directCatalogOptions
+			if err := db.QueryRowContext(ctx, strings.ReplaceAll(mode.query, "meta.", schema+".")).Scan(options.fields()...); err != nil {
+				t.Fatal(err)
+			}
+			if err := options.validate(dataPath); (err != nil) != mode.wantFallback || (mode.wantFallback && DirectLiveFallbackReason(err) != directFallbackOptions) {
+				t.Fatalf("%s compression fallback = %v, want %t", mode.name, err, mode.wantFallback)
+			}
+		}
+		if native, err := registry.hostedCompactionNeedsNative(ctx, catalog.CatalogID, false); err != nil || native != wantCompactionFallback {
+			t.Fatalf("native compression fallback = %t, %v, want %t", native, err, wantCompactionFallback)
+		}
+	}
+	checkCompression(false, false)
+	for _, option := range []struct {
+		key, value   string
+		liveFallback bool
+	}{
+		{"parquet_compression", "snappy", false},
+		{"parquet_compression", "Snappy", false},
+		{"parquet_compression", "zstd", true},
+		{"parquet_compression", "gzip", true},
+		{"parquet_compression_level", "3", false},
+	} {
+		exec(`INSERT INTO `+schema+`.ducklake_metadata VALUES ($1,$2,NULL)`, option.key, option.value)
+		checkCompression(option.liveFallback, true)
+		exec(`DELETE FROM `+schema+`.ducklake_metadata WHERE key=$1`, option.key)
+	}
 	raw := plan(false, 0, 0, 0)
 	if !raw.pair.Equal(at.Add(time.Minute)) || !raw.singleton.Equal(at.Add(-2*time.Hour+hostedCompactionTierOneAge)) {
 		t.Fatal("wrong raw pair and singleton deadlines", raw)

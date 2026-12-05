@@ -95,6 +95,10 @@ func (c *directCatalog) stage(ctx context.Context, name string, rows [][]any) (d
 }
 
 func (c *directCatalog) stageParquet(ctx context.Context, table *directTable, columns []directColumn, rows [][]any, partitions []string, deletion bool) (directFile, error) {
+	return c.stageParquetWithProperties(ctx, table, columns, rows, partitions, deletion, nil)
+}
+
+func (c *directCatalog) stageParquetWithProperties(ctx context.Context, table *directTable, columns []directColumn, rows [][]any, partitions []string, deletion bool, props *parquet.WriterProperties) (directFile, error) {
 	limit := int64(maxDirectStagedBytes)
 	if c.bufferBudget != nil {
 		limit = min(limit, c.stageLimit)
@@ -105,7 +109,7 @@ func (c *directCatalog) stageParquet(ctx context.Context, table *directTable, co
 	if c.stats != nil && c.stats.timing != nil {
 		started = time.Now()
 	}
-	f, err := encodeDirectParquet(ctx, columns, rows, &buf)
+	f, err := encodeDirectParquet(ctx, columns, rows, &buf, props)
 	if !started.IsZero() {
 		c.stats.timing.Encode += time.Since(started)
 	}
@@ -221,7 +225,7 @@ func (c *directCatalog) releaseBuffers() {
 	}
 }
 
-func encodeDirectParquet(ctx context.Context, columns []directColumn, rows [][]any, buf *directParquetBuffer) (directFile, error) {
+func encodeDirectParquet(ctx context.Context, columns []directColumn, rows [][]any, buf *directParquetBuffer, props *parquet.WriterProperties) (directFile, error) {
 	if len(rows) == 0 || len(columns) == 0 {
 		return directFile{}, errors.New("direct live writer must stage nonempty rows")
 	}
@@ -282,7 +286,9 @@ func encodeDirectParquet(ctx context.Context, columns []directColumn, rows [][]a
 	if err := buf.reserve(4); err != nil {
 		return directFile{}, err
 	}
-	props := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))
+	if props == nil {
+		props = parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))
+	}
 	writer, err := pqarrow.NewFileWriter(schema, buf, props, pqarrow.DefaultWriterProps())
 	if err != nil {
 		return directFile{}, err
