@@ -158,7 +158,7 @@ The hosted profile also has [metadata timeouts and worker supervision](shared-de
 
 ## Hosted query result reuse
 
-These settings apply to the worker, not to tenant policy. They affect only eligible interactive SQL reads of worker-owned manifests. They do not change available SQL, response limits, or snapshot visibility. [Hosted query caches](shared-deployment.md#hosted-query-caches)
+These settings apply to the worker, not to tenant policy. They affect only eligible interactive SQL reads of worker-owned manifests for requests with an effective response limit of at most 1 MiB. They do not change available SQL, response limits, or snapshot visibility. [Hosted query caches](shared-deployment.md#hosted-query-caches)
 
 | JSON path | Environment equivalent | Hosted default | Accepted range |
 | --- | --- | --- | --- |

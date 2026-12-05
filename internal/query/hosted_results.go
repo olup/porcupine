@@ -105,9 +105,9 @@ func (c *hostedResultCache) Do(ctx context.Context, key resultKey, current func(
 	c.observe(key)
 	element := c.entries[key]
 	flight := c.flights[key]
-	if element == nil && c.coalesces() &&
-		(c.waiters >= c.maxWaiters || (flight == nil && len(c.flights) >= c.maxKeys) ||
-			(flight != nil && (flight.waiters == 0 || flight.waiters >= maxResultFlightWaiters || flight.invalidated))) {
+	if c.waiters >= c.maxWaiters || (element == nil && c.coalesces() &&
+		((flight == nil && len(c.flights) >= c.maxKeys) ||
+			(flight != nil && (flight.waiters == 0 || flight.waiters >= maxResultFlightWaiters || flight.invalidated)))) {
 		c.mu.Unlock()
 		c.count("limited")
 		return lake.AnalyticsResult{}, errResultFull
@@ -123,7 +123,9 @@ func (c *hostedResultCache) Do(ctx context.Context, key resultKey, current func(
 			return lake.AnalyticsResult{}, err
 		}
 	}
+	c.waiters++
 	if element != nil {
+		defer c.leave(nil)
 		c.lru.MoveToFront(element)
 		result := element.Value.(*resultEntry).result
 		c.mu.Unlock()
@@ -131,6 +133,7 @@ func (c *hostedResultCache) Do(ctx context.Context, key resultKey, current func(
 		return c.deliver(ctx, current, result, nil)
 	}
 	if !c.coalesces() {
+		defer c.leave(nil)
 		c.mu.Unlock()
 		c.count("miss")
 		result, err := execute(ctx)
@@ -146,7 +149,6 @@ func (c *hostedResultCache) Do(ctx context.Context, key resultKey, current func(
 		}
 		return c.deliver(ctx, current, result, err)
 	}
-	c.waiters++
 	if flight == nil {
 		shared, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		flight = &resultFlight{done: make(chan struct{}), cancel: cancel, waiters: 1}
@@ -224,6 +226,9 @@ func (c *hostedResultCache) leave(flight *resultFlight) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.waiters--
+	if flight == nil {
+		return
+	}
 	flight.waiters--
 	if flight.waiters == 0 {
 		// Keep the key reserved until execution returns, even if native

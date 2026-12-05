@@ -93,7 +93,7 @@ type UsageCounters struct {
 	Live          string `json:"accepted_live_events"`
 	Import        string `json:"accepted_import_events"`
 	Queries       string `json:"interactive_query_count"`
-	QuerySeconds  string `json:"interactive_query_seconds" doc:"Observed backend wall time, not CPU. A lower bound while an execution is unresolved."`
+	QuerySeconds  string `json:"interactive_query_seconds" doc:"Observed query wall time, not CPU. Hosted result reuse measures each admitted participant’s wait and result delivery. A lower bound while a query is unresolved."`
 	ExportBytes   string `json:"published_export_bytes" doc:"Compressed published data objects, not S3 download traffic or failed uploads."`
 	PipelineBytes string `json:"published_pipeline_bytes"`
 	Webhooks      string `json:"webhook_deliveries_succeeded" doc:"Unique delivery IDs with committed successful acknowledgments, not attempts or batched events."`

@@ -19,7 +19,7 @@ func TestNormalizeHostedResults(t *testing.T) {
 		{name: "standalone cache size", raw: HostedResultSettings{MaxResultBytes: new(1024)}, wantError: true},
 		{name: "disabled", hosted: true, raw: HostedResultSettings{Coalesce: new(false), CacheMB: new(0)}, want: HostedResultConfig{MaxResultBytes: 256 << 10}},
 		{name: "coalesce only", hosted: true, raw: HostedResultSettings{CacheMB: new(0)}, want: HostedResultConfig{Coalesce: true, MaxResultBytes: 256 << 10, MaxKeys: 256, MaxWaiters: 256}},
-		{name: "cache only", hosted: true, raw: HostedResultSettings{Coalesce: new(false), CacheMB: new(8), MaxResultBytes: new(65536)}, want: HostedResultConfig{MaxEntries: 1024, MaxBytes: 8 << 20, MaxResultBytes: 65536}},
+		{name: "cache only", hosted: true, raw: HostedResultSettings{Coalesce: new(false), CacheMB: new(8), MaxResultBytes: new(65536)}, want: HostedResultConfig{MaxEntries: 1024, MaxBytes: 8 << 20, MaxResultBytes: 65536, MaxWaiters: 256}},
 		{name: "negative cache", hosted: true, raw: HostedResultSettings{CacheMB: new(-1)}, wantError: true},
 		{name: "oversized cache", hosted: true, raw: HostedResultSettings{CacheMB: new(MaxHostedResultCacheMB + 1)}, wantError: true},
 		{name: "negative result cap", hosted: true, raw: HostedResultSettings{MaxResultBytes: new(-1)}, wantError: true},

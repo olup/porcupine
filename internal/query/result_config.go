@@ -55,6 +55,8 @@ func NormalizeHostedResults(raw HostedResultSettings, hosted bool) (HostedResult
 	}
 	if c.Coalesce {
 		c.MaxKeys = 256
+	}
+	if c.Coalesce || c.MaxBytes > 0 {
 		c.MaxWaiters = 256
 	}
 	return c, nil

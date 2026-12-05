@@ -5534,7 +5534,7 @@
             "type": "string"
           },
           "interactive_query_seconds": {
-            "description": "Observed backend wall time, not CPU. A lower bound while an execution is unresolved.",
+            "description": "Observed query wall time, not CPU. Hosted result reuse measures each admitted participant’s wait and result delivery. A lower bound while a query is unresolved.",
             "type": "string"
           },
           "published_export_bytes": {
@@ -72569,7 +72569,7 @@
     },
     "/api/v1/usage": {
       "get": {
-        "description": "Cumulative live/import acceptance, admitted interactive SQL/catalog/profile query count and observed native wall time, published encoded export/pipeline data bytes, unique successful webhook deliveries, and sampled current referenced Parquet bytes. No prices, SQL or event payload. A query's duration is a lower bound until its native execution actually returns; crashes leave unresolved work. Only durable published source totals are included, without a global sealed-through-time guarantee. Storage is sampled hourly, stale after two hours, and excludes obsolete objects and download traffic; missing coverage is unknown, never zero. Snapshots expire after 15 minutes; excessive periods/rows/bytes require narrowing the request. Deleted IDs retain numerical usage under the configured retention.",
+        "description": "Cumulative live/import acceptance, admitted interactive SQL/catalog/profile query count and observed query wall time, published encoded export/pipeline data bytes, unique successful webhook deliveries, and sampled current referenced Parquet bytes. No prices, SQL or event payload. Ordinary queries measure native execution; hosted result reuse counts each admitted participant and measures its wait and result delivery. A query's duration is a lower bound until its measured attempt finishes; crashes leave unresolved work. Only durable published source totals are included, without a global sealed-through-time guarantee. Storage is sampled hourly, stale after two hours, and excludes obsolete objects and download traffic; missing coverage is unknown, never zero. Snapshots expire after 15 minutes; excessive periods/rows/bytes require narrowing the request. Deleted IDs retain numerical usage under the configured retention.",
         "operationId": "list-usage",
         "parameters": [
           {

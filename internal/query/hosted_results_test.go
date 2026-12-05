@@ -260,7 +260,7 @@ func TestHostedResultsLRUAndSizeBounds(t *testing.T) {
 		{entries: 2, bytes: size * 10},
 		{entries: 10, bytes: size * 2},
 	} {
-		cache := newHostedResultCache(caps.entries, caps.bytes, size*2, 0, 0, nil)
+		cache := newHostedResultCache(caps.entries, caps.bytes, size*2, 0, 8, nil)
 		calls := 0
 		run := func(key resultKey) {
 			t.Helper()
@@ -285,7 +285,7 @@ func TestHostedResultsLRUAndSizeBounds(t *testing.T) {
 			t.Fatalf("cache entries %d bytes %d, want 2 entries %d bytes", entries, bytes, size*2)
 		}
 	}
-	cache := newHostedResultCache(5, size*5, size, 0, 0, nil)
+	cache := newHostedResultCache(5, size*5, size, 0, 8, nil)
 	calls := 0
 	for range 2 {
 		_, err := cache.Do(t.Context(), keyA, currentResultSnapshot, nil, func(context.Context) (lake.AnalyticsResult, error) {
@@ -374,7 +374,7 @@ func TestHostedResultsSnapshotAndProjectIsolation(t *testing.T) {
 func TestHostedResultsCacheOnlyAndDisabled(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		cache := newHostedResultCache(2, 4096, 4096, 0, 0, nil)
+		cache := newHostedResultCache(2, 4096, 4096, 0, 8, nil)
 		key := testResultKey("p", 1, 1)
 		var calls atomic.Int64
 		release := make(chan struct{})
@@ -400,6 +400,51 @@ func TestHostedResultsCacheOnlyAndDisabled(t *testing.T) {
 		_, err = disabled.Do(t.Context(), key, currentResultSnapshot, nil, execute)
 		if !errors.Is(err, errResultBypass) || calls.Load() != 2 {
 			t.Fatalf("disabled did not bypass: %d calls, %v", calls.Load(), err)
+		}
+	})
+}
+
+func TestHostedResultsCacheOnlyParticipantBounds(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		hitStarted, releaseHit := make(chan struct{}), make(chan struct{})
+		cache := newHostedResultCache(2, 4096, 4096, 0, 1, func(outcome string) {
+			if outcome == "hit" {
+				close(hitStarted)
+				<-releaseHit
+			}
+		})
+		key := testResultKey("p", 1, 1)
+		releaseMiss := make(chan struct{})
+		execute := func(context.Context) (lake.AnalyticsResult, error) {
+			<-releaseMiss
+			return testResult("1"), nil
+		}
+		miss := asyncResult(cache, t.Context(), key, currentResultSnapshot, execute)
+		synctest.Wait()
+		assertFull := func() {
+			t.Helper()
+			if _, _, flights, waiters := cache.stats(); flights != 0 || waiters != 1 {
+				t.Fatalf("cache-only flights %d, participants %d; want 0, 1", flights, waiters)
+			}
+			_, err := cache.Do(t.Context(), key, currentResultSnapshot, func() error {
+				t.Error("admitted request beyond participant capacity")
+				return nil
+			}, execute)
+			if !errors.Is(err, errResultFull) {
+				t.Fatalf("participant cap: %v", err)
+			}
+		}
+		assertFull()
+		close(releaseMiss)
+		expectResult(t, miss, testResult("1"), nil)
+		hit := asyncResult(cache, t.Context(), key, currentResultSnapshot, execute)
+		<-hitStarted
+		assertFull()
+		close(releaseHit)
+		expectResult(t, hit, testResult("1"), nil)
+		if _, _, flights, waiters := cache.stats(); flights != 0 || waiters != 0 {
+			t.Fatalf("participant leaked: flights %d, waiters %d", flights, waiters)
 		}
 	})
 }

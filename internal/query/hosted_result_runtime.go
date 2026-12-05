@@ -23,12 +23,12 @@ func (r *Runtime) ConfigureHostedResults(config HostedResultConfig) {
 		r.results = nil
 		return
 	}
-	keys, waiters := config.MaxKeys, config.MaxWaiters
+	keys := config.MaxKeys
 	if !config.Coalesce {
-		keys, waiters = 0, 0
+		keys = 0
 	}
 	r.metrics.initializeHostedResultCacheMetrics()
-	r.results = newHostedResultCache(config.MaxEntries, config.MaxBytes, config.MaxResultBytes, keys, waiters, r.metrics.ObserveHostedResultCache)
+	r.results = newHostedResultCache(config.MaxEntries, config.MaxBytes, config.MaxResultBytes, keys, config.MaxWaiters, r.metrics.ObserveHostedResultCache)
 }
 
 type pinnedReader interface {
