@@ -110,7 +110,7 @@ func TestHostedIngestionQuarantineHTTP(t *testing.T) {
 func TestDuckLakeS3SharedPostgresHostedQuarantineInvalidProjection(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)
-	a, b := sharedNativeJourneyPairWithBuffer(t, nativeS3Fixture(t), testBufferConfig())
+	a, b := hostedDrainReaderPair(t)
 	project, ingest := sharedJourneyProject(t, a.host.URL, defaultTenantID, "projection validation")
 	_, reader := sharedJourneyKey(t, b.host.URL, project, []string{"events:read"})
 	var good []string
@@ -139,7 +139,9 @@ func TestDuckLakeS3SharedPostgresHostedQuarantineInvalidProjection(t *testing.T)
 	if err := a.service.hosted.buffer.Drain(drain); err != nil {
 		t.Fatal("drain accepted events", err)
 	}
-	assertHostedQuarantineRows(t, b, project, reader, good...)
+	waitHostedRemoteQueryUUIDs(t, b.service, func() []string {
+		return sharedJourneyQueryUUIDs(t, b.host.URL, project, reader)
+	}, good...)
 	t.Logf("one invalid request refused before admission, %d healthy requests queryable from the other worker", len(good))
 }
 
@@ -192,7 +194,7 @@ func TestDuckLakeS3SharedPostgresHostedQuarantineEvidenceGap(t *testing.T) {
 	repair()
 	waitHostedQuarantineState(t, a, func(s acceptance.BufferSnapshot) bool { return s.Events == 0 && len(s.QuarantinedProjects) == 0 })
 	waitHostedRemoteQueryUUIDs(t, b.service, func() []string {
-		return hostedQuarantineQueryUUIDs(t, b, project, reader)
+		return sharedJourneyQueryUUIDs(t, b.host.URL, project, reader)
 	}, "retained", "seed")
 	waitHostedCaptureRefresh(t, b.service)
 	capture(b, "after-repair", 200)
@@ -239,16 +241,26 @@ func waitHostedQuarantineState(t *testing.T, n *sharedJourneyNode, predicate fun
 
 func assertHostedQuarantineRows(t *testing.T, n *sharedJourneyNode, project, reader string, want ...string) {
 	t.Helper()
-	if ids := hostedQuarantineQueryUUIDs(t, n, project, reader); !slices.Equal(ids, want) {
+	if ids := sharedJourneyQueryUUIDs(t, n.host.URL, project, reader); !slices.Equal(ids, want) {
 		t.Fatalf("query UUIDs = %v, want %v", ids, want)
 	}
 }
 
-func hostedQuarantineQueryUUIDs(t *testing.T, n *sharedJourneyNode, project, reader string) []string {
+func sharedJourneyQueryUUIDs(t *testing.T, origin, project, reader string) []string {
 	t.Helper()
-	result := sharedJourneyQuery(t, n.host.URL, project, reader, "SELECT uuid FROM events ORDER BY uuid", 200)
+	result := sharedJourneyQuery(t, origin, project, reader, "SELECT uuid FROM events ORDER BY uuid", 200)
 	rows, _ := result["result"].(map[string]any)["data"].([]any)
 	return hostedEventUUIDs(rows)
+}
+
+func hostedDrainReaderPair(t *testing.T) (*sharedJourneyNode, *sharedJourneyNode) {
+	t.Helper()
+	fixture, dsn := nativeS3Fixture(t), sharedPostgresDSN(t)
+	// Hold the writer's buffered events until drain. The reader polls normally.
+	writer, writerHTTP, _ := hostedCleanupWorkerWithBuffer(t, hostedJourneyConfig(t, dsn, fixture), testBufferConfig())
+	reader, readerHTTP, _ := hostedCleanupWorker(t, hostedJourneyConfig(t, dsn, fixture))
+	return &sharedJourneyNode{service: writer, host: writerHTTP, controlDSN: dsn},
+		&sharedJourneyNode{service: reader, host: readerHTTP, controlDSN: dsn}
 }
 
 func hostedEventUUIDs(rows []any) []string {

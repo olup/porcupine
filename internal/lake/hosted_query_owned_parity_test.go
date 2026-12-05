@@ -21,7 +21,8 @@ func TestDuckLakeS3SharedPostgresQueryOwnedRound7(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)
 
-	ctx, writer, _, config := sharedNativeStores(t)
+	ctx := t.Context()
+	writer, _, config := openSharedNativeStores(t, sharedPostgresDSN(t), nativeS3Fixture(t))
 	projects := []string{"round7-selected", "round7-sibling"}
 	anchor := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
 	const seedBatch = 120
