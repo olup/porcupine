@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## 0.34.0
+
+- Hosted workers share eligible concurrent SQL reads that are identical (same project, credential scope, effective limits, SQL, bindings, time range and published snapshot) and keep small successful results per snapshot in a bounded process-local cache. Every request is authorized and counted separately, keeps its own deadline and cancellation, and never sees a snapshot older than it would have pinned. Defaults: coalescing on, a 16 MiB result cache and 256 KiB per entry; both can be turned off. [PR #260](https://github.com/olup/porcupine/pull/260) · [Settings](docs/reference/configuration.md#hosted-query-result-reuse)
+- Prometheus counts result reuse by outcome (`hit`, `miss`, `coalesced`, `evicted` and others) in `porcupine_hosted_query_result_cache_total`. [Metrics](docs/reference/observability.md)
+- No migrations. The public SQL contract and standalone schemas are unchanged. Drain and restart the hosted fleet. [Upgrade from v0.33.1](docs/hosting.md#upgrade-from-v0331)
+
+### OVH benchmark measurements
+
+One ten-minute crowded-dashboard run per build on a two-vCPU worker with a 2 GiB cgroup limit, a separate PostgreSQL VM and OVH S3: five viewers opening the same eight-panel dashboards across five projects every 30 seconds, plus background queries (about 14 queries/s).
+
+| Crowded dashboard metric | Before | v0.34.0 candidate |
+| --- | ---: | ---: |
+| Query success | 11.53% | 72.09% |
+| Dashboard openings complete under 2 s | 0/500 | 280/500 |
+| Successful query p50 / p95 | 355 / 2,153 ms | 56 / 577 ms |
+| Worker CPU | | −7.6% |
+
+The regular two-queries/s workload stayed within single-run noise (620 and 619 of 624 successful). Capture in these runs was limited on both builds by the issue fixed in v0.33.1. These are single runs, not throughput guarantees.
+
 ## 0.33.1
 
 - Hosted flush trains keep committing on large catalogs. Live UUID pruning now deletes bounded candidates by tuple ID instead of joining the window table. After PostgreSQL refreshed its statistics, the earlier plan could trigger JIT compilation costing about 54 ms per project, so a 100-project train exceeded its five-second commit deadline and clients received retry responses. The bounded statement measured 0.231 ms. If you cannot upgrade immediately, set `jit = off` for the Porcupine database. [PR #262](https://github.com/olup/porcupine/pull/262)
