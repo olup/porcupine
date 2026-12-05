@@ -223,10 +223,14 @@ func TestDuckLakeS3SharedPostgresHostedImportFormatParity(t *testing.T) {
 	otherJob := stageHostedImport(t, b.service, other, otherWriter, "native", "native", map[string][]byte{"events.jsonl": historicalJourney(t, "native")})
 	assertHostedImportCounts(t, importTestWait(t, a.service, other, otherWriter, otherJob), importer.ImportCounts{Rows: 3, Accepted: 3})
 	sharedJourneyQuery(t, b.host.URL, other, writer, "SELECT count(*) FROM events", 403)
-	otherRows := sharedJourneyQuery(t, b.host.URL, other, otherWriter, "SELECT count(*) AS n FROM events", 200)["result"].(map[string]any)["data"].([]any)
-	if len(otherRows) != 1 || otherRows[0].(map[string]any)["n"] != "2" {
-		t.Fatal("other project did not retain independent events", otherRows)
+	otherIDs := sharedJourneyQueryUUIDs(t, a.host.URL, other, otherWriter)
+	if len(otherIDs) != 2 {
+		t.Fatal("other project did not retain independent events", otherIDs)
 	}
+	// A remote worker can retain its pre-import catalog until its normal poll.
+	waitHostedRemoteQueryUUIDs(t, b.service, func() []string {
+		return sharedJourneyQueryUUIDs(t, b.host.URL, other, otherWriter)
+	}, otherIDs...)
 	rows := sharedJourneyQuery(t, b.host.URL, project, writer, "SELECT message_id,event,person_id,person_properties,is_imported FROM events ORDER BY message_id", 200)["result"].(map[string]any)["data"].([]any)
 	if len(rows) != 5 {
 		t.Fatal("duplicate/identity control leaked into analytical rows", rows)
