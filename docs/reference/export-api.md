@@ -48,7 +48,7 @@ The examples assume `PORCUPINE_URL`, an authorized `ACCESS_TOKEN`, an existing `
 
 An idempotency key contains 1 through 200 bytes and cannot be blank. Its scope is project and creator credential. An exact canonical SQL, parameters, and format retry returns the same job, including after terminal completion. Reusing the key for a different request returns `409`. The job store retains the key hash.
 
-Job metadata includes `id`, `project_id`, `state`, `format`, row and byte progress, `file_count`, `attempts`, timestamps, optional generic `error`, `columns`, and `consistency`. It never returns SQL, parameters, actor IDs, internal object keys, or credentials. Columns describe result names and database types.
+Job metadata includes `id`, `project_id`, `state`, `format`, row and byte progress, `file_count`, `attempts`, timestamps, optional generic `error`, `columns`, and `consistency`. Hosted workers checkpoint progress about once a second while rows stream, and whenever a file finishes. It never returns SQL, parameters, actor IDs, internal object keys, or credentials. Columns describe result names and database types.
 
 ### Download or cancel
 
