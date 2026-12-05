@@ -136,6 +136,13 @@ func TestYearSeedLayout(t *testing.T) {
 		{"2026-12-01", "2026-12-04", []string{"2026", "12"}, "week", true},
 		{"2026-12-01", "2026-12-05", []string{"2026", "12"}, "week", false},
 		{"2025-12-04", "2025-12-05", []string{"2025", "12"}, "month", false},
+		{"2026-10-01", "2026-10-30", []string{"2026", "10"}, "tiered", true},
+		{"2026-10-30", "2026-10-31", []string{"2026", "10"}, "tiered", false},
+		{"2026-10-31", "2026-10-31", []string{"2026", "10"}, "tiered", true},
+		{"2026-10-31", "2026-11-01", []string{"2026", "10"}, "tiered", false},
+		{"2026-11-01", "2026-11-06", []string{"2026", "11"}, "tiered", true},
+		{"2026-11-06", "2026-11-07", []string{"2026", "11"}, "tiered", false},
+		{"2026-09-30", "2026-10-01", []string{"2026", "9"}, "tiered", false},
 	} {
 		if yearSeedValidFileBounds(bound(tc.min), bound(tc.max), tc.part, tc.period) != tc.ok {
 			t.Fatalf("unexpected validation for %s..%s %s", tc.min, tc.max, tc.period)

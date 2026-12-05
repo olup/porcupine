@@ -20,10 +20,12 @@ import (
 
 const (
 	heavyTimeAnchor       = "2026-12-05"
+	heavyTimeRecentDays   = 35
+	heavyTimeWeekly       = "weekly"
+	heavyTimeTiered       = "tiered"
 	heavyTimeFileRows     = 65_000
 	heavyTimeRowGroupRows = 8_192
 	heavyTimeDigestColumn = "_heavy_source_digest"
-	heavyTimePeriodColumn = "_heavy_period"
 )
 
 type HeavyTimeDigest struct {
@@ -40,32 +42,38 @@ type HeavyTimePeriod struct {
 }
 
 type HeavyTimeLayoutInventory struct {
-	Files            int64             `json:"files"`
-	Rows             int64             `json:"rows"`
-	Bytes            int64             `json:"bytes"`
-	RowGroups        int64             `json:"row_groups"`
-	ExactEventBounds int64             `json:"exact_event_bounds_files"`
-	SingleEventFiles int64             `json:"single_event_files"`
-	MaxFileRows      int64             `json:"max_file_rows"`
-	MinTime          time.Time         `json:"min_time"`
-	MaxTime          time.Time         `json:"max_time"`
-	SpanningFiles    int64             `json:"spanning_files"`
-	Periods          []HeavyTimePeriod `json:"periods"`
+	PeriodMode          string            `json:"period_mode"`
+	WeeklySpanningFiles int64             `json:"weekly_spanning_files"`
+	Files               int64             `json:"files"`
+	Rows                int64             `json:"rows"`
+	Bytes               int64             `json:"bytes"`
+	RowGroups           int64             `json:"row_groups"`
+	ExactEventBounds    int64             `json:"exact_event_bounds_files"`
+	SingleEventFiles    int64             `json:"single_event_files"`
+	MaxFileRows         int64             `json:"max_file_rows"`
+	MinTime             time.Time         `json:"min_time"`
+	MaxTime             time.Time         `json:"max_time"`
+	SpanningFiles       int64             `json:"spanning_files"`
+	Periods             []HeavyTimePeriod `json:"periods"`
 }
 
 type HeavyTimeLayoutResult struct {
-	Anchor         string                   `json:"anchor"`
-	Sort           string                   `json:"sort"`
-	TargetFileRows int                      `json:"target_file_rows"`
-	RowGroupRows   int                      `json:"row_group_rows"`
-	Before         HeavyTimeLayoutInventory `json:"before"`
-	After          HeavyTimeLayoutInventory `json:"after"`
-	Source         HeavyTimeDigest          `json:"source"`
-	Rewritten      HeavyTimeDigest          `json:"rewritten"`
-	Inserts        int64                    `json:"inserts"`
-	Committed      bool                     `json:"committed"`
-	ElapsedSeconds float64                  `json:"elapsed_seconds"`
-	Stage          string                   `json:"stage"`
+	Mode            string                   `json:"mode"`
+	Cutoff          string                   `json:"cutoff,omitempty"`
+	Anchor          string                   `json:"anchor"`
+	Sort            string                   `json:"sort"`
+	TargetFileRows  int                      `json:"target_file_rows"`
+	RowGroupRows    int                      `json:"row_group_rows"`
+	Before          HeavyTimeLayoutInventory `json:"before"`
+	After           HeavyTimeLayoutInventory `json:"after"`
+	Source          HeavyTimeDigest          `json:"source"`
+	Rewritten       HeavyTimeDigest          `json:"rewritten"`
+	Inserts         int64                    `json:"inserts"`
+	Committed       bool                     `json:"committed"`
+	ElapsedSeconds  float64                  `json:"elapsed_seconds"`
+	Stage           string                   `json:"stage"`
+	EngineMemoryMiB int                      `json:"engine_memory_mib"`
+	ErrorClass      string                   `json:"error_class,omitempty"`
 }
 
 type heavyTimeDigest struct {
@@ -101,20 +109,33 @@ func (d heavyTimeDigest) result() HeavyTimeDigest {
 	return HeavyTimeDigest{Rows: d.rows, SHA256Sum: hex.EncodeToString(sum[:])}
 }
 
-func heavyTimePeriodBounds(t time.Time) (start, end time.Time) {
+func heavyTimePeriodBounds(t time.Time, mode string) (start, end time.Time) {
 	anchor, _ := time.Parse(time.DateOnly, heavyTimeAnchor)
+	cutoff := anchor.AddDate(0, 0, -heavyTimeRecentDays)
 	t = t.UTC()
 	day := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+	monthStart := time.Date(day.Year(), day.Month(), 1, 0, 0, 0, 0, time.UTC)
+	monthEnd := monthStart.AddDate(0, 1, 0)
+	if mode == heavyTimeTiered && t.Before(cutoff) {
+		end = monthEnd
+		if cutoff.Before(end) {
+			end = cutoff
+		}
+		return monthStart, end
+	}
+
 	// Anchor is Saturday. Modulo below works on either side of it.
 	delta := (int(day.Weekday()) - int(anchor.Weekday()) + 7) % 7
 	weekStart := day.AddDate(0, 0, -delta)
-	monthStart := time.Date(day.Year(), day.Month(), 1, 0, 0, 0, 0, time.UTC)
 	start = weekStart
 	if monthStart.After(start) {
 		start = monthStart
 	}
+	if mode == heavyTimeTiered && cutoff.After(start) {
+		start = cutoff
+	}
 	end = weekStart.AddDate(0, 0, 7)
-	if monthEnd := monthStart.AddDate(0, 1, 0); monthEnd.Before(end) {
+	if monthEnd.Before(end) {
 		end = monthEnd
 	}
 	return start, end
@@ -122,7 +143,8 @@ func heavyTimePeriodBounds(t time.Time) (start, end time.Time) {
 
 // InspectHeavyTimeLayout reads the exact stats consumed by the owned query
 // engine. No filenames or event values are exported.
-func (s *DuckLakeStore) InspectHeavyTimeLayout(ctx context.Context, scope HostedProjectScope) (result HeavyTimeLayoutInventory, err error) {
+func (s *DuckLakeStore) InspectHeavyTimeLayout(ctx context.Context, scope HostedProjectScope, mode string) (result HeavyTimeLayoutInventory, err error) {
+	result.PeriodMode = mode
 	schema := `"` + SharedNativeSchema(scope.CatalogID) + `".`
 	statement := strings.ReplaceAll(`
 SELECT d.record_count,d.file_size_bytes,d.row_group_count,
@@ -175,7 +197,11 @@ ORDER BY d.data_file_id`, "meta.", schema)
 		if result.MaxTime.IsZero() || maxTime.After(result.MaxTime) {
 			result.MaxTime = maxTime
 		}
-		start, end := heavyTimePeriodBounds(minTime)
+		_, weeklyEnd := heavyTimePeriodBounds(minTime, heavyTimeWeekly)
+		if !maxTime.Before(weeklyEnd) {
+			result.WeeklySpanningFiles++
+		}
+		start, end := heavyTimePeriodBounds(minTime, mode)
 		if !maxTime.Before(end) {
 			result.SpanningFiles++
 			continue
@@ -198,19 +224,31 @@ ORDER BY d.data_file_id`, "meta.", schema)
 	return result, rows.Err()
 }
 
-func heavyTimeStageCopy(root string) string {
-	return `COPY (SELECT e.*, sha256(to_json(e)) AS ` + heavyTimeDigestColumn + `,
-greatest(date_trunc('month',event_time),time_bucket(INTERVAL '7 days',event_time,TIMESTAMPTZ '` + heavyTimeAnchor + ` 00:00:00+00'))::DATE AS ` + heavyTimePeriodColumn + `
-FROM lake.current_events e) TO ` + LakeLiteral(root) + ` (FORMAT PARQUET, PARTITION_BY (` + heavyTimePeriodColumn + `), COMPRESSION ZSTD, ROW_GROUP_SIZE 8192)`
+func heavyTimeStageCopy(path string) string {
+	return "COPY (SELECT e.*, sha256(to_json(e)) AS " + heavyTimeDigestColumn +
+		" FROM lake.current_events e) TO " + LakeLiteral(path) +
+		" (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 8192)"
 }
 
 // RewriteHeavyTimeLayout is an offline destructive fixture experiment, not a
 // maintenance algorithm. Preserve every current_events column and public ID;
 // native DELETE/INSERT intentionally assigns new internal DuckLake row IDs.
 // Old historical snapshots and their objects are not explicitly expired here.
-func (s *DuckLakeStore) RewriteHeavyTimeLayout(ctx context.Context, session *ProjectWriteSession) (result HeavyTimeLayoutResult, err error) {
+func (s *DuckLakeStore) RewriteHeavyTimeLayout(ctx context.Context, session *ProjectWriteSession, mode string) (result HeavyTimeLayoutResult, err error) {
+	if mode == "" {
+		mode = heavyTimeWeekly
+	}
+	result.Mode = mode
+	if mode != heavyTimeWeekly && mode != heavyTimeTiered {
+		return result, errors.New("invalid heavy time layout mode")
+	}
+	if mode == heavyTimeTiered {
+		anchor, _ := time.Parse(time.DateOnly, heavyTimeAnchor)
+		result.Cutoff = anchor.AddDate(0, 0, -heavyTimeRecentDays).Format(time.DateOnly)
+	}
 	result.Anchor, result.Sort = heavyTimeAnchor, "event,event_time"
 	result.TargetFileRows, result.RowGroupRows = heavyTimeFileRows, heavyTimeRowGroupRows
+	result.EngineMemoryMiB = s.Config.MemoryLimitMB
 	started := time.Now()
 	defer func() { result.ElapsedSeconds = time.Since(started).Seconds() }()
 	result.Stage = "guard"
@@ -218,15 +256,25 @@ func (s *DuckLakeStore) RewriteHeavyTimeLayout(ctx context.Context, session *Pro
 	if !s.Config.Hosted || remote == nil || s.Config.Encrypted || !regexp.MustCompile("^porcupine-loadtest-bench-[a-z0-9]{6,32}$").MatchString(remote.Bucket) || remote.Region != "gra" || remote.Endpoint != "https://s3.gra.io.cloud.ovh.net" || remote.Prefix != "fixture" {
 		return result, errors.New("time layout requires unencrypted hosted benchmark")
 	}
-	err = s.runHostedMaintenanceBounded(ctx, session, 5*time.Minute, func(ctx context.Context, fence ProjectWriteFence, scope HostedProjectScope, open func() (*ProjectLake, error)) error {
+	err = s.runHostedMaintenanceBounded(ctx, session, 10*time.Minute, func(ctx context.Context, fence ProjectWriteFence, scope HostedProjectScope, open func() (*ProjectLake, error)) error {
 		result.Stage = "baseline_inventory"
 		var err error
-		result.Before, err = s.InspectHeavyTimeLayout(ctx, scope)
+		result.Before, err = s.InspectHeavyTimeLayout(ctx, scope, heavyTimeWeekly)
 		if err != nil {
 			return err
 		}
-		if result.Before.Rows != 2_055_000 || result.Before.Files != 15 || result.Before.SpanningFiles == 0 {
-			return errors.New("time layout requires original 2055000-row 15-file fixture")
+		if result.Before.Rows != 2_055_000 {
+			return errors.New("time layout requires original 2055000-row fixture")
+		}
+		switch mode {
+		case heavyTimeWeekly:
+			if result.Before.Files != 15 || result.Before.SpanningFiles == 0 {
+				return errors.New("time layout requires original 15-file fixture")
+			}
+		case heavyTimeTiered:
+			if result.Before.Files != 40 || result.Before.SpanningFiles != 0 || result.Before.MaxFileRows > heavyTimeFileRows {
+				return errors.New("time layout requires weekly 40-file fixture")
+			}
 		}
 		p, err := open()
 		if err != nil {
@@ -268,56 +316,73 @@ func (s *DuckLakeStore) RewriteHeavyTimeLayout(ctx context.Context, session *Pro
 			return err
 		}
 
-		// Stage the source rows and SHA256 of each complete source row from
-		// this transaction's snapshot. Staging is confined to the private
-		// engine's allowed directory. Separate local periods bound sorting.
-		staged := filepath.Join(dir, "periods")
+		result.Stage = "probe_local_copy"
+		probe := LakeLiteral(filepath.Join(dir, "probe.parquet"))
+		if _, err := tx.ExecContext(ctx, "COPY (SELECT 1 AS n) TO "+probe+" (FORMAT PARQUET)"); err != nil {
+			return err
+		}
+		var probeValue int
+		if err := tx.QueryRowContext(ctx, "SELECT n FROM read_parquet("+probe+")").Scan(&probeValue); err != nil {
+			return err
+		}
+		if probeValue != 1 {
+			return errors.New("local staging probe mismatch")
+		}
+
+		// Stage once with a single Parquet writer. Partitioned COPY keeps
+		// multiple encoders/buffers alive at once; a serial sequence of
+		// local time-range filters instead bounds each sorting operation.
+		staged := filepath.Join(dir, "source.parquet")
 		result.Stage = "stage_source"
 		if _, err := tx.ExecContext(ctx, heavyTimeStageCopy(staged)); err != nil {
 			return err
 		}
-		periods, err := os.ReadDir(staged)
+		readSource := "read_parquet(" + LakeLiteral(staged) + ",hive_partitioning=false)"
+		result.Stage = "digest_source"
+		rows, err := tx.QueryContext(ctx, "SELECT "+heavyTimeDigestColumn+" FROM "+readSource)
 		if err != nil {
 			return err
+		}
+		var source heavyTimeDigest
+		if err := source.scan(rows); err != nil {
+			return err
+		}
+		result.Source = source.result()
+		if result.Source.Rows != result.Before.Rows {
+			return errors.New("staging source row count mismatch")
 		}
 		type period struct {
 			path  string
 			count int64
 		}
 		var sorted []period
-		var source heavyTimeDigest
-		for i, entry := range periods {
+		var stagedCount int64
+		start, end := heavyTimePeriodBounds(result.Before.MinTime, mode)
+		for !start.After(result.Before.MaxTime) {
 			result.Stage = "sort_period"
-			date, ok := strings.CutPrefix(entry.Name(), heavyTimePeriodColumn+"=")
-			start, parseErr := time.Parse(time.DateOnly, date)
-			expectedStart, _ := heavyTimePeriodBounds(start)
-			if !entry.IsDir() || !ok || parseErr != nil || !start.Equal(expectedStart) {
-				return errors.New("invalid staged period")
-			}
-			read := "read_parquet(" + LakeLiteral(filepath.Join(staged, entry.Name(), "*.parquet")) + ",hive_partitioning=false)"
-			rows, err := tx.QueryContext(ctx, "SELECT "+heavyTimeDigestColumn+" FROM "+read)
-			if err != nil {
+			filter := " WHERE event_time >= TIMESTAMPTZ " + LakeLiteral(start.Format(time.RFC3339Nano)) +
+				" AND event_time < TIMESTAMPTZ " + LakeLiteral(end.Format(time.RFC3339Nano))
+			var count int64
+			if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM "+readSource+filter).Scan(&count); err != nil {
 				return err
 			}
-			prior := source.rows
-			if err := source.scan(rows); err != nil {
-				return err
+			if count > 0 {
+				path := filepath.Join(dir, fmt.Sprintf("sorted-%d.parquet", len(sorted)))
+				statement := "COPY (SELECT * EXCLUDE (" + heavyTimeDigestColumn + ") FROM " + readSource + filter +
+					" ORDER BY event,event_time,id,uuid) TO " + LakeLiteral(path) +
+					" (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 8192)"
+				if _, err := tx.ExecContext(ctx, statement); err != nil {
+					return err
+				}
+				sorted = append(sorted, period{path, count})
+				stagedCount += count
 			}
-			count := source.rows - prior
-			if count <= 0 {
-				return errors.New("empty staged period")
-			}
-			path := filepath.Join(dir, fmt.Sprintf("sorted-%d.parquet", i))
-			statement := "COPY (SELECT * EXCLUDE (" + heavyTimeDigestColumn + ") FROM " + read + " ORDER BY event,event_time,id,uuid) TO " + LakeLiteral(path) + " (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 8192)"
-			if _, err := tx.ExecContext(ctx, statement); err != nil {
-				return err
-			}
-			sorted = append(sorted, period{path, count})
+			start, end = heavyTimePeriodBounds(end, mode)
 		}
-		result.Source = source.result()
-		if result.Source.Rows != result.Before.Rows {
-			return errors.New("staging source row count mismatch")
+		if stagedCount != result.Source.Rows {
+			return errors.New("period staging row count mismatch")
 		}
+
 		result.Stage = "replace_events"
 		if _, err := tx.ExecContext(ctx, "DELETE FROM lake.current_events"); err != nil {
 			return err
@@ -333,7 +398,7 @@ func (s *DuckLakeStore) RewriteHeavyTimeLayout(ctx context.Context, session *Pro
 			}
 		}
 		result.Stage = "verify_rows"
-		rows, err := tx.QueryContext(ctx, `SELECT sha256(to_json(e)) FROM lake.current_events e`)
+		rows, err = tx.QueryContext(ctx, `SELECT sha256(to_json(e)) FROM lake.current_events e`)
 		if err != nil {
 			return err
 		}
@@ -359,11 +424,11 @@ func (s *DuckLakeStore) RewriteHeavyTimeLayout(ctx context.Context, session *Pro
 		result.Committed = true
 		s.refreshQueryOwnedAfterCommit(scope)
 		result.Stage = "verify_layout"
-		result.After, err = s.InspectHeavyTimeLayout(ctx, scope)
+		result.After, err = s.InspectHeavyTimeLayout(ctx, scope, mode)
 		if err != nil {
 			return err
 		}
-		if result.After.Rows != result.Before.Rows || result.After.SpanningFiles != 0 || result.After.MaxFileRows > heavyTimeFileRows {
+		if result.After.Rows != result.Before.Rows || result.After.SpanningFiles != 0 || result.After.MaxFileRows > heavyTimeFileRows || (mode == heavyTimeTiered && result.After.WeeklySpanningFiles == 0) {
 			return errors.New("committed files are not exact bounded period layout")
 		}
 		result.Stage = "complete"

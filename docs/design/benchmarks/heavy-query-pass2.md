@@ -82,3 +82,29 @@ These fixtures do not exercise the product's live capture or import paths, or
 measure their throughput. They contain raw events, not pre-aggregates,
 rollups, or samples. Freeze only after correctness verification; retain the
 prior frozen manifest and PostgreSQL snapshot for recovery.
+
+## Weekly layout comparison
+
+`TestHeavyTimeLayout` is an offline rewrite of the exact 2,055,000-row,
+15-file `heavy-1` fixture. It stages the rows in a private local Parquet file,
+then inserts time-bounded chunks under the existing fenced native transaction.
+Each chunk stays within an anchored seven-day UTC period and an existing
+year/month partition, sorted by event name and occurrence time, with at most
+65,000 rows and an 8,192-row-group target. The harness compares the full
+multiset of event rows using row counts and a sum of per-row SHA-256 digests
+before committing, then checks exact catalog time bounds and file sizes.
+
+This is a disposable layout-only experiment, not the production compactor:
+the native DELETE/INSERT assigns new internal DuckLake row IDs. Public event
+IDs and all current_events columns remain identical. Heads, identity tables,
+and other projects are unchanged. It uses a 768 MiB native memory limit
+inside the worker's 2 GiB cgroup and a ten-minute offline maintenance bound;
+the normal worker configuration is not changed. If the rewrite commits but
+fails catalog verification, restore the frozen fixture before measuring it.
+
+The optional `HEAVY_QUERY_TIME_LAYOUT_MODE=tiered` rewrites the verified 40-file weekly fixture, keeping weekly periods for the newest 35 days and month boundaries for older data. The year generator accepts the corresponding `YEAR_SEED_PERIOD=tiered` mode. These are alternative benchmark layouts, not scheduled product maintenance policy.
+
+Compare the month-partitioned and weekly layouts on the same trend SQL over
+7, 30 and 90 days. Each cold/warm pair starts with a fresh native store.
+Freeze maintenance for the experiment and restore the original setting
+before restarting the worker.

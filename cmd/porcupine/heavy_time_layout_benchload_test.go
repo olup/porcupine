@@ -14,7 +14,8 @@ import (
 )
 
 // TestHeavyTimeLayout replaces only the exact offline heavy-1 event table.
-// Restore the 15-file event/time sorted baseline before each repetition.
+// Weekly mode requires the original 15-file event/time sorted baseline.
+// Tiered mode requires the resulting 40-file weekly layout.
 func TestHeavyTimeLayout(t *testing.T) {
 	t.Parallel()
 	path := os.Getenv("HEAVY_QUERY_CONFIG")
@@ -52,6 +53,10 @@ func TestHeavyTimeLayout(t *testing.T) {
 		t.Fatal("HEAVY_QUERY_PROJECT_ID must match the heavy-1 project")
 	}
 	lake.Directory = t.TempDir()
+	// The offline rewrite does not coexist with worker queries or ingest.
+	// NewDuckLake still caps this to the detected hosted engine budget.
+	lake.MemoryLimitMB = 768
+	lake.Threads = 2
 	lake.DisableCleanup = true
 	disabled := false
 	lake.QueryOwnedMetadata = &disabled
@@ -69,33 +74,57 @@ func TestHeavyTimeLayout(t *testing.T) {
 	if err != nil {
 		t.Fatal("cannot acquire benchmark project")
 	}
-	result, rewriteErr := store.RewriteHeavyTimeLayout(t.Context(), session)
+	result, rewriteErr := store.RewriteHeavyTimeLayout(t.Context(), session, os.Getenv("HEAVY_QUERY_TIME_LAYOUT_MODE"))
 	releaseErr := session.Release()
+	if rewriteErr != nil {
+		result.ErrorClass = classifyHeavyTimeLayoutError(rewriteErr)
+	} else if releaseErr != nil {
+		result.ErrorClass = "coordinator_release"
+	}
 	encoded, err := json.Marshal(result)
 	if err != nil {
 		t.Fatal("cannot serialize layout result")
 	}
 	fmt.Printf("HEAVY_TIME_LAYOUT %s\n", encoded)
 	if rewriteErr != nil {
-		// Do not print the underlying driver error, which can contain secrets
-		// and private object paths. Allowlist only a bounded reason.
-		reason := "unknown"
-		lower := strings.ToLower(rewriteErr.Error())
-		switch {
-		case strings.Contains(lower, "out of memory"), strings.Contains(lower, "allocation"), strings.Contains(lower, "temp_directory_size"):
-			reason = "memory_or_spill"
-		case strings.Contains(lower, "deadline"), strings.Contains(lower, "interrupt"):
-			reason = "deadline_or_interrupt"
-		case strings.Contains(lower, "not supported"), strings.Contains(lower, "parser error"), strings.Contains(lower, "binder error"):
-			reason = "unsupported"
-		case strings.Contains(lower, "changed event content"), strings.Contains(lower, "count mismatch"), strings.Contains(lower, "bounded period layout"):
-			reason = "verification"
-		case strings.Contains(lower, "requires original"):
-			reason = "baseline"
-		}
-		t.Fatalf("time layout stage %s failed (%s)", result.Stage, reason)
+		t.Fatalf("time layout stage %s failed (%s)", result.Stage, result.ErrorClass)
 	}
 	if releaseErr != nil {
 		t.Fatal("benchmark coordinator release failed")
+	}
+}
+
+// Never serialize raw driver errors, which can contain credentials or paths.
+func classifyHeavyTimeLayoutError(err error) string {
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "out of memory"), strings.Contains(lower, "allocation"), strings.Contains(lower, "temp_directory_size"), strings.Contains(lower, "failed to pin block"), strings.Contains(lower, "spill"):
+		return "memory_or_spill"
+	case strings.Contains(lower, "deadline"), strings.Contains(lower, "interrupt"), strings.Contains(lower, "context canceled"):
+		return "deadline_or_interrupt"
+	case strings.Contains(lower, "permission"), strings.Contains(lower, "external access"), strings.Contains(lower, "allowed_directories"), strings.Contains(lower, "not allowed"), strings.Contains(lower, "disabled by configuration"):
+		return "access_denied"
+	case strings.Contains(lower, "http error"), strings.Contains(lower, "s3 error"), strings.Contains(lower, "httpfs"), strings.Contains(lower, "timeout"), strings.Contains(lower, "connection reset"), strings.Contains(lower, "failed to connect"):
+		return "remote_io"
+	case strings.Contains(lower, "no space left"), strings.Contains(lower, "disk full"):
+		return "local_disk_full"
+	case strings.Contains(lower, "io error"), strings.Contains(lower, "i/o error"), strings.Contains(lower, "cannot open file"), strings.Contains(lower, "failed to write"):
+		return "io_error"
+	case strings.Contains(lower, "not supported"), strings.Contains(lower, "not implemented"):
+		return "unsupported"
+	case strings.Contains(lower, "parser error"):
+		return "parser"
+	case strings.Contains(lower, "binder error"), strings.Contains(lower, "catalog error"):
+		return "binder_or_catalog"
+	case strings.Contains(lower, "invalid input"), strings.Contains(lower, "conversion error"):
+		return "invalid_input"
+	case strings.Contains(lower, "changed event content"), strings.Contains(lower, "count mismatch"), strings.Contains(lower, "bounded period layout"):
+		return "verification"
+	case strings.Contains(lower, "requires original"), strings.Contains(lower, "requires weekly"), strings.Contains(lower, "invalid heavy time layout mode"):
+		return "baseline"
+	case strings.Contains(lower, "transaction"), strings.Contains(lower, "guard changed"):
+		return "transaction"
+	default:
+		return "unknown"
 	}
 }

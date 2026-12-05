@@ -408,16 +408,23 @@ func yearSeedRows(r YearSeedReceipt, events []yearSeedEvent) ([][]any, [][]any) 
 }
 
 func yearSeedValidPeriod(period string) bool {
-	return period == "week" || period == "month"
+	return period == "week" || period == "month" || period == "tiered"
 }
 
 // Weeks are fixed seven-day UTC intervals ending at the fixture's exclusive
 // end date. Month partition boundaries can split a week but never be crossed.
+// Tiered files use weekly bounds for the most recent five weeks (from Oct 31,
+// 2026) and a common key for older dates, which remain month-partitioned.
 func yearSeedPeriodKey(at time.Time, period string) int {
-	if period == "week" {
-		return int((yearSeedEnd.Unix() - 1 - at.Unix()) / (7 * 24 * 60 * 60))
+	week := int((yearSeedEnd.Unix() - 1 - at.Unix()) / (7 * 24 * 60 * 60))
+	switch period {
+	case "week":
+		return week
+	case "tiered":
+		return min(week, 5)
+	default:
+		return 0
 	}
-	return 0
 }
 
 func yearSeedValidFileBounds(minimum, maximum *string, part []string, period string) bool {
