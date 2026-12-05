@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strings"
 	"time"
 
@@ -93,10 +92,17 @@ func (s *DuckLakeStore) commitDirectLiveTrain(ctx context.Context, group *Projec
 		return err
 	}
 	var raw []byte
+	lockStarted := time.Now()
 	group.operations.Lock()
+	queryStarted := time.Now()
 	stats.AttemptedPGStatements++
 	err = group.conn.QueryRowContext(ctx, `SELECT commit_hosted_direct_train($1::jsonb,$2::integer,$3::bigint[],$4::jsonb,$5::text,$6::text)`,
 		pgx.QueryExecModeExec, string(payload), group.pid, group.locks, string(group.train.socket), s.Config.SharedSourceID, settleDirectUploadGroupSQL).Scan(&raw)
+	if timing := group.train.timing; timing != nil {
+		timing.CommitPrepare = lockStarted.Sub(started)
+		timing.CommitSessionLock = queryStarted.Sub(lockStarted)
+		timing.CommitSQL = time.Since(queryStarted)
+	}
 	if err == nil {
 		group.train.released = true
 	}
@@ -160,51 +166,4 @@ func (s *DuckLakeStore) prepareDirectLiveTrainUpload(p *directPreparedLive, m Di
 	}
 	upload.intent.AttemptID = m.attempt
 	return upload, nil
-}
-
-func (s *DuckLakeStore) uploadDirectLiveTrain(group *ProjectWriteGroup, prepared []*directPreparedLive, deadline time.Time, stats *DirectLiveCycleStats) time.Duration {
-	started := time.Now()
-	uploads := make([]*directGroupUpload, 0, len(prepared))
-	for _, p := range prepared {
-		if p.outcome.Err != nil || p.outcome.Result != nil {
-			continue
-		}
-		if err := context.Cause(p.ctx); err != nil {
-			p.recordPhaseError(p.ctx, err, deadline, "upload")
-			continue
-		}
-		m := group.train.members[p.fence.Key]
-		upload, err := s.prepareDirectLiveTrainUpload(p, m)
-		if err != nil {
-			p.outcome.Err = err
-			continue
-		}
-		p.attemptID = m.attempt
-		p.trainUpload = upload
-		upload.timing = p.member.Timing
-		upload.putCtx, upload.cancelPUT = context.WithDeadline(upload.ctx, deadline)
-		upload.results = make([]directGroupPUTResult, len(upload.files))
-		if upload.timing != nil {
-			upload.putTimings = make([]directGroupPUTTiming, len(upload.files))
-		}
-		upload.recordError = func(err error) {
-			p.outcome.Err = err
-			if errors.Is(err, context.DeadlineExceeded) {
-				p.timeout = "upload"
-			}
-		}
-		uploads = append(uploads, upload)
-	}
-	s.runDirectGroupPUTs(uploads)
-	for _, upload := range uploads {
-		upload.recordPUTs(stats)
-		upload.cancelPUT()
-		p := group.train.requests[ProjectWriteKey{SourceID: s.Config.SharedSourceID, ProjectID: upload.intent.ProjectID}]
-		for _, k := range p.Keys {
-			if !slices.Contains(upload.intent.Keys, k) {
-				upload.intent.Pending = append(upload.intent.Pending, k)
-			}
-		}
-	}
-	return time.Since(started)
 }

@@ -39,6 +39,16 @@ type DirectLiveTrainMember struct {
 	keys     map[string]string
 }
 
+// DirectLiveTrainTiming separates connection checkout and SQL from local work.
+type DirectLiveTrainTiming struct {
+	ReservationPrepare time.Duration `json:"reservation_prepare_ns"`
+	ReservationPool    time.Duration `json:"reservation_pool_ns"`
+	ReservationSQL     time.Duration `json:"reservation_sql_ns"`
+	CommitPrepare      time.Duration `json:"commit_prepare_ns"`
+	CommitSessionLock  time.Duration `json:"commit_session_lock_ns"`
+	CommitSQL          time.Duration `json:"commit_sql_ns"`
+}
+
 // DirectLivePublication binds the guarded effect checkpoint and usage write to
 // the same hosted transaction as the native append.
 type DirectLivePublication struct {
@@ -57,6 +67,7 @@ type directLiveTrain struct {
 	socket   json.RawMessage
 	members  map[ProjectWriteKey]DirectLiveTrainMember
 	requests map[ProjectWriteKey]directLiveTrainRequest
+	timing   *DirectLiveTrainTiming
 	released bool
 }
 
@@ -163,10 +174,11 @@ func IsDirectLiveTrainReservation(ctx context.Context) bool {
 // ReserveDirectLiveTrain starts a normal direct train in one exchange.
 // An empty/unsupported member still gets an activity ticket so the caller can
 // classify it, then use the existing path after this train relinquishes tenure.
-func (s *DuckLakeStore) ReserveDirectLiveTrain(ctx context.Context, coordinator *PostgresProjectCoordinator, inputs []DirectLiveTrainInput, incarnation string) (*ProjectWriteGroup, []DirectLiveTrainMember, error) {
+func (s *DuckLakeStore) ReserveDirectLiveTrain(ctx context.Context, coordinator *PostgresProjectCoordinator, inputs []DirectLiveTrainInput, incarnation string, timing *DirectLiveTrainTiming) (*ProjectWriteGroup, []DirectLiveTrainMember, error) {
 	if len(inputs) == 0 || s.Config.Encrypted {
 		return nil, nil, nil
 	}
+	started := time.Now()
 	requests := make([]directLiveTrainRequest, 0, len(inputs))
 	byKey := make(map[ProjectWriteKey]directLiveTrainRequest, len(inputs))
 	reservedKeys := make([]map[string]string, len(inputs))
@@ -195,7 +207,12 @@ func (s *DuckLakeStore) ReserveDirectLiveTrain(ctx context.Context, coordinator 
 	}
 	bounded, cancel := context.WithTimeout(ctx, max(coordinator.config.AcquireTimeout, 4*time.Second))
 	defer cancel()
+	checkout := time.Now()
 	conn, err := coordinator.control.Conn(context.WithValue(bounded, directLiveTrainConnectionKey{}, true))
+	if timing != nil {
+		timing.ReservationPrepare = checkout.Sub(started)
+		timing.ReservationPool = time.Since(checkout)
+	}
 	if err != nil {
 		<-coordinator.slots
 		return nil, nil, errors.Join(ErrProjectWriteBusy, ctx.Err())
@@ -209,9 +226,13 @@ func (s *DuckLakeStore) ReserveDirectLiveTrain(ctx context.Context, coordinator 
 	}()
 	at := s.liveCommitTime()
 	var response []byte
+	queryStarted := time.Now()
 	err = conn.QueryRowContext(bounded, `CALL reserve_hosted_direct_train($1::jsonb,$2::text,$3::text,$4::text,$5::text,$6::text,NULL::jsonb)`,
 		pgx.QueryExecModeExec, string(raw), incarnation, s.Config.SharedSourceID, at.UTC().Format("2006-01-02T00:00:00Z"),
-		directLiveTrainSocketSQL, registerDirectUploadGroupSQL).Scan(&response)
+		directLiveTrainSocketSQL, registerDirectTrainUploadSQL).Scan(&response)
+	if timing != nil {
+		timing.ReservationSQL = time.Since(queryStarted)
+	}
 	if err != nil {
 		var pg *pgconn.PgError
 		if errors.As(err, &pg) && (pg.Code == "PCA01" || pg.Code == "42883") {
@@ -244,7 +265,9 @@ func (s *DuckLakeStore) ReserveDirectLiveTrain(ctx context.Context, coordinator 
 	g := &ProjectWriteGroup{
 		owner: coordinator, conn: conn, socket: socket, pid: settings.PID, ctx: lifetime, cancel: stop,
 		sessions: make(map[ProjectWriteKey]*ProjectWriteSession, len(inputs)), locks: make([]int64, 0, len(inputs)),
-		train: &directLiveTrain{socket: reply.Socket, members: make(map[ProjectWriteKey]DirectLiveTrainMember, len(inputs)), requests: byKey},
+		train: &directLiveTrain{
+			socket: reply.Socket, members: make(map[ProjectWriteKey]DirectLiveTrainMember, len(inputs)), requests: byKey, timing: timing,
+		},
 	}
 	defer func() {
 		if !succeeded {

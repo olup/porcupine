@@ -80,10 +80,10 @@ func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Tim
 		}
 		if !s.Config.Encrypted {
 			inventory, prefetched := inventories[i]
-			unit, raw := inventory.unit, inventory.raw
+			units, raw := inventory.units, inventory.raw
 			var err error
 			if !prefetched {
-				unit, raw, err = registry.planHostedCompaction(ctx, claim.catalogID, now, sweep)
+				units, raw, err = registry.planHostedCompaction(ctx, claim.catalogID, now, sweep)
 			}
 			if err != nil {
 				if errors.Is(err, ErrDirectLiveUnsupported) {
@@ -93,16 +93,23 @@ func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Tim
 				}
 				continue
 			}
-			if len(unit.fileIDs) > 0 {
-				if groupBytes+unit.bytes > hostedCompactionGroupBytes || groupFiles+len(unit.fileIDs) > hostedCompactionGroupFiles {
-					results[i].stats.More = true
-					continue
+			if len(units) > 0 {
+				var selected []hostedCompactionUnit
+				for _, unit := range units {
+					if groupBytes+unit.bytes > hostedCompactionGroupBytes || groupFiles+len(unit.fileIDs) > hostedCompactionGroupFiles {
+						continue
+					}
+					selected = append(selected, unit)
+					groupBytes += unit.bytes
+					groupFiles += len(unit.fileIDs)
 				}
-				members = append(members, i)
-				key := ProjectWriteKey{SourceID: registry.source, ProjectID: claim.ProjectID}
-				plans = append(plans, hostedCompactionPlan{key: key, units: []hostedCompactionUnit{unit}})
-				groupBytes += unit.bytes
-				groupFiles += len(unit.fileIDs)
+				if len(selected) == 0 {
+					results[i].stats.More = true
+				} else {
+					members = append(members, i)
+					key := ProjectWriteKey{SourceID: registry.source, ProjectID: claim.ProjectID}
+					plans = append(plans, hostedCompactionPlan{key: key, units: selected})
+				}
 				continue
 			}
 			results[i].raw = raw

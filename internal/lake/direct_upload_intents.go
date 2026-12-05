@@ -103,7 +103,17 @@ const registerDirectUploadGroupSQL = `WITH members AS MATERIALIZED (
  JOIN pg_locks l ON l.pid=i.pid AND l.classid::bigint=i.lock_high AND l.objid::bigint=i.lock_low
  WHERE l.locktype='advisory' AND l.mode='ExclusiveLock' AND l.granted AND l.objsubid=1
  AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
-), projects AS MATERIALIZED (
+` + registerDirectUploadInventorySQL
+
+// Reservation invokes this query on the backend that just acquired the
+// member's session lock. Querying pg_locks again would scan every backend's
+// locks separately for each train member.
+const registerDirectTrainUploadSQL = `WITH members AS MATERIALIZED (
+ SELECT * FROM json_to_recordset($2::json) AS i(project_id text, catalog_id text, stream_id text,
+  fence_epoch bigint, fence_nonce text, attempt_id text, keys text[])
+` + registerDirectUploadInventorySQL
+
+const registerDirectUploadInventorySQL = `), projects AS MATERIALIZED (
  SELECT p.project_id FROM pc_native_projects p JOIN members m USING(project_id)
  WHERE p.source_id=$1 AND p.catalog_id=m.catalog_id AND p.ready=1 AND p.deleted=0 AND NOT p.direct_uploads_sealed
  AND NOT EXISTS (SELECT 1 FROM pc_native_hosted_deletion d WHERE d.source_id=$1 AND d.project_id=p.project_id)

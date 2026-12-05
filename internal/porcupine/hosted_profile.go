@@ -172,6 +172,10 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 			Writer: h.flusher.FlushLiveGroup, MaxBytes: 64 << 20, MaxDuration: 25 * time.Second,
 			AdaptiveCadence: c.HostedAdaptiveFlush, BorrowProjectCapacity: true, OnDeparture: h.wakeMaintenance,
 		}
+		if c.HostedAdaptiveFlush {
+			buffer.FlushGroup.OnDeparture = nil
+			buffer.FlushGroup.OnCycleComplete = h.wakeMaintenance
+		}
 		buffer.TraceFlushes = os.Getenv("BENCH_TRACE_LIVE_FLUSHES") == "1"
 	}
 	s.imports.hosted = h.flusher
@@ -231,7 +235,12 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	s.acceptance = h.buffer
 	s.startDeletionRecovery()
 	s.startHostedRecovery(lakeConfig.MaintenanceInterval)
-	h.maintenance = s.startHostedMaintenance(max(lakeConfig.MaintenanceInterval, buffer.FlushInterval))
+	idleSpacing := max(lakeConfig.MaintenanceInterval, buffer.FlushInterval)
+	wakeSpacing := idleSpacing
+	if buffer.FlushGroup != nil && buffer.FlushGroup.AdaptiveCadence {
+		wakeSpacing = max(lakeConfig.MaintenanceInterval, min(buffer.FlushInterval, 5*time.Second))
+	}
+	h.maintenance = s.startHostedMaintenance(wakeSpacing, idleSpacing)
 	s.pipelines.Start()
 	s.exports.Start()
 	s.startUsage()

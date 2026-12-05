@@ -43,6 +43,7 @@ type hostedCompactionOutcome struct {
 type preparedHostedCompaction struct {
 	catalog      *directCatalog
 	scope        HostedProjectScope
+	units        []hostedCompactionUnit
 	replacements []directCompactionReplacement
 	session      *ProjectWriteSession
 	fence        ProjectWriteFence
@@ -143,40 +144,18 @@ func (s *DuckLakeStore) prepareHostedCompaction(ctx context.Context, plan hosted
 	if err := s.checkDirectLiveCatalog(plan.key); err != nil {
 		return err
 	}
-	tx, err := s.SharedCatalog.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	catalog, stream, inputs, err := s.readDirectCompactionCatalog(ctx, s.SharedCatalog, plan.key, plan.units)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	stream, err := readHostedStream(ctx, tx, plan.key)
-	if err != nil {
-		return err
-	}
-	scope, err := stream.openScope(false)
-	if err != nil {
-		return err
-	}
-	catalog, err := openDirectCatalog(ctx, s, scope, tx, nil)
-	if err != nil {
-		return err
-	}
-	p.catalog, p.scope = catalog, scope
+	p.catalog, p.scope, p.units = catalog, stream.Scope, plan.units
 	_, catalog.compactionInputBytes = s.directCompactionMemory()
 	p.replacements = make([]directCompactionReplacement, len(plan.units))
-	for i, unit := range plan.units {
-		inputs, err := catalog.loadCompactionInputs(ctx, unit)
-		if err != nil {
-			return err
-		}
-		p.replacements[i].inputs = inputs
-	}
 	// Reads are pinned to immutable files. The install transaction rereads
 	// the input inventory before publishing the replacement.
-	if err := tx.Rollback(); err != nil {
-		return err
-	}
 	for i, unit := range plan.units {
 		replacement := &p.replacements[i]
+		replacement.inputs = inputs[i]
 		output, err := catalog.stageCompaction(ctx, replacement.inputs)
 		if err != nil {
 			return err
@@ -291,13 +270,14 @@ func (s *DuckLakeStore) revalidateHostedCompaction(ctx context.Context, group *P
 	if !group.ownsFence(p.fence, held) {
 		return hostedStreamState{}, directCompactionInstall{}, ErrProjectWriteFenceStale
 	}
-	stream, err := readHostedStream(ctx, tx, p.fence.Key)
+	c, stream, inputs, err := s.readDirectCompactionCatalog(ctx, tx, p.fence.Key, p.units)
 	if err != nil {
 		return hostedStreamState{}, directCompactionInstall{}, err
 	}
 	if stream.Scope != p.scope || p.upload.intent.AttemptID == "" {
 		return hostedStreamState{}, directCompactionInstall{}, ErrProjectWriteFenceStale
 	}
-	install, err := s.validateDirectCompactionInstall(ctx, tx, p.catalog, p.scope, p.replacements)
+	c.tx = tx
+	install, err := s.validateDirectCompactionInstall(c, p.catalog, p.scope, p.replacements, inputs)
 	return stream, install, err
 }

@@ -27,11 +27,12 @@ func (h *hostedRuntime) wakeMaintenance() {
 	}
 }
 
-// A departure can wake maintenance once per scheduled interval. The timer
-// keeps compaction and cleanup running when there are no departures.
-func (s *Service) startHostedMaintenance(spacing time.Duration) *hostedMaintenance {
+// Capture can wake maintenance between timer ticks. The idle timer keeps
+// compaction and cleanup running when capture has no work.
+func (s *Service) startHostedMaintenance(wakeSpacing, idleSpacing time.Duration) *hostedMaintenance {
 	h := s.hosted
-	spacing = max(spacing, 5*time.Second)
+	wakeSpacing = max(wakeSpacing, 5*time.Second)
+	idleSpacing = max(idleSpacing, wakeSpacing)
 	ctx, stop := context.WithCancel(context.Background())
 	worker := &hostedMaintenance{stop: stop, done: make(chan struct{})}
 	go func() {
@@ -43,7 +44,7 @@ func (s *Service) startHostedMaintenance(spacing time.Duration) *hostedMaintenan
 			h.native.WatchHostedMaintenance(ctx, wake)
 		}()
 		defer func() { <-listenerDone }()
-		idle := time.NewTimer(spacing)
+		idle := time.NewTimer(idleSpacing)
 		defer idle.Stop()
 		var nextPass time.Time
 		var nextProbe, nextRetiredSweep time.Time
@@ -59,7 +60,7 @@ func (s *Service) startHostedMaintenance(spacing time.Duration) *hostedMaintenan
 				if time.Now().Before(nextPass) {
 					continue
 				}
-				reason = "departure"
+				reason = "capture"
 			case <-idle.C:
 			}
 			// Consume one pending registry notification before making a decision.
@@ -68,8 +69,8 @@ func (s *Service) startHostedMaintenance(spacing time.Duration) *hostedMaintenan
 				nextProbe = time.Time{}
 			default:
 			}
-			nextPass = time.Now().Add(spacing)
-			idle.Reset(spacing)
+			nextPass = time.Now().Add(wakeSpacing)
+			idle.Reset(idleSpacing)
 			now := s.clock()
 			if !now.Before(nextProbe) {
 				if s.metrics != nil {

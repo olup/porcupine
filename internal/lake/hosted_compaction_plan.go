@@ -50,15 +50,15 @@ type hostedCompactionRawSchedule struct {
 }
 
 type hostedCompactionInventory struct {
-	unit         hostedCompactionUnit
+	units        []hostedCompactionUnit
 	raw          hostedCompactionRawSchedule
-	fileIDs      []byte
+	ready        []byte
 	pair, single sql.NullTime
 	native       sql.NullBool
 }
 
 func (i *hostedCompactionInventory) fields() []any {
-	return []any{&i.unit.table, &i.unit.tier, &i.fileIDs, &i.unit.bytes, &i.pair, &i.single}
+	return []any{&i.ready, &i.pair, &i.single}
 }
 
 func (i *hostedCompactionInventory) decode() error {
@@ -68,8 +68,20 @@ func (i *hostedCompactionInventory) decode() error {
 	if i.single.Valid {
 		i.raw.singleton = i.single.Time.Add(hostedCompactionTierOneAge)
 	}
-	if len(i.fileIDs) > 0 {
-		return json.Unmarshal(i.fileIDs, &i.unit.fileIDs)
+	if len(i.ready) == 0 {
+		return nil
+	}
+	var rows []struct {
+		Table   string  `json:"table_name"`
+		Tier    int     `json:"tier"`
+		FileIDs []int64 `json:"files"`
+		Bytes   int64   `json:"bytes"`
+	}
+	if err := json.Unmarshal(i.ready, &rows); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		i.units = append(i.units, hostedCompactionUnit{table: row.Table, tier: row.Tier, fileIDs: row.FileIDs, bytes: row.Bytes})
 	}
 	return nil
 }
@@ -87,18 +99,18 @@ func hostedCompactionPlanArgs(at time.Time, sweep any) []any {
 // oldest input, so a busy month cannot keep an older eligible group waiting.
 // The daily sweep can combine old files across tiers. Normal live work keeps
 // tier-2 outputs out of the input set.
-func (r *postgresNativeRegistry) planHostedCompaction(ctx context.Context, catalogID string, at time.Time, sweep bool) (unit hostedCompactionUnit, raw hostedCompactionRawSchedule, err error) {
+func (r *postgresNativeRegistry) planHostedCompaction(ctx context.Context, catalogID string, at time.Time, sweep bool) ([]hostedCompactionUnit, hostedCompactionRawSchedule, error) {
 	ctx, cancel := r.metadataContext(ctx)
 	defer cancel()
 	schema := `"` + SharedNativeSchema(catalogID) + `"`
 	var inventory hostedCompactionInventory
-	err = r.db.QueryRowContext(ctx, strings.ReplaceAll(hostedCompactionPlanSQL, "meta.", schema+"."),
+	err := r.db.QueryRowContext(ctx, strings.ReplaceAll(hostedCompactionPlanSQL, "meta.", schema+"."),
 		directCatalogArgs(hostedCompactionPlanArgs(at, sweep))...).Scan(inventory.fields()...)
 	if err != nil {
-		return unit, raw, hostedCompactionInventoryError(err)
+		return nil, hostedCompactionRawSchedule{}, hostedCompactionInventoryError(err)
 	}
 	err = inventory.decode()
-	return inventory.unit, inventory.raw, err
+	return inventory.units, inventory.raw, err
 }
 
 // Read the plans and check for due native work in one snapshot. Keep the
@@ -119,7 +131,7 @@ func (r *postgresNativeRegistry) prefetchHostedCompaction(ctx context.Context, c
 		schema := `"` + SharedNativeSchema(claim.catalogID) + `".`
 		query := strings.NewReplacer("meta.", schema, "$8", sweep).Replace(hostedCompactionPlanSQL)
 		native := strings.NewReplacer("meta.", schema, "$1", "false", "$2", "$15").Replace(hostedCompactionNeedsNativeSQL)
-		queries = append(queries, "SELECT "+strconv.Itoa(i)+",plan.*, CASE WHEN plan.file_ids IS NULL AND ("+sweep+" OR "+threshold+") THEN ("+native+") END FROM ("+query+") plan")
+		queries = append(queries, "SELECT "+strconv.Itoa(i)+",plan.*, CASE WHEN plan.units IS NULL AND ("+sweep+" OR "+threshold+") THEN ("+native+") END FROM ("+query+") plan")
 	}
 	if len(queries) == 0 {
 		return nil
@@ -259,14 +271,15 @@ WITH active AS MATERIALIZED (
    WHERE rank <= max_files+1
  ) bounded GROUP BY table_name,partition_id,parts,group_tier
 ), ready AS (
- SELECT table_name,least(group_tier,2) AS tier,to_json(files) AS file_ids,bytes
+ SELECT DISTINCT ON (table_name) table_name,least(group_tier,2) AS tier,files,bytes,group_tier,oldest
  FROM groups
  WHERE cardinality(files)>=2 AND (group_tier=3 OR threshold OR raw_oldest<=$6)
- ORDER BY group_tier=3 DESC,oldest,table_name,group_tier,files[1] LIMIT 1
+ ORDER BY table_name,group_tier=3 DESC,oldest,group_tier,files[1]
 ), waiting AS (
  SELECT min(raw_oldest) FILTER (WHERE cardinality(files)>=2 AND raw_oldest>$6) AS pair_time,
    min(raw_oldest) FILTER (WHERE cardinality(files)=1) AS singleton_time
  FROM groups
 )
-SELECT coalesce(table_name,''),coalesce(tier,0),file_ids,coalesce(bytes,0),pair_time,singleton_time
-FROM waiting LEFT JOIN ready ON true`
+SELECT (SELECT json_agg(ready ORDER BY group_tier=3 DESC,oldest,table_name,group_tier,files[1]) FROM ready) AS units,
+       pair_time,singleton_time
+FROM waiting`

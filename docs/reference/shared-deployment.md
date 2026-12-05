@@ -59,7 +59,9 @@ Scope the journal directory to the server user and protect the disk as event dat
 
 In the hosted profile, set `acceptance.flush_interval` or `PORCUPINE_ACCEPTANCE_FLUSH_INTERVAL` to a duration from `1s` through `30s`. For example, use `"acceptance": {"mode": "buffered", "flush_interval": "10s"}`. When the setting is omitted, durable mode uses a 30-second timer and buffered mode uses a 2-second timer. The `duckdb` writer uses a timer for each project based on its oldest pending event and can flush sooner at 5 MiB or one-third of its nominal event capacity. Requests stay atomic and traffic bursts can still fill the buffer.
 
-For hosted durable mode with the direct writer, set `acceptance.adaptive_flush` to `true` or `PORCUPINE_ACCEPTANCE_ADAPTIVE_FLUSH=1` to vary the timer based on recent flush cycle duration. The interval starts at 8 seconds and increases up to `flush_interval`. If `flush_interval` is below 8 seconds, it also sets the minimum. The scheduler shortens the interval as cycles speed up and returns to the minimum after an empty timer tick. Queue pressure and work left over at the group byte limit can still trigger an earlier departure. Maintenance uses the configured interval.
+For hosted durable mode with the direct writer, set `acceptance.adaptive_flush` to `true` or `PORCUPINE_ACCEPTANCE_ADAPTIVE_FLUSH=1` to vary the timer based on recent flush cycle duration. The interval starts at 8 seconds and increases up to `flush_interval`. If `flush_interval` is below 8 seconds, it also sets the minimum. The scheduler shortens the interval as cycles speed up and returns to the minimum after an empty timer tick. Queue pressure and work left over at the group byte limit can still trigger an earlier departure.
+
+With adaptive flush, a completed train can wake due maintenance. These wakeups are at least 5 seconds apart, or longer if `ducklake.maintenance_interval` sets a higher minimum. Idle workers use the longer of the configured flush and maintenance intervals, with the same 5-second minimum.
 
 ### Choose the hosted live writer
 

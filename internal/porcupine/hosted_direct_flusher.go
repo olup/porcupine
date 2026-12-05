@@ -270,7 +270,7 @@ func (p *preparedHostedLiveCommit) directMember() lakeapi.DirectLiveMember {
 
 func (m hostedDirectFlushMember) finish(ctx context.Context, outcome lakeapi.DirectLiveOutcome) error {
 	if outcome.Err != nil {
-		if errors.Is(outcome.Err, lakeapi.ErrDirectBufferBusy) {
+		if errors.Is(outcome.Err, lakeapi.ErrDirectBufferBusy) || errors.Is(outcome.Err, lakeapi.ErrDirectUploadDeferred) {
 			return errors.Join(acceptance.ErrFlushDeferred, outcome.Err)
 		}
 		// Only a member-specific timeout can trigger recovery before splitting.

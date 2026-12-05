@@ -37,6 +37,10 @@ func TestHostedDirectFlushMemberRetriesTimeout(t *testing.T) {
 	if got := member.finish(t.Context(), isolated); !errors.Is(got, acceptance.ErrNativeFlushTimeout) {
 		t.Errorf("splittable member must recover after its own timeout, got %v", got)
 	}
+	upload := lakeapi.DirectLiveOutcome{Err: errors.Join(lakeapi.ErrDirectUploadDeferred, context.DeadlineExceeded)}
+	if got := member.finish(t.Context(), upload); !errors.Is(got, acceptance.ErrFlushDeferred) || errors.Is(got, acceptance.ErrNativeFlushTimeout) {
+		t.Errorf("failed object upload must defer with the original sealed batch, got %v", got)
+	}
 	prepared.canSplit = false
 	if got := member.finish(t.Context(), isolated); got != isolated.Err {
 		t.Errorf("unsplittable member must retry the original batch, got %v", got)

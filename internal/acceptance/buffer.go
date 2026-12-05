@@ -556,6 +556,9 @@ func (b *Buffer) run() {
 			b.complete(completion)
 			if completion.grouped && b.groupRunning == 0 && !groups.cycleStarted.IsZero() {
 				groups.finishCycle(b.config.Clock(), b.config.FlushInterval)
+				if notify := b.config.FlushGroup.OnCycleComplete; notify != nil && !groups.more {
+					notify()
+				}
 			}
 		case <-timer.C:
 		}

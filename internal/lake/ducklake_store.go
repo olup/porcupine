@@ -130,7 +130,7 @@ func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
 	}
 	s := &DuckLakeStore{Root: root, Config: config, owner: owner, Projects: make(map[string]*ProjectLake), opening: make(map[string]*projectOpening)}
 	s.memoryBudget = budget
-	s.directPUTSlots = make(chan struct{}, directGroupUploadWorkers)
+	s.directPUTSlots = make(chan struct{}, directTrainUploadWorkers)
 	if config.Hosted {
 		s.directBuffers = semaphore.NewWeighted(budget.FlushBytes())
 	} else if config.S3 != nil && config.MaxOpenProjects > DuckLakeCacheBudgetEngines {
@@ -211,6 +211,10 @@ func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
 		s.Remote, err = newDuckLakeObjectStore(context.Background(), *config.S3, source)
 		if err != nil {
 			return fail(err)
+		}
+		if config.Hosted {
+			s.Remote.transport.MaxIdleConns = directTrainUploadWorkers
+			s.Remote.transport.MaxIdleConnsPerHost = directTrainUploadWorkers
 		}
 	}
 	if config.Hosted && s.Remote != nil && config.QueryParquetCacheMB > 0 {

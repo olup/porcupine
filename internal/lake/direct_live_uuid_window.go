@@ -175,10 +175,11 @@ func directLiveIndexCTEs(incoming, guard string) string {
  snapshot_id=excluded.snapshot_id,retention_ns=excluded.retention_ns
  WHERE pc_native_direct_live_positions.snapshot_id<=excluded.snapshot_id RETURNING scope_id
 ), pruned AS (
- DELETE FROM pc_native_direct_live_uuids u USING position p
- WHERE u.scope_id=p.scope_id AND u.admitted_at<$8 AND u.ctid=ANY(ARRAY(
-  SELECT ctid FROM pc_native_direct_live_uuids
-  WHERE scope_id=p.scope_id AND admitted_at<$8 AND uuid<>ALL($6::bytea[]) ORDER BY admitted_at LIMIT $9
+ DELETE FROM pc_native_direct_live_uuids WHERE ctid=ANY(ARRAY(
+  SELECT expired.ctid FROM position p CROSS JOIN LATERAL (
+   SELECT ctid FROM pc_native_direct_live_uuids
+   WHERE scope_id=p.scope_id AND admitted_at<$8 AND uuid<>ALL($6::bytea[]) ORDER BY admitted_at LIMIT $9
+  ) expired
  ))
 ), indexed AS (
  INSERT INTO pc_native_direct_live_uuids(scope_id,uuid,admitted_at)
@@ -198,17 +199,18 @@ func pruneDirectLiveUUIDs(ctx context.Context, db interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, scope HostedProjectScope, now time.Time, limit int) (bool, error) {
 	var more bool
-	// Compute the cutoff at PostgreSQL's microsecond precision, rounding the
-	// difference down after subtracting the full nanosecond retention window.
+	// Round the cutoff down to PostgreSQL's microsecond precision. Select the
+	// bounded CTID array once so the DELETE can fetch those heap rows directly.
 	err := db.QueryRowContext(ctx, `WITH position AS (
  SELECT scope_id, $4::timestamptz - make_interval(secs => (retention_ns/1000000000)::float8)
   + interval '1 microsecond' * (($5::bigint-retention_ns%1000000000+1000000000)/1000-1000000) AS cutoff
  FROM pc_native_direct_live_positions WHERE source_id=$1 AND project_id=$2 AND stream_id=$3
 ), pruned AS (
- DELETE FROM pc_native_direct_live_uuids u USING position p
- WHERE u.scope_id=p.scope_id AND u.admitted_at<p.cutoff AND u.ctid=ANY(ARRAY(
-  SELECT ctid FROM pc_native_direct_live_uuids
-  WHERE scope_id=p.scope_id AND admitted_at<p.cutoff ORDER BY admitted_at LIMIT $6
+ DELETE FROM pc_native_direct_live_uuids WHERE ctid=ANY(ARRAY(
+  SELECT expired.ctid FROM position p CROSS JOIN LATERAL (
+   SELECT ctid FROM pc_native_direct_live_uuids
+   WHERE scope_id=p.scope_id AND admitted_at<p.cutoff ORDER BY admitted_at LIMIT $6
+  ) expired
  ))
  RETURNING 1
 )

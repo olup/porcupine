@@ -23,6 +23,9 @@ type FlushGroupConfig struct {
 	// OnDeparture may wake background work once per group outside shutdown.
 	// It must not block.
 	OnDeparture func()
+	// OnCycleComplete runs after the last group in an adaptive cycle returns.
+	// It must not block.
+	OnCycleComplete func()
 	// BorrowProjectCapacity allows projects to double their limits while the
 	// resulting worker occupancy stays within half of both worker limits.
 	BorrowProjectCapacity bool
