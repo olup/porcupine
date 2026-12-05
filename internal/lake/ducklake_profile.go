@@ -48,7 +48,7 @@ SELECT id,uuid,timestamp,timestamp_ms,received_at,
  ORDER BY timestamp_ms DESC,sort_id DESC`
 
 func (s *DuckLakeStore) Profile(ctx context.Context, project string, options EventProfileOptions, asOf time.Time) (EventProfileRead, error) {
-	return profileProject(ctx, s.LeaseProject, project, options, asOf)
+	return profileProject(ctx, attachedProjectLease(s.LeaseProject), project, options, asOf)
 }
 
 func profileProject(ctx context.Context, lease analyticalProjectLease, project string, options EventProfileOptions, asOf time.Time) (EventProfileRead, error) {
@@ -58,10 +58,11 @@ func profileProject(ctx context.Context, lease analyticalProjectLease, project s
 	}
 	defer release()
 	HostedQueryPhase(ctx, "begin_native_transaction", p.engineID)
-	tx, err := p.DB.BeginTx(ctx, nil)
+	tx, unbind, err := p.beginAnalyticalRead(ctx)
 	if err != nil {
 		return EventProfileRead{}, DuckLakeQueryError(ctx, err)
 	}
+	defer unbind()
 	defer func() {
 		HostedQueryPhase(ctx, "native_transaction_close", p.engineID)
 		_ = tx.Rollback()
@@ -69,7 +70,7 @@ func profileProject(ctx context.Context, lease analyticalProjectLease, project s
 	result := EventProfileRead{Rows: []EventProfileRow{}}
 	activity := &result.activity
 	HostedQueryPhase(ctx, "native_execute", p.engineID)
-	err = tx.QueryRowContext(ctx, duckLakeProfileActivitySQL,
+	err = tx.QueryRowContext(ctx, p.analyticalSQL(duckLakeProfileActivitySQL),
 		asOf.Add(-24*time.Hour).UnixMilli(), asOf.UnixMilli(),
 		asOf.Add(-7*24*time.Hour).UnixMilli(), asOf.UnixMilli(), asOf.UnixMilli(), options.event,
 	).Scan(&activity.Total, &activity.FirstOccurredAt, &activity.LastOccurredAt,
@@ -86,10 +87,10 @@ func profileProject(ctx context.Context, lease analyticalProjectLease, project s
 	// The range contains the whole sample. Reapplying the same order and
 	// limit in this snapshot excludes older events within the range.
 	var minID, maxID int64
-	if err := tx.QueryRowContext(ctx, duckLakeProfileSampleBoundsSQL, options.event, options.sampleLimit).Scan(&minID, &maxID); err != nil {
+	if err := tx.QueryRowContext(ctx, p.analyticalSQL(duckLakeProfileSampleBoundsSQL), options.event, options.sampleLimit).Scan(&minID, &maxID); err != nil {
 		return EventProfileRead{}, DuckLakeQueryError(ctx, err)
 	}
-	rows, err := tx.QueryContext(ctx, duckLakeProfileSampleSQL, options.event, minID, maxID, options.sampleLimit,
+	rows, err := tx.QueryContext(ctx, p.analyticalSQL(duckLakeProfileSampleSQL), options.event, minID, maxID, options.sampleLimit,
 		EventProfileFieldBytes, options.exampleLimit, EventProfileFieldBytes,
 		EventProfileSampleBytes, EventProfileSampleBytes, eventProfileMetadataBytes)
 	if err != nil {

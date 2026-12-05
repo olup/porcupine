@@ -35,11 +35,11 @@ func TestSharedExternalAuthAcrossWorkersAndRevocation(t *testing.T) {
 	p := request(t, first, "POST", "/api/v1/projects", operator, `{"name":"Shared external"}`, 201)
 	id := p["project"].(map[string]any)["id"].(string)
 	reader := f.token(t, "reader", defaultTenantID, "events:read", first.resources.apiResource, id)
-	hostedCleanupWrite(t, first, id, "shared-external")
-	events := request(t, second, "GET", "/api/v1/projects/"+id+"/events", reader, "", 200)
-	if rows, _ := events["events"].([]any); len(rows) != 1 {
-		t.Fatal("second hosted worker did not see the published event", events)
-	}
+	committed := hostedCleanupWrite(t, first, id, "shared-external")
+	waitHostedRemoteQueryUUIDs(t, second, func() []string {
+		rows := request(t, second, "GET", "/api/v1/projects/"+id+"/events", reader, "", 200)["events"].([]any)
+		return hostedEventUUIDs(rows)
+	}, committed)
 	admin := f.token(t, "tenant-admin", defaultTenantID, "tenant:admin management:read", first.resources.apiResource)
 	account := request(t, second, "POST", "/api/v1/tenants/"+defaultTenantID+"/service-accounts", admin, externalBody(t, map[string]any{"name": "team", "permissions": []string{"events:read"}, "projects": []string{id}}), 201)
 	cid := account["client_id"].(string)

@@ -275,9 +275,9 @@ func (s *DuckLakeStore) ReserveDirectLiveTrain(ctx context.Context, coordinator 
 		m.Session, m.Tenant = member, r.Activity.Tenant
 		m.Fenced, m.LeaseLost, m.Deferred = r.Activity.Fenced, !r.Activity.LeaseValid, !r.Activity.Registered
 		if !m.Fenced && !m.LeaseLost && !m.Deferred {
+			m.Scope = HostedProjectScope{Key: key, CatalogID: req.Catalog, StreamID: r.Activity.Stream}
 			m.UseExistingPath = len(r.Bookkeeping) == 0
 			if !m.UseExistingPath {
-				m.Scope = HostedProjectScope{Key: key, CatalogID: req.Catalog, StreamID: r.Activity.Stream}
 				m.Checkpoint = NativeEffectCheckpoint{Sequence: r.Activity.CheckpointSequence, Fingerprint: r.Activity.CheckpointProof}
 				var err error
 				m.Reservation, err = member.eventIDReservation(m.Scope.StreamID, req.Batch, len(input.Batch.Inputs), req.Blocks, r.Starts)
@@ -294,6 +294,9 @@ func (s *DuckLakeStore) ReserveDirectLiveTrain(ctx context.Context, coordinator 
 		g.train.members[key] = *m
 	}
 	succeeded = true
+	for _, member := range members {
+		s.prefetchQueryOwnedManifest(member.Scope)
+	}
 	return g, members, nil
 }
 

@@ -150,9 +150,21 @@ const (
 
 var hostedEngineOutcomes = [...]string{"warm", "cold", "evicted", "preopened"}
 
+type queryOwnedFallbackReason uint8
+
+const (
+	queryOwnedFallbackUnsupported queryOwnedFallbackReason = iota
+	queryOwnedFallbackCapacity
+	queryOwnedFallbackNotReady
+	queryOwnedFallbackParquetCapacity
+)
+
+var queryOwnedFallbackReasons = [...]string{"unsupported_layout", "manifest_capacity", "project_not_ready", "parquet_cache_capacity"}
+
 type hostedEngineMetrics struct {
 	registry *observability.Registry
 	counters [len(hostedEngineOutcomes)]observability.CounterMetric
+	fallback [len(queryOwnedFallbackReasons)]observability.CounterMetric
 }
 
 // SetHostedEngineMetrics connects the engine pool to the worker registry.
@@ -162,7 +174,17 @@ func (s *DuckLakeStore) SetHostedEngineMetrics(registry *observability.Registry)
 		m.counters[i] = registry.BindCounter("porcupine_hosted_query_engines_total",
 			observability.Label{Name: "outcome", Value: outcome})
 	}
+	for i, reason := range queryOwnedFallbackReasons {
+		m.fallback[i] = registry.BindCounter("porcupine_hosted_query_owned_fallbacks_total",
+			observability.Label{Name: "reason", Value: reason})
+	}
 	s.engineMetrics.Store(m)
+}
+
+func (s *DuckLakeStore) observeQueryOwnedFallback(reason queryOwnedFallbackReason) {
+	if m := s.engineMetrics.Load(); m != nil {
+		m.registry.AddCounter(m.fallback[reason], 1)
+	}
 }
 
 func (s *DuckLakeStore) observeHostedEngine(outcome hostedEngineOutcome) {

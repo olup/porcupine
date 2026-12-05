@@ -29,6 +29,7 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 
 	config.Directory = t.TempDir()
 	config.Hosted = true
+	config.QueryOwnedMetadata = new(false)
 	config.QueryParquetCacheMB = 8
 	store, err := NewDuckLake(config)
 	if err != nil {
@@ -156,7 +157,7 @@ func TestDuckLakeS3SharedPostgresHostedQueryCache(t *testing.T) {
 	if phases := read(project, want...); phases["catalog_cache_refresh"] != engineID || phases["native_execute"] != engineID {
 		t.Fatalf("append did not refresh engine %d: %v", engineID, phases)
 	}
-	leased, release, err := store.leaseHostedQueryEngine(ctx, olderHead)
+	leased, release, err := store.leaseHostedQueryEngine(ctx, olderHead, false)
 	if err != nil {
 		t.Fatal("lease using the pre-append catalog head", err)
 	}

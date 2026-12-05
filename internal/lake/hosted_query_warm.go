@@ -23,7 +23,7 @@ func (r *HostedReader) WarmQueryEngine(ctx context.Context, project string) {
 
 	// A foreground query must hold project activity before touching the
 	// catalog, configuring a Parquet route, or accessing project objects.
-	p, err := s.prepareHostedQueryEngine(ctx, project)
+	p, err := s.prepareHostedQueryEngine(ctx, project, s.queryOwned != nil)
 	if err == nil {
 		p.idleMemoryBytes = hostedEngineMemory(p.DB)
 		p.lastUsed = time.Now()

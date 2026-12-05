@@ -43,6 +43,36 @@ func TestHostedQueryPhaseTiming(t *testing.T) {
 	}
 }
 
+func TestQueryOwnedMetadataPhaseTiming(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		engine string
+		phases []string
+	}{
+		{"none", []string{"query_owned_metadata_unavailable"}},
+		{"warm", []string{"query_owned_metadata_hit", "query_owned_bind", "native_execute"}},
+		{"cold", []string{"query_owned_metadata_hit", "engine_open", "query_owned_bind", "native_execute"}},
+	} {
+		t.Run(test.engine, func(t *testing.T) {
+			t.Parallel()
+			m := metrics{Registry: observability.NewRegistry("hosted")}
+			p := newPhaseTiming(PhaseTrends, PhaseControlAuth, time.Now())
+			for _, phase := range test.phases {
+				p.trace(phase)
+			}
+			p.finish(&m, time.Now())
+			var output strings.Builder
+			m.Write(&output, nil)
+			for _, phase := range test.phases {
+				sample := phaseDurationMetric + `_count{profile="hosted",operation="trends",phase="` + phase + `",engine="` + test.engine + `"} 1`
+				if !strings.Contains(output.String(), sample+"\n") {
+					t.Errorf("missing phase sample %q", sample)
+				}
+			}
+		})
+	}
+}
+
 func TestHostedQueryPhaseAdmissionRefusals(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

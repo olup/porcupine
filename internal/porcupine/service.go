@@ -496,33 +496,42 @@ func token() string {
 }
 func hash(v string) string { b := sha256.Sum256([]byte(v)); return hex.EncodeToString(b[:]) }
 
-func (s *Service) authenticate(ctx context.Context, raw string) (auth.Principal, error) {
-	var a auth.Principal
-	var permissions, projects string
-	var tenantCredential bool
-	if raw == "" || strings.HasPrefix(raw, serviceKeyPrefix) {
-		return a, errors.New("invalid access key")
+type legacyAccessKeyRecord struct {
+	ID               string `json:"id"`
+	Permissions      string `json:"permissions"`
+	Projects         string `json:"projects"`
+	SourceID         string `json:"source_id"`
+	TenantCredential bool   `json:"tenant_credential"`
+}
+
+func (k legacyAccessKeyRecord) principal() (auth.Principal, error) {
+	a := auth.Principal{ID: k.ID, SourceID: k.SourceID}
+	if json.Unmarshal([]byte(k.Permissions), &a.Permissions) != nil || json.Unmarshal([]byte(k.Projects), &a.Projects) != nil {
+		return auth.Principal{}, auth.ErrUnavailable
 	}
-	err := s.control.QueryRowContext(ctx, `SELECT k.id,k.permissions,k.projects,k.source_id,t.principal_id IS NOT NULL
-FROM access_keys k LEFT JOIN tenant_credentials t ON t.principal_id=k.id
-WHERE k.token_hash=$1 AND k.kind='access' AND k.revoked_at IS NULL`, hash(raw)).Scan(&a.ID, &permissions, &projects, &a.SourceID, &tenantCredential)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return a, err
-		}
-		return a, auth.ErrUnavailable
-	}
-	if err = json.Unmarshal([]byte(permissions), &a.Permissions); err != nil {
-		return a, auth.ErrUnavailable
-	}
-	err = json.Unmarshal([]byte(projects), &a.Projects)
-	if err != nil {
-		return a, auth.ErrUnavailable
-	}
-	if tenantCredential && (len(a.Projects) != 1 || a.Projects[0] == "" || a.Projects[0] == "*") {
+	if k.TenantCredential && (len(a.Projects) != 1 || a.Projects[0] == "" || a.Projects[0] == "*") {
 		return auth.Principal{}, errors.New("tenant credential requires one explicit project")
 	}
 	return a, nil
+}
+
+const legacyAccessKeyColumns = `k.id,k.permissions,k.projects,k.source_id,t.principal_id IS NOT NULL AS tenant_credential`
+const legacyAccessKeysFrom = ` FROM access_keys k LEFT JOIN tenant_credentials t ON t.principal_id=k.id
+WHERE k.kind='access' AND k.revoked_at IS NULL`
+
+func (s *Service) authenticate(ctx context.Context, raw string) (auth.Principal, error) {
+	if raw == "" || strings.HasPrefix(raw, serviceKeyPrefix) {
+		return auth.Principal{}, errors.New("invalid access key")
+	}
+	var k legacyAccessKeyRecord
+	err := s.control.QueryRowContext(ctx, `SELECT `+legacyAccessKeyColumns+legacyAccessKeysFrom+` AND k.token_hash=$1`, hash(raw)).Scan(&k.ID, &k.Permissions, &k.Projects, &k.SourceID, &k.TenantCredential)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return auth.Principal{}, err
+		}
+		return auth.Principal{}, auth.ErrUnavailable
+	}
+	return k.principal()
 }
 func write(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")

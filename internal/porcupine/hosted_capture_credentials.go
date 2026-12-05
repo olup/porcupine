@@ -55,15 +55,63 @@ func (r *hostedCaptureActorRow) checkTenant(project hostedCaptureProject) error 
 	return nil
 }
 
+type hostedServiceKeyGrant struct {
+	key, parent               hostedCaptureActorRow
+	grants, redirects, method string
+}
+
+func (g hostedServiceKeyGrant) principal(projectTenant func(string) string) (auth.Principal, bool, error) {
+	key, parent := g.key, g.parent
+	if err := errors.Join(key.decode(), parent.decode()); err != nil {
+		return auth.Principal{}, true, err
+	}
+	// The existing verifier handles credentials outside the one-project
+	// capture contract, including which error wins for a removed project.
+	if len(key.actor.Projects) != 1 {
+		return auth.Principal{}, false, nil
+	}
+	project := key.actor.Projects[0]
+	activeProject := hostedCaptureProject{tenant: projectTenant(project)}
+	if activeProject.tenant == "" {
+		return auth.Principal{}, false, nil
+	}
+	var grantTypes, redirectURIs []string
+	if json.Unmarshal([]byte(g.grants), &grantTypes) != nil || json.Unmarshal([]byte(g.redirects), &redirectURIs) != nil {
+		return auth.Principal{}, true, auth.ErrUnavailable
+	}
+	grantTypes, _, _, err := auth.NormalizeOAuthClientRegistration(grantTypes, redirectURIs, g.method)
+	if err != nil {
+		return auth.Principal{}, true, auth.ErrUnavailable
+	}
+	if parent.tenant != "" && (len(parent.actor.Projects) != 1 || parent.actor.Projects[0] != project) {
+		return auth.Principal{}, true, errInvalidCaptureKey
+	}
+	if err := key.checkTenant(activeProject); err != nil {
+		return auth.Principal{}, true, err
+	}
+	if err := parent.checkTenant(activeProject); err != nil {
+		return auth.Principal{}, true, err
+	}
+	if !slices.Equal(grantTypes, []string{"client_credentials"}) || !slices.Equal(key.actor.TenantIDs, parent.actor.TenantIDs) {
+		return auth.Principal{}, true, errInvalidCaptureKey
+	}
+	for _, permission := range key.actor.Permissions {
+		if !auth.Authorize(parent.actor, permission, project) {
+			return auth.Principal{}, true, errInvalidCaptureKey
+		}
+	}
+	key.actor.ServiceKey = true
+	return key.actor, true, nil
+}
+
 func (s *Service) loadHostedCaptureServiceKey(ctx context.Context, raw string) (hostedCaptureAuthority, bool, error) {
 	out := hostedCaptureAuthority{api: true}
 	if len(raw) != len(serviceKeyPrefix)+43 {
 		return out, true, errInvalidCaptureKey
 	}
-	var key, parent hostedCaptureActorRow
-	var grants, redirects, method string
-	args := append(key.scan(), parent.scan()...)
-	args = append(args, &grants, &redirects, &method)
+	var grant hostedServiceKeyGrant
+	args := append(grant.key.scan(), grant.parent.scan()...)
+	args = append(args, &grant.grants, &grant.redirects, &grant.method)
 	args = append(args, out.project.scan()...)
 	err := s.control.QueryRowContext(ctx, `SELECT k.id,k.projects,k.permissions,k.source_id,coalesce(kc.tenant_id,''),
 		c.id,c.projects,c.permissions,c.source_id,coalesce(pc.tenant_id,''),
@@ -78,43 +126,9 @@ func (s *Service) loadHostedCaptureServiceKey(ctx context.Context, raw string) (
 	if err != nil {
 		return out, true, hostedCaptureCredentialReadError(err)
 	}
-	if err := errors.Join(key.decode(), parent.decode()); err != nil {
-		return out, true, err
-	}
-	// The existing verifier handles credentials outside the one-project
-	// capture contract, including which error wins for a removed project.
-	if len(key.actor.Projects) != 1 || out.project.tenant == "" {
-		return out, false, nil
-	}
-	var grantTypes, redirectURIs []string
-	if json.Unmarshal([]byte(grants), &grantTypes) != nil || json.Unmarshal([]byte(redirects), &redirectURIs) != nil {
-		return out, true, auth.ErrUnavailable
-	}
-	grantTypes, _, _, err = auth.NormalizeOAuthClientRegistration(grantTypes, redirectURIs, method)
-	if err != nil {
-		return out, true, auth.ErrUnavailable
-	}
-	project := key.actor.Projects[0]
-	if parent.tenant != "" && (len(parent.actor.Projects) != 1 || parent.actor.Projects[0] != project) {
-		return out, true, errInvalidCaptureKey
-	}
-	if err := key.checkTenant(out.project); err != nil {
-		return out, true, err
-	}
-	if err := parent.checkTenant(out.project); err != nil {
-		return out, true, err
-	}
-	if !slices.Equal(grantTypes, []string{"client_credentials"}) || !slices.Equal(key.actor.TenantIDs, parent.actor.TenantIDs) {
-		return out, true, errInvalidCaptureKey
-	}
-	for _, permission := range key.actor.Permissions {
-		if !auth.Authorize(parent.actor, permission, project) {
-			return out, true, errInvalidCaptureKey
-		}
-	}
-	key.actor.ServiceKey = true
-	out.actor = key.actor
-	return out, true, nil
+	actor, complete, err := grant.principal(func(string) string { return out.project.tenant })
+	out.actor = actor
+	return out, complete, err
 }
 
 func (s *Service) loadHostedCaptureMachineToken(ctx context.Context, raw string) (hostedCaptureAuthority, bool, error) {

@@ -405,6 +405,7 @@ FOR UPDATE OF p`, scope.Key.SourceID, project, scope.CatalogID, scope.StreamID, 
 			return err
 		}
 	}
+	s.queryOwned.invalidate(project)
 	s.queryImages.take(project).remove()
 	if deleted {
 		var exists bool

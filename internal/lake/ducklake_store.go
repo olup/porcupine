@@ -46,6 +46,7 @@ type DuckLakeStore struct {
 	directPUTSlots   chan struct{}
 	queryParquet     *hostedQueryParquetCache
 	queryImages      *hostedQueryImages
+	queryOwned       *queryOwnedMetadata
 	engineMetrics    atomic.Pointer[hostedEngineMetrics]
 	// cacheBudget bounds the external file cache bytes that resident engines
 	// last reported together. Zero disables the check.
@@ -137,6 +138,9 @@ func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
 		s.cacheBudget = int64(DuckLakeCacheBudgetEngines*config.MemoryLimitMB) << 20
 	}
 	fail := func(err error) (*DuckLakeStore, error) {
+		if s.queryParquet != nil {
+			_ = s.queryParquet.Close()
+		}
 		if s.SharedCatalog != nil {
 			s.SharedCatalog.Close()
 		}
@@ -224,6 +228,9 @@ func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
 		if err != nil {
 			slog.Warn("hosted query catalog disk cache unavailable")
 		}
+	}
+	if config.QueryOwnedMetadataEnabled() && s.queryParquet != nil {
+		s.startQueryOwnedMetadata()
 	}
 	processExtensions.prepare(s.duckDBExtensions())
 	return s, nil
@@ -1102,6 +1109,10 @@ func (s *DuckLakeStore) Close() error {
 		}
 	}
 	s.closed = true
+	if s.queryOwned != nil {
+		s.queryOwned.cancel()
+		<-s.queryOwned.done
+	}
 	var err error
 	for _, p := range s.Projects {
 		err = errors.Join(err, p.close())

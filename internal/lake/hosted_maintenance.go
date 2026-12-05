@@ -274,6 +274,9 @@ FROM ducklake_settings('lake') settings CROSS JOIN ducklake_current_snapshot('la
 	if err := commitHostedDuckDB(tx); err != nil {
 		return err
 	}
+	if forceSnapshot || next.FilesProcessed != stats.FilesProcessed || next.FilesCreated != stats.FilesCreated {
+		p.sharedStore.refreshQueryOwnedAfterCommit(state.Scope)
+	}
 	*stats = next
 	return nil
 }

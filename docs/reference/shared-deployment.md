@@ -131,17 +131,21 @@ Budget a PostgreSQL metadata connection for each resident engine that attaches t
 
 ### Hosted query caches
 
-Interactive queries check the project's current catalog head in PostgreSQL at admission. A resident engine can use its local metadata copy when the head matches. The worker can also reuse a validated copy after engine eviction if the same source, project and stream still have the same head. A changed head refreshes or rebuilds the copy. A query falls back to the authoritative DuckLake attachment if the copy fails. With spare engine capacity, the worker can start DuckDB and load its extensions for an authorized read while it waits for admission. Once admitted, the query checks the catalog head and attaches the project.
+Hosted workers use in-memory, project-scoped file manifests for interactive analytics by default. The first read for a project waits for the worker to load and validate its manifest. Concurrent reads share that work. Once ready, the worker gives DuckDB views over local Parquet files without a DuckLake attachment or a PostgreSQL call from the native reader. Writes still use DuckLake.
+
+Projects with unsupported catalog layouts or file sets that exceed the worker's cache budget use the DuckLake reader. Set `ducklake.query_owned_metadata` or `PORCUPINE_DUCKLAKE_QUERY_OWNED_METADATA` to `false` to use the DuckLake reader for every project. Disabling the Parquet cache also selects the DuckLake reader.
+
+The DuckLake reader checks the project catalog head in PostgreSQL and can reuse a validated local metadata copy for the same source, project and stream. A changed head refreshes or rebuilds the copy. A query uses the authoritative DuckLake attachment if the worker cannot make a local copy. With spare engine capacity, the worker can start DuckDB for an authorized read while it waits for admission.
 
 The worker keeps up to 64 detached catalog copies, with a 32 MiB limit per copy and a 128 MiB total limit. Detached copies live in private worker scratch space and older copies make room for newer ones. Copies of encrypted catalogs use a worker-local encryption key. The worker discards the copies on restart.
 
 Hosted workers can reuse Parquet copies from S3 across queries. The cache uses the worker's private, disposable DuckLake scratch space. Set `ducklake.query_parquet_cache_mb` or `PORCUPINE_DUCKLAKE_QUERY_PARQUET_CACHE_MB` to an integer from 0 through 65,536 MiB. The default is 2,048 MiB per worker. Set `0` to disable the cache. Standalone deployments use their existing read path.
 
-The cache evicts least recently used files to stay within its limit. Files can stay cached when DuckDB closes a project's engine. A worker starts with an empty cache after restart. Allow room for the cache alongside engine spill and other temporary files, and protect the scratch directory as analytical data. A file larger than 32 MiB uses direct S3 range reads. Queries use DuckLake's S3 read path when the cache cannot serve their catalog layout.
+The cache evicts least recently used files to stay within its limit. Files can stay cached when DuckDB closes a project's engine. A worker starts with an empty cache after restart. Allow room for the cache alongside engine spill and other temporary files, and protect the scratch directory as analytical data. The DuckLake reader streams files larger than 32 MiB from S3 using range requests.
 
 The worker can use a Parquet file's size from the validated catalog copy to skip an S3 metadata request before downloading it. The download must match the recorded size before the worker can cache it. Files without a catalog size use an S3 HEAD request.
 
-With the Parquet cache enabled, hosted query engines use one asynchronous read-ahead thread with DuckDB's default memory-governed depth.
+With the Parquet cache enabled, engines that attach DuckLake use one asynchronous read-ahead thread with DuckDB's default memory-governed depth.
 
 ## Drain a worker
 

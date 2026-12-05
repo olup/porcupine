@@ -222,23 +222,27 @@ func (s *DuckLakeStore) validateDirectCompactionInstall(ctx context.Context, tx 
 	return directCompactionInstall{catalog: c, outputs: outputs, objectKeys: objectKeys, tables: tables, retired: retired}, nil
 }
 
-func (s *DuckLakeStore) writeDirectCompaction(ctx context.Context, install directCompactionInstall, stream hostedStreamState, fence ProjectWriteFence, attemptID string) error {
+func (s *DuckLakeStore) writeDirectCompaction(ctx context.Context, install directCompactionInstall, stream hostedStreamState, fence ProjectWriteFence, attemptID string) (queryOwnedDelta, error) {
 	c := install.catalog
 	// Recheck the head after reading the inputs. Another writer must claim
 	// that same head before changing any of the validated metadata.
-	if err := c.claimSnapshot(ctx, int64(len(install.outputs)), directSnapshotInsertSQL); err != nil {
-		return err
+	next, err := c.claimCompactionSnapshot(ctx, int64(len(install.outputs)))
+	if err != nil {
+		return queryOwnedDelta{}, err
 	}
 	if err := c.recordCompactionSnapshot(ctx, stream, fence, install.tables); err != nil {
-		return err
+		return queryOwnedDelta{}, err
 	}
 	if err := c.retireCompactionInputs(ctx, install.retired); err != nil {
-		return err
+		return queryOwnedDelta{}, err
 	}
 	if err := c.registerCompactionOutputs(ctx, install.outputs); err != nil {
-		return err
+		return queryOwnedDelta{}, err
 	}
-	return s.finishDirectCompactionUploads(ctx, c.tx, stream.Scope, fence, attemptID, install.objectKeys)
+	if err := s.finishDirectCompactionUploads(ctx, c.tx, stream.Scope, fence, attemptID, install.objectKeys); err != nil {
+		return queryOwnedDelta{}, err
+	}
+	return queryOwnedDelta{scope: stream.Scope, before: c.snapshot, after: next, writes: install.outputs, retired: install.retired}, nil
 }
 
 func (c *directCatalog) recordCompactionSnapshot(ctx context.Context, stream hostedStreamState, fence ProjectWriteFence, tables map[int64]bool) error {

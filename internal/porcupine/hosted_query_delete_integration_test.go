@@ -104,6 +104,11 @@ func TestDuckLakeS3SharedPostgresHostedQueryDeleteRecovery(t *testing.T) {
 	if !ok || len(samples) != len(targets) || !slices.Contains(samples, any(targets[0])) || !slices.Contains(samples, any(targets[1])) {
 		t.Fatal("preview sample did not contain the two targeted events", preview)
 	}
+	initial := slices.Concat(targets, kept)
+	slices.Sort(initial)
+	waitHostedRemoteQueryUUIDs(t, reader, func() []string {
+		return sharedJourneyQueryUUIDs(t, readerHTTP.URL, project, token)
+	}, initial...)
 	wrongCount, expectedCount := 1, len(targets)
 	sharedJourneyHTTP(t, readerHTTP.URL, http.MethodPost, deletions, token, request("wrong-count", "erase", false, &wrongCount), nil, http.StatusConflict)
 	assertCount(readerHTTP.URL, project, token, "4")

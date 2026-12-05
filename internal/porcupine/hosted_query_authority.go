@@ -2,6 +2,9 @@ package porcupine
 
 import (
 	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -10,6 +13,144 @@ import (
 	"github.com/olup/porcupine/internal/auth"
 	"github.com/olup/porcupine/internal/query"
 )
+
+const (
+	hostedQueryPrefillProjects = 256
+	hostedQueryPrefillKeys     = 512
+)
+
+const hostedQueryPolicyColumns = `t.id,t.ingestion_monthly_events,t.ingestion_monthly_exceptions,
+	t.hot_query_max_concurrent,t.hot_query_timeout_ms,t.hot_query_max_rows,t.hot_query_max_result_bytes`
+
+const hostedQueryProjectPrefillSQL = `(SELECT jsonb_agg(policies) FROM (
+	SELECT p.id AS project,` + hostedQueryPolicyColumns + activeProjectFrom + `
+	WHERE ` + activeProjectFence + ` AND octet_length(p.id)<=256 AND octet_length(t.id)<=256
+	ORDER BY p.id LIMIT $6) policies)`
+
+const hostedQueryLegacyKeyPrefillSQL = `(SELECT jsonb_agg(credentials) FROM (
+	SELECT k.token_hash,` + legacyAccessKeyColumns + legacyAccessKeysFrom + `
+	AND octet_length(k.token_hash)=64 AND
+	octet_length(k.id)+octet_length(k.permissions)+octet_length(k.projects)+octet_length(k.source_id)<=4096
+	ORDER BY k.id LIMIT $7) credentials)`
+
+const hostedQueryServiceKeyPrefillSQL = `(SELECT jsonb_agg(credentials) FROM (
+	SELECT k.token_hash,b.audience,o.grant_types,o.redirect_uris,o.token_endpoint_auth_method,
+		jsonb_build_object('id',k.id,'projects',k.projects,'permissions',k.permissions,
+			'source_id',k.source_id,'tenant',coalesce(kc.tenant_id,'')) AS child,
+		jsonb_build_object('id',c.id,'projects',c.projects,'permissions',c.permissions,
+			'source_id',c.source_id,'tenant',coalesce(pc.tenant_id,'')) AS parent
+	FROM service_api_keys b
+	JOIN access_keys k ON k.id=b.principal_id
+	JOIN access_keys c ON c.id=b.client_id
+	JOIN oauth_clients o ON o.client_id=c.id
+	LEFT JOIN tenant_credentials kc ON kc.principal_id=k.id
+	LEFT JOIN tenant_credentials pc ON pc.principal_id=c.id
+	WHERE k.revoked_at IS NULL AND c.revoked_at IS NULL AND c.id<>'bootstrap'
+	AND (kc.principal_id IS NULL OR kc.tenant_id<>'') AND (pc.principal_id IS NULL OR pc.tenant_id<>'')
+	AND octet_length(k.token_hash)=64 AND
+		octet_length(k.id)+octet_length(k.permissions)+octet_length(k.projects)+octet_length(k.source_id)+
+		octet_length(c.id)+octet_length(c.permissions)+octet_length(c.projects)+octet_length(c.source_id)+
+		octet_length(o.grant_types)+octet_length(o.redirect_uris)+octet_length(o.token_endpoint_auth_method)+
+		coalesce(octet_length(kc.tenant_id),0)+coalesce(octet_length(pc.tenant_id),0)<=4096
+	ORDER BY b.principal_id LIMIT $7) credentials)`
+
+type hostedQueryMachineGrant struct {
+	legacyAccessKeyRecord
+	Tenant string `json:"tenant"`
+}
+
+func (g hostedQueryMachineGrant) captureRow() hostedCaptureActorRow {
+	return hostedCaptureActorRow{
+		actor: auth.Principal{ID: g.ID, SourceID: g.SourceID}, tenant: g.Tenant,
+		projects: g.Projects, permissions: g.Permissions,
+	}
+}
+
+func (c *hostedCaptureCache) prefillQueryAuthority(projectsJSON, keysJSON, serviceKeysJSON []byte) (map[hostedCaptureKey]hostedCaptureAuthority, error) {
+	if projectsJSON == nil && keysJSON == nil && serviceKeysJSON == nil {
+		return nil, nil
+	}
+	var projects []struct {
+		Project string `json:"project"`
+		ID      string `json:"id"`
+		TenantBudgets
+	}
+	var keys []struct {
+		Digest string `json:"token_hash"`
+		legacyAccessKeyRecord
+	}
+	var serviceKeys []struct {
+		Digest     string                  `json:"token_hash"`
+		Audience   string                  `json:"audience"`
+		Child      hostedQueryMachineGrant `json:"child"`
+		Parent     hostedQueryMachineGrant `json:"parent"`
+		Grants     string                  `json:"grant_types"`
+		Redirects  string                  `json:"redirect_uris"`
+		AuthMethod string                  `json:"token_endpoint_auth_method"`
+	}
+	if projectsJSON != nil {
+		if err := json.Unmarshal(projectsJSON, &projects); err != nil {
+			return nil, err
+		}
+	}
+	if keysJSON != nil {
+		if err := json.Unmarshal(keysJSON, &keys); err != nil {
+			return nil, err
+		}
+	}
+	if serviceKeysJSON != nil {
+		if err := json.Unmarshal(serviceKeysJSON, &serviceKeys); err != nil {
+			return nil, err
+		}
+	}
+	prefill := make(map[hostedCaptureKey]hostedCaptureAuthority, len(projects)+len(keys)+len(serviceKeys))
+	for _, row := range projects {
+		value := hostedCaptureAuthority{queryTenant: Tenant{ID: row.ID, Budgets: row.TenantBudgets}}
+		prefill[hostedAuthorityKey(hostedQueryProjectKind, row.Project, "")] = value
+	}
+	for _, row := range keys {
+		actor, err := row.principal()
+		if err == nil {
+			prefillHostedQueryKey(prefill, row.Digest, "", actor)
+		}
+	}
+	for _, row := range serviceKeys {
+		resource := c.queryAPIResource
+		switch row.Audience {
+		case "mcp":
+			resource = c.queryMCPResource
+		case "api":
+		default:
+			continue
+		}
+		if resource == "" {
+			continue
+		}
+		grant := hostedServiceKeyGrant{
+			key: row.Child.captureRow(), parent: row.Parent.captureRow(),
+			grants: row.Grants, redirects: row.Redirects, method: row.AuthMethod,
+		}
+		actor, complete, err := grant.principal(func(project string) string {
+			return prefill[hostedAuthorityKey(hostedQueryProjectKind, project, "")].queryTenant.ID
+		})
+		if complete && err == nil {
+			prefillHostedQueryKey(prefill, row.Digest, resource, actor)
+		}
+	}
+	return prefill, nil
+}
+
+func prefillHostedQueryKey(entries map[hostedCaptureKey]hostedCaptureAuthority, digest, resource string, actor auth.Principal) {
+	if actor.ID == "" || actor.Admin() || !actor.Can("events:read") {
+		return
+	}
+	// Match the canonical digest used by the normal lookup. Decoding an
+	// uppercase digest would otherwise turn a different stored key into a hit.
+	key := hostedAuthorityKey(hostedQueryCredentialKind, "", resource)
+	if _, err := hex.Decode(key.bearer[:], []byte(digest)); err == nil && hex.EncodeToString(key.bearer[:]) == digest {
+		entries[key] = hostedCaptureAuthority{actor: actor}
+	}
+}
 
 type hostedQueryPolicyKey struct{}
 
@@ -40,8 +181,12 @@ type hostedQueryCredential struct {
 }
 
 func (s *Service) authenticateHostedQuery(ctx context.Context, cache *hostedCaptureCache, raw, resource string) (hostedQueryCredential, error) {
+	serviceKey := strings.HasPrefix(raw, serviceKeyPrefix)
+	if raw == "" || serviceKey && (s.resources == nil || len(raw) != len(serviceKeyPrefix)+43) {
+		return hostedQueryCredential{}, errors.New("invalid access key")
+	}
 	var external *auth.ExternalGrant
-	if s.externalAuthEnabled() && !strings.HasPrefix(raw, serviceKeyPrefix) {
+	if s.externalAuthEnabled() && !serviceKey {
 		// Signing keys can change independently of the PostgreSQL authority version.
 		var err error
 		external, err = s.verifyExternalResource(ctx, raw, resource)
@@ -69,7 +214,11 @@ func (s *Service) authenticateHostedQuery(ctx context.Context, cache *hostedCapt
 
 func (s *Service) hostedQueryTenant(ctx context.Context, cache *hostedCaptureCache, project string) (Tenant, uint64, error) {
 	v, policyLease, err := cache.resolveAuthority(ctx, hostedAuthorityKey(hostedQueryProjectKind, project, ""), func(ctx context.Context) (hostedCaptureAuthority, error) {
-		tenant, err := scanTenant(s.control.QueryRowContext(ctx, `SELECT `+tenantColumns+` FROM tenants WHERE id=(SELECT t.id `+activeProjectByID+`)`, pgx.QueryExecModeExec, project))
+		var tenant Tenant
+		budgets := &tenant.Budgets
+		err := s.control.QueryRowContext(ctx, `SELECT `+hostedQueryPolicyColumns+activeProjectByID, pgx.QueryExecModeExec, project).Scan(
+			&tenant.ID, &budgets.IngestionMonthlyEvents, &budgets.IngestionMonthlyExceptions,
+			&budgets.HotQueryMaxConcurrent, &budgets.HotQueryTimeoutMS, &budgets.HotQueryMaxRows, &budgets.HotQueryMaxResultBytes)
 		return hostedCaptureAuthority{queryTenant: tenant}, hostedCaptureProjectError(err)
 	})
 	if err == auth.ErrUnavailable {

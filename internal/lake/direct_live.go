@@ -665,6 +665,7 @@ func (s *DuckLakeStore) commitPreparedDirectLive(ctx context.Context, group *Pro
 		if p.duplicateFingerprint != "" {
 			p.outcome.Result = DuplicateLiveBatch{}
 		} else {
+			s.refreshQueryOwnedAfterCommit(p.evidence.Scope)
 			p.outcome.Result = CommittedLiveBatch{Evidence: p.evidence, Fresh: true}
 		}
 	}

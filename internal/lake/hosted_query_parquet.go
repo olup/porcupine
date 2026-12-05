@@ -54,15 +54,17 @@ type hostedQueryParquetCache struct {
 }
 
 type hostedQueryParquetRoute struct {
-	prefix string
-	stream string
-	bearer string
-	sizes  map[string]int64
+	catalogID string
+	prefix    string
+	stream    string
+	bearer    string
+	sizes     map[string]int64
 }
 
 type hostedQueryParquetKey struct {
-	object string
-	stream string
+	catalogID string
+	object    string
+	stream    string
 }
 
 type hostedQueryParquetFile struct {
@@ -73,8 +75,9 @@ type hostedQueryParquetFile struct {
 }
 
 type hostedQueryParquetDownload struct {
-	done   chan struct{}
-	status int
+	done      chan struct{}
+	status    int
+	wholeFile bool
 }
 
 func newHostedQueryParquetCache(root string, remote *DuckLakeObjectStore, maxBytes int64) (*hostedQueryParquetCache, error) {
@@ -120,7 +123,7 @@ func (c *hostedQueryParquetCache) register(scope HostedProjectScope) (dataPath s
 	if c.closed {
 		return "", "", nil, nil, net.ErrClosed
 	}
-	c.routes[id] = hostedQueryParquetRoute{prefix: c.remote.ProjectPrefix(scope.Key.ProjectID), stream: scope.StreamID, bearer: bearer}
+	c.routes[id] = hostedQueryParquetRoute{catalogID: scope.CatalogID, prefix: c.remote.ProjectPrefix(scope.Key.ProjectID), stream: scope.StreamID, bearer: bearer}
 	release = func() {
 		c.mu.Lock()
 		delete(c.routes, id)
@@ -176,7 +179,7 @@ func (c *hostedQueryParquetCache) serveHTTP(w http.ResponseWriter, r *http.Reque
 	c.mu.Unlock()
 	defer c.requests.Done()
 
-	key := hostedQueryParquetKey{object: route.prefix + relative, stream: route.stream}
+	key := hostedQueryParquetKey{catalogID: route.catalogID, object: route.prefix + relative, stream: route.stream}
 	size := route.sizes[relative]
 	if value := r.Header.Get("Range"); value != "" && (!strings.HasPrefix(value, "bytes=") || strings.Contains(value, ",")) {
 		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
@@ -228,7 +231,7 @@ func (c *hostedQueryParquetCache) serveGet(w http.ResponseWriter, r *http.Reques
 		// disconnects. Keep the request deadline and worker shutdown signal.
 		deadline, _ := r.Context().Deadline()
 		ctx, cancel := context.WithDeadline(c.ctx, deadline)
-		download.status = c.download(ctx, key, size)
+		download.status = c.download(ctx, key, size, false)
 		cancel()
 		c.mu.Lock()
 		delete(c.downloads, key)
@@ -275,7 +278,11 @@ func (c *hostedQueryParquetCache) serveGet(w http.ResponseWriter, r *http.Reques
 	c.serveRemoteRange(w, r, key.object)
 }
 
-func (c *hostedQueryParquetCache) download(ctx context.Context, key hostedQueryParquetKey, size int64) int {
+func (c *hostedQueryParquetCache) projectDir(catalogID string) string {
+	return filepath.Join(c.dir, catalogID)
+}
+
+func (c *hostedQueryParquetCache) download(ctx context.Context, key hostedQueryParquetKey, size int64, wholeFile bool) int {
 	input := &s3.GetObjectInput{Bucket: aws.String(c.remote.Config.Bucket), Key: aws.String(key.object)}
 	if size <= 0 {
 		head, status := c.head(ctx, key.object)
@@ -284,7 +291,7 @@ func (c *hostedQueryParquetCache) download(ctx context.Context, key hostedQueryP
 		}
 		size, input.IfMatch = *head.ContentLength, head.ETag
 	}
-	if size == 0 || size > hostedQueryParquetObjectLimit || !c.reserve(size) {
+	if size == 0 || (!wholeFile && size > hostedQueryParquetObjectLimit) || !c.reserve(size) {
 		return 0
 	}
 	var keepReservation bool
@@ -295,7 +302,11 @@ func (c *hostedQueryParquetCache) download(ctx context.Context, key hostedQueryP
 			c.mu.Unlock()
 		}
 	}()
-	temp, err := os.CreateTemp(c.dir, ".download-")
+	localDir := c.projectDir(key.catalogID)
+	if err := os.Mkdir(localDir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return 0
+	}
+	temp, err := os.CreateTemp(localDir, ".download-")
 	if err != nil {
 		return 0
 	}
@@ -331,7 +342,7 @@ func (c *hostedQueryParquetCache) download(ctx context.Context, key hostedQueryP
 		return http.StatusBadGateway
 	}
 	digest := sha256.Sum256([]byte(key.stream + "\x00" + key.object))
-	filename := filepath.Join(c.dir, hex.EncodeToString(digest[:]))
+	filename := filepath.Join(localDir, hex.EncodeToString(digest[:]))
 	if err := os.Rename(temp.Name(), filename); err != nil {
 		return 0
 	}

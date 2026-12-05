@@ -83,12 +83,12 @@ func TestSharedOperatorAPIProvisioner(t *testing.T) {
 	reader := customerKey["token"].(string)
 	firstEvent := hostedCleanupWrite(t, serviceA, projectA, "customer A event")
 	hostedCleanupWrite(t, serviceB, projectB, "customer B event")
-	coldRead := sharedJourneyHTTP(t, b.URL, http.MethodGet, eventsA, reader, nil, nil, 200)["events"].([]any)
-	if len(coldRead) != 1 || coldRead[0].(map[string]any)["uuid"] != firstEvent {
-		t.Fatalf("cold worker did not return the event committed by the other worker: %v", coldRead)
-	}
 	sharedJourneyHTTP(t, a.URL, http.MethodGet, eventsB, reader, nil, nil, 403)
 	sharedJourneyHTTP(t, b.URL, http.MethodGet, "/api/v1/usage", reader, nil, nil, 403)
+	waitHostedRemoteQueryUUIDs(t, serviceB, func() []string {
+		rows := sharedJourneyHTTP(t, b.URL, http.MethodGet, eventsA, reader, nil, nil, 200)["events"].([]any)
+		return hostedEventUUIDs(rows)
+	}, firstEvent)
 
 	call(a.URL, http.MethodDelete, customerKeyPath+"/"+customerKey["id"].(string), "", 204)
 	for _, worker := range []*httptest.Server{a, b} {

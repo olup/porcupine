@@ -11,7 +11,21 @@ import (
 	"github.com/olup/porcupine/internal/event"
 )
 
-type analyticalProjectLease func(context.Context, string) (*ProjectLake, func(), error)
+type analyticalProject struct {
+	*ProjectLake
+	manifest *queryOwnedManifest
+}
+
+type analyticalProjectLease func(context.Context, string) (analyticalProject, func(), error)
+
+type projectLakeLease func(context.Context, string) (*ProjectLake, func(), error)
+
+func attachedProjectLease(lease projectLakeLease) analyticalProjectLease {
+	return func(ctx context.Context, project string) (analyticalProject, func(), error) {
+		p, release, err := lease(ctx, project)
+		return analyticalProject{ProjectLake: p}, release, err
+	}
+}
 
 type hostedQueryTraceKey struct{}
 
@@ -27,8 +41,8 @@ func HostedQueryPhase(ctx context.Context, phase string, engineID uint64) {
 	}
 }
 
-// HostedReader attaches only existing, initialized hosted catalogs. It never
-// creates a project, migrates its schema, or falls back to the legacy opener.
+// HostedReader reads existing hosted projects through a validated manifest or
+// a DuckLake attachment.
 type HostedReader struct {
 	store *DuckLakeStore
 }
@@ -43,7 +57,7 @@ func NewHostedReader(store *DuckLakeStore) (*HostedReader, error) {
 func (r *HostedReader) Query(ctx context.Context, project, rawSQL string, parameters map[string]string, limits QueryExecutionLimits) (AnalyticsResult, error) {
 	lease := r.leaseInteractive
 	if limits.EventSelection != nil {
-		lease = r.lease
+		lease = attachedProjectLease(r.lease)
 	}
 	return queryProject(ctx, lease, project, rawSQL, parameters, limits)
 }
@@ -128,20 +142,21 @@ func (r *HostedReader) ListEvents(ctx context.Context, project string, maxRows, 
 	}
 	defer release()
 	HostedQueryPhase(ctx, "begin_native_transaction", p.engineID)
-	tx, err := p.DB.BeginTx(ctx, nil)
+	tx, unbind, err := p.beginAnalyticalRead(ctx)
 	if err != nil {
 		return nil, DuckLakeQueryError(ctx, err)
 	}
+	defer unbind()
 	defer func() {
 		HostedQueryPhase(ctx, "native_transaction_close", p.engineID)
 		_ = tx.Rollback()
 	}()
 	HostedQueryPhase(ctx, "native_execute", p.engineID)
 	var minID, maxID int64
-	if err := tx.QueryRowContext(ctx, duckLakeListEventBoundsSQL, maxRows).Scan(&minID, &maxID); err != nil {
+	if err := tx.QueryRowContext(ctx, p.analyticalSQL(duckLakeListEventBoundsSQL), maxRows).Scan(&minID, &maxID); err != nil {
 		return nil, DuckLakeQueryError(ctx, err)
 	}
-	rows, err := tx.QueryContext(ctx, duckLakeListEventsSQL, minID, maxID, maxRows)
+	rows, err := tx.QueryContext(ctx, p.analyticalSQL(duckLakeListEventsSQL), minID, maxID, maxRows)
 	if err != nil {
 		return nil, DuckLakeQueryError(ctx, err)
 	}

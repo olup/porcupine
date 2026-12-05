@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"net/http/httptest"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -231,7 +230,7 @@ func (q *heldNativeQuery) Query(ctx context.Context, project, sql string, parame
 func TestSharedHostedCloseFlushesBehindStuckNativeQuery(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)
-	a, b := sharedNativeJourneyPairWithBuffer(t, nativeS3Fixture(t), testBufferConfig())
+	a, b := hostedDrainReaderPair(t)
 	stopHostedUsageLoops(a)
 	project, ingest := sharedJourneyProject(t, a.host.URL, defaultTenantID, "Stuck query drain")
 	other, otherIngest := sharedJourneyProject(t, a.host.URL, defaultTenantID, "Second drained project")
@@ -263,8 +262,8 @@ func TestSharedHostedCloseFlushesBehindStuckNativeQuery(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("query did not enter the simulated native call")
 	}
-	sharedJourneyNative(t, a.host.URL, ingest, `{"type":"track","message_id":"behind-stuck-query","name":"drained","actor_id":"test","timestamp":"2020-01-01T12:00:00Z"}`, 200)
-	sharedJourneyNative(t, a.host.URL, otherIngest, `{"type":"track","message_id":"other-project","name":"drained","actor_id":"test","timestamp":"2020-01-01T12:00:00Z"}`, 200)
+	first := sharedJourneyNative(t, a.host.URL, ingest, `{"type":"track","message_id":"behind-stuck-query","name":"drained","actor_id":"test","timestamp":"2020-01-01T12:00:00Z"}`, 200)
+	second := sharedJourneyNative(t, a.host.URL, otherIngest, `{"type":"track","message_id":"other-project","name":"drained","actor_id":"test","timestamp":"2020-01-01T12:00:00Z"}`, 200)
 	if snapshot := buffer.Snapshot(); snapshot.Events != 2 {
 		t.Fatal("events were not held in the buffer", snapshot)
 	}
@@ -283,11 +282,15 @@ func TestSharedHostedCloseFlushesBehindStuckNativeQuery(t *testing.T) {
 	if err := a.service.control.PingContext(t.Context()); err != nil {
 		t.Fatal("close discarded the permit keeper's PostgreSQL pool", err)
 	}
-	for scope, key := range map[string]string{project: reader, other: otherReader} {
-		observed := sharedJourneyQuery(t, b.host.URL, scope, key, "SELECT count(*) AS n FROM events WHERE event='drained'", 200)
-		if !reflect.DeepEqual(observed["result"].(map[string]any)["data"], []any{map[string]any{"n": "1"}}) {
-			t.Fatalf("drain lost a buffered event behind the stuck query: %s %v", scope, observed)
-		}
+	for _, target := range []struct {
+		project, key string
+		ack          map[string]any
+	}{{project, reader, first}, {other, otherReader, second}} {
+		want := target.ack["receipts"].([]any)[0].(map[string]any)["uuid"].(string)
+		waitHostedRemoteQueryUUIDs(t, b.service, func() []string {
+			result := sharedJourneyQuery(t, b.host.URL, target.project, target.key, "SELECT uuid FROM events WHERE event='drained'", 200)
+			return hostedEventUUIDs(result["result"].(map[string]any)["data"].([]any))
+		}, want)
 	}
 	unblock()
 	select {

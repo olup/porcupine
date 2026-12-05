@@ -18,7 +18,7 @@ import (
 )
 
 func (s *DuckLakeStore) Query(ctx context.Context, project, rawSQL string, parameters map[string]string, limits QueryExecutionLimits) (AnalyticsResult, error) {
-	return queryProject(ctx, s.LeaseProject, project, rawSQL, parameters, limits)
+	return queryProject(ctx, attachedProjectLease(s.LeaseProject), project, rawSQL, parameters, limits)
 }
 
 func queryProject(ctx context.Context, lease analyticalProjectLease, project, rawSQL string, parameters map[string]string, limits QueryExecutionLimits) (AnalyticsResult, error) {
@@ -76,6 +76,21 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 		HostedQueryPhase(ctx, "native_connection_close", p.engineID)
 		_ = conn.Close()
 	}()
+	if p.manifest != nil {
+		if statement.UsesEvents() {
+			unbind, err := p.bindQueryOwnedViews(ctx, conn, limits.TimeRange, statement.NeedsPerson(), true)
+			if err != nil {
+				return AnalyticsResult{}, DuckLakeQueryError(ctx, err)
+			}
+			defer unbind()
+			prefix = strings.ReplaceAll(prefix, "FROM main.", "FROM temp.main.")
+			if prefix == "" {
+				prefix = "WITH events AS NOT MATERIALIZED (SELECT * FROM temp.main.events) "
+			}
+		} else {
+			prefix = ""
+		}
+	}
 	var columns []AnalyticsResultColumn
 	var types []duckdb.TypeInfo
 	columnAliases := ""
@@ -282,7 +297,7 @@ func DuckLakeQueryError(ctx context.Context, err error) error {
 }
 
 func (s *DuckLakeStore) Catalog(ctx context.Context, input EventCatalogInput) (EventCatalog, error) {
-	return catalogProject(ctx, s.LeaseProject, input)
+	return catalogProject(ctx, attachedProjectLease(s.LeaseProject), input)
 }
 
 // The writers keep at most one link per anonymous_id and one profile per
@@ -308,10 +323,11 @@ func catalogProject(ctx context.Context, lease analyticalProjectLease, input Eve
 	}
 	defer release()
 	HostedQueryPhase(ctx, "begin_native_transaction", p.engineID)
-	tx, err := p.DB.BeginTx(ctx, nil)
+	tx, unbind, err := p.beginAnalyticalRead(ctx)
 	if err != nil {
 		return EventCatalog{}, DuckLakeQueryError(ctx, err)
 	}
+	defer unbind()
 	defer func() {
 		HostedQueryPhase(ctx, "native_transaction_close", p.engineID)
 		_ = tx.Rollback()
@@ -324,7 +340,7 @@ func catalogProject(ctx context.Context, lease analyticalProjectLease, input Eve
 	}
 	query += " GROUP BY event ORDER BY max(id) DESC LIMIT ? OFFSET ?"
 	HostedQueryPhase(ctx, "native_execute", p.engineID)
-	rows, err := tx.QueryContext(ctx, query, args...)
+	rows, err := tx.QueryContext(ctx, p.analyticalSQL(query), args...)
 	if err != nil {
 		return EventCatalog{}, DuckLakeQueryError(ctx, err)
 	}
@@ -353,7 +369,7 @@ func catalogProject(ctx context.Context, lease analyticalProjectLease, input Eve
 	}
 	if len(ids) > 0 {
 		HostedQueryPhase(ctx, "native_execute", p.engineID)
-		rows, err = tx.QueryContext(ctx, duckLakeCatalogDetailsSQL+strings.Repeat(",?", len(ids)-1)+") GROUP BY event", ids...)
+		rows, err = tx.QueryContext(ctx, p.analyticalSQL(duckLakeCatalogDetailsSQL)+strings.Repeat(",?", len(ids)-1)+") GROUP BY event", ids...)
 		if err != nil {
 			return EventCatalog{}, DuckLakeQueryError(ctx, err)
 		}
@@ -390,11 +406,11 @@ func catalogProject(ctx context.Context, lease analyticalProjectLease, input Eve
 	}
 	var firstID, lastID int64
 	HostedQueryPhase(ctx, "native_execute", p.engineID)
-	if err := tx.QueryRowContext(ctx, duckLakeCatalogSampleBoundsSQL, event).Scan(&firstID, &lastID); err != nil {
+	if err := tx.QueryRowContext(ctx, p.analyticalSQL(duckLakeCatalogSampleBoundsSQL), event).Scan(&firstID, &lastID); err != nil {
 		return EventCatalog{}, DuckLakeQueryError(ctx, err)
 	}
 	// Project event IDs are unique, so this interval selects the same top 1000 in this snapshot.
-	rows, err = tx.QueryContext(ctx, duckLakeCatalogSampleSQL, event, firstID, lastID)
+	rows, err = tx.QueryContext(ctx, p.analyticalSQL(duckLakeCatalogSampleSQL), event, firstID, lastID)
 	if err != nil {
 		return EventCatalog{}, DuckLakeQueryError(ctx, err)
 	}

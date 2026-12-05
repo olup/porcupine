@@ -86,7 +86,7 @@ CREATE VIEW events AS SELECT *, 'fixture-person' AS person_id FROM _pc_events_co
 	limits := DefaultQueryExecutionLimits()
 	limits.EventSelection = &EventSelectionLimits{MaxMatches: 1, PropertiesSQL: &expression}
 	limits.TimeRange = &QueryTimeRange{From: time.UnixMicro(10), To: time.UnixMicro(20)}
-	result, err := queryProject(t.Context(), lease, "test-project", predicate, parameters, limits)
+	result, err := queryProject(t.Context(), attachedProjectLease(lease), "test-project", predicate, parameters, limits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,12 +116,12 @@ CREATE VIEW events AS SELECT *, 'fixture-person' AS person_id FROM _pc_events_co
 		}
 	}
 	limits.TimeRange = nil
-	_, err = queryProject(t.Context(), lease, "test-project", predicate, parameters, limits)
+	_, err = queryProject(t.Context(), attachedProjectLease(lease), "test-project", predicate, parameters, limits)
 	var failure *apierr.Error
 	if !errors.As(err, &failure) || failure.GetStatus() != 422 || failure.Code != "event_correction_match_limit" {
 		t.Fatalf("got %v, want event_correction_match_limit", err)
 	}
-	_, err = queryProject(t.Context(), lease, "test-project", "new_properties IS NOT NULL", parameters, limits)
+	_, err = queryProject(t.Context(), attachedProjectLease(lease), "test-project", "new_properties IS NOT NULL", parameters, limits)
 	if !errors.As(err, &failure) || failure.Code != "unknown_column" {
 		t.Fatalf("got %v, want unknown_column for the correction output alias", err)
 	}
