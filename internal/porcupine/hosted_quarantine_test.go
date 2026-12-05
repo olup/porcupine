@@ -191,7 +191,9 @@ func TestDuckLakeS3SharedPostgresHostedQuarantineEvidenceGap(t *testing.T) {
 	}
 	repair()
 	waitHostedQuarantineState(t, a, func(s acceptance.BufferSnapshot) bool { return s.Events == 0 && len(s.QuarantinedProjects) == 0 })
-	assertHostedQuarantineRows(t, b, project, reader, "retained", "seed")
+	waitHostedRemoteQueryUUIDs(t, b.service, func() []string {
+		return hostedQuarantineQueryUUIDs(t, b, project, reader)
+	}, "retained", "seed")
 	waitHostedCaptureRefresh(t, b.service)
 	capture(b, "after-repair", 200)
 	waitHostedQuarantineState(t, b, func(s acceptance.BufferSnapshot) bool { return s.Events == 0 })
@@ -237,13 +239,42 @@ func waitHostedQuarantineState(t *testing.T, n *sharedJourneyNode, predicate fun
 
 func assertHostedQuarantineRows(t *testing.T, n *sharedJourneyNode, project, reader string, want ...string) {
 	t.Helper()
+	if ids := hostedQuarantineQueryUUIDs(t, n, project, reader); !slices.Equal(ids, want) {
+		t.Fatalf("query UUIDs = %v, want %v", ids, want)
+	}
+}
+
+func hostedQuarantineQueryUUIDs(t *testing.T, n *sharedJourneyNode, project, reader string) []string {
+	t.Helper()
 	result := sharedJourneyQuery(t, n.host.URL, project, reader, "SELECT uuid FROM events ORDER BY uuid", 200)
 	rows, _ := result["result"].(map[string]any)["data"].([]any)
-	var ids []string
+	return hostedEventUUIDs(rows)
+}
+
+func hostedEventUUIDs(rows []any) []string {
+	ids := make([]string, 0, len(rows))
 	for _, row := range rows {
 		ids = append(ids, row.(map[string]any)["uuid"].(string))
 	}
-	if !slices.Equal(ids, want) {
-		t.Fatalf("query UUIDs = %v, want %v", ids, want)
+	return ids
+}
+
+func waitHostedRemoteQueryUUIDs(t *testing.T, worker *Service, query func() []string, want ...string) {
+	t.Helper()
+	// Allow one catalog poll and time for manifest refresh and query execution.
+	deadline := time.NewTimer(worker.hosted.native.Config.QueryOwnedPollInterval + 10*time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		ids := query()
+		if slices.Equal(ids, want) {
+			return
+		}
+		select {
+		case <-deadline.C:
+			t.Fatalf("remote query UUIDs = %v, want %v", ids, want)
+		case <-ticker.C:
+		}
 	}
 }

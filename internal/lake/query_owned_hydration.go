@@ -114,7 +114,7 @@ func (c *queryOwnedMetadata) invalidateLocked(project string) {
 
 func (s *DuckLakeStore) awaitQueryOwnedManifest(ctx context.Context, project string) (*queryOwnedManifest, error) {
 	cache := s.queryOwned
-	for range queryOwnedHeadAttempts {
+	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -142,20 +142,18 @@ func (s *DuckLakeStore) awaitQueryOwnedManifest(ctx context.Context, project str
 		}
 		cache.mu.Lock()
 		entry = cache.projects[project]
-		ready, invalidated := cache.fresh(entry), job.invalidated
+		ready := cache.fresh(entry)
+		replaced := job.invalidated || cache.pending[project] != nil
 		cache.mu.Unlock()
 		if ready {
 			return entry.manifest, entry.err
 		}
-		if invalidated {
-			continue
-		}
-		if job.err != nil {
+		if !replaced && job.err != nil {
 			return nil, job.err
 		}
-		break
+		// A later commit can evict a successfully hydrated manifest before
+		// this waiter runs. Join the replacement under the original deadline.
 	}
-	return nil, errQueryOwnedMetadata
 }
 
 func (s *DuckLakeStore) prefetchQueryOwnedManifest(scope HostedProjectScope) {
@@ -283,6 +281,7 @@ func (s *DuckLakeStore) hydrateQueryOwnedManifest(ctx context.Context, project s
 		if wrongScope || behindCommit {
 			current := cache.projects[project]
 			if cache.fresh(current) && current.head.scope == job.scope && current.head.snapshot >= job.snapshot {
+				delete(cache.pending, project)
 				cache.mu.Unlock()
 				return
 			}
@@ -295,6 +294,7 @@ func (s *DuckLakeStore) hydrateQueryOwnedManifest(ctx context.Context, project s
 			errors.Is(entry.err, errQueryOwnedIntegrity) || errors.Is(entry.err, errQueryOwnedCapacity) {
 			job.err = cache.publishLocked(project, entry)
 		}
+		delete(cache.pending, project)
 		cache.mu.Unlock()
 		return
 	}

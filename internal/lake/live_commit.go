@@ -259,6 +259,9 @@ func (s *DuckLakeStore) commitLive(ctx context.Context, fence ProjectWriteFence,
 	if err != nil {
 		return nil, err
 	}
+	if _, committed := result.(CommittedLiveBatch); committed {
+		s.refreshQueryOwnedAfterCommit(batch.Scope)
+	}
 	return result, nil
 }
 func (s *DuckLakeStore) liveCommitTime() time.Time {

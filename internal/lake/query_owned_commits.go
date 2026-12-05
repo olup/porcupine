@@ -14,6 +14,23 @@ type queryOwnedDelta struct {
 	retired       map[int64]string
 }
 
+// A committed change without an exact file delta needs a new manifest. Clear
+// the old entry and supersede any pre-commit read before releasing the writer.
+func (s *DuckLakeStore) refreshQueryOwnedAfterCommit(scope HostedProjectScope) {
+	cache := s.queryOwned
+	if cache == nil {
+		return
+	}
+	project := scope.Key.ProjectID
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	previous := cache.projects[project]
+	cache.invalidateLocked(project)
+	if job, err := s.queueQueryOwnedHydrationLocked(project, hostedQueryHead{}, previous, time.Time{}); err == nil {
+		job.scope = scope
+	}
+}
+
 func (s *DuckLakeStore) publishQueryOwnedDelta(delta queryOwnedDelta) {
 	cache := s.queryOwned
 	if cache == nil {
@@ -27,11 +44,9 @@ func (s *DuckLakeStore) publishQueryOwnedDelta(delta queryOwnedDelta) {
 		cache.invalidateLocked(project)
 		entry = nil
 	}
-	if job := cache.pending[project]; job != nil && (job.scope != delta.scope || job.snapshot < delta.after.id) {
-		job.scope, job.snapshot = delta.scope, delta.after.id
-	}
+	cache.noteQueryOwnedDeltaLocked(project, delta)
 	if entry == nil {
-		_, _ = s.queueQueryOwnedHydrationLocked(project, hostedQueryHead{}, nil, time.Time{})
+		s.rehydrateQueryOwnedDeltaLocked(delta, nil)
 		return
 	}
 	if entry.head.snapshot >= delta.after.id {
@@ -42,7 +57,7 @@ func (s *DuckLakeStore) publishQueryOwnedDelta(delta queryOwnedDelta) {
 		return
 	}
 	if !sameQueryOwnedSnapshot(current.head.witness, delta.before) || delta.before.schemaVersion != delta.after.schemaVersion {
-		s.rehydrateQueryOwnedDeltaLocked(project, entry)
+		s.rehydrateQueryOwnedDeltaLocked(delta, entry)
 		return
 	}
 	next := *current
@@ -51,7 +66,7 @@ func (s *DuckLakeStore) publishQueryOwnedDelta(delta queryOwnedDelta) {
 	for id := range delta.retired {
 		if file, ok := next.files[id]; ok {
 			if queryOwnedMarkerTable(file.table) {
-				s.rehydrateQueryOwnedDeltaLocked(project, entry)
+				s.rehydrateQueryOwnedDeltaLocked(delta, entry)
 				return
 			}
 			next.bytes -= queryOwnedObjectBytes(file.queryOwnedObject)
@@ -64,7 +79,7 @@ func (s *DuckLakeStore) publishQueryOwnedDelta(delta queryOwnedDelta) {
 	c := directCatalog{dataPath: s.Remote.projectPath(project)}
 	for i, file := range delta.writes {
 		if queryOwnedMarkerTable(file.table.name) {
-			s.rehydrateQueryOwnedDeltaLocked(project, entry)
+			s.rehydrateQueryOwnedDeltaLocked(delta, entry)
 			return
 		}
 		table, ok := next.tables[file.table.name]
@@ -75,7 +90,7 @@ func (s *DuckLakeStore) publishQueryOwnedDelta(delta queryOwnedDelta) {
 		obj, err := queryOwnedObjectPath(&c, table, file.path, true, file.size, sql.NullString{}, false)
 		if err != nil || file.table.id != table.id || file.table.path != table.path ||
 			id >= delta.after.nextFileID || next.files[id].path != "" {
-			s.rehydrateQueryOwnedDeltaLocked(project, entry)
+			s.rehydrateQueryOwnedDeltaLocked(delta, entry)
 			return
 		}
 		newFile := queryOwnedFile{queryOwnedObject: obj, table: file.table.name, rows: file.rows}
@@ -90,14 +105,23 @@ func (s *DuckLakeStore) publishQueryOwnedDelta(delta queryOwnedDelta) {
 		next.bytes += queryOwnedObjectBytes(obj)
 	}
 	if len(next.files) > queryOwnedFileLimit || next.bytes > hostedQueryMaxMetadataBytes {
-		s.rehydrateQueryOwnedDeltaLocked(project, entry)
+		s.rehydrateQueryOwnedDeltaLocked(delta, entry)
 		return
 	}
 	updated := &queryOwnedEntry{head: next.head, manifest: &next, checked: entry.checked}
 	_ = cache.publishLocked(project, updated)
 }
 
-func (s *DuckLakeStore) rehydrateQueryOwnedDeltaLocked(project string, entry *queryOwnedEntry) {
-	delete(s.queryOwned.projects, project)
+func (c *queryOwnedMetadata) noteQueryOwnedDeltaLocked(project string, delta queryOwnedDelta) {
+	if job := c.pending[project]; job != nil && (job.scope != delta.scope || job.snapshot < delta.after.id) {
+		job.scope, job.snapshot = delta.scope, delta.after.id
+	}
+}
+
+func (s *DuckLakeStore) rehydrateQueryOwnedDeltaLocked(delta queryOwnedDelta, entry *queryOwnedEntry) {
+	cache := s.queryOwned
+	project := delta.scope.Key.ProjectID
+	delete(cache.projects, project)
 	_, _ = s.queueQueryOwnedHydrationLocked(project, hostedQueryHead{}, entry, time.Time{})
+	cache.noteQueryOwnedDeltaLocked(project, delta)
 }

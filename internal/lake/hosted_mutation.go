@@ -202,6 +202,7 @@ func (s *DuckLakeStore) CommitHostedMutation(ctx context.Context, fence ProjectW
 	if err != nil {
 		return NativeCommitEvidence{}, err
 	}
+	s.refreshQueryOwnedAfterCommit(scope)
 	return result, nil
 }
 

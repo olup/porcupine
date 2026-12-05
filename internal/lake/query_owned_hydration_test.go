@@ -25,7 +25,7 @@ func TestQueryOwnedHydrationWaitersShareJob(t *testing.T) {
 	})
 	store := &DuckLakeStore{queryOwned: cache}
 	manifest := &queryOwnedManifest{}
-	waiting := make(chan struct{}, 8)
+	waiting := make(chan struct{}, 16)
 	type result struct {
 		got *queryOwnedManifest
 		err error
@@ -43,13 +43,17 @@ func TestQueryOwnedHydrationWaitersShareJob(t *testing.T) {
 			results <- result{got, err}
 		}()
 	}
-	for range 8 {
-		select {
-		case <-waiting:
-		case <-time.After(time.Second):
-			t.Fatal("panel did not wait for hydration")
+	waitForPanels := func(count int) {
+		t.Helper()
+		for range count {
+			select {
+			case <-waiting:
+			case <-time.After(time.Second):
+				t.Fatal("panel did not wait for hydration")
+			}
 		}
 	}
+	waitForPanels(8)
 	cancelFirst()
 	select {
 	case result := <-results:
@@ -61,12 +65,23 @@ func TestQueryOwnedHydrationWaitersShareJob(t *testing.T) {
 	}
 	cache.mu.Lock()
 	job, queued := cache.pending["project"], cache.queued
+	cache.mu.Unlock()
 	if job == nil || queued != 1 {
-		cache.mu.Unlock()
 		t.Fatalf("queued %d jobs for one project", queued)
 	}
+
+	// A committed write supersedes the pending hydration. All current
+	// waiters join the replacement without getting an intermediate error.
+	store.refreshQueryOwnedAfterCommit(HostedProjectScope{Key: ProjectWriteKey{ProjectID: "project"}})
+	waitForPanels(7)
+	cache.mu.Lock()
+	replacement := cache.pending["project"]
+	if replacement == nil || replacement == job || cache.queued != 1 {
+		cache.mu.Unlock()
+		t.Fatal("panels did not share the replacement hydration")
+	}
 	err := cache.publishLocked("project", &queryOwnedEntry{manifest: manifest, checked: time.Now()})
-	job.cancel()
+	replacement.cancel()
 	cache.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)

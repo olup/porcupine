@@ -34,6 +34,8 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 	fixture := nativeS3Fixture(t)
 	dsn, wire := recordHostedPostgresWire(t, sharedPostgresDSN(t))
 	config := hostedJourneyConfig(t, dsn, fixture)
+	// This wire budget isolates capture and train publication from query hydration.
+	config.DuckLake.QueryOwnedMetadata = new(false)
 	config.AcceptanceMode = AcceptanceModeDurable
 	config.HostedLiveWriter = HostedLiveWriterDirect
 	config.DBPath = filepath.Join(t.TempDir(), "acceptance.db")
