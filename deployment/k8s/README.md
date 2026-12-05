@@ -137,9 +137,12 @@ failed acceptance requests.
   DuckDB extensions) is read-only. The journal, scratch and `/tmp` mounts are
   writable. A storage class that provisions directories without suitable write
   permissions needs an operator-prepared volume for this UID/GID.
-- Readiness uses `/readyz` so loss of the hosted lease removes the pod from
-  Service routing. Liveness uses `/healthz`, not the PostgreSQL-dependent
-  readiness endpoint. Startup allows up to three minutes to recover. The
+- Readiness uses `/readyz` so sustained loss of readiness removes the pod
+  from Service routing. Require two failed probes, each with a four-second
+  timeout: the initial benchmark used one two-second timeout and experienced
+  a transient withdrawal of its only endpoint during capture. The revised
+  probe has not been load-tested. Liveness uses `/healthz`, not the
+  PostgreSQL-dependent readiness endpoint. Startup allows up to three minutes to recover. The
   75-second termination grace includes HTTP shutdown, journal draining and
   cleanup; it is not a guarantee that every event was published.
 - The metrics listener binds to the Pod's private IP from the downward API;

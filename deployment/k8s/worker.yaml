@@ -133,8 +133,8 @@ spec:
               path: /readyz
               port: http
             periodSeconds: 5
-            timeoutSeconds: 2
-            failureThreshold: 1
+            timeoutSeconds: 4
+            failureThreshold: 2
           livenessProbe:
             httpGet:
               path: /healthz
