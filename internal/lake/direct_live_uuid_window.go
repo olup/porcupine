@@ -181,11 +181,11 @@ func directLiveIndexCTEs(incoming, guard string) string {
  snapshot_id=excluded.snapshot_id,retention_ns=excluded.retention_ns
  WHERE pc_native_direct_live_positions.snapshot_id<=excluded.snapshot_id RETURNING scope_id
 ), pruned AS (
- DELETE FROM pc_native_direct_live_uuids u USING position p
- WHERE u.scope_id=p.scope_id AND u.admitted_at<$8 AND u.ctid=ANY(ARRAY(
+ DELETE FROM pc_native_direct_live_uuids u
+ WHERE u.ctid=ANY(ARRAY(
   SELECT ctid FROM pc_native_direct_live_uuids
-  WHERE scope_id=p.scope_id AND admitted_at<$8 AND uuid<>ALL($6::bytea[]) ORDER BY admitted_at LIMIT $9
- ))
+  WHERE scope_id=(SELECT scope_id FROM position) AND admitted_at<$8 AND uuid<>ALL($6::bytea[]) ORDER BY admitted_at LIMIT $9
+ )) AND u.scope_id=(SELECT scope_id FROM position) AND u.admitted_at<$8
 ), indexed AS (
  INSERT INTO pc_native_direct_live_uuids(scope_id,uuid,admitted_at)
  ` + incoming + `
@@ -200,25 +200,31 @@ func directLiveIndexCTEs(incoming, guard string) string {
 )`
 }
 
-func pruneDirectLiveUUIDs(ctx context.Context, db interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, scope HostedProjectScope, now time.Time, limit int) (bool, error) {
-	var more bool
-	// Compute the cutoff at PostgreSQL's microsecond precision, rounding the
-	// difference down after subtracting the full nanosecond retention window.
-	err := db.QueryRowContext(ctx, `WITH position AS (
+// The uncorrelated TID arrays in both prune statements let PostgreSQL select
+// the bounded candidates once, then fetch them by TID rather than scan the
+// UUID table for a join with the position. Keep scope and expiry as delete
+// filters for concurrent-update rechecks.
+// Compute the cutoff at PostgreSQL's microsecond precision, rounding the
+// difference down after subtracting the full nanosecond retention window.
+const pruneDirectLiveUUIDsSQL = `WITH position AS (
  SELECT scope_id, $4::timestamptz - make_interval(secs => (retention_ns/1000000000)::float8)
   + interval '1 microsecond' * (($5::bigint-retention_ns%1000000000+1000000000)/1000-1000000) AS cutoff
  FROM pc_native_direct_live_positions WHERE source_id=$1 AND project_id=$2 AND stream_id=$3
 ), pruned AS (
- DELETE FROM pc_native_direct_live_uuids u USING position p
- WHERE u.scope_id=p.scope_id AND u.admitted_at<p.cutoff AND u.ctid=ANY(ARRAY(
+ DELETE FROM pc_native_direct_live_uuids u
+ WHERE u.ctid=ANY(ARRAY(
   SELECT ctid FROM pc_native_direct_live_uuids
-  WHERE scope_id=p.scope_id AND admitted_at<p.cutoff ORDER BY admitted_at LIMIT $6
- ))
+  WHERE scope_id=(SELECT scope_id FROM position) AND admitted_at<(SELECT cutoff FROM position) ORDER BY admitted_at LIMIT $6
+ )) AND u.scope_id=(SELECT scope_id FROM position) AND u.admitted_at<(SELECT cutoff FROM position)
  RETURNING 1
 )
-SELECT count(*)=$6 FROM pruned`, directCatalogArgs([]any{
+SELECT count(*)=$6 FROM pruned`
+
+func pruneDirectLiveUUIDs(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, scope HostedProjectScope, now time.Time, limit int) (bool, error) {
+	var more bool
+	err := db.QueryRowContext(ctx, pruneDirectLiveUUIDsSQL, directCatalogArgs([]any{
 		scope.Key.SourceID, scope.Key.ProjectID, scope.StreamID, now.Truncate(time.Second), now.Nanosecond(), limit,
 	})...).Scan(&more)
 	return more, err
