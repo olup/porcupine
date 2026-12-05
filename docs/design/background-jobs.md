@@ -4,7 +4,7 @@ Status: proposed design, not a released API. Written on 5 December 2026 against 
 
 ## Decision in one paragraph
 
-The hosted worker keeps three duties: capture, publication trains and interactive queries. Everything else that reads or rewrites large amounts of data runs as **jobs**: compaction, imports, asynchronous exports, layout backfills and object cleanup. A job is the same `porcupine` binary started with a job subcommand. It claims one small, resumable unit from PostgreSQL, prepares its output without holding any project lock, and installs it with an optimistic commit: the existing project write fence is taken only once the data is ready, for a short validation of what changed and the catalog commit. Compaction works per **project and time period**, so data on S3 ends up in time-bounded, sorted, typed files, in the spirit of ClickHouse's MergeTree, Druid segments and Cassandra's time-window compaction, written in Go around DuckDB. Self-hosting stays complete: a built-in launcher runs the same jobs locally; a hosted control plane may launch them elsewhere on demand.
+The hosted worker keeps three duties: capture, publication trains and interactive queries. Everything else that reads or rewrites large amounts of data runs as **jobs**: compaction, imports, asynchronous exports, layout backfills and object cleanup. A job is the same `porcupine` binary started with a job subcommand. It claims one small, resumable unit from PostgreSQL, prepares its output without holding any project lock, and installs it with an optimistic commit: the existing project write fence is taken only once the data is ready, for a short validation of what changed and the catalog commit. Compaction works per **project and time period**, so data on S3 ends up in time-bounded, sorted, typed files, in the spirit of ClickHouse's MergeTree, Druid segments and Cassandra's time-window compaction, written in Go around DuckDB. Roles are optional: by default one process runs everything, which suits a small node; jobs can also run on separate runners started by any orchestrator.
 
 ## Why: what the bench measured
 
@@ -23,13 +23,13 @@ All numbers come from the OVH bench (worker d2-4: 2 vCPU, 2 GiB service cgroup, 
 
 Visibility: a p95 of about 27 s on a heavily loaded worker is acceptable (bound 30 s, 60 s at most). A lightly loaded worker should publish faster. Trains stay on the worker; see [Publication cadence](#publication-cadence).
 
-## Roles
+## Responsibilities
 
 | Role | Runs | Never does |
 | --- | --- | --- |
 | Worker | Capture into the SQLite journal, publication trains (L0 files), interactive queries, the job scheduler's cheap triggers | Rewrites of existing files, imports, exports, cleanup scans |
 | Job runner | Claimed units of compaction, import, export, backfill, cleanup | Capture, queries |
-| Launcher | Starts runners when the queue is non-empty and stops them when it drains | Data work |
+| Launcher | Starts runners when the queue is non-empty and stops them when it drains (the colocated child process, or an external orchestrator) | Data work |
 | PostgreSQL | Job queue, unit leases, period claims, DuckLake catalog, fences | Event payloads |
 
 A runner is stateless apart from a scratch directory. Any runner can take any unit; there are no fixed owners. Runners never accept HTTP traffic.
@@ -147,16 +147,39 @@ Expected bound: preparation CPU and the 30 MB/s upload link. Compacted output is
 
 Export jobs (`export_jobs` in PostgreSQL) and scheduled SQL pipelines currently share query permits on the worker. They move to runners: pin a reconciled snapshot, stream the query with the same SQL policy and project scope, publish through the existing manifest, cursor and usage rules. Interactive queries stop competing with long exports.
 
-## Placement and self-hosting
+## Roles and placement
 
-| Deployment | Launcher | Runners |
-| --- | --- | --- |
-| Standalone | In-process runner, same job code | Low priority inside the single process |
-| Self-hosted, one VM | Built-in: the server spawns `porcupine job run` subprocesses | Separate cgroup with lower CPU weight, so capture keeps priority |
-| Self-hosted, several VMs | Built-in on any node, or `porcupine job run` as its own service | Any node |
-| Hosted | The control plane watches queue depth through the operator API and starts runner containers or VMs, scaling to zero | Dedicated runners; their own S3 bandwidth |
+One binary, optional roles. A process runs whichever roles it is given; by default it runs all of them, so a small node with little activity does capture, queries, compaction, imports and exports by itself.
 
-The job queue contract (unit kinds, lease semantics, commit rules) is documented so an external launcher can replace the built-in one, following [control-plane contracts](control-plane-contracts.md): when replaced, the built-in launcher is disabled; no hosted-only hook.
+```sh
+porcupine serve                                # all roles (default)
+porcupine serve --roles capture,query          # worker that leaves background work to others
+porcupine serve --roles jobs                   # dedicated runner
+porcupine job run --kinds compact --until-idle # one-shot runner: claims units, exits when the queue is empty
+```
+
+- `--roles` takes any combination of `capture`, `query` and `jobs`. `PORCUPINE_JOB_KINDS` narrows the job kinds a process claims (`compact`, `import`, `export`, `backfill`, `cleanup`), with a concurrency setting.
+- Every process registers its roles with its existing incarnation lease, so the operator API shows which nodes run which roles.
+- The queue and the optimistic commit behave the same wherever a unit runs: placement is a deployment choice, not a code path.
+
+**Colocated jobs.** When `jobs` runs next to `capture`, the process starts the job role as a child process of the same binary with a lower CPU priority (`nice` or a lower cgroup CPU weight) and its own memory limit, so a large merge can neither take capture's memory nor crash it. In-process goroutines cannot be CPU-limited, which is what #253 ran into. The colocated runner stops claiming new units while capture shows pressure (buffer filling, CPU pressure stall, long trains), generalizing today's yield to waiting live flushes (#220). Under sustained load compaction lags; that lag is the signal to add a runner elsewhere.
+
+| Deployment | Roles |
+| --- | --- |
+| Standalone, small self-hosted node | One process, all roles; jobs in a low-priority child process |
+| Self-hosted, several nodes | Any mix: all roles everywhere, or workers without `jobs` plus one or more runners |
+| Hosted | Workers with `capture,query`; runners with `jobs`, started on demand and stopped when idle |
+
+**Plugging into an external orchestrator is an open question.** The runner is pull-based: it only needs PostgreSQL and S3, claims units, and can exit when the queue is empty (`--until-idle`). The worker exposes the backlog (pending units per kind, oldest pending age, active files per project) through the operator API and metrics. That is enough for several integrations, none chosen yet:
+
+| Orchestrator | Possible integration |
+| --- | --- |
+| Kubernetes | A runner Deployment scaled on the backlog metric (for example KEDA with a Prometheus or PostgreSQL trigger), or one Kubernetes Job per burst of work running `porcupine job run --until-idle` |
+| Nomad, ECS, other schedulers | Batch jobs or services running the same command, scaled on the same metric |
+| Plain VMs | A systemd service or timer running `porcupine job run --until-idle` |
+| Porcupine's commercial control plane | Starts runner containers or VMs from the operator API's backlog, scaling to zero |
+
+The queue contract (unit kinds, lease semantics, commit rules, backlog metrics) is documented so any of these can replace the built-in colocated runner, following [control-plane contracts](control-plane-contracts.md): no hosted-only hook, and the built-in runner can be disabled per node by leaving `jobs` out of its roles.
 
 ## PostgreSQL budget
 
@@ -178,7 +201,7 @@ The job queue contract (unit kinds, lease semantics, commit rules) is documented
 
 ## Phases
 
-1. **Queue, runner and launcher; move today's compaction off the worker** unchanged in logic, per period. Gate: capture ≥ 99.9 % with compaction running on another VM, active files stable over an hour, PostgreSQL within budget.
+1. **Queue, `--roles` and the jobs role (colocated child process with back-off, and dedicated runner); move today's compaction onto it** unchanged in logic, per period. Gate: capture ≥ 99.9 % with compaction running on another VM and with it colocated as a child process, active files stable over an hour, PostgreSQL within budget.
 2. **Time-tiered layout and typed columns in compaction; owned path maps property access to typed columns.** Gate: the single reference query on `year-1` meets 7 d / 30 d ≤ 300 ms warm, 1 year ≤ 1 s warm; parity tests on every public SQL relation.
 3. **Imports through period jobs.** Gate: 90 M events in under 30 minutes, exact counts, identity parity with the current importer, capture unaffected.
 4. **Exports and scheduled pipelines on runners.**
@@ -189,6 +212,7 @@ The job queue contract (unit kinds, lease semantics, commit rules) is documented
 1. Typed-key selection: per project, from which statistics, recomputed when; behaviour when a key's type changes (column keeps the majority type, other values stay JSON-only, or the column is text).
 2. Sort key inside files: `(event, event_time)` or `(event, person bucket, event_time)`; measure on funnels and retention.
 3. Thresholds: L1 trigger, small-project merge size, period sizes for very large projects (split a month by event range?).
-4. Runner placement on a single self-hosted VM: is a lower-weight cgroup enough to keep capture at ≥ 99.9 %?
+4. Colocated runner on a single node: is a lower-priority child process with back-off enough to keep capture at ≥ 99.9 %?
+7. External orchestration: which integration to document first (Kubernetes with KEDA, one-shot jobs, systemd), and which backlog metric drives scaling.
 5. Deletion and mutation requests: rewrite the affected periods as `backfill` units, or keep DuckDB's delete files until the next period merge.
 6. Standalone mode: keep compaction in-process with the same unit code, or keep its current SQLite-era path.
