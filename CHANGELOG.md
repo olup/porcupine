@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 0.33.1
+
+- Hosted flush trains keep committing on large catalogs. Live UUID pruning now deletes bounded candidates by tuple ID instead of joining the window table. After PostgreSQL refreshed its statistics, the earlier plan could trigger JIT compilation costing about 54 ms per project, so a 100-project train exceeded its five-second commit deadline and clients received retry responses. The bounded statement measured 0.231 ms. If you cannot upgrade immediately, set `jit = off` for the Porcupine database. [PR #262](https://github.com/olup/porcupine/pull/262)
+- Compaction writes ZSTD-compressed Parquet with dictionaries only on low-cardinality columns. Flush trains keep their previous encoding because compressing on the capture path cost worker CPU. On a 100-million-event fixture, compacted event files fell from 221.9 to 109.6 bytes per event. [PR #256](https://github.com/olup/porcupine/pull/256) · [Parquet layout proposal](docs/design/parquet-layout.md)
+- Hosted queries read compacted Parquet through cached column ranges in aligned 1 MiB blocks and stage small files whole. [PR #259](https://github.com/olup/porcupine/pull/259)
+- No migrations. The public SQL contract and standalone schemas are unchanged. Drain and restart the hosted fleet. [Upgrade from v0.33.0](docs/hosting.md#upgrade-from-v0330)
+
+### OVH benchmark measurements
+
+Each arm ran once on a two-vCPU worker with a 2 GiB cgroup limit, a separate PostgreSQL VM and OVH S3, on a seed of 106.9 million events across 103 projects, including three large projects. Compaction was active.
+
+| Workload | Before #262 | With #262 |
+| --- | ---: | ---: |
+| Silent capture acknowledged by cutoff | 33.00% | 99.925% |
+| Capture under two scheduled queries/s | 67.38% | 99.757% |
+| Train commits at the five-second deadline under queries | repeated | 0 |
+| Successful query p50 under two queries/s | 223 ms | 223 ms |
+
+On the largest 2-million-event project over 90 days, a cold daily trend that previously failed completed in 13.0 s through range reads, and its warm repeat took 0.82 s with no new S3 bytes. These are single runs, not throughput guarantees.
+
 ## 0.33.0
 
 - Hosted interactive SQL, catalog, and profile queries use validated worker-owned file manifests and local Parquet by default when the Parquet cache is enabled. Once a manifest is ready, even a cold native query engine opens without a DuckLake attachment or PostgreSQL read. Concurrent first reads share hydration. Local commits update or refresh their manifest, and other workers reconcile at the live flush interval. Unsupported layouts and capacity limits fall back to DuckLake per project. Set `PORCUPINE_DUCKLAKE_QUERY_OWNED_METADATA=false` to use the DuckLake reader for every project. [Hosted query caches](docs/reference/shared-deployment.md#hosted-query-caches) · [PR #251](https://github.com/olup/porcupine/pull/251)

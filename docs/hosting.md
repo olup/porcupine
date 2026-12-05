@@ -1,6 +1,6 @@
 # Host Porcupine
 
-Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.33.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
+Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.33.1). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
 
 <a id="choose-a-storage-mode"></a>
 
@@ -63,6 +63,16 @@ Review [persistent storage and memory settings](reference/hosting-options.md#per
 ## Upgrade
 
 Follow the steps for your installed version.
+
+### Upgrade from v0.33.0
+
+v0.33.1 applies no migrations. The control schemas, native registry, worker journals, and public SQL contract are unchanged. Restart standalone instances on the new image.
+
+It fixes hosted capture slowing down on large catalogs: after PostgreSQL refreshed its statistics, the live UUID pruning in each flush train could cost about 54 ms per project and push the train past its five-second commit deadline, so clients received retry responses. If you cannot upgrade immediately, turn off PostgreSQL JIT compilation for the Porcupine database (`ALTER DATABASE <name> SET jit = off`); new connections apply it.
+
+Compaction now writes ZSTD-compressed Parquet with dictionaries only on low-cardinality columns. Flush trains keep their previous encoding. Readers of earlier versions read both. Hosted queries read compacted files through cached 1 MiB column ranges and stage small files whole. [Hosted query caches](reference/shared-deployment.md#hosted-query-caches)
+
+Drain and restart the hosted fleet as for v0.33.0: pause producers, drain every worker, stop the fleet, take a recovery point, start v0.33.1 on the same storage and journal volumes, and verify readiness, ingestion and query visibility before restoring traffic. To return to v0.33.0, drain and stop the fleet and restart on the previous image with the same storage.
 
 ### Upgrade from v0.32.0
 
