@@ -78,7 +78,11 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 	}()
 	if p.manifest != nil {
 		if statement.UsesEvents() {
-			unbind, err := p.bindQueryOwnedViews(ctx, conn, limits.TimeRange, statement.NeedsPerson(), true)
+			var event *string
+			if selection == nil {
+				event = statement.RequiredEvent()
+			}
+			unbind, err := p.bindQueryOwnedViewsForEvent(ctx, conn, limits.TimeRange, event, statement.NeedsPerson(), true)
 			if err != nil {
 				return AnalyticsResult{}, DuckLakeQueryError(ctx, err)
 			}

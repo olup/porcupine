@@ -45,7 +45,7 @@ func TestDuckLakeS3SharedPostgresQueryOwnedFallback(t *testing.T) {
 	}
 	limits := DefaultQueryExecutionLimits()
 	limits.Timeout = 15 * time.Second
-	read := func(project string, want int, owned bool) {
+	read := func(project string, want int, owned, ranged bool) {
 		t.Helper()
 		var trace queryOwnedRound7Trace
 		got, err := reader.Query(WithHostedQueryTrace(ctx, trace.mark), project,
@@ -54,30 +54,28 @@ func TestDuckLakeS3SharedPostgresQueryOwnedFallback(t *testing.T) {
 			string(got.Data[0]["total"]) != fmt.Sprintf("\"%d\"", want) {
 			t.Fatalf("read %s: %v, error %v, phases %v", project, got.Data, err, trace.phases)
 		}
-		if trace.has("query_owned_bind") != owned || trace.has("query_owned_metadata_fallback") == owned {
+		if trace.has("query_owned_bind") != owned || trace.has("query_owned_metadata_fallback") == owned || trace.has("query_owned_range") != ranged {
 			t.Fatalf("read %s reached the wrong reader: %v", project, trace.phases)
 		}
 	}
-	read(small, 120, true)
-	read(large, largeRows, false)
+	read(small, 120, true, false)
+	read(large, largeRows, true, true)
 
 	writeQueryOwnedRound7(t, ctx, writer, small, "CALL ducklake_set_option('lake','data_inlining_row_limit','1')")
 	if err := store.refreshQueryOwnedMetadata(ctx); err != nil {
 		t.Fatal(err)
 	}
-	read(small, 120, false)
+	read(small, 120, false, false)
 	writeQueryOwnedRound7(t, ctx, writer, small, "CALL ducklake_set_option('lake','data_inlining_row_limit','0')")
 	if err := store.refreshQueryOwnedMetadata(ctx); err != nil {
 		t.Fatal(err)
 	}
-	read(small, 120, true)
+	read(small, 120, true, false)
 
 	var metrics strings.Builder
 	registry.Write(&metrics, nil)
-	for _, reason := range []string{"parquet_cache_capacity", "unsupported_layout"} {
-		sample := fmt.Sprintf(`porcupine_hosted_query_owned_fallbacks_total{profile="hosted",reason=%q} 1`, reason)
-		if !strings.Contains(metrics.String(), sample+"\n") {
-			t.Fatalf("missing fallback metric %s in %s", sample, metrics.String())
-		}
+	sample := `porcupine_hosted_query_owned_fallbacks_total{profile="hosted",reason="unsupported_layout"} 1`
+	if !strings.Contains(metrics.String(), sample+"\n") || strings.Contains(metrics.String(), `reason="parquet_cache_capacity"} 1`) {
+		t.Fatalf("unexpected fallback metrics: %s", metrics.String())
 	}
 }

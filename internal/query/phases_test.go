@@ -51,7 +51,7 @@ func TestQueryOwnedMetadataPhaseTiming(t *testing.T) {
 	}{
 		{"none", []string{"query_owned_metadata_unavailable"}},
 		{"warm", []string{"query_owned_metadata_hit", "query_owned_bind", "native_execute"}},
-		{"cold", []string{"query_owned_metadata_hit", "engine_open", "query_owned_bind", "native_execute"}},
+		{"cold", []string{"query_owned_metadata_hit", "engine_open", "query_owned_bind", "query_owned_range", "native_execute"}},
 	} {
 		t.Run(test.engine, func(t *testing.T) {
 			t.Parallel()

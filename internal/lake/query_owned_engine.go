@@ -29,11 +29,6 @@ func (r *HostedReader) leaseInteractive(ctx context.Context, project string) (an
 			return analyticalProject{}, nil, err
 		}
 	}
-	// DuckDB's local views pin all their files together. Keep the streamable
-	// DuckLake path available for projects that cannot fit on this worker.
-	if !manifest.fitsParquetCache(r.store.queryParquet.maxBytes) {
-		return r.leaseQueryOwnedFallback(ctx, project, queryOwnedFallbackParquetCapacity)
-	}
 	HostedQueryPhase(ctx, "query_owned_metadata_hit", 0)
 	HostedQueryPhase(ctx, "engine_lease", 0)
 	// The engine holds no catalog state. A query binds its own immutable
@@ -54,34 +49,13 @@ func (r *HostedReader) leaseQueryOwnedFallback(ctx context.Context, project stri
 	return attachedProjectLease(r.leaseDuckLakeQuery)(ctx, project)
 }
 
-func (m *queryOwnedManifest) fitsParquetCache(remaining int64) bool {
-	for _, file := range m.files {
-		if file.size > remaining {
-			return false
-		}
-		remaining -= file.size
-		for _, ref := range file.deletes {
-			if ref.size > remaining {
-				return false
-			}
-			remaining -= ref.size
-		}
-	}
-	return true
-}
-
 func (s *DuckLakeStore) prepareQueryOwnedEngine(ctx context.Context, p *ProjectLake) (*ProjectLake, error) {
 	p.query.owned = true
 	if err := os.MkdirAll(p.directory, 0700); err != nil {
 		return nil, err
 	}
-	catalogID := SharedNativeCatalogID(s.Config.SharedSourceID, p.projectID)
-	localDir := s.queryParquet.projectDir(catalogID)
-	if err := os.MkdirAll(localDir, 0700); err != nil {
-		return nil, err
-	}
-	dsn := fmt.Sprintf("?async_threads=0&threads=%d&memory_limit=%dMiB&"+noExtensionAutoload, s.Config.Threads, s.Config.MemoryLimitMB)
-	db, err := openDuckDB(ctx, dsn)
+	dsn := fmt.Sprintf("?async_threads=1&threads=%d&memory_limit=%dMiB&"+noExtensionAutoload, s.Config.Threads, s.Config.MemoryLimitMB)
+	db, err := openDuckDB(ctx, dsn, "httpfs")
 	if err != nil {
 		return nil, err
 	}
@@ -89,13 +63,11 @@ func (s *DuckLakeStore) prepareQueryOwnedEngine(ctx context.Context, p *ProjectL
 	db.SetMaxOpenConns(4)
 	for _, statement := range []string{
 		"LOAD parquet",
+		"LOAD httpfs",
 		"SET allow_persistent_secrets=false",
 		"SET TimeZone='UTC'",
 		"SET temp_directory=" + LakeLiteral(filepath.Join(p.directory, "temp")),
 		"SET max_temp_directory_size='256MiB'",
-		"SET allowed_directories=[" + LakeLiteral(localDir+string(os.PathSeparator)) + "," + LakeLiteral(p.directory+string(os.PathSeparator)) + "]",
-		"SET enable_external_access=false",
-		"SET lock_configuration=true",
 	} {
 		if _, err := db.ExecContext(ctx, statement); err != nil {
 			_ = p.close()
@@ -103,4 +75,33 @@ func (s *DuckLakeStore) prepareQueryOwnedEngine(ctx context.Context, p *ProjectL
 		}
 	}
 	return p, nil
+}
+
+// The speculative engine has no routes or project credentials. Attach and
+// seal it only when the foreground query has acquired project activity.
+func (s *DuckLakeStore) attachQueryOwnedEngine(ctx context.Context, p *ProjectLake, scope HostedProjectScope) error {
+	localDir := s.queryParquet.projectDir(scope.CatalogID)
+	if err := os.MkdirAll(localDir, 0700); err != nil {
+		return err
+	}
+	dataPath, bearer, revoke, err := s.queryParquet.registerOwned(scope)
+	if err != nil {
+		return err
+	}
+	p.query.revoke, p.query.ownedDataPath = revoke, dataPath
+	for _, statement := range []string{
+		"SET GLOBAL http_proxy=''",
+		"SET GLOBAL http_retries=0",
+		fmt.Sprintf("SET GLOBAL http_timeout=%d", s.Remote.Config.RequestTimeoutSeconds),
+		"CREATE SECRET pc_query_parquet (TYPE http, SCOPE " + LakeLiteral(dataPath) + ", BEARER_TOKEN " + LakeLiteral(bearer) + ")",
+		"SET allowed_directories=[" + LakeLiteral(localDir+string(os.PathSeparator)) + "," + LakeLiteral(p.directory+string(os.PathSeparator)) + "," + LakeLiteral(dataPath) + "]",
+		"SET enable_external_access=false",
+		"SET lock_configuration=true",
+	} {
+		if _, err := p.DB.ExecContext(ctx, statement); err != nil {
+			// The credential used to configure the HTTP route is not diagnostic data.
+			return errQueryOwnedMetadata
+		}
+	}
+	return nil
 }
