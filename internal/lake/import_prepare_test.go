@@ -39,6 +39,18 @@ func TestDuckLakeS3SharedPostgresPreparedImportCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer prepared.Release()
+	// A runner that stops before upload has allocated no immutable data
+	// objects or catalog entries. Reconstruct the same logical unit.
+	prepared.Release()
+	var staged int
+	if err := a.SharedCatalog.QueryRowContext(ctx, `SELECT count(*) FROM pc_native_direct_uploads WHERE source_id=$1 AND project_id=$2`, key.SourceID, key.ProjectID).Scan(&staged); err != nil || staged != 0 {
+		t.Fatal("pre-upload interruption left direct upload intents", staged, err)
+	}
+	prepared, err = a.PrepareImportChunk(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.Release()
 	var eventFiles int
 	for _, f := range prepared.files {
 		if f.table.name != "current_events" {
@@ -73,7 +85,42 @@ func TestDuckLakeS3SharedPostgresPreparedImportCommit(t *testing.T) {
 	if err := a.AdvanceWriteFence(ctx, fence); err != nil {
 		t.Fatal(err)
 	}
-	proof, err := a.CommitPreparedImportChunk(ctx, owner, fence, prepared, nil)
+	// The real snapshot transaction fails after the immutable PUTs. Its
+	// abandoned keys stay owned by the upload ledger, not the event catalog.
+	schema := SharedNativeSchema(scope.CatalogID)
+	if _, err := a.SharedCatalog.ExecContext(ctx, `CREATE FUNCTION `+schema+`.reject_import_install() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected import install interruption'; END $$;
+CREATE TRIGGER reject_import_install BEFORE INSERT ON `+schema+`.ducklake_snapshot FOR EACH ROW EXECUTE FUNCTION `+schema+`.reject_import_install()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.CommitPreparedImportChunk(ctx, owner, fence, prepared, nil); err == nil {
+		t.Fatal("injected snapshot failure did not stop import")
+	}
+	if _, err := a.SharedCatalog.ExecContext(ctx, `DROP TRIGGER reject_import_install ON `+schema+`.ducklake_snapshot; DROP FUNCTION `+schema+`.reject_import_install()`); err != nil {
+		t.Fatal(err)
+	}
+	var uploaded int
+	if err := a.SharedCatalog.QueryRowContext(ctx, `SELECT count(*) FROM pc_native_direct_uploads WHERE source_id=$1 AND project_id=$2 AND state='uploaded'`, key.SourceID, key.ProjectID).Scan(&uploaded); err != nil || uploaded == 0 {
+		t.Fatal("failed install lost ownership of uploaded objects", uploaded, err)
+	}
+	page, err := b.PendingNativeEffects(ctx, scope, 0, 1)
+	if err != nil || page.NativeHighWater != 0 || len(page.Evidence) != 0 {
+		t.Fatal("failed install recorded a native proof", page, err)
+	}
+	prepared.Release()
+	if err := owner.Release(); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err = b.PrepareImportChunk(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.Release()
+	owner = acquireFenceSession(t, coordinator, key)
+	fence = owner.Fence(scope.StreamID)
+	if err := b.AdvanceWriteFence(ctx, fence); err != nil {
+		t.Fatal(err)
+	}
+	proof, err := b.CommitPreparedImportChunk(ctx, owner, fence, prepared, nil)
 	if err != nil || proof.Import.Delta.Accepted != 2 || proof.Import.Delta.Duplicates != 1 || proof.Import.Rows[0].EventID != proof.Import.Rows[2].EventID {
 		t.Fatalf("prepared import outcome: %+v (%v)", proof, err)
 	}
