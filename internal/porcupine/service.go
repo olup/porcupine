@@ -76,6 +76,7 @@ type Config struct {
 
 	// Zero values select the hosted defaults.
 	HostedFlushInterval    time.Duration
+	HostedAdaptiveFlush    bool
 	HostedFlushConcurrency int
 
 	HostedLiveWriter      HostedLiveWriter

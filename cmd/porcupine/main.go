@@ -249,6 +249,13 @@ func (s settings) serviceConfig() (string, porcupine.Config, error) {
 			return "", porcupine.Config{}, errors.New("PORCUPINE_ACCEPTANCE_FLUSH_INTERVAL must be a positive duration")
 		}
 	}
+	var adaptiveFlush bool
+	if raw := s.get("PORCUPINE_ACCEPTANCE_ADAPTIVE_FLUSH"); raw != "" {
+		adaptiveFlush, err = strconv.ParseBool(raw)
+		if err != nil {
+			return "", porcupine.Config{}, errors.New("PORCUPINE_ACCEPTANCE_ADAPTIVE_FLUSH must be true or false")
+		}
+	}
 	var flushConcurrency int
 	if raw := s.get("PORCUPINE_HOSTED_FLUSH_CONCURRENCY"); raw != "" {
 		flushConcurrency, err = strconv.Atoi(raw)
@@ -268,6 +275,7 @@ func (s settings) serviceConfig() (string, porcupine.Config, error) {
 		Profile:                porcupine.DeploymentProfile(s.get("PORCUPINE_PROFILE")),
 		AcceptanceMode:         porcupine.AcceptanceMode(s.get("PORCUPINE_ACCEPTANCE_MODE")),
 		HostedFlushInterval:    flushInterval,
+		HostedAdaptiveFlush:    adaptiveFlush,
 		HostedFlushConcurrency: flushConcurrency,
 		HostedLiveWriter:       porcupine.HostedLiveWriter(s.get("PORCUPINE_HOSTED_LIVE_WRITER")),
 		HostedLiveDedupWindow:  dedupWindow,

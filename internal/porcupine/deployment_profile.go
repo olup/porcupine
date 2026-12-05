@@ -25,6 +25,9 @@ const (
 const DefaultHostedLiveWriter = HostedLiveWriterDirect
 
 func validateDeploymentProfile(c Config) error {
+	if c.HostedAdaptiveFlush && (c.Profile != ProfileHosted || c.AcceptanceMode != AcceptanceModeDurable || c.HostedLiveWriter == HostedLiveWriterDuckDB) {
+		return errors.New("acceptance.adaptive_flush requires hosted durable acceptance and the direct writer")
+	}
 	switch c.Profile {
 	case "", ProfileStandalone:
 		if c.HostedFlushInterval != 0 {

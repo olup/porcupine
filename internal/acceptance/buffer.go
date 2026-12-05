@@ -94,7 +94,7 @@ type BufferConfig struct {
 	TraceFlushes                            bool
 	// MaxProjects limits admission for the single-project writer.
 	MaxProjects int
-	// FlushGroup runs the hosted direct writer at a fixed worker cadence.
+	// FlushGroup runs the hosted direct writer at a worker cadence.
 	FlushGroup *FlushGroupConfig
 	// ClassifyFlushError returns a quarantine code or a code for a request rejected before commit.
 	ClassifyFlushError func(error) (projectCode, requestCode string)
@@ -528,7 +528,7 @@ func (b *Buffer) run() {
 	flushEvents := min(b.config.FlushEvents, max(1, b.config.ProjectMaxEvents/3))
 	var groups groupedSchedule
 	if b.config.FlushGroup != nil {
-		groups.nextTick = b.config.Clock().Add(b.config.FlushInterval)
+		b.resetGroupTimer(b.config.Clock(), &groups)
 	}
 	for {
 		b.mu.Lock()

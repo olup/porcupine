@@ -204,6 +204,217 @@ func TestGroupedFlushThresholdsBoardWaitingProjects(t *testing.T) {
 	}
 }
 
+func TestGroupedFlushAdaptiveCadence(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c := testBufferConfig()
+		c.FlushInterval = 30 * time.Second
+		c.MaxEvents, c.ProjectMaxEvents = 100, 100
+		c.TraceFlushes = true
+		start := time.Now()
+		lastSample, cpu := start, time.Second
+		busy := false
+		departures := make(chan FlushDeparture, 4)
+		c.FlushGroup = &FlushGroupConfig{
+			MaxBytes: c.MaxBytes, MaxDuration: time.Second,
+			AdaptiveCPUTime: func() (time.Duration, int) {
+				elapsed := time.Since(lastSample)
+				lastSample = time.Now()
+				if busy {
+					cpu += elapsed * 2
+				} else {
+					cpu += elapsed / 4
+				}
+				return cpu, 2
+			},
+			Writer: func(ctx context.Context, batches []FlushBatch) []error {
+				departures <- *LiveFlushBoarding(ctx).Departure
+				return make([]error, len(batches))
+			},
+		}
+		b := newTestBuffer(t, c, unexpectedSingleFlush(t))
+		synctest.Wait()
+		for _, tc := range []struct {
+			name     string
+			events   int
+			cpuBusy  bool
+			interval time.Duration
+		}{
+			{"light", 1, false, 5 * time.Second},
+			{"busy capture", 5, false, 30 * time.Second},
+			{"busy worker CPU", 1, true, 30 * time.Second},
+			{"back to light", 1, false, 5 * time.Second},
+		} {
+			busy = tc.cpuBusy
+			acceptGroupedTestBatch(t, b, "a", tc.events)
+			time.Sleep(tc.interval - time.Nanosecond)
+			synctest.Wait()
+			if len(departures) != 0 {
+				t.Fatalf("%s departed early", tc.name)
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			if len(departures) != 1 {
+				t.Fatalf("%s had %d departures", tc.name, len(departures))
+			}
+			if got := <-departures; got.Trigger != groupTimer || got.Interval != tc.interval {
+				t.Fatalf("%s departure = %+v, want timer %s", tc.name, got, tc.interval)
+			}
+		}
+		if err := b.Drain(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestGroupedFlushAdaptiveTimerGate(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		maxInterval time.Duration
+		events      int
+		bytes       int64
+		cpuTime     time.Duration
+		recentCycle time.Duration
+		want        time.Duration
+	}{
+		{"light", 30 * time.Second, 500, 1 << 20, time.Second, time.Second, 5 * time.Second},
+		{"large events", 30 * time.Second, 500, 4 << 20, time.Second, time.Second, 30 * time.Second},
+		{"many events", 30 * time.Second, 5000, 1 << 20, time.Second, time.Second, 30 * time.Second},
+		{"CPU busy", 30 * time.Second, 500, 1 << 20, 6 * time.Second, time.Second, 30 * time.Second},
+		{"CPU unavailable", 30 * time.Second, 500, 1 << 20, 0, time.Second, 30 * time.Second},
+		{"slow previous train", 30 * time.Second, 500, 1 << 20, time.Second, 5 * time.Second, 30 * time.Second},
+		{"short configured max", 3 * time.Second, 5000, 4 << 20, 6 * time.Second, time.Second, 3 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := testBufferConfig()
+			c.FlushInterval = tc.maxInterval
+			start := time.Now()
+			cpu := time.Second
+			c.FlushGroup = &FlushGroupConfig{MaxBytes: c.MaxBytes, AdaptiveCPUTime: func() (time.Duration, int) {
+				return cpu, 2
+			}}
+			b := &Buffer{config: c, events: tc.events, bytes: tc.bytes}
+			s := groupedSchedule{recentCycle: tc.recentCycle}
+			b.resetGroupTimer(start, &s)
+			cpu += tc.cpuTime
+			if tc.cpuTime == 0 {
+				cpu = 0
+			}
+			now := start.Add(min(minAdaptiveFlushInterval, tc.maxInterval))
+			due := b.adaptiveGroupTimerDue(now, &s)
+			if due != (tc.want <= now.Sub(start)) || s.interval != tc.want || !s.nextTick.Equal(start.Add(tc.want)) {
+				t.Fatalf("adaptive due=%v, interval=%s, next=%s, want departure at %s", due, s.interval, s.nextTick.Sub(start), tc.want)
+			}
+			if !b.adaptiveGroupTimerDue(start.Add(tc.want), &s) {
+				t.Fatal("timer did not depart at its selected interval")
+			}
+		})
+	}
+}
+
+func TestGroupedFlushAdaptivePressure(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c := testBufferConfig()
+		c.FlushInterval = 30 * time.Second
+		c.MaxEvents, c.ProjectMaxEvents = 100, 8
+		c.TraceFlushes = true
+		start := time.Now()
+		departures := make(chan FlushDeparture, 2)
+		c.FlushGroup = &FlushGroupConfig{
+			MaxBytes: c.MaxBytes, MaxDuration: time.Second,
+			AdaptiveCPUTime: func() (time.Duration, int) {
+				return time.Second + time.Since(start)/4, 2
+			},
+			Writer: func(ctx context.Context, batches []FlushBatch) []error {
+				departures <- *LiveFlushBoarding(ctx).Departure
+				return make([]error, len(batches))
+			},
+		}
+		b := newTestBuffer(t, c, unexpectedSingleFlush(t))
+		synctest.Wait()
+		acceptGroupedTestBatch(t, b, "a", 5)
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		if len(departures) != 0 {
+			t.Fatal("short timer flushed a busy queue")
+		}
+		acceptGroupedTestBatch(t, b, "a", 1)
+		synctest.Wait()
+		if len(departures) != 1 {
+			t.Fatal("project pressure did not bypass the deferred timer")
+		}
+		if got := <-departures; got.Trigger != groupPressure || got.Events != 6 {
+			t.Fatalf("pressure departure = %+v", got)
+		}
+		acceptGroupedTestBatch(t, b, "a", 1)
+		time.Sleep(24 * time.Second)
+		synctest.Wait()
+		if len(departures) != 1 {
+			t.Fatal("pressure departure moved the original timer")
+		}
+		if got := <-departures; got.Trigger != groupTimer || got.Interval != c.FlushInterval {
+			t.Fatalf("timer departure = %+v", got)
+		}
+		if err := b.Drain(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestGroupedFlushAdaptiveSlowTrainKeepsMax(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c := testBufferConfig()
+		c.FlushInterval = 30 * time.Second
+		c.TraceFlushes = true
+		start := time.Now()
+		departures := make(chan FlushDeparture, 2)
+		c.FlushGroup = &FlushGroupConfig{
+			MaxBytes: c.MaxBytes, MaxDuration: 10 * time.Second,
+			AdaptiveCPUTime: func() (time.Duration, int) {
+				return time.Second + time.Since(start)/4, 2
+			},
+			Writer: func(ctx context.Context, batches []FlushBatch) []error {
+				departures <- *LiveFlushBoarding(ctx).Departure
+				time.Sleep(6 * time.Second)
+				return make([]error, len(batches))
+			},
+		}
+		b := newTestBuffer(t, c, unexpectedSingleFlush(t))
+		synctest.Wait()
+		acceptGroupedTestBatch(t, b, "a", 1)
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		if len(departures) != 1 {
+			t.Fatal("first light train did not depart")
+		}
+		<-departures
+		acceptGroupedTestBatch(t, b, "a", 1)
+		// The preceding train is still running at the nominal short timer.
+		// It must not shift the deadline for the waiting event to 30s after
+		// its completion; the original departure phase remains the anchor.
+		time.Sleep(c.FlushInterval - time.Nanosecond)
+		synctest.Wait()
+		if len(departures) != 0 {
+			t.Fatal("slow previous train did not hold the longer cadence")
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if len(departures) != 1 {
+			t.Fatal("slow previous train shifted the maximum timer")
+		}
+		if got := <-departures; got.Trigger != groupTimer || got.Interval != c.FlushInterval {
+			t.Fatalf("timer departure = %+v", got)
+		}
+		if err := b.Drain(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestGroupedFlushFixedCadenceBoardsEveryProject(t *testing.T) {
 	t.Parallel()
 	for _, period := range []time.Duration{10 * time.Second, 30 * time.Second} {
