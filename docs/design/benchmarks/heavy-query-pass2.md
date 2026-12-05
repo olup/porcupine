@@ -108,3 +108,31 @@ Compare the month-partitioned and weekly layouts on the same trend SQL over
 7, 30 and 90 days. Each cold/warm pair starts with a fresh native store.
 Freeze maintenance for the experiment and restore the original setting
 before restarting the worker.
+
+## Typed-plan diagnostic
+
+The tagged `TestHeavyTypedProjectionBuild` and
+`TestHeavyTypedProjectionProfile` harnesses isolate JSON extraction and
+column I/O on the verified year fixture. They require the stopped bench
+worker, the same project guard, and a new protected absolute path in
+`HEAVY_QUERY_TYPED_MANIFEST`. Set `HEAVY_QUERY_TYPED_PERIOD=weekly`.
+
+The builder reads the authoritative, scoped event view and writes one raw
+projection row per visible page view, with its timestamp and identity
+snapshot and the exact DuckDB string extraction of the plan property. It
+uploads immutable diagnostic objects outside the authoritative catalog.
+The protected receipt binds them to the original catalog snapshot, and
+each profile checks the scope and object identities before execution.
+
+First run the profile harness with `HEAVY_QUERY_TYPED_VERIFY=1` and no time
+window; it compares the exact grouped result hash and row count against
+the authoritative raw query. This is a correctness check, not a timing
+arm. Then run a fresh native store for each requested time window with
+`HEAVY_QUERY_TYPED_VERIFY=0` and `HEAVY_QUERY_PROFILE_RUNS=2`. Do not
+reuse a receipt after changing the catalog or resetting the seed.
+
+This is an upper-bound diagnostic for a typed physical representation,
+not a new query API or a production index. No aggregate is materialized.
+The full original Parquet data and properties remain available for
+arbitrary queries. The diagnostic objects are not in the frozen seed and
+are removed by the next standard bench reset.
