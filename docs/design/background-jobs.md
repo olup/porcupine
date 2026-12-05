@@ -181,6 +181,26 @@ porcupine job run --kinds compact --until-idle # one-shot runner: claims units, 
 
 The queue contract (unit kinds, lease semantics, commit rules, backlog metrics) is documented so any of these can replace the built-in colocated runner, following [control-plane contracts](control-plane-contracts.md): no hosted-only hook, and the built-in runner can be disabled per node by leaving `jobs` out of its roles.
 
+## Autoscaling signals
+
+Porcupine measures load per role and publishes it; it does not start machines itself, apart from the colocated child runner. An orchestrator (Kubernetes with KEDA, Porcupine's commercial control plane, or a script) reads the signals and adds or removes capacity. Every rule has a minimum, a maximum, a cooldown between changes and a cost ceiling, set by the operator.
+
+| Role | Scale out when | Scale in when | Notes |
+| --- | --- | --- | --- |
+| Capture | Train duration above half its interval, buffer above 60 % for 5 minutes, or capture 503s | CPU below 30 % and short trains for 30 minutes | A durable worker drains its journal before it stops. Keep at least one worker, two for availability. |
+| Queries | Admission wait p95 above target, `worker_limited` refusals, or latency p95 above objective | Slots mostly idle for a long period | A new worker starts with cold caches; with cache-affinity routing, add capacity before it is needed. |
+| Compaction | Compaction debt grows: files created faster than retired for 10 minutes, or the oldest pending unit is too old | Empty queue: scale to zero | Deferrable during peaks, but debt above a threshold slows queries and forces scale-out. |
+| Import | Pending source bytes and estimated completion time above the job's target | No running import: zero | Period units run in parallel, so one large import can use several runners. |
+| Export | Pending exports and the age of the oldest against their promised delivery | Zero | Never takes interactive query slots. |
+
+**Compaction debt** is the main signal for compaction: per project, the files and bytes still below their target level. The runner count follows Little's law: needed runners ≈ arriving units per minute × mean unit duration ÷ units a runner processes concurrently. Porcupine publishes the debt, the arrival and completion rates and a recommended runner count per job kind through metrics and the operator API.
+
+**PostgreSQL does not scale out.** The recommendation is capped so that the added runners and trains stay within the PostgreSQL budget above; adding runners must never overload the catalog.
+
+**Priority when everything is busy**: capture, then interactive queries, then imports and exports, then compaction, as long as compaction debt stays below the threshold that degrades queries.
+
+Phase 1 already exposes pending units per kind, the age of the oldest unit and active files per project. Still to add: debt in bytes, arrival and completion rates, and the recommended count. The K3s experiment tests KEDA scaling compaction runners on these signals once phase 1 is merged.
+
 ## PostgreSQL budget
 
 | Path | Exchanges |
@@ -214,5 +234,6 @@ The queue contract (unit kinds, lease semantics, commit rules, backlog metrics) 
 3. Thresholds: L1 trigger, small-project merge size, period sizes for very large projects (split a month by event range?).
 4. Colocated runner on a single node: is a lower-priority child process with back-off enough to keep capture at ≥ 99.9 %?
 7. External orchestration: which integration to document first (Kubernetes with KEDA, one-shot jobs, systemd), and which backlog metric drives scaling.
+8. Autoscaling thresholds: values for the scale-out and scale-in rules above, measured on the multi-worker bench.
 5. Deletion and mutation requests: rewrite the affected periods as `backfill` units, or keep DuckDB's delete files until the next period merge.
 6. Standalone mode: keep compaction in-process with the same unit code, or keep its current SQLite-era path.
