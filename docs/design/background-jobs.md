@@ -4,7 +4,7 @@ Status: proposed design, not a released API. Written on 5 December 2026 against 
 
 ## Decision in one paragraph
 
-The hosted worker keeps three duties: capture, publication trains and interactive queries. Everything else that reads or rewrites large amounts of data runs as **jobs**: compaction, imports, asynchronous exports, layout backfills and object cleanup. A job is the same `porcupine` binary started with a job subcommand. It claims one small, resumable unit from PostgreSQL, prepares its output without holding any project lock, and installs it in a short commit under the existing project write fence. Compaction works per **project and time period**, so data on S3 ends up in time-bounded, sorted, typed files, in the spirit of ClickHouse's MergeTree, Druid segments and Cassandra's time-window compaction, written in Go around DuckDB. Self-hosting stays complete: a built-in launcher runs the same jobs locally; a hosted control plane may launch them elsewhere on demand.
+The hosted worker keeps three duties: capture, publication trains and interactive queries. Everything else that reads or rewrites large amounts of data runs as **jobs**: compaction, imports, asynchronous exports, layout backfills and object cleanup. A job is the same `porcupine` binary started with a job subcommand. It claims one small, resumable unit from PostgreSQL, prepares its output without holding any project lock, and installs it with an optimistic commit: the existing project write fence is taken only once the data is ready, for a short validation of what changed and the catalog commit. Compaction works per **project and time period**, so data on S3 ends up in time-bounded, sorted, typed files, in the spirit of ClickHouse's MergeTree, Druid segments and Cassandra's time-window compaction, written in Go around DuckDB. Self-hosting stays complete: a built-in launcher runs the same jobs locally; a hosted control plane may launch them elsewhere on demand.
 
 ## Why: what the bench measured
 
@@ -30,7 +30,7 @@ Visibility: a p95 of about 27 s on a heavily loaded worker is acceptable (bound 
 | Worker | Capture into the SQLite journal, publication trains (L0 files), interactive queries, the job scheduler's cheap triggers | Rewrites of existing files, imports, exports, cleanup scans |
 | Job runner | Claimed units of compaction, import, export, backfill, cleanup | Capture, queries |
 | Launcher | Starts runners when the queue is non-empty and stops them when it drains | Data work |
-| PostgreSQL | Job queue, leases, period leases, DuckLake catalog, fences | Event payloads |
+| PostgreSQL | Job queue, unit leases, period claims, DuckLake catalog, fences | Event payloads |
 
 A runner is stateless apart from a scratch directory. Any runner can take any unit; there are no fixed owners. Runners never accept HTTP traffic.
 
@@ -106,24 +106,38 @@ Budget per unit: one claim, a few renewals, one commit. No statement per event o
 - **Closures** (day, week, month) and cleanup come from one scheduler loop per instance, held by an advisory lock, once a minute, reading the worker-owned metadata and enqueuing what is due.
 - **Imports** enqueue their period units when the source manifest is sealed (#246). **Exports** enqueue when submitted.
 
-### Period leases and the commit
+### Optimistic commit: lock only when the data is ready
 
-The user's requirement for imports applies to every rewriting job: lock the period you are going to change, prepare at leisure, insert quickly.
+No job holds a lock while it prepares. Work is done against a snapshot; the lock covers only a short validation of what changed since that snapshot and the catalog commit.
 
-1. **Period lease.** A rewriting job (compaction, backfill, import) first takes a lease on `(project, period)` in PostgreSQL, with an expiry and renewal like the unit lease. Two rewriters never prepare the same period at once. Trains take no period lease: they only append L0 files.
-2. **Prepare, holding no project lock.** Read inputs (from the runner's local cache or S3), merge, sort, extract typed columns, encode, upload under an attempt-specific prefix recorded in the upload ledger before the first PUT. This is the long phase.
-3. **Commit, seconds.** Take the existing project write fence (advisory lock, native fence), then in one DuckLake snapshot: check that the job's input files are still active (a compaction replaces exactly its input set; L0 files a train added meanwhile stay active and are merged next time), register the outputs, retire the inputs, record the proof, mark the unit done and release the period lease. The fence is held for the catalog commit only, so trains never wait behind a rewrite. This replaces today's design where whole-project compaction runs inside the write deadline.
-4. **Crash before commit** leaves only objects under the attempt prefix; `cleanup` reclaims them through the ledger. **Crash after commit** is the existing proof-and-publication recovery.
+1. **Snapshot.** The job records the DuckLake snapshot it starts from and the active files of its period.
+2. **Prepare, holding no lock.** Read inputs (from the runner's local cache or S3), merge, sort, extract typed columns, encode, upload under an attempt-specific prefix recorded in the upload ledger before the first PUT. This is the long phase.
+3. **Narrow the gap, still without a lock.** If many files changed in the period since the snapshot (for example another import committed), validate against that delta and move the snapshot forward. Repeat until the delta is small.
+4. **Commit, sub-second to a few seconds.** Take the existing project write fence (advisory lock, native fence), validate the remaining delta, and in one DuckLake snapshot register the outputs, retire the inputs, record the proof and mark the unit done. The fence is held about as long as a train's commit, so trains never wait behind a rewrite. This replaces today's design where whole-project compaction runs inside the 30 s write deadline.
+5. **Crash before commit** leaves only objects under the attempt prefix; `cleanup` reclaims them through the ledger. **Crash after commit** is the existing proof-and-publication recovery.
+
+What validation means per job:
+
+| Job | Conflicting change since the snapshot | Resolution |
+| --- | --- | --- |
+| Compaction, backfill | One of its input files was retired (another rewrite won) | Abort and requeue; the work is lost, not the data |
+| Compaction, backfill | New files were added to the period (trains, imports) | No conflict: they stay active and are merged next time |
+| Import | New files were added to the period | Check the import's identifiers against those files only |
+| Import | Files were rewritten by compaction | No conflict: the same rows moved, the earlier deduplication still holds |
+| Import | Rows were deleted or mutated in the period | Re-run deduplication for the affected identifiers only |
+| Import | Identity heads changed for persons the import touches | Recompute identity effects for those persons only |
+
+To avoid wasted rewrites, compaction and backfill may still take an advisory **period claim** when they start, so two rewriters rarely prepare the same period. It is a hint, not a correctness lock: correctness comes from the commit-time validation. Imports take no period claim.
 
 ### Imports as jobs
 
 The durable import design (#246) keeps its caller contract, source blocks on S3, sealed manifest and job state. Only processing changes:
 
 1. **Fetch and classify** source blocks into per-period buckets on the runner's scratch disk, deduplicating within the import.
-2. **Reserve event IDs in bulk**: one PostgreSQL exchange per period unit, not per 8,192-row batch.
-3. **Prepare** final-layout files for the period (sorted, typed columns, statistics, identifier filter), under the period lease.
-4. **Deduplicate against existing data** in that period: check identifiers against the period's files' filters, then exactly on candidate files. At commit, recheck only files added since preparation (L0 of the current period).
-5. **Commit** per period as above, applying the historical identity overlay and usage evidence from the existing import contract.
+2. **Reserve event IDs in bulk**: one PostgreSQL exchange per period unit, not per 8,192-row batch. Reservation needs no lock.
+3. **Deduplicate against existing data** in the period at the snapshot: check identifiers against the files' identifier filters, then exactly on candidate files.
+4. **Prepare** final-layout files for the period (sorted, typed columns, statistics, identifier filter) and precompute identity effects. No lock is held.
+5. **Commit** per period with the optimistic protocol above: lock, validate the small delta, register files, apply the precomputed identity overlay and usage evidence from the existing import contract, unlock.
 
 #246 rejected client-generated Parquet because clients would make canonicalization and identity decisions. That reasoning holds: here the files are written by trusted server code that applies the same canonicalization, deduplication and identity rules, only in bulk.
 
@@ -150,7 +164,7 @@ The job queue contract (unit kinds, lease semantics, commit rules) is documented
 | --- | --- |
 | Capture request | 0 (unchanged) |
 | Train | 2 (unchanged); enqueuing L1 rides on the second |
-| Job unit | 1 claim + 1 renewal per 15 s + 1 period lease + 1 commit |
+| Job unit | 1 claim + 1 renewal per 15 s + 1 commit (+ 1 period claim for rewrites) |
 | Scheduler | 1 per minute per instance |
 | Query | 0 on the owned path (unchanged) |
 
