@@ -63,6 +63,47 @@ Each participant is authenticated and authorized separately, receives its own us
 
 The worker limits the completed cache by entries and estimated bytes, charging the result data, metadata and storage overhead. It evicts least-recently-used entries when it needs space. The count of in-flight keys and participants is separately bounded, including cache hits, cache-only execution, and requests waiting for execution capacity. See [operator settings](../reference/configuration.md#hosted-query-result-reuse) for defaults and overrides.
 
+## Exact person buckets
+
+Large queries matching the supported additive person-count, daily volume/people,
+ordered funnel and retention templates use a series of disjoint person buckets.
+The owned reader estimates the physical event rows in files overlapping the
+request's time range from its pinned manifest. It budgets 16,000 physical
+event rows per MiB of configured DuckDB memory, up to 128 buckets. Small selections keep the original plan. A native
+out-of-memory error can split a failed bucket into two disjoint remainder
+classes, without reusing any partial result from the failed attempt.
+This is an estimate, not a bound on heap usage: identifier lengths, identity
+joins, duplicate activity and skew in person activity can change the memory
+required. The existing execution deadline and resource limits still apply.
+
+Each subquery runs sequentially on the same leased connection and immutable
+manifest. The private events CTE adds a `hash(person_id) % N = i` predicate
+after the existing identity resolution
+(`COALESCE(identity_links.identified_id, distinct_id)`). All events belonging
+to the same currently resolved person therefore enter the same subquery, even
+if the events were recorded under different distinct IDs. NULL and empty
+identifiers still participate in event-volume counts, but are excluded by the
+existing person-count definition. Time-range endpoints, conversion-window
+rules and cohort definitions remain in the original SQL. Go adds the partial
+counts for each output group and applies the existing result limits. The
+original query runs unchanged for SQL outside the recognized templates and
+for the DuckLake fallback; arbitrary SQL cannot safely be partitioned this way.
+Template matching accepts whitespace changes and leading recipe comments, but
+not arbitrary semantic variants or case changes.
+
+No event data, aggregates or identity encodings are stored ahead of time.
+The current physical layout supplies no statistics for the resolved-person
+hash, so a bucket can still scan all overlapping files. Bucketing reduces
+person-dependent aggregate and window state, but repeated scans and identity
+joins can increase total work. It does not guarantee a latency improvement.
+For nine equally sized buckets, that means up to nine visits to each
+relevant row group. A future compaction layout with a versioned, stable hash
+bucket column and row groups aligned with those buckets could reduce repeated
+scans. It must account for identity
+merges after compaction: a bucket computed from a historical distinct ID cannot
+be used to prune a current-person bucket unless the reader can prove that no
+matching aliases are excluded. No such physical pruning is used here.
+
 ## Failure semantics and rollout
 
 - A missing or corrupt object fails the query. The range reader checks the upstream response length and range against the requested bytes. A cache miss can download an object already named in the manifest. It cannot change the manifest or silently skip a file. An old cached manifest may race with object cleanup. The retirement grace must cover the maximum manifest age and the maximum remaining query lifetime.
