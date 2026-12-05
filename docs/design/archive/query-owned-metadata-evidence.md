@@ -1,6 +1,6 @@
 # Hosted query-owned metadata: historical prototype evidence
 
-This section records the initial prototype, which was hosted-only and defaulted to off. The prototype was enabled with `PORCUPINE_DUCKLAKE_QUERY_OWNED_METADATA=true` or `ducklake.query_owned_metadata` in the server configuration. The shipped reader now defaults to on for hosted when the local Parquet cache is enabled; see the design for the public SQL contract, failure handling, and remaining catalog cases. [Shipped reader design](docs/design/query-owned-metadata.md)
+This section records the initial prototype, which was hosted-only and defaulted to off. The prototype was enabled with `PORCUPINE_DUCKLAKE_QUERY_OWNED_METADATA=true` or `ducklake.query_owned_metadata` in the server configuration. The shipped reader now defaults to on for hosted when the local Parquet cache is enabled; see the design for the public SQL contract, failure handling, and remaining catalog cases. [Shipped reader design](../query-owned-metadata.md)
 
 ## Local verification
 
@@ -56,7 +56,7 @@ The runner held the shared lock for both arms. After the candidate, it removed t
 
 On 2026-12-05 (UTC), the dedicated OVH GRA11 bench tested the exact committed source `8f8e578eab4ba4a2f080aca8df0c280d1177d60f`, built on the bench generator from the matching source archive with no local diff. Linux/amd64 binary SHA-256 was `c58eb3c1e0d276b589a213d856b3b1aca550641b656fef51a9e4cdd9b48796d3`. The candidate still carries the previous version label in its source; the release preparation changes the label and documentation, not the measured implementation. The bench ran a native hosted durable worker with two vCPUs, 2 GiB memory and no swap, a separate PostgreSQL VM, and S3. No production resources or Mac load were used. The initial deployment took 30.5 s including build and transfer; reset took 17.9 s and verified 103 projects, 106,945,000 physical event rows, the fixed SQL result and an 11,422-object seed listing.
 
-[Deployment receipt](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/candidate-deploy.json) · [Reset verification](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/candidate-reset-verification.jsonl) · [S3 reset](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/candidate-reset-s3.jsonl)
+Deployment receipt · Reset verification · S3 reset
 
 ### Crash and recovery at 1,000 events/s
 
@@ -64,7 +64,7 @@ The generator offered 90,000 track events over 90 seconds (4,500 batches of 20 d
 
 At 13:47:16 UTC, 45 s into the run, the probe sent `systemctl kill --kill-whom=main -s KILL porcupine-bench.service` over bench SSH. Systemd recorded status 9/KILL and one automatic restart; the main PID changed from 273796 to 274123. The process reached HTTP 200 on `/readyz` after **4.224 s**. A request sent after readiness returned a durable acknowledgment 4.250 s after the kill command. The SQLite journal retained its inode. Immediately after SIGKILL it held 1,332 pending requests, all unsealed; 1,331 of these had already received a durable acknowledgment before the kill request. All of their UUIDs were present in the first post-drain SQL read, before any client retry. The journal drained to zero outstanding requests 25.437 s after the scheduled capture cutoff.
 
-[Schedule](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/crash-schedule.json) · [Systemd lifecycle log](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/crash-systemd.log) · [Worker probe](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/crash-worker-monitor.jsonl) · [Summary and replayed batch IDs](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/crash-summary.json)
+Schedule · Systemd lifecycle log · Worker probe · Summary and replayed batch IDs
 
 | After drain | Distinct durably acknowledged events | Native rows | SQL UUIDs | Deficit / surplus batch IDs |
 | --- | ---: | ---: | ---: | ---: |
@@ -73,7 +73,7 @@ At 13:47:16 UTC, 45 s into the run, the probe sent `systemctl kill --kill-whom=m
 
 For every captured project the change in both native `current_events` and `heads` counts equaled its acknowledged events, and project-scoped SQL returned exactly the expected batch IDs and all UUIDs once. The three non-capture projects showed no count change. Every initial unacknowledged batch (204: 182 connection refusals, 21 disconnects and one reset) was absent before retries. The generator then retried those 204 batches plus 200 acknowledged batches sampled across projects before and after the crash. All 404 received durable HTTP 200 on the first retry. The second drain matched all offered events, with zero malformed, deficit or surplus batches. An independent replay of the raw receipts regenerated expected UUIDs, compared the per-project counts and checked the SQLite inode, replayed batch IDs and final reset.
 
-[Initial attempts](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/crash-capture.jsonl) · [Before-retry reconciliation](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/crash-before-retries-reconciliation.json) · [Retry receipts](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/crash-retries.jsonl) · [Final reconciliation](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/crash-after-retries-reconciliation.json) · [Independent verification](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/independent-verification.txt)
+Initial attempts · Before-retry reconciliation · Retry receipts · Final reconciliation · Independent verification
 
 ### Recovered owned reader and selective fallback
 
@@ -86,7 +86,7 @@ The 100 post-crash, pre-retry project queries incremented the `query_owned_bind`
 
 Both SQL results exactly matched their unforced post-retry results; the larger project used DuckLake while the smaller still used owned metadata. The runner removed the temporary systemd drop-in, restored the original settings and verified readiness.
 
-[Post-crash routing delta](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/crash-before-retries-query-routing-delta.json) · [Forced cache settings and project IDs](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/fallback-config.json) · [Small project delta](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/small-owned-routing-delta.json) · [Large project delta](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/large-fallback-routing-delta.json)
+Post-crash routing delta · Forced cache settings and project IDs · Small project delta · Large project delta
 
 ### Upgrade from v0.32.0
 
@@ -100,7 +100,7 @@ A separate frozen reset used the exact `b79ac7db7d9929073a293f59c2c385ee177f0d64
 
 The candidate returned identical SQL data records for the 100 project queries, with 100 owned binds and zero capacity fallbacks observed. Capture resumed: an additional 10,000 events in 10 s at 1,000 events/s received durable HTTP 200. After drain the 70,000 distinct acknowledged events, native `current_events` and `heads` changes, and SQL UUIDs all matched per project, with zero malformed, deficit or surplus batch IDs.
 
-[Baseline deployment](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/v0320-deploy.json) · [Baseline reconciliation](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/v0320-reconciliation.json) · [Upgrade deployment](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/upgrade-deploy.json) · [Schema before](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/v0320-schema.json) · [Schema after](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/upgrade-schema.json) · [Post-upgrade read reconciliation](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/candidate-reads-v0320-reconciliation.json) · [Owned routing delta](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/candidate-reads-v0320-routing-delta.json) · [Resumed capture reconciliation](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/candidate-post-upgrade-reconciliation.json)
+Baseline deployment · Baseline reconciliation · Upgrade deployment · Schema before · Schema after · Post-upgrade read reconciliation · Owned routing delta · Resumed capture reconciliation
 
 ### Restoration and scope
 
@@ -108,6 +108,6 @@ With the bench operation lock held, the runner restored the incoming deployment 
 
 The tests are one single-worker process-crash run with a surviving durable journal, followed by one upgrade with the old process drained. They do not model volume loss, PostgreSQL/S3 failure, a buffered-admission crash, two live mixed-version workers, sealed-train crash, or a service-level recovery-time guarantee. No new migration appears in the source diff between revisions. The observed upgrade supports an in-place binary replacement on a drained worker with its durable journal and shared state retained; it does not measure a rolling upgrade while workers have in-flight writes. The measured candidate carries the previous version label, not the eventual release tag.
 
-[Original state](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/bench-before.json) · [Restored state](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/bench-restored.json) · [Final reset](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/restored-verification.jsonl) · [Final S3 listing](../artifacts/release-v0.33.0/20261205T134511Z-fda9884ca8f9/restored-s3.jsonl)
+Original state · Restored state · Final reset · Final S3 listing
 
-Reproduce using `python3 -u run-recovery.py` in this artifact directory (requires the OVH bench and coordination markers; takes its exclusive operation lock). Source scripts: [runner](../artifacts/release-v0.33.0/run-recovery.py), [generator](../artifacts/release-v0.33.0/capture.py), [worker probe](../artifacts/release-v0.33.0/worker_probe.py), [independent verifier](../artifacts/release-v0.33.0/verify_receipts.py).
+Reproduce using `python3 -u run-recovery.py` in this artifact directory (requires the OVH bench and coordination markers; takes its exclusive operation lock). Source scripts: runner, generator, worker probe, independent verifier.

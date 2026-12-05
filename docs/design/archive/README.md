@@ -16,3 +16,4 @@ These records describe their original commits, test fixtures, and decisions. The
 | Hosted buffered visibility and economics | [Live admission and shutdown](../hosted-architecture.md#live-admission-and-shutdown) | [Visibility, crash loss, and outage fixture](hosted-buffered-visibility.md), [S3 request measurements](hosted-economics.md), [v0.15.0 flush baseline](hosted-flush-cost.md) |
 | Owner-routed deployment and compute plans | [Hosted storage and coordination](../hosted-architecture.md) | [Shared deployment proposal](shared-deployment-design.md), [SaaS and separate compute](saas-and-compute-plans.md) |
 | v0.14 review | [Roadmap](../../roadmap.md) | [Review follow-up](review-v0.14.md) |
+| Hosted query-owned metadata | [Query-owned metadata design](../query-owned-metadata.md) | [Prototype and v0.33.0 restart evidence](query-owned-metadata-evidence.md) |
