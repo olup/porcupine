@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -190,13 +191,64 @@ VALUES ('interrupted-export-runner','jobs',clock_timestamp()+interval '1 minute'
 		t.Fatalf("expired owner could settle the reclaimed export: %v", err)
 	}
 
+	// Only successful jobs can obtain a file manifest and download URLs.
+	// Retired but physically retained objects must not appear in a manifest.
+	publishedPath := func(project, id, reader string) string {
+		t.Helper()
+		page := sharedJourneyHTTP(t, queryHTTP.URL, "GET", base(project)+"/"+id+"/files", reader, nil, nil, 200)
+		files := page["files"].([]any)
+		if len(files) != 1 {
+			t.Fatalf("published export %s has %d files", id, len(files))
+		}
+		file := files[0].(map[string]any)
+		link, err := url.Parse(file["url"].(string))
+		if err != nil || !strings.Contains(link.Path, "/"+id+"/") {
+			t.Fatalf("published export %s has an invalid object binding", id)
+		}
+		if file["rows"] != float64(1) {
+			t.Fatalf("wrong row count for published export %s", id)
+		}
+		return link.Path
+	}
+	expected := map[string]string{
+		publishedPath(p1, success1, reader1): "{\"event\":\"one\"}\n",
+		publishedPath(p2, success2, reader2): "{\"event\":\"two\"}\n",
+	}
+	for _, id := range []string{revokedJob, midRevokedJob, cancelled} {
+		sharedJourneyHTTP(t, queryHTTP.URL, "GET", base(p2)+"/"+id+"/files", reader2, nil, nil, 409)
+		var checkpoints, cleanupPending int
+		if err := capture.control.QueryRowContext(ctx, `SELECT
+(SELECT count(*) FROM export_files WHERE job_id=$1),cleanup_pending
+FROM export_jobs WHERE id=$1 AND project_id=$2`, id, p2).Scan(&checkpoints, &cleanupPending); err != nil ||
+			checkpoints != 0 || cleanupPending != 0 {
+			t.Fatalf("failed export %s retains a live checkpoint or unsettled cleanup: files=%d pending=%d err=%v", id, checkpoints, cleanupPending, err)
+		}
+	}
+	// Hosted recovery's restore floor intentionally keeps completed object
+	// contents readable after transferring ownership to durable inventory.
+	// The revoked upload must therefore be tracked by exactly one inventory
+	// record, never a live export checkpoint, and never billed/published.
+	var inventoryCount int
+	if err := capture.control.QueryRowContext(ctx, `SELECT count(*) FROM managed_artifact_ownership WHERE kind='export'`).Scan(&inventoryCount); err != nil || inventoryCount != 1 {
+		t.Fatalf("unexpected retired export inventory: count=%d err=%v", inventoryCount, err)
+	}
+	var tenant, project, storage, object, upload string
+	if err := capture.control.QueryRowContext(ctx, `SELECT tenant_id,project_id,storage_id,object_key,upload_id FROM managed_artifact_ownership WHERE kind='export'`).
+		Scan(&tenant, &project, &storage, &object, &upload); err != nil || tenant != defaultTenantID || project != p2 ||
+		storage != exportstore.NamespaceOwnershipID(query.exports.Config().S3) || !strings.HasPrefix(object, midRevokedJob+"/") || upload == "" {
+		t.Fatalf("revoked object lacks exact durable ownership: tenant=%s project=%s object=%q err=%v", tenant, project, object, err)
+	}
+	retiredPath := "/export-jobs/private/" + object
+
 	destination.mu.Lock()
 	defer destination.mu.Unlock()
-	if len(destination.objects) != 2 || len(destination.parts) != 0 {
-		t.Fatalf("wrong exported object count: complete=%d multipart=%d", len(destination.objects), len(destination.parts))
+	if len(destination.objects) != 3 || len(destination.parts) != 0 {
+		t.Fatalf("wrong published/retired object count: complete=%d multipart=%d", len(destination.objects), len(destination.parts))
 	}
-	expected := map[string]string{success1: "{\"event\":\"one\"}\n", success2: "{\"event\":\"two\"}\n"}
 	for key, data := range destination.objects {
+		if key == retiredPath {
+			continue
+		}
 		gz, err := gzip.NewReader(bytes.NewReader(data))
 		if err != nil {
 			t.Fatal(err)
@@ -206,17 +258,14 @@ VALUES ('interrupted-export-runner','jobs',clock_timestamp()+interval '1 minute'
 		if err != nil {
 			t.Fatal(err)
 		}
-		found := false
-		for jobID, want := range expected {
-			if strings.Contains(key, "/"+jobID+"/") && string(row) == want {
-				delete(expected, jobID)
-				found = true
-				break
-			}
+		want, found := expected[key]
+		if !found || string(row) != want {
+			t.Fatalf("unexpected published export object %q: %q", key, row)
 		}
-		if !found {
-			t.Fatalf("unexpected export object %q: %q", key, row)
-		}
+		delete(expected, key)
+	}
+	if _, found := destination.objects[retiredPath]; !found {
+		t.Fatal("durable ownership does not identify the retired object")
 	}
 	if len(expected) != 0 {
 		t.Fatalf("missing expected exports: %v", expected)
