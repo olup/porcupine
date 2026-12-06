@@ -46,22 +46,15 @@ func (s *Service) verifyExternalResource(ctx context.Context, raw, resource stri
 }
 
 func (s *Service) authChallenge(w http.ResponseWriter, resource string, invalid bool) {
-	challenge := `Bearer realm="porcupine"`
+	metadataURL := ""
 	if s.resources != nil {
 		suffix := "/api/v1"
 		if resource == s.resources.mcpResource {
 			suffix = "/mcp"
 		}
-		challenge += `, resource_metadata="` + s.resources.publicURL + "/.well-known/oauth-protected-resource" + suffix + `"`
+		metadataURL = s.resources.publicURL + "/.well-known/oauth-protected-resource" + suffix
 	}
-	if s.interactiveOAuthEnabled() && s.interactiveResourceAllowed(resource) {
-		challenge += `, scope="events:read management:read"`
-	}
-	if invalid {
-		challenge += `, error="invalid_token"`
-	}
-	w.Header().Set("WWW-Authenticate", challenge)
-	w.Header().Set("Cache-Control", "no-store")
+	auth.SetResourceChallenge(w.Header(), metadataURL, s.interactiveOAuthEnabled() && s.interactiveResourceAllowed(resource), invalid)
 }
 
 func (s *Service) registerResourceMetadata(m *http.ServeMux) {
@@ -75,11 +68,7 @@ func (s *Service) registerResourceMetadata(m *http.ServeMux) {
 	for _, entry := range []struct{ suffix, resource string }{{"/api/v1", s.resources.apiResource}, {"/mcp", s.resources.mcpResource}} {
 		m.HandleFunc("GET /.well-known/oauth-protected-resource"+entry.suffix, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
-			scopes := auth.Permissions()
-			if s.interactiveOAuthEnabled() && s.interactiveResourceAllowed(entry.resource) {
-				scopes = auth.InteractiveReadScopes()
-			}
-			write(w, 200, map[string]any{"resource": entry.resource, "authorization_servers": []string{issuer}, "scopes_supported": scopes, "bearer_methods_supported": []string{"header"}})
+			write(w, 200, auth.ProtectedResourceMetadata(entry.resource, issuer, s.interactiveOAuthEnabled() && s.interactiveResourceAllowed(entry.resource)))
 		})
 	}
 }
