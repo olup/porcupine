@@ -167,9 +167,7 @@ func (s *HostedWebhookPreparation) Prepare(selected lakeapi.SelectedLiveEffects)
 				}
 				continue
 			}
-			interval := target.Rule.IntervalSeconds * 1000
-			start := received.UnixMilli() / interval * interval
-			end := start + interval
+			start, end := target.Rule.BatchWindow(received)
 			encoded, err := delivery.EncodeJSON(e)
 			if err != nil {
 				return nil, nil, err
