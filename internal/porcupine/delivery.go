@@ -121,20 +121,6 @@ func (s *Service) deliverPending(ctx context.Context) (mutations, originals bool
 	return mutations, originals, errors.Join(mutationErr, originalErr)
 }
 
-func (s *Service) flushDelivery(ctx context.Context) error {
-	if s.lake == nil {
-		return errors.New("analytical delivery is disabled")
-	}
-	err := s.initializeDelivery(ctx)
-	if err == nil {
-		_, _, err = s.deliverPending(ctx)
-	}
-	if ctx.Err() == nil {
-		s.recordDeliveryResult(ctx, err)
-	}
-	return err
-}
-
 func (s *Service) deliveryBatch(ctx context.Context) ([]eventapi.Event, error) {
 	cursor, err := s.deliveryCursor(ctx)
 	if err != nil {

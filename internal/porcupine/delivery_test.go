@@ -2,10 +2,13 @@ package porcupine
 
 import (
 	"context"
+	"errors"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/olup/porcupine/internal/acceptance"
+	eventapi "github.com/olup/porcupine/internal/event"
 )
 
 func receiptCount(t *testing.T, s *Service) int {
@@ -122,4 +125,30 @@ func TestDeliveryBoundedBatchesAndProjectStatus(t *testing.T) {
 			t.Fatal("project-specific delivery status missing", status, err)
 		}
 	}
+}
+
+func (s *Service) flushDelivery(ctx context.Context) error {
+	if s.lake == nil {
+		return errors.New("analytical delivery is disabled")
+	}
+	err := s.initializeDelivery(ctx)
+	if err == nil {
+		_, _, err = s.deliverPending(ctx)
+	}
+	if ctx.Err() == nil {
+		s.recordDeliveryResult(ctx, err)
+	}
+	return err
+}
+
+func (s *Service) quarantineOriginal(ctx context.Context, event eventapi.Event, code int) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `INSERT INTO delivery_quarantine(event_id,error_code,quarantined_at) SELECT id,$1,$2 FROM events WHERE id=$3 AND project_id=$4 AND uuid=$5 ON CONFLICT(event_id) DO NOTHING`, code, s.clock().UTC().Format(time.RFC3339Nano), event.ID, event.ProjectID, event.UUID)
+	if err != nil {
+		return false, errors.New("cannot quarantine rejected event")
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return false, errors.New("cannot record quarantined event")
+	}
+	return n > 0, nil
 }
