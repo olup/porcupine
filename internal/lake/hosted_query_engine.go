@@ -24,6 +24,7 @@ type hostedQueryHead struct {
 type hostedQueryEngine struct {
 	owned         bool
 	ownedDataPath string
+	personLookup  *personRegistryLookup
 	head          hostedQueryHead
 	catalog       *hostedQueryCatalog
 	image         *hostedQueryImage

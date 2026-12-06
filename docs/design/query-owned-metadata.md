@@ -37,6 +37,14 @@ The local engine uses private temporary views named `_pc_owned_current_events`, 
 
 The worker derives scope from the normal authentication and authorization path and constructs file paths from verified catalog entries. SQL parameters and client text cannot supply paths or the private view definitions. Metadata and cache keys include the stream incarnation, so a deleted and re-created project cannot reuse the previous stream's files. The reader disables external SQL access and automatic extension loading. DuckDB permits paths only in the project cache and engine directories and the engine's scoped loopback route. Cached Parquet objects stay on the worker's private filesystem. Only trusted setup SQL creates the private views.
 
+### Resolved persons on compacted files
+
+The experimental hosted person layout adds private dense integer person indices to rewritten event files. A file name records the catalog snapshot used to resolve its actors. The registry assigns stable indices within a project stream; no index is reused by an aborted rewrite. Identity links remain the transactional source of truth. Queries can apply later links as integer overrides rather than joining every historical event to those links. The public `events` relation retains its text `person_id` and profile properties.
+
+A query pins both the file set and the identity state. A link that cannot be expressed as an unambiguous integer override follows the existing distinct-ID resolution path. Unrewritten and partially indexed files also retain that path. Position deletes apply before aggregation. An older manifest cannot read a newer stream's index.
+
+The leased `squash` job uses the same optimistic replacement as compaction for stale closed-month files. Rewriting advances the file's identity version; it does not delete live links or change other files. An opt-in `PORCUPINE_DUCKLAKE_EXPERIMENTAL_PERSON_BUCKETS` layout additionally sorts closed periods by event, person bucket and occurrence time, with row-group breaks at bucket boundaries. The bucket layout remains experimental pending the reference-trend comparison.
+
 ## Visibility and resource bounds
 
 The worker hydrates manifests when a project is queried, then refreshes the tracked manifests in the background. Queries and local write activity share per-project hydration jobs. Four jobs can run concurrently, with two slots reserved for queries. Concurrent queries wait on the same job within their request deadline. A single query's cancellation does not cancel the shared job.

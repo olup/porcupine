@@ -87,6 +87,8 @@ type DuckLakeConfig struct {
 	// the extra columns.
 	TypedPropertyMinShare   float64
 	TypedPropertyMaxColumns int
+	// ExperimentalPersonBuckets changes closed compaction ordering for A/B measurement.
+	ExperimentalPersonBuckets bool
 }
 
 func (c DuckLakeConfig) QueryOwnedMetadataEnabled() bool {

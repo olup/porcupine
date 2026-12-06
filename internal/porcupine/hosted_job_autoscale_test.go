@@ -95,6 +95,26 @@ func TestHostedJobRecommendationsShareCapacity(t *testing.T) {
 	}
 }
 
+func TestHostedJobRecommendationsShareMaintenanceLane(t *testing.T) {
+	t.Parallel()
+	items := []hostedJobBacklog{
+		{Kind: hostedJobSquash, Pending: 60, MeanDurationSeconds: 4},
+	}
+	recs := recommendHostedJobRunners(items, 2, 1, 16, 20, 0)
+	if recs[hostedJobCompact].Runners != 2 || recs[hostedJobSquash].Runners != 0 {
+		t.Fatalf("squash-only demand: %+v", recs)
+	}
+	items = append(items, hostedJobBacklog{Kind: hostedJobCompact, Pending: 40, MeanDurationSeconds: 2})
+	recs = recommendHostedJobRunners(items, 2, 1, 16, 20, 3)
+	if recs[hostedJobCompact].Runners != 5 || recs[hostedJobSquash].Runners != 0 {
+		t.Fatalf("combined maintenance demand: %+v", recs)
+	}
+	recs = recommendHostedJobRunners(items, 2, 1, 16, 4, 3)
+	if got := recs[hostedJobCompact]; got.Runners != 2 || got.UncappedRunners != 5 || got.CapReason != "postgres_budget" {
+		t.Fatalf("combined maintenance budget: %+v", recs)
+	}
+}
+
 func compactionObservation(at time.Time, runners int, debts map[string]CompactionDebt) hostedCompactionObservation {
 	files := hostedActiveFileSample{at: at, debt: debts}
 	for _, debt := range debts {

@@ -85,6 +85,8 @@ type directCatalog struct {
 	compactionFileTarget                                int64
 	compactionRowGroupRows                              int
 	compactionSortBytes                                 int64
+	compactionPersons                                   *directCompactionPersons
+	compactionPersonBuckets                             bool
 	compactionCheckPressure                             func() bool
 	compactionPropertyMinShare                          float64
 	compactionPropertyMaxKeys                           int
@@ -198,6 +200,7 @@ func newDirectCatalog(store *DuckLakeStore, scope HostedProjectScope, stats *Dir
 		tables:                     make(map[string]*directTable),
 		compactionPropertyMinShare: store.Config.TypedPropertyMinShare,
 		compactionPropertyMaxKeys:  store.Config.TypedPropertyMaxColumns,
+		compactionPersonBuckets:    store.Config.ExperimentalPersonBuckets,
 	}, nil
 }
 

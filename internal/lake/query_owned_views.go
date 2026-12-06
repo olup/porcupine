@@ -26,16 +26,20 @@ func (p analyticalProject) bindQueryOwnedViews(ctx context.Context, conn *sql.Co
 }
 
 func (p analyticalProject) bindQueryOwnedViewsForEvent(ctx context.Context, conn *sql.Conn, window *QueryTimeRange, event *string, person, projectViews bool, materialized ...nativequery.MaterializedExpression) (func(), error) {
-	return p.bindQueryOwnedViewsWithStorage(ctx, conn, window, event, person, projectViews, false, materialized...)
+	return p.bindQueryOwnedViewsWithPersonPlan(ctx, conn, window, event, person, projectViews, nil, materialized...)
 }
 
 // A retained export may reuse the range reader but must not eagerly stage
 // entire files for a long, potentially narrow SQL scan.
 func (p analyticalProject) bindQueryOwnedExportViews(ctx context.Context, conn *sql.Conn, event *string, person bool) (func(), error) {
-	return p.bindQueryOwnedViewsWithStorage(ctx, conn, nil, event, person, false, true)
+	return p.bindQueryOwnedViewsWithStorage(ctx, conn, nil, event, person, false, true, nil)
 }
 
-func (p analyticalProject) bindQueryOwnedViewsWithStorage(ctx context.Context, conn *sql.Conn, window *QueryTimeRange, event *string, person, projectViews, rangeOnly bool, materialized ...nativequery.MaterializedExpression) (func(), error) {
+func (p analyticalProject) bindQueryOwnedViewsWithPersonPlan(ctx context.Context, conn *sql.Conn, window *QueryTimeRange, event *string, person, projectViews bool, plan **queryOwnedPersonPlan, materialized ...nativequery.MaterializedExpression) (func(), error) {
+	return p.bindQueryOwnedViewsWithStorage(ctx, conn, window, event, person, projectViews, false, plan, materialized...)
+}
+
+func (p analyticalProject) bindQueryOwnedViewsWithStorage(ctx context.Context, conn *sql.Conn, window *QueryTimeRange, event *string, person, projectViews, rangeOnly bool, plan **queryOwnedPersonPlan, materialized ...nativequery.MaterializedExpression) (func(), error) {
 	s := p.sharedStore
 	m := p.manifest
 	if m == nil || m.head.scope != p.query.head.scope {
@@ -158,6 +162,19 @@ func (p analyticalProject) bindQueryOwnedViewsWithStorage(ctx context.Context, c
 		if err := create(name, selectSQL); err != nil {
 			cleanup()
 			return nil, errQueryOwnedMetadata
+		}
+	}
+	if plan != nil {
+		personPlan, finish, err := p.prepareQueryOwnedPersonPlan(ctx, conn, chosen["current_events"], paths)
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+		if personPlan != nil {
+			*plan = personPlan
+			personPlan.project = p.projectID
+			releaseViews := cleanup
+			cleanup = func() { defer releaseViews(); finish() }
 		}
 	}
 	return cleanup, nil

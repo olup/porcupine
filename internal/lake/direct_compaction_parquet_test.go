@@ -629,9 +629,9 @@ func TestDirectCompactionNativeDuckLakeIgnoresExtraColumns(t *testing.T) {
 	}
 	native.Close()
 	at := time.Date(2026, 12, 1, 12, 0, 0, 123456000, time.UTC)
-	columns = append(columns, directCompactionRowIDColumn, directDeleteSnapshotColumn, directCompactionDayColumn, directTypedPropertyColumn(0, "plan"))
+	columns = append(columns, directCompactionRowIDColumn, directDeleteSnapshotColumn, directCompactionDayColumn, directPersonColumn, directPersonBucketColumn, directTypedPropertyColumn(0, "plan"))
 	buf := directParquetBuffer{limit: maxDirectStagedBytes}
-	output, err := encodeDirectParquet(ctx, columns, [][]any{{at, `{"plan":"paid"}`, rowID, begin, directCompactionPeriod(at, 2), "paid"}}, &buf, directCompactionParquetWriterProperties(columns))
+	output, err := encodeDirectParquet(ctx, columns, [][]any{{at, `{"plan":"paid"}`, rowID, begin, directCompactionPeriod(at, 2), int64(1), int64(0), "paid"}}, &buf, directCompactionParquetWriterProperties(columns))
 	if err != nil {
 		t.Fatal(err)
 	}

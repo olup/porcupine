@@ -113,19 +113,7 @@ func TestDuckLakeS3SharedPostgresCompactionJobWireBudget(t *testing.T) {
 		t.Fatalf("missing direct job timings: claim=%f timing=%+v", claimed.ClaimMS, timing)
 	}
 	trace := wire.take()
-	if trace.statements != 2 {
-		t.Fatalf("claim+commit issued %d statements, want 2: %v", trace.statements, trace.exchanges)
-	}
-	var statements []string
-	for _, exchange := range trace.exchanges {
-		if exchange.query != hostedPostgresPing {
-			statements = append(statements, exchange.query)
-		}
-	}
-	if len(statements) != 2 || !strings.HasPrefix(statements[0], "SELECT claim_hosted_compaction_job(") ||
-		!strings.Contains(statements[1], "FROM pc_native_commit_compaction_job(") {
-		t.Fatalf("expected exactly claim and optimistic commit: %v", trace.exchanges)
-	}
+	assertPersonCompactionJobWireBudget(t, trace)
 	var state, manifest, input string
 	var ledger, activity int
 	var nativePending bool
@@ -199,6 +187,7 @@ func TestDuckLakeS3SharedPostgresCompactionJobWireBudget(t *testing.T) {
 	if err := s.enqueueDueHostedCompactions(ctx, now); err != nil {
 		t.Fatal(err)
 	}
+	wire.take()
 	closed, ok, err := s.hosted.native.ClaimHostedCompactionJob(ctx, owner, hostedJobLease)
 	if err != nil || !ok || closed.ClaimOutcome() != "direct" {
 		t.Fatalf("closed claim: %s %v %v", closed.ClaimOutcome(), ok, err)
@@ -218,13 +207,14 @@ func TestDuckLakeS3SharedPostgresCompactionJobWireBudget(t *testing.T) {
 		stats.JobTiming.Upload <= 0 || stats.JobTiming.Commit <= 0 {
 		t.Fatalf("closed streaming job: %+v (%v)", stats, err)
 	}
+	assertPersonCompactionJobWireBudget(t, wire.take())
 	if err := s.control.QueryRowContext(ctx, `SELECT state,output_manifest,
  (SELECT count(*) FROM pc_native_direct_uploads WHERE job_id=$1),
  (SELECT count(*) FROM hosted_project_activity WHERE project_id=$2 AND activity_id=$3)
  FROM hosted_jobs WHERE id=$1`, closed.ID, project, closed.ActivityID).Scan(&state, &manifest, &ledger, &activity); err != nil {
 		t.Fatal(err)
 	}
-	if state != "done" || !strings.Contains(manifest, "ducklake-"+closed.UploadAttempt+"-") || !strings.Contains(manifest, "-closed-v1-props-v1-cGxhbg-period-4.parquet") || ledger != 0 || activity != 0 {
+	if state != "done" || !strings.Contains(manifest, "ducklake-"+closed.UploadAttempt+"-") || !strings.Contains(manifest, "-closed-v1-person-full-v1-") || !strings.Contains(manifest, "-props-v1-cGxhbg-period-4.parquet") || ledger != 0 || activity != 0 {
 		t.Fatalf("closed commit and prefix ledger disagreed: state=%s manifest=%s ledger=%d activity=%d", state, manifest, ledger, activity)
 	}
 
@@ -249,6 +239,44 @@ func TestDuckLakeS3SharedPostgresCompactionJobWireBudget(t *testing.T) {
 	if native.NeedsActivityAcknowledgement(stats) {
 		if err := s.hosted.flusher.finishProjectActivity(ctx, project, native.ActivityID); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func assertPersonCompactionJobWireBudget(t *testing.T, trace hostedPostgresWireTrace) {
+	t.Helper()
+	var exchanges []hostedPostgresWireExchange
+	for _, exchange := range trace.exchanges {
+		if exchange.query != hostedPostgresPing {
+			exchanges = append(exchanges, exchange)
+		}
+	}
+	// Preserve one claim and one atomic optimistic commit. The fixture has
+	// only one person in each input set, so preparation may issue exactly
+	// one bulk reservation after pinning identity metadata in a read-only
+	// transaction. No additional prepares or per-event statements.
+	want := []string{
+		"SELECT claim_hosted_compaction_job(",
+		"begin isolation level repeatable read read only",
+		".ducklake_metadata",
+		"layout_columns AS",
+		"SELECT EXISTS(SELECT 1 FROM pc_native_person_index_state",
+		"SELECT d.data_file_id,d.path,d.path_is_relative,d.record_count",
+		"rollback",
+		"SELECT id,idx FROM pc_native_reserve_person_indices(",
+		"FROM pc_native_commit_compaction_job(",
+	}
+	if trace.statements != len(want) || len(exchanges) != len(want) {
+		t.Fatalf("compaction issued %d statements and %d exchanges, want %d: %v", trace.statements, len(exchanges), len(want), trace.exchanges)
+	}
+	for i, match := range want {
+		if !strings.Contains(exchanges[i].query, match) {
+			t.Errorf("compaction exchange %d = %q, expected %q", i, exchanges[i].query, match)
+		}
+	}
+	for _, exchange := range exchanges[1:7] {
+		if exchange.connection != exchanges[1].connection {
+			t.Errorf("identity preparation did not use the same repeatable-read transaction: %v", trace.exchanges)
 		}
 	}
 }

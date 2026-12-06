@@ -17,6 +17,7 @@ import (
 type hostedCompactionClaimReply struct {
 	Job struct {
 		ID             string    `json:"id"`
+		Kind           string    `json:"kind"`
 		ProjectID      string    `json:"project_id"`
 		UnitKey        string    `json:"unit_key"`
 		PeriodKey      *string   `json:"period_key"`
@@ -61,6 +62,10 @@ func hostedCompactionProjection(query string, count int, many bool) string {
 }
 
 func (s *DuckLakeStore) ClaimHostedCompactionJob(ctx context.Context, owner string, lease time.Duration) (HostedCompactionJob, bool, error) {
+	return s.ClaimHostedMaintenanceJob(ctx, owner, lease, []string{"compact"})
+}
+
+func (s *DuckLakeStore) ClaimHostedMaintenanceJob(ctx context.Context, owner string, lease time.Duration, kinds []string) (HostedCompactionJob, bool, error) {
 	started := time.Now()
 	if s.SharedCatalog == nil || s.Remote == nil || owner == "" || lease.Milliseconds() <= 0 {
 		return HostedCompactionJob{}, false, ErrHostedProjectNotReady
@@ -87,9 +92,10 @@ func (s *DuckLakeStore) ClaimHostedCompactionJob(ctx context.Context, owner stri
 		s.closedCompactionClaimLimits().sql()}
 	args = append(args, limits[:7]...)
 	args = append(args, limits[8:]...)
-	args = append(args, claimBytes, eventsRows, headsRows)
+	closedLimits := s.closedCompactionClaimLimits()
+	args = append(args, claimBytes, eventsRows, headsRows, kinds, closedLimits.bytes, closedLimits.rows, closedLimits.files)
 	err = s.SharedCatalog.QueryRowContext(ctx, `SELECT claim_hosted_compaction_job(
-$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)`,
+$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)`,
 		args...).Scan(&raw)
 
 	if err != nil {
@@ -104,7 +110,7 @@ $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$
 	if err = json.Unmarshal(raw, &reply); err != nil {
 		return HostedCompactionJob{ActivityID: activity, LeaseOwner: owner}, false, err
 	}
-	job := HostedCompactionJob{ID: reply.Job.ID, ProjectID: reply.Job.ProjectID, UnitKey: reply.Job.UnitKey,
+	job := HostedCompactionJob{ID: reply.Job.ID, Kind: reply.Job.Kind, ProjectID: reply.Job.ProjectID, UnitKey: reply.Job.UnitKey,
 		LeaseOwner: reply.Job.LeaseOwner, Attempt: reply.Job.Attempt, InputRef: reply.Job.InputRef, LeaseExpiresAt: reply.Job.LeaseExpiresAt,
 		ActivityID: activity, UploadAttempt: attempt.String(), reservation: &reply}
 	if reply.Job.PeriodKey != nil {
@@ -161,6 +167,25 @@ func (s *DuckLakeStore) prepareClaimedHostedCompaction(ctx context.Context, job 
 	})
 	if err != nil {
 		return unit, err
+	}
+	if unit.table == "current_events" {
+		// Identity metadata is pinned once, before any object is read. The
+		// job input inventory is immutable and checked again at commit.
+		tx, err := s.SharedCatalog.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+		if err != nil {
+			return unit, err
+		}
+		pinned, err := openDirectCatalogWithOptions(ctx, s, scope, tx, nil, directCompactionCatalogOptionsSQL)
+		if err == nil {
+			catalog.compactionPersons, err = s.loadDirectCompactionPersons(ctx, tx, scope, pinned, unit.isClosedEventCompaction())
+		}
+		if err = errors.Join(err, tx.Rollback()); err != nil {
+			return unit, err
+		}
+		defer catalog.releaseCompactionPersonMap()
+	}
+	if job.Kind == "squash" && catalog.compactionPersons == nil {
+		return unit, directUnsupported(directFallbackLayout, "squash requires pinned person resolution")
 	}
 	if unit.isClosedEventCompaction() {
 		sortBytes, release, err := s.reserveClosedCompactionMemory(ctx)
@@ -255,6 +280,9 @@ func (s *DuckLakeStore) CompactClaimedHostedJob(ctx context.Context, coordinator
 	}()
 	claim := hostedGroupedCompactionClaim{nativeCleanupAttempt: nativeCleanupAttempt{ProjectID: job.ProjectID, ID: fmt.Sprintf("%s:%d", job.ID, job.Attempt)},
 		catalogID: job.reservation.Catalog, sweep: time.UnixMilli(job.reservation.Sweep), nativePending: job.reservation.NativePending, threshold: job.reservation.Threshold}
+	if job.Kind == "squash" && job.reservation.Status != "direct" {
+		return stats, directUnsupported(directFallbackLayout, "squash job requires a direct bounded input set")
+	}
 	if job.reservation.Status == "native" && job.reservation.NativeReason == "runner_budget" {
 		unit := hostedCompactionUnit{table: ref.Table, tier: ref.Tier, fileIDs: ref.FileIDs}
 		if unit.isClosedEventCompaction() {
@@ -280,7 +308,7 @@ func (s *DuckLakeStore) CompactClaimedHostedJob(ctx context.Context, coordinator
 		}
 		unit, err := s.prepareClaimedHostedCompaction(withHostedCompactionTiming(ctx, trace), job, p)
 		trace.recordPrepare(time.Since(phaseStarted))
-		if ctx.Err() == nil && unit.isClosedEventCompaction() && len(unit.fileIDs) == 1 && errors.Is(err, errDirectCompactionInputBudget) {
+		if job.Kind != "squash" && ctx.Err() == nil && unit.isClosedEventCompaction() && len(unit.fileIDs) == 1 && errors.Is(err, errDirectCompactionInputBudget) {
 			// Neither a smaller prefix nor a retry of the identical unit
 			// can help this singleton. Leave the file active and defer it
 			// to the next sweep or new publication hint.
@@ -306,7 +334,7 @@ func (s *DuckLakeStore) CompactClaimedHostedJob(ctx context.Context, coordinator
 				return stats, nil
 			}
 		}
-		if !errors.Is(err, ErrDirectLiveUnsupported) || (unit.isClosedEventCompaction() && errors.Is(err, errDirectCompactionInputBudget)) {
+		if job.Kind == "squash" || !errors.Is(err, ErrDirectLiveUnsupported) || (unit.isClosedEventCompaction() && errors.Is(err, errDirectCompactionInputBudget)) {
 			return stats, err
 		}
 		route, reason, stage = "native", boundedCompactionNativeReason(DirectLiveFallbackReason(err)), directStage

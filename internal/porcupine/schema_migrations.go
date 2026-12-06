@@ -187,6 +187,9 @@ var hostedCompactionJobClaimV44SQL string
 //go:embed hosted_compaction_job_claim_period.sql
 var hostedCompactionJobClaimPeriodSQL string
 
+//go:embed hosted_person_job_claim.sql
+var hostedPersonJobClaimSQL string
+
 const hostedQueryAuthoritySchemaV39 = `CREATE CONSTRAINT TRIGGER hosted_query_tenant_policy
 AFTER UPDATE OF hot_query_max_concurrent,hot_query_timeout_ms,hot_query_max_rows,hot_query_max_result_bytes ON tenants
 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
@@ -301,6 +304,7 @@ DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION invalidate_hosted_ca
  ADD COLUMN export_slots INTEGER NOT NULL DEFAULT 0 CHECK(export_slots BETWEEN 0 AND 16)`,
 	`CREATE INDEX hosted_jobs_arrival_window ON hosted_jobs(created_at) INCLUDE (kind);
 CREATE INDEX hosted_jobs_completion_window ON hosted_jobs(finished_at) WHERE state='done';`,
+	hostedPersonJobClaimSQL,
 }
 
 // sqliteMetadataHas reports whether metadata holds key, and value when one is given.

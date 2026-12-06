@@ -43,6 +43,9 @@ func (s *Service) startHostedJobScheduler() *hostedMaintenance {
 			schedule, cancel := context.WithTimeout(ctx, 15*time.Second)
 			err = errors.Join(err, s.scheduleHostedOutputs(schedule))
 			cancel()
+			squash, stop := context.WithTimeout(ctx, 5*time.Second)
+			err = errors.Join(err, s.enqueueDueHostedSquashes(squash, s.clock()))
+			stop()
 			if err != nil && ctx.Err() == nil {
 				slog.Warn("hosted job scheduling deferred", "error_code", hostedMaintenanceErrorCode(err))
 			}
@@ -70,15 +73,30 @@ func (s *Service) RunHostedJobs(ctx context.Context, kinds []string, compactConc
 	if err != nil {
 		return err
 	}
+	selected, err := hostedExecutableKinds(kinds)
+	if err != nil {
+		return err
+	}
+	var maintenanceKinds []string
+	for _, kind := range []hostedJobKind{hostedJobCompact, hostedJobSquash} {
+		if selected[kind] {
+			maintenanceKinds = append(maintenanceKinds, string(kind))
+		}
+	}
 	if untilIdle {
 		schedule, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		if slots[hostedJobCompact] > 0 {
+		if selected[hostedJobCompact] {
 			if err := s.enqueueDueHostedCompactions(schedule, s.clock()); err != nil {
 				return err
 			}
 		}
-		if slots[hostedJobExport] > 0 {
+		if selected[hostedJobSquash] {
+			if err := s.enqueueDueHostedSquashes(schedule, s.clock()); err != nil {
+				return err
+			}
+		}
+		if selected[hostedJobExport] {
 			if err := s.scheduleHostedOutputs(schedule); err != nil {
 				return err
 			}
@@ -86,12 +104,12 @@ func (s *Service) RunHostedJobs(ctx context.Context, kinds []string, compactConc
 	}
 	queue := hostedJobQueue{control: s.control}
 	return runHostedJobSlots(ctx, slots, func(ctx context.Context, kind hostedJobKind) error {
-		return s.runHostedJobSlot(ctx, queue, kind, untilIdle, paused)
+		return s.runHostedJobSlot(ctx, queue, kind, maintenanceKinds, untilIdle, paused)
 	})
 }
 
-// Bind every worker to exactly one kind for its entire lifetime, even while
-// another kind's queue is empty. A long output never claims a compact slot.
+// Bind each worker to the maintenance or export lane for its entire lifetime.
+// Long output jobs never borrow a compact/squash slot.
 func runHostedJobSlots(ctx context.Context, slots hostedJobSlots, run func(context.Context, hostedJobKind) error) error {
 	workers, ctx := errgroup.WithContext(ctx)
 	for kind, count := range slots {
@@ -102,7 +120,7 @@ func runHostedJobSlots(ctx context.Context, slots hostedJobSlots, run func(conte
 	return workers.Wait()
 }
 
-func (s *Service) runHostedJobSlot(ctx context.Context, queue hostedJobQueue, kind hostedJobKind, untilIdle bool, paused func() bool) error {
+func (s *Service) runHostedJobSlot(ctx context.Context, queue hostedJobQueue, kind hostedJobKind, maintenanceKinds []string, untilIdle bool, paused func() bool) error {
 	inc := s.hosted.incarnation
 	for ctx.Err() == nil {
 		// Dedicated runners do not run the live recovery loop. Retry any
@@ -142,14 +160,21 @@ func (s *Service) runHostedJobSlot(ctx context.Context, queue hostedJobQueue, ki
 				}
 			case hostedJobCompact:
 				claimCtx, stop := context.WithTimeout(ctx, hostedActivityControlTimeout)
-				job, claimed, err = s.hosted.native.ClaimHostedCompactionJob(claimCtx, owner, hostedJobLease)
+				job, claimed, err = s.hosted.native.ClaimHostedMaintenanceJob(claimCtx, owner, hostedJobLease, maintenanceKinds)
 				stop()
 				if s.metrics != nil {
 					outcome := job.ClaimOutcome()
 					if err != nil {
 						outcome = "error"
 					}
-					s.metrics.Add("porcupine_jobs_claims_total", 1, observability.Label{Name: "kind", Value: string(kind)}, observability.Label{Name: "outcome", Value: outcome})
+					claimKind := job.Kind
+					if claimKind == "" {
+						claimKind = string(kind)
+						if len(maintenanceKinds) == 1 {
+							claimKind = maintenanceKinds[0]
+						}
+					}
+					s.metrics.Add("porcupine_jobs_claims_total", 1, observability.Label{Name: "kind", Value: claimKind}, observability.Label{Name: "outcome", Value: outcome})
 				}
 				if err == nil && claimed {
 					s.runClaimedHostedJob(ctx, queue, job)
@@ -196,7 +221,11 @@ func waitHostedJobPoll(ctx context.Context) error {
 }
 
 func (s *Service) runClaimedHostedJob(parent context.Context, queue hostedJobQueue, claimed lakeapi.HostedCompactionJob) {
-	job := hostedJob{ID: claimed.ID, ProjectID: claimed.ProjectID, Kind: hostedJobCompact, Attempt: claimed.Attempt, LeaseOwner: claimed.LeaseOwner, LeaseExpiresAt: claimed.LeaseExpiresAt, UnitKey: claimed.UnitKey, PeriodKey: claimed.PeriodKey, InputRef: claimed.InputRef}
+	kind := hostedJobKind(claimed.Kind)
+	if kind == "" {
+		kind = hostedJobCompact
+	}
+	job := hostedJob{ID: claimed.ID, ProjectID: claimed.ProjectID, Kind: kind, Attempt: claimed.Attempt, LeaseOwner: claimed.LeaseOwner, LeaseExpiresAt: claimed.LeaseExpiresAt, UnitKey: claimed.UnitKey, PeriodKey: claimed.PeriodKey, InputRef: claimed.InputRef}
 	ctx, cancel := context.WithCancel(parent)
 	finish := s.hosted.incarnation.cancelOnLoss(cancel)
 	defer finish()
@@ -229,7 +258,7 @@ func (s *Service) runClaimedHostedJob(parent context.Context, queue hostedJobQue
 	}
 	slog.LogAttrs(ctx, slog.LevelInfo, "hosted job attempt", append(attrs, hostedJobTimingAttrs(claimed.ClaimMS, stats.JobTiming)...)...)
 	if s.metrics != nil {
-		labels := []observability.Label{{Name: "kind", Value: string(hostedJobCompact)}, {Name: "outcome", Value: outcome}}
+		labels := []observability.Label{{Name: "kind", Value: string(job.Kind)}, {Name: "outcome", Value: outcome}}
 		s.metrics.Add("porcupine_jobs_attempts_total", 1, labels...)
 		s.metrics.ObserveDuration("porcupine_jobs_attempt_duration_seconds", elapsed, labels...)
 	}

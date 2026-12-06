@@ -26,10 +26,14 @@ const (
 var errQueryOwnedMetadata = errors.New("query-owned metadata unavailable")
 
 type queryOwnedManifest struct {
-	head   hostedQueryHead
-	tables map[string]queryOwnedTable
-	files  map[int64]queryOwnedFile
-	bytes  int
+	head              hostedQueryHead
+	tables            map[string]queryOwnedTable
+	files             map[int64]queryOwnedFile
+	bytes             int
+	personIndex       map[string]int64
+	personUnsafeAfter int64
+	personBytes       int
+	personOverrides   *personOverrideCache
 }
 
 type queryOwnedTable struct {
@@ -47,6 +51,7 @@ type queryOwnedFile struct {
 	queryOwnedObject
 	table            string
 	rows             int64
+	begin            int64
 	minTime, maxTime time.Time
 	eventBounds      queryOwnedEventBounds
 	deletes          []queryOwnedObject
@@ -193,6 +198,30 @@ SELECT `+hostedQuerySettingsSQL("meta")+`,
 	if err := m.loadFiles(ctx, &c, s.Config.Encrypted); err != nil {
 		return nil, err
 	}
+	// Read the append-only dictionary and the split fence in the same
+	// repeatable-read transaction as the immutable file manifest.
+	for _, file := range m.files {
+		if file.table == "current_events" {
+			if _, indexed := directCompactionPersonVersion(file.path); indexed {
+				var previousIndex map[string]int64
+				if previous != nil && previous.head.scope == scope {
+					previousIndex = previous.personIndex
+				}
+				m.personIndex, m.personUnsafeAfter, err = loadPersonIndex(ctx, tx, scope, previousIndex)
+				m.personOverrides = &personOverrideCache{}
+				if previous != nil && previous.head.scope == scope && previous.personUnsafeAfter == m.personUnsafeAfter && len(previous.personIndex) == len(m.personIndex) && sameOwnedPersonLinks(m, previous) {
+					m.personOverrides = previous.personOverrides
+				}
+				if err != nil {
+					return nil, err
+				}
+				for id := range m.personIndex {
+					m.personBytes += len(id) + 48
+				}
+				break
+			}
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -328,7 +357,7 @@ LIMIT $6`), m.head.snapshot, ids, events.id, timeColumn.id, eventColumn.id, quer
 				return errQueryOwnedMetadata
 			}
 			paths[obj.path] = true
-			f = queryOwnedFile{queryOwnedObject: obj, table: name, rows: rowCount}
+			f = queryOwnedFile{queryOwnedObject: obj, table: name, rows: rowCount, begin: begin}
 			f.minTime, f.maxTime = queryOwnedTimeBounds(minBound.String, maxBound.String)
 			if minEvent.Valid && maxEvent.Valid {
 				f.eventBounds = exactQueryOwnedEventBounds(minEvent.String, maxEvent.String)

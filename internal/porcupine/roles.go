@@ -101,7 +101,7 @@ func (c *Config) validateRoles() error {
 	return err
 }
 
-// Each selected kind owns its slots; there is no borrowing between kinds.
+// Compaction and squash share one maintenance lane; export has dedicated slots.
 type hostedJobSlots map[hostedJobKind]int
 
 func planHostedJobSlots(kinds []string, compact, export int) (hostedJobSlots, error) {
@@ -116,7 +116,7 @@ func planHostedJobSlots(kinds []string, compact, export int) (hostedJobSlots, er
 		return nil, err
 	}
 	slots := make(hostedJobSlots, len(selected))
-	if selected[hostedJobCompact] {
+	if selected[hostedJobCompact] || selected[hostedJobSquash] {
 		slots[hostedJobCompact] = compact
 	}
 	if selected[hostedJobExport] {
@@ -127,13 +127,13 @@ func planHostedJobSlots(kinds []string, compact, export int) (hostedJobSlots, er
 
 func hostedExecutableKinds(kinds []string) (map[hostedJobKind]bool, error) {
 	if len(kinds) == 0 {
-		kinds = []string{string(hostedJobCompact), string(hostedJobExport)}
+		kinds = []string{string(hostedJobCompact), string(hostedJobSquash), string(hostedJobExport)}
 	}
 	selected := make(map[hostedJobKind]bool, len(kinds))
 	for _, raw := range kinds {
 		kind := hostedJobKind(raw)
-		if kind != hostedJobCompact && kind != hostedJobExport {
-			return nil, errors.New("jobs support compact and export kinds")
+		if kind != hostedJobCompact && kind != hostedJobSquash && kind != hostedJobExport {
+			return nil, errors.New("jobs support compact, squash, and export kinds")
 		}
 		if selected[kind] {
 			return nil, errors.New("job kinds must not contain duplicates")

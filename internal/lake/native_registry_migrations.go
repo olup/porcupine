@@ -89,6 +89,8 @@ ALTER TABLE pc_native_hosted_proofs ADD CONSTRAINT pc_native_hosted_proofs_evide
 	hostedCompactionSchedulerPeriodRegistryStep,
 	`ALTER TABLE pc_native_cleanup ADD COLUMN waiting_reason text NOT NULL DEFAULT ''
 CHECK(waiting_reason IN ('','recovery floor not configured','recovery floor older than inventory','cleanup grace not elapsed','recovery floor unavailable or invalid','cleanup policy invalid'));`,
+	nativePersonIndexRegistryStep,
+	hostedPersonJobCommitRegistryStep + hostedPersonJobScheduleRegistryStep,
 }
 
 // Prepared import attempts do not own a project writer fence. Only the

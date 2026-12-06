@@ -348,10 +348,19 @@ func (c *queryOwnedMetadata) publishLocked(project string, entry *queryOwnedEntr
 	}
 	if entry.manifest != nil {
 		size := entry.manifest.bytes
+		personBytes := entry.manifest.personBytes
 		for key, existing := range c.projects {
 			if key != project && existing.manifest != nil {
 				size += existing.manifest.bytes
+				personBytes += existing.manifest.personBytes
 			}
+		}
+		// The optional person registry has its own bounded cache budget.
+		// Exhausting that budget must not disable query-owned file reads.
+		if personBytes > 128<<20 {
+			manifest := *entry.manifest
+			manifest.personIndex, manifest.personBytes = nil, 0
+			entry.manifest = &manifest
 		}
 		if size > queryOwnedMemoryLimit {
 			entry.manifest, entry.err = nil, errQueryOwnedCapacity

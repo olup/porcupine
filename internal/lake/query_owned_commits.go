@@ -72,7 +72,7 @@ func (s *DuckLakeStore) publishQueryOwnedDelta(delta queryOwnedDelta) {
 	next.files = maps.Clone(current.files)
 	for id := range delta.retired {
 		if file, ok := next.files[id]; ok {
-			if queryOwnedMarkerTable(file.table) {
+			if queryOwnedMarkerTable(file.table) || file.table == "identity_links" && current.personIndex != nil {
 				s.rehydrateQueryOwnedDeltaLocked(delta, entry)
 				return
 			}
@@ -89,6 +89,17 @@ func (s *DuckLakeStore) publishQueryOwnedDelta(delta queryOwnedDelta) {
 			s.rehydrateQueryOwnedDeltaLocked(delta, entry)
 			return
 		}
+		if file.table.name == "identity_links" {
+			next.personOverrides = &personOverrideCache{}
+		}
+		if file.table.name == "current_events" {
+			if _, indexed := directCompactionPersonVersion(file.path); indexed {
+				// Compaction may have allocated new IDs. Reload the
+				// dictionary before publishing the new files.
+				s.rehydrateQueryOwnedDeltaLocked(delta, entry)
+				return
+			}
+		}
 		table, ok := next.tables[file.table.name]
 		if !ok {
 			continue
@@ -100,7 +111,7 @@ func (s *DuckLakeStore) publishQueryOwnedDelta(delta queryOwnedDelta) {
 			s.rehydrateQueryOwnedDeltaLocked(delta, entry)
 			return
 		}
-		newFile := queryOwnedFile{queryOwnedObject: obj, table: file.table.name, rows: file.rows}
+		newFile := queryOwnedFile{queryOwnedObject: obj, table: file.table.name, rows: file.rows, begin: delta.after.id}
 		at := slices.IndexFunc(file.table.columns, func(col directColumn) bool { return col.name == "event_time" })
 		if at >= 0 && at < len(file.stats) {
 			stat := file.stats[at]

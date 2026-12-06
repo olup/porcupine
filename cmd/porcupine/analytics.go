@@ -98,6 +98,14 @@ func (s settings) analyticsConfiguration() (*lakeapi.DuckLakeConfig, error) {
 		}
 		config.TypedPropertyMaxColumns = value
 	}
+	const personBucketsSetting = "PORCUPINE_DUCKLAKE_EXPERIMENTAL_PERSON_BUCKETS"
+	if raw := s.get(personBucketsSetting); raw != "" {
+		value, err := strconv.ParseBool(raw)
+		if err != nil {
+			return nil, errors.New("invalid " + personBucketsSetting)
+		}
+		config.ExperimentalPersonBuckets = value
+	}
 	if raw := s.get("PORCUPINE_DUCKLAKE_MAINTENANCE_INTERVAL"); raw != "" {
 		interval, err := time.ParseDuration(raw)
 		if err != nil || interval < time.Second || interval > 24*time.Hour {

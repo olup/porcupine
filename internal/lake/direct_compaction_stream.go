@@ -40,6 +40,7 @@ type directCompactionStream struct {
 	groupRows        int64
 	groupBytes       int64
 	pendingPageBytes int64
+	groupBreak       bool
 }
 
 func openDirectCompactionStream(columns []directColumn, sink directParquetSink, rowGroupRows int64) (*directCompactionStream, error) {
@@ -82,16 +83,24 @@ func compactionBatchBytes(rows [][]any) int64 {
 	return bytes
 }
 
+func (w *directCompactionStream) closeGroup() error {
+	if w.groupRows == 0 {
+		return nil
+	}
+	w.writer.NewBufferedRowGroup()
+	w.groupRows, w.groupBytes = 0, 0
+	w.groupBreak = false
+	return w.sink.sinkError()
+}
+
 func (w *directCompactionStream) appendRows(ctx context.Context, rows [][]any) error {
 	for len(rows) > 0 {
 		n := min(int(w.rowGroupRows-w.groupRows), len(rows))
 		batchBytes := compactionBatchBytes(rows[:n])
-		if w.groupRows > 0 && (n == 0 || w.groupBytes+batchBytes > 2<<30 || w.estimatedGroupBytes()+batchBytes > 160<<20) {
-			w.writer.NewBufferedRowGroup()
-			if err := w.sink.sinkError(); err != nil {
+		if w.groupRows > 0 && (w.groupBreak || n == 0 || w.groupBytes+batchBytes > 2<<30 || w.estimatedGroupBytes()+batchBytes > 160<<20) {
+			if err := w.closeGroup(); err != nil {
 				return err
 			}
-			w.groupRows, w.groupBytes = 0, 0
 			continue
 		}
 		if err := w.appendRecord(ctx, rows[:n]); err != nil {
@@ -237,7 +246,16 @@ func (c *directCatalog) nameCompactionOutput(f directFile, table *directTable, p
 	if tier >= 2 {
 		marker = c.closedCompactionMarker()
 	}
-	f.path = strings.TrimSuffix(f.path, ".parquet") + marker + directTypedPropertySuffix(keys) + fmt.Sprintf("-period-%d.parquet", tier)
+	complete := false
+	if c.compactionPersons != nil {
+		index := len(table.columns) + 3 // row ID, snapshot ID, UTC day precede person_idx
+		if index >= len(f.stats) {
+			return directFile{}, errors.New("person output missing column statistics")
+		}
+		stat := f.stats[index]
+		complete = stat.nulls == 0 && stat.hasNumber && int64(stat.minNumber^directSignBit) > 0
+	}
+	f.path = strings.TrimSuffix(f.path, ".parquet") + marker + c.personMarker(tier, complete) + directTypedPropertySuffix(keys) + fmt.Sprintf("-period-%d.parquet", tier)
 	if attempt != "" {
 		i := strings.LastIndexByte(f.path, '/') + 1 + len("ducklake-")
 		f.path = f.path[:i] + attempt + "-" + f.path[i:]

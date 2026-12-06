@@ -230,7 +230,7 @@ VALUES ('expired','jobs',clock_timestamp()-interval '1 minute',clock_timestamp()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(backlog) != 5 {
+	if len(backlog) != 6 {
 		t.Fatalf("missing kinds: %+v", backlog)
 	}
 	for _, item := range backlog {

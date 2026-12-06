@@ -17,15 +17,15 @@ const (
 )
 
 type JobKindBacklog struct {
-	Kind                    string  `json:"kind" doc:"Background job kind. The jobs role executes compact and export units."`
-	ConfiguredSlots         int64   `json:"configured_slots" doc:"Configured dedicated slots advertised by unexpired worker incarnations. Excludes older workers that did not advertise per-kind capacity; may be paused or busy."`
+	Kind                    string  `json:"kind" doc:"Background job kind. The jobs role executes compact, squash, and export units."`
+	ConfiguredSlots         int64   `json:"configured_slots" doc:"Configured slots advertised by unexpired worker incarnations. Compact includes the slots shared with squash; squash is not counted twice. Excludes older workers that did not advertise per-kind capacity; may be paused or busy."`
 	Pending                 int64   `json:"pending" doc:"Pending units, including expired running leases and units waiting for retry."`
 	Running                 int64   `json:"running" doc:"Units with an unexpired running lease."`
 	OldestPendingSeconds    float64 `json:"oldest_pending_seconds" doc:"Age of the oldest pending unit in seconds, or zero for an empty backlog."`
 	ArrivalsPerMinute       float64 `json:"arrivals_per_minute" doc:"Newly enqueued units per minute in the last five minutes."`
 	CompletionsPerMinute    float64 `json:"completions_per_minute" doc:"Units retired per minute in the last five minutes."`
 	MeanUnitDurationSeconds float64 `json:"mean_unit_duration_seconds" doc:"Mean duration of successfully completed attempts in the last five minutes; zero if unavailable."`
-	RecommendedRunners      int     `json:"recommended_runners" doc:"Recommended total runner count for this kind, constrained by the configured fleet maximum and PostgreSQL budget."`
+	RecommendedRunners      int     `json:"recommended_runners" doc:"Recommended total runner count for this kind, constrained by the configured fleet maximum and PostgreSQL budget. Compact includes the shared squash lane."`
 	UncappedRunners         int     `json:"uncapped_runners" doc:"Estimated runner demand before caps."`
 	PostgresRunnerCap       int     `json:"postgres_runner_cap" doc:"Runner capacity at the residual PostgreSQL budget for this kind, assuming two statements per unit."`
 	CapReason               string  `json:"cap_reason" doc:"Reason for a lower recommendation: postgres_budget, max_runners, or empty when not capped."`
@@ -34,13 +34,13 @@ type JobKindBacklog struct {
 type HostedWorkerRoles struct {
 	IncarnationID string   `json:"incarnation_id" doc:"Active worker process incarnation ID."`
 	Roles         []string `json:"roles" doc:"Enabled roles for this process."`
-	CompactSlots  int      `json:"compact_slots" doc:"Configured compaction slots, or zero if unselected or not advertised."`
+	CompactSlots  int      `json:"compact_slots" doc:"Configured slots shared by compact and squash, or zero if unselected or not advertised."`
 	ExportSlots   int      `json:"export_slots" doc:"Configured export slots, or zero if unselected or not advertised."`
 	ExpiresAt     string   `json:"expires_at" doc:"UTC lease expiry. An expired worker is omitted; the lease is not a liveness guarantee."`
 }
 
 type JobScalingConfig struct {
-	SlotsPerRunner              int `json:"slots_per_runner" doc:"Configured compaction concurrency per runner; use the same setting on reporting workers and compaction runners."`
+	SlotsPerRunner              int `json:"slots_per_runner" doc:"Configured shared compact/squash concurrency per runner; use the same setting on reporting workers and maintenance runners."`
 	ExportSlotsPerRunner        int `json:"export_slots_per_runner" doc:"Configured export concurrency per runner; use the same setting on reporting workers and export runners."`
 	MaxRunners                  int `json:"max_runners" doc:"Configured maximum recommended fleet size."`
 	PostgresStatementsPerSecond int `json:"postgres_statements_per_second" doc:"Operator-assigned residual PostgreSQL statement budget for jobs, after reserving capacity for trains and other work."`
