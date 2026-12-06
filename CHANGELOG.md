@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.42.0
+
+- Funnel, retention and distinct-person queries over long windows run in exact person buckets that each fit the engine's memory budget, and their partial results are merged exactly. Funnels are scored in one ordered pass per person, retention uses an exact per-person activity bitset, and identity is resolved with smaller joins before any blocking operator. Results are identical to earlier releases. On a 100-million-event year on the OVH bench (two vCPU, 2 GiB), 16 of 18 measured person queries completed instead of 6; one-year funnel and retention now complete (233 s and 110 s warm) where they previously failed on memory. Faster year-long person queries need the layout work described in the [long-window queries design](docs/design/long-window-queries.md). [PR #258](https://github.com/olup/porcupine/pull/258)
+- No migrations. The public SQL contract is unchanged.
+
 ## 0.41.0
 
 - Background jobs publish compaction debt (files and bytes below their target level, per project and total), arrival and completion rates, mean unit duration, measured runner throughput and a recommended runner count per job kind, computed from the physical debt with hysteresis and capped by `jobs.max_recommended_runners` and a PostgreSQL statement budget (`jobs.postgres_statements_per_second`). On the OVH bench at 2,000 events/s the recommendation rose to 2 while one runner let debt grow and to 3 while two runners still did. [PR #281](https://github.com/olup/porcupine/pull/281) · [Metrics](docs/reference/observability.md)
