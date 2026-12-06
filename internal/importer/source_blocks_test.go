@@ -16,6 +16,15 @@ import (
 )
 
 func sourceDigest(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
+
+func sourceManifestSHA256(m SourceManifest) (string, error) {
+	h := sha256.New()
+	if err := WriteSourceManifest(h, m); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
 func sourceGzip(t *testing.T, b []byte) []byte {
 	t.Helper()
 	var out bytes.Buffer
@@ -122,7 +131,7 @@ func TestSourceProtocolVectors(t *testing.T) {
 			if err := WriteSourceManifest(&canonical, v.Manifest); err != nil || !bytes.Equal(canonical.Bytes(), sourceHex(t, v.CanonicalHex)) {
 				t.Fatal("manifest canonical mismatch", err)
 			}
-			hash, err := SourceManifestSHA256(v.Manifest)
+			hash, err := sourceManifestSHA256(v.Manifest)
 			if err != nil || hash != v.SHA256 {
 				t.Fatal("manifest hash mismatch", err)
 			}
@@ -131,7 +140,7 @@ func TestSourceProtocolVectors(t *testing.T) {
 			for i, j := 0, len(reversed.Files)-1; i < j; i, j = i+1, j-1 {
 				reversed.Files[i], reversed.Files[j] = reversed.Files[j], reversed.Files[i]
 			}
-			if hash2, err := SourceManifestSHA256(reversed); err != nil || hash2 != hash {
+			if hash2, err := sourceManifestSHA256(reversed); err != nil || hash2 != hash {
 				t.Fatal("file sorting changed canonical identity")
 			}
 		})
