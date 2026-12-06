@@ -312,3 +312,23 @@ func TestHostedProofBudgetStopsAtSourcePrefix(t *testing.T) {
 		t.Fatalf("resume proof cut: rows=%d final=%v error=%v", len(second.Rows), second.Final, err)
 	}
 }
+
+func TestBuildBatchForSourceAheadAbortNotACut(t *testing.T) {
+	t.Parallel()
+	data := []byte(batchEvent + "\ninvalid\n" + batchEvent + "\n" + batchEvent)
+	state := ChunkState{Kind: "events", Format: "posthog", LineNumber: 42, Counts: ImportCounts{Rows: 13, Accepted: 12, Invalid: 1}}
+	policy := HostedBatchPolicy()
+	policy.MaxRows = 3
+	want, err := BuildBatchForSource(t.Context(), bytes.NewReader(data), state, int64(len(data)), policy, "posthog")
+	if err != nil || want.Final {
+		t.Fatal(want, err)
+	}
+	got, err := BuildBatchForSourceAhead(t.Context(), bytes.NewReader(data), state, int64(len(data)), policy, "posthog", 96<<20)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatal("successful speculation changed frozen range", got, want, err)
+	}
+	got, err = BuildBatchForSourceAhead(t.Context(), bytes.NewReader(data), state, int64(len(data)), policy, "posthog", 1024)
+	if !errors.Is(err, ErrSourceAheadCapacity) || !reflect.DeepEqual(got, Batch{}) {
+		t.Fatal("memory pressure must abort, not shorten the frozen cut", got, err)
+	}
+}

@@ -188,6 +188,10 @@ func (m *importManager) runImportQuantum(ctx context.Context, project string) (b
 	return true, nil
 }
 func (m *importManager) buildImportBatch(ctx context.Context, job storedImportJob) (importer.Batch, error) {
+	return m.buildImportBatchWithAheadLimit(ctx, job, 0)
+}
+
+func (m *importManager) buildImportBatchWithAheadLimit(ctx context.Context, job storedImportJob, maxAheadBytes int64) (importer.Batch, error) {
 	if err := m.checkImportExecution(ctx, job); err != nil {
 		return importer.Batch{}, err
 	}
@@ -206,11 +210,22 @@ func (m *importManager) buildImportBatch(ctx context.Context, job storedImportJo
 	state.Format = job.Manifest.Format
 	state.LineNumber = job.Progress.LineNumber
 	state.Counts = job.Progress.Checkpoint.Counts
-	batch, err := importer.BuildBatchForSource(ctx, reader, state, file.DecodedBytes-job.Progress.DecodedOffset, job.Policy, job.SourceID)
+	remaining := file.DecodedBytes - job.Progress.DecodedOffset
+	var batch importer.Batch
+	if maxAheadBytes > 0 {
+		// The speculative parser retains raw rows only. Source namespacing
+		// runs once the predecessor proof and fresh authority are verified.
+		batch, err = importer.BuildBatchForSourceAhead(ctx, reader, state, remaining, job.Policy, job.SourceID, maxAheadBytes)
+	} else {
+		batch, err = importer.BuildBatchForSource(ctx, reader, state, remaining, job.Policy, job.SourceID)
+	}
 	if err != nil {
 		return batch, err
 	}
-	if err = prepareImportBatchSource(job.ProjectID, job.SourceID, &batch); err != nil {
+	if maxAheadBytes == 0 {
+		err = prepareImportBatchSource(job.ProjectID, job.SourceID, &batch)
+	}
+	if err != nil {
 		return batch, err
 	}
 	if err = m.checkImportExecution(ctx, job); err != nil {

@@ -131,6 +131,44 @@ func BuildBatch(ctx context.Context, r io.Reader, file ChunkState, remaining int
 // BuildBatchForSource also budgets the stored UUID after source namespacing.
 // The empty source means no known binding and conservatively reserves digest space.
 func BuildBatchForSource(ctx context.Context, r io.Reader, file ChunkState, remaining int64, policy BatchPolicy, source string) (Batch, error) {
+	return buildBatchForSource(ctx, r, file, remaining, policy, source, 0)
+}
+
+// ErrSourceAheadCapacity aborts speculative parsing without establishing a new
+// range boundary. Callers must reread the original policy from the durable cut.
+var ErrSourceAheadCapacity = errors.New("speculative source range exceeds memory budget")
+
+// BuildBatchForSourceAhead uses the same frozen range rules with an additional
+// abort-only estimate of retained parser output (not native projection copies).
+// A successful result is identical to BuildBatchForSource; an aborted result
+// must not be used or published.
+func BuildBatchForSourceAhead(ctx context.Context, r io.Reader, file ChunkState, remaining int64, policy BatchPolicy, source string, maxRetainedBytes int64) (Batch, error) {
+	if maxRetainedBytes <= 0 {
+		return Batch{}, ErrSourceAheadCapacity
+	}
+	batch, err := buildBatchForSource(ctx, r, file, remaining, policy, source, maxRetainedBytes)
+	if err != nil {
+		return Batch{}, err
+	}
+	return batch, nil
+}
+
+// Allow for slice growth, row/metadata/container overhead and detached data.
+// The current raw row, tail, parser buffer and decoded source blocks are
+// independently bounded; native projection is excluded from this estimate.
+func sourceAheadRowBytes(row Row) int64 {
+	e, p := row.Event, row.Person
+	n := 768 + 2*int64(len(e.ProjectID)+len(e.UUID)+len(e.Event)+len(e.DistinctID)+cap(e.Properties)+cap(e.Context)+len(e.Timestamp)+len(e.ReceivedAt)+len(e.SourceID)+len(e.MessageID)+len(e.EventType)+len(e.IdentitySnapshot)+len(p.InternalID)+len(p.IdentifiedID)+cap(p.Properties))
+	for _, id := range p.DistinctIDs {
+		n += 32 + 2*int64(len(id))
+	}
+	if m := row.Ingestion; m != nil {
+		n += 128 + 2*int64(len(m.MessageID)+len(m.EventType)+cap(m.Context)+len(m.Protocol))
+	}
+	return n
+}
+
+func buildBatchForSource(ctx context.Context, r io.Reader, file ChunkState, remaining int64, policy BatchPolicy, source string, maxAheadBytes int64) (Batch, error) {
 	work := Batch{Chunk: Chunk{State: file}}
 	work.State.Tail = append([]byte(nil), file.Tail...)
 	if err := ValidateBatchPolicy(policy); err != nil {
@@ -142,7 +180,7 @@ func BuildBatchForSource(ctx context.Context, r io.Reader, file ChunkState, rema
 	limit := min(remaining, policy.MaxDecodedBytes)
 	reader := bufio.NewReaderSize(io.LimitReader(sourceContextReader{ctx, r}, limit), 32<<10)
 	hash := sha256.New()
-	var retained int64
+	var retained, aheadBytes int64
 	identityRows := 0
 	proofBytes := 0
 	months := map[string]bool{}
@@ -206,6 +244,16 @@ func BuildBatchForSource(ctx context.Context, r io.Reader, file ChunkState, rema
 				return false, ErrBatchCapacity
 			}
 			return false, nil
+		}
+		if maxAheadBytes > 0 {
+			cost := int64(128)
+			if err == nil {
+				cost = sourceAheadRowBytes(row)
+			}
+			aheadBytes += cost
+			if aheadBytes > maxAheadBytes {
+				return false, ErrSourceAheadCapacity
+			}
 		}
 		retained += cost
 		if err != nil {
@@ -279,6 +327,12 @@ func BuildBatchForSource(ctx context.Context, r io.Reader, file ChunkState, rema
 					work.State.Tail = startTail
 					work.State.LineNumber = startLine
 					return finish(), nil
+				}
+				if maxAheadBytes > 0 {
+					aheadBytes += 128
+					if aheadBytes > maxAheadBytes {
+						return finish(), ErrSourceAheadCapacity
+					}
 				}
 				sample("row_too_large")
 				work.State.Tail = nil

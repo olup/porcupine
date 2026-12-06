@@ -119,9 +119,21 @@ func (m *importManager) runHostedImportQuantum(ctx context.Context, project stri
 
 // Keep an activity ticket during source reads and analytical preparation so
 // deletion drains this attempt, without blocking capture on the write fence.
-func (m *importManager) prepareHostedImportQuantum(parent context.Context, key lakeapi.ProjectWriteKey, recovery bool) (more bool, err error) {
+func (m *importManager) prepareHostedImportQuantum(parent context.Context, key lakeapi.ProjectWriteKey, recovery bool) (bool, error) {
+	// Limit a recovery turn to two ranges so other projects still get a sweep.
+	// Explicit single-quantum callers retain their original behavior.
+	var next *parsedImportRange
+	more, err := m.prepareHostedImportRange(parent, key, recovery, nil, &next)
+	if !recovery || !more || err != nil || next == nil {
+		return more, err
+	}
+	return m.prepareHostedImportRange(parent, key, recovery, next, nil)
+}
+
+func (m *importManager) prepareHostedImportRange(parent context.Context, key lakeapi.ProjectWriteKey, recovery bool, cached *parsedImportRange, next **parsedImportRange) (more bool, err error) {
 	f := m.hosted
 	activityCtx, cancelActivity := context.WithCancel(parent)
+	defer cancelActivity()
 	stopActivity := f.incarnation.cancelOnLoss(cancelActivity)
 	defer stopActivity()
 	ctx, cancel := context.WithTimeout(activityCtx, importChunkPreparationTimeout)
@@ -133,6 +145,17 @@ func (m *importManager) prepareHostedImportQuantum(parent context.Context, key l
 	job, found, err := m.nextRunnableJob(ctx, key.ProjectID)
 	if err != nil || !found {
 		return false, err
+	}
+	var cachedBatch importer.Batch
+	if cached != nil {
+		var ok bool
+		cachedBatch, ok = cached.use(job)
+		if !ok {
+			return true, nil
+		}
+		if f.metrics != nil {
+			f.metrics.Add("porcupine_hosted_import_source_ahead_ranges_total", 1, observability.Label{Name: "result", Value: "reused"})
+		}
 	}
 	var generation int64
 	if recovery {
@@ -163,13 +186,57 @@ FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p
 	var input lakeapi.ImportChunkInput
 	var prepared *lakeapi.PreparedImportChunk
 	reason := "source"
-	prepErr := m.openHostedImportParser(ctx, p, &job)
+	var ahead *importSourceAhead
+	var proof *lakeapi.ImportChunkOutcome
+	defer func() {
+		// The fence has been released by now; never wait for source I/O while
+		// holding it. The project activity ticket and quantum still cover us.
+		if err == nil && next != nil {
+			*next = ahead.finish(proof)
+		} else {
+			ahead.discard()
+		}
+		if ahead != nil && f.metrics != nil {
+			result := "discarded"
+			switch {
+			case next != nil && *next != nil:
+				result = "ready"
+			case errors.Is(ahead.err, importer.ErrSourceAheadCapacity):
+				result = "capacity"
+			case ahead.err != nil && !errors.Is(ahead.err, context.Canceled):
+				result = "error"
+			}
+			f.metrics.Add("porcupine_hosted_import_source_ahead_ranges_total", 1, observability.Label{Name: "result", Value: result})
+		}
+	}()
+	var prepErr error
+	if cached == nil {
+		prepErr = m.openHostedImportParser(ctx, p, &job)
+	}
 	if prepErr == nil {
-		prepare := func(plan storedImportJob) error {
+		prepare := func(plan storedImportJob, useCached bool) error {
 			reason = "source"
-			batch, err := m.buildImportBatch(ctx, plan)
+			batch := cachedBatch
+			var err error
+			if useCached {
+				// Source read-ahead is not an admission decision. Check fresh
+				// execution authority before any new native preparation.
+				err = m.checkImportExecution(ctx, plan)
+				if err == nil {
+					err = prepareImportBatchSource(plan.ProjectID, plan.SourceID, &batch)
+				}
+				if err == nil {
+					err = m.checkImportExecution(ctx, plan)
+				}
+			} else {
+				batch, err = m.buildImportBatch(ctx, plan)
+			}
 			if err != nil {
 				return err
+			}
+			if recovery && next != nil && plan.Policy == job.Policy {
+				deadline, _ := ctx.Deadline()
+				ahead = m.startImportSourceAhead(activityCtx, deadline, plan, batch)
 			}
 			reason = "storage"
 			input, err = m.prepareHostedBatch(ctx, p, plan, batch)
@@ -179,7 +246,7 @@ FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p
 			prepared, err = f.native.PrepareImportChunk(ctx, input)
 			return err
 		}
-		prepErr = prepare(job)
+		prepErr = prepare(job, cached != nil)
 		if job.Policy.Version == 2 && (errors.Is(prepErr, lakeapi.ErrDirectLiveUnsupported) || errors.Is(prepErr, lakeapi.ErrImportBatchCapacity)) {
 			// A v2 job may accept a smaller source-order prefix when direct
 			// preparation is unavailable or the actual historical state is
@@ -195,7 +262,18 @@ FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p
 			reduced.Policy.MaxIdentityRows = min(reduced.Policy.MaxIdentityRows, bound.MaxIdentityRows)
 			reduced.Policy.MaxIdentityIDs = min(reduced.Policy.MaxIdentityIDs, bound.MaxIdentityIDs)
 			reduced.Policy.MaxRetainedBytes = min(reduced.Policy.MaxRetainedBytes, bound.MaxRetainedBytes)
-			prepErr = prepare(reduced)
+			// The smaller cut invalidates speculative parser state. A cached
+			// range has no opened parser, so reload before rebuilding it.
+			ahead.discard()
+			ahead = nil
+			if cached != nil {
+				cachedBatch = importer.Batch{}
+				cached.batch = importer.Batch{}
+				prepErr = m.openHostedImportParser(ctx, p, &reduced)
+			}
+			if cached == nil || prepErr == nil {
+				prepErr = prepare(reduced, false)
+			}
 		}
 		if prepared != nil {
 			defer prepared.Release()
@@ -264,16 +342,19 @@ FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p
 			}
 			return nil
 		}
+		var evidence lakeapi.NativeCommitEvidence
 		if errors.Is(prepErr, lakeapi.ErrDirectLiveUnsupported) {
-			_, err = f.commitImportHeld(ctx, session, fence, input, authorize)
+			evidence, err = f.commitImportHeld(ctx, session, fence, input, authorize)
 		} else {
-			_, err = f.commitPreparedImportHeld(ctx, session, fence, input, prepared, authorize)
+			evidence, err = f.commitPreparedImportHeld(ctx, session, fence, input, prepared, authorize)
 		}
 		if errors.Is(err, lakeapi.ErrImportPreparationStale) {
 			return nil
 		}
 		if err != nil {
 			more, err = m.importQuantumFailure(ctx, job, err, "storage")
+		} else if evidence.Import != nil && evidence.Import.Key == input.Key && evidence.Import.Next.Parser == input.Parser {
+			proof = evidence.Import
 		}
 		return err
 	})
