@@ -49,6 +49,10 @@ EXECUTE FUNCTION pc_native_notify_query_state();
 CREATE FUNCTION pc_native_install_query_head_trigger(catalog_schema text, source_key text, project_key text, catalog_key text, stream_key text)
 RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
+ -- A bookkeeping cutover can be replayed with the catalog and its query
+ -- triggers intact. Replace the bindings rather than retaining an old stream.
+ EXECUTE format('DROP TRIGGER IF EXISTS pc_native_query_head ON %I.ducklake_snapshot',catalog_schema);
+ EXECUTE format('DROP TRIGGER IF EXISTS pc_native_query_settings ON %I.ducklake_metadata',catalog_schema);
  EXECUTE format('CREATE TRIGGER pc_native_query_head AFTER INSERT ON %I.ducklake_snapshot
  FOR EACH ROW EXECUTE FUNCTION pc_native_notify_query_head(%L,%L,%L,%L)',catalog_schema,source_key,project_key,catalog_key,stream_key);
  EXECUTE format('CREATE TRIGGER pc_native_query_settings AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON %I.ducklake_metadata

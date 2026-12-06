@@ -167,6 +167,20 @@ CREATE TABLE %s.ducklake_metadata(key text,value text)`, schema, schema, schema,
 		exec("INSERT INTO " + schema + ".ducklake_metadata VALUES('option','new')")
 		expect(scope, -1)
 	}
+	// A replayed bookkeeping cutover may leave both query triggers in place.
+	// Rebind them to the current stream rather than failing on a duplicate
+	// trigger or retaining the old stream's identity.
+	schema := SharedNativeSchema(existing.CatalogID)
+	exec("DROP TRIGGER pc_native_hosted_commit ON " + schema + ".ducklake_snapshot_changes")
+	exec(`UPDATE pc_native_hosted_streams SET stream_id='replacement' WHERE project_id='existing'`)
+	expect(HostedProjectScope{Key: existing.Key}, -1)
+	existing.StreamID = "replacement"
+	exec(`SELECT pc_native_install_hosted_commit_trigger($1)`, schema)
+	exec("INSERT INTO " + schema + ".ducklake_snapshot VALUES(11)")
+	expect(existing, 11)
+	exec("INSERT INTO " + schema + ".ducklake_metadata VALUES('another_option','new')")
+	expect(existing, -1)
+
 	exec(`UPDATE pc_native_hosted_streams SET state='sealed',sealed_effect_seq=0 WHERE project_id='existing'`)
 	expect(HostedProjectScope{Key: existing.Key}, -2)
 	exec(`UPDATE pc_native_projects SET deleted=1 WHERE project_id='future'`)
