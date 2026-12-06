@@ -148,6 +148,53 @@ func TestJobProcessShutdownGrace(t *testing.T) {
 	})
 }
 
+func TestColocatedJobMemoryDefaults(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		workerMB int64
+		kinds    []string
+		want     int
+	}{
+		{2048, nil, 768},
+		{4096, nil, 768},
+		{2048, []string{"compact", "export"}, 768},
+		{2048, []string{"compact"}, 512},
+		{2048, []string{"export"}, 512},
+		{1707, nil, 640},
+		{1706, nil, 426},
+		{1536, nil, 384},
+		{1024, nil, 256},
+		{512, nil, 192},
+	} {
+		if got := defaultJobMemoryMB(test.workerMB<<19, test.kinds); got != test.want {
+			t.Fatalf("worker=%d MiB kinds=%v: memory=%d, want %d", test.workerMB, test.kinds, got, test.want)
+		}
+	}
+	for _, test := range []struct {
+		body string
+		want int
+	}{
+		{`{"jobs":{"memory_mb":512}}`, 512},
+		{`{"jobs":{"memory_mb":640}}`, 640},
+		{`{"jobs":{"memory_mb":32768}}`, 32768},
+		{`{"jobs":{"memory_mb":191}}`, 0},
+		{`{"jobs":{"memory_mb":32769}}`, 0},
+	} {
+		s, err := readSettings(strings.NewReader(test.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, _, got, err := s.jobConfig()
+		if test.want == 0 {
+			if err == nil {
+				t.Fatalf("accepted invalid explicit memory: %s", test.body)
+			}
+		} else if err != nil || got != test.want {
+			t.Fatalf("explicit memory %s: got %d, err %v", test.body, got, err)
+		}
+	}
+}
+
 func TestColocatedJobChildSplit(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -156,12 +203,15 @@ func TestColocatedJobChildSplit(t *testing.T) {
 		wantKinds   []string
 		wantBudgets []int
 	}{
-		{nil, 512, []string{"compact", "export"}, []int{192, 320}},
-		{[]string{"export", "compact"}, 384, []string{"compact", "export"}, []int{192, 192}},
-		{nil, 383, []string{"mixed"}, []int{383}},
+		{nil, 768, []string{"compact", "export"}, []int{384, 384}},
+		{[]string{"export", "compact"}, 640, []string{"compact", "export"}, []int{320, 320}},
+		{nil, 641, []string{"compact", "export"}, []int{321, 320}},
+		{nil, 639, []string{"mixed"}, []int{639}},
+		{nil, 512, []string{"mixed"}, []int{512}},
+		{nil, 192, []string{"mixed"}, []int{192}},
 		{[]string{"compact"}, 512, []string{"compact"}, []int{512}},
 		{[]string{"export"}, 192, []string{"export"}, []int{192}},
-		{nil, 32768, []string{"compact", "export"}, []int{12288, 20480}},
+		{nil, 32768, []string{"compact", "export"}, []int{16384, 16384}},
 	} {
 		children := (childJobs{memoryMB: test.budget, kinds: test.kinds, configPath: "explicit.json", explicitConfig: true}).split()
 		var kinds []string
@@ -192,7 +242,14 @@ func TestColocatedExportDutyCycle(t *testing.T) {
 	}
 	// Every fixed-size pressure period grants at least one full run quantum,
 	// including the severe-pressure period long enough to renew job leases.
-	for _, period := range []int{4, 4, 4, 10, 10, 10, 10} {
+	periods := make([]int, 0, exportPressureRamp/exportModerate+4)
+	for range exportPressureRamp / exportModerate {
+		periods = append(periods, exportModerate)
+	}
+	for range 4 {
+		periods = append(periods, exportSevere)
+	}
+	for _, period := range periods {
 		for i := 0; i < period; i++ {
 			if paused := duty.pause(true); paused != (i != 0) {
 				t.Fatalf("period=%d tick=%d paused=%v", period, i, paused)
@@ -205,7 +262,7 @@ func TestColocatedExportDutyCycle(t *testing.T) {
 			running++
 		}
 	}
-	if running != 8 {
+	if running != (exportRecovery+exportModerate-1)/exportModerate {
 		t.Fatalf("clear recovery must be paced: %d run quanta", running)
 	}
 	for range 20 {

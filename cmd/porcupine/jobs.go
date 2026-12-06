@@ -87,8 +87,7 @@ func (s settings) jobConfig() (porcupine.RoleSet, []string, int, int, int, error
 			return 0, nil, 0, 0, 0, errors.New("PORCUPINE_JOB_EXPORT_CONCURRENCY must be between 1 and 16")
 		}
 	}
-	memoryMB := int(workermemory.Detect().EngineBytes() / 2 / (1 << 20))
-	memoryMB = max(192, min(memoryMB, 512))
+	memoryMB := defaultJobMemoryMB(workermemory.Detect().EngineBytes(), kinds)
 	if raw := s.get("PORCUPINE_JOB_MEMORY_MB"); raw != "" {
 		memoryMB, err = strconv.Atoi(raw)
 		if err != nil || memoryMB < 192 || memoryMB > 32768 {
@@ -96,6 +95,22 @@ func (s settings) jobConfig() (porcupine.RoleSet, []string, int, int, int, error
 		}
 	}
 	return roles, kinds, concurrency, exportConcurrency, memoryMB, nil
+}
+
+const (
+	minSplitJobMemoryMB = 640
+	maxSplitJobMemoryMB = 768
+)
+
+func defaultJobMemoryMB(engineBytes int64, kinds []string) int {
+	// A dual runner may use up to 3/8 of the detected total worker
+	// allocation. Below the split floor, keep the previous mixed runner
+	// allocation rather than start two memory-starved processes.
+	combined := min(maxSplitJobMemoryMB, int(engineBytes*3/4/(1<<20)))
+	if len(kinds) != 1 && combined >= minSplitJobMemoryMB {
+		return combined
+	}
+	return max(192, min(512, int(engineBytes/2/(1<<20))))
 }
 
 func parseJobKinds(raw string) []string {
@@ -194,11 +209,16 @@ type childJobs struct {
 	kinds          []string
 }
 
+const (
+	compactJobNice = 10
+	exportJobNice  = 19
+)
+
 func jobNice(kinds []string) int {
 	if len(kinds) == 1 && kinds[0] == "export" {
-		return 19
+		return exportJobNice
 	}
-	return 10
+	return compactJobNice
 }
 
 func (j childJobs) kind() string {
@@ -212,14 +232,14 @@ func (j childJobs) split() []childJobs {
 	if len(j.kinds) == 0 {
 		j.kinds = []string{"compact", "export"}
 	}
-	// Each child needs at least 192 MiB for its own native and Go runtime.
-	// Preserve the original shared runner for smaller configured budgets.
-	if len(j.kinds) == 1 || j.memoryMB < 384 {
+	// Smaller processes can repeatedly hit the RSS watchdog while
+	// compacting. Keep the mixed runner unless both can get 320 MiB.
+	if len(j.kinds) == 1 || j.memoryMB < minSplitJobMemoryMB {
 		return []childJobs{j}
 	}
 	compact, export := j, j
 	compact.kinds, export.kinds = []string{"compact"}, []string{"export"}
-	compact.memoryMB = max(192, j.memoryMB*3/8)
+	compact.memoryMB = (j.memoryMB + 1) / 2
 	export.memoryMB = j.memoryMB - compact.memoryMB
 	return []childJobs{compact, export}
 }
@@ -320,11 +340,11 @@ func (j childJobs) run(ctx context.Context, executable string, pressure func() b
 }
 
 const (
-	exportJobQuantum   = 100 * time.Millisecond
+	exportJobQuantum   = 50 * time.Millisecond
 	exportModerate     = 4  // 25% run
 	exportSevere       = 10 // 10% run
-	exportPressureRamp = 12 // 1.2s of pressure before severe pacing
-	exportRecovery     = 30 // 3s of clear samples before full speed
+	exportPressureRamp = int(1200 * time.Millisecond / exportJobQuantum)
+	exportRecovery     = int(3 * time.Second / exportJobQuantum)
 )
 
 type exportDutyCycle struct {

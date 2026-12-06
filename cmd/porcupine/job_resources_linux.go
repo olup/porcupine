@@ -26,8 +26,13 @@ func lowerJobThreadPriority(nice int) error {
 			return err
 		}
 	}
-	// An OOM in the shared cgroup should preferentially evict the job child.
-	_ = os.WriteFile("/proc/self/oom_score_adj", []byte("500"), 0)
+	// Prefer evicting jobs over capture under shared-cgroup OOM, and
+	// evict exports first to preserve compaction progress.
+	oomScore := "500"
+	if nice == exportJobNice {
+		oomScore = "750"
+	}
+	_ = os.WriteFile("/proc/self/oom_score_adj", []byte(oomScore), 0)
 	return nil
 }
 
