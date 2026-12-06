@@ -221,9 +221,9 @@ FROM pc_native_cleanup WHERE source_id=$1 AND project_id=$2`, scope.Key.SourceID
  INSERT INTO pc_native_direct_live_positions(source_id,project_id,stream_id,snapshot_id,retention_ns)
  VALUES($1,$2,$3,0,$4) RETURNING scope_id
 )
-INSERT INTO pc_native_direct_live_uuids(scope_id,uuid,admitted_at)
+INSERT INTO pc_native_direct_live_uuids(scope_id,uuid_key,admitted_at)
 SELECT scope_id,uuid,admitted_at FROM scope, (VALUES ($5::bytea,$6::timestamptz),($7::bytea,$8::timestamptz)) AS arrivals(uuid,admitted_at)`,
-		active.Key.SourceID, active.Key.ProjectID, active.StreamID, int64(30*time.Minute), []byte("expired"), at.Add(-time.Hour), []byte("kept"), at)
+		active.Key.SourceID, active.Key.ProjectID, active.StreamID, int64(30*time.Minute), directLiveUUIDKey("expired"), at.Add(-time.Hour), directLiveUUIDKey("kept"), at)
 	check("seed expired and live UUIDs", err)
 
 	at = at.Add(config.CleanupInterval)
@@ -250,10 +250,10 @@ FROM pc_native_direct_uploads WHERE attempt_id=$1 AND retired`, intent.AttemptID
 		t.Fatalf("restarted worker did not witness both abandoned uploads: %d intents, %d witnessed", intents, witnessed)
 	}
 	var kept []byte
-	check("read remaining UUID", worker.SharedCatalog.QueryRowContext(ctx, `SELECT string_agg(u.uuid,''::bytea ORDER BY u.uuid)
+	check("read remaining UUID", worker.SharedCatalog.QueryRowContext(ctx, `SELECT string_agg(u.uuid_key,''::bytea ORDER BY u.uuid_key)
 FROM pc_native_direct_live_uuids u JOIN pc_native_direct_live_positions p USING(scope_id)
 WHERE p.source_id=$1 AND p.project_id=$2`, active.Key.SourceID, active.Key.ProjectID).Scan(&kept))
-	if string(kept) != "kept" {
+	if decoded, err := directLiveUUIDFromKey(kept); err != nil || decoded != "kept" {
 		t.Fatalf("UUID grace left %q, want only the live UUID", kept)
 	}
 	at = at.Add(config.CleanupInterval)
