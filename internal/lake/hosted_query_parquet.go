@@ -100,10 +100,6 @@ type hostedQueryParquetDownload struct {
 	cancel    context.CancelFunc
 }
 
-func newHostedQueryParquetCache(root string, remote *DuckLakeObjectStore, maxBytes int64) (*hostedQueryParquetCache, error) {
-	return newHostedQueryParquetCacheBudget(root, remote, maxBytes, DefaultHostedDuckLakeQueryParquetCachePercent)
-}
-
 func newHostedQueryParquetCacheBudget(root string, remote *DuckLakeObjectStore, maxBytes int64, share int) (*hostedQueryParquetCache, error) {
 	if root == "" || remote == nil || remote.client == nil || maxBytes < 0 || share < 1 || share > MaxDuckLakeQueryParquetCachePercent || remote.Config.RequestTimeoutSeconds <= 0 {
 		return nil, errors.New("invalid hosted query Parquet cache configuration")
