@@ -104,6 +104,10 @@ func (c *queryOwnedMetadata) get(project string) *queryOwnedManifest {
 	return entry.manifest
 }
 
+func (entry *queryOwnedEntry) personRefreshPending() bool {
+	return entry != nil && entry.manifest != nil && entry.manifest.personRefresh
+}
+
 func (c *queryOwnedMetadata) fresh(entry *queryOwnedEntry) bool {
 	return entry != nil && entry.head.snapshot >= entry.requiredSnapshot && time.Since(entry.checked) <= 2*c.interval
 }
@@ -256,7 +260,7 @@ func (s *DuckLakeStore) hydrateQueryOwnedManifest(ctx context.Context, project s
 	// capacity. A fresh publication at the required head needs no PG read.
 	cache.mu.Lock()
 	current := cache.projects[project]
-	redundant := job.snapshot > 0 && cache.fresh(current) &&
+	redundant := job.snapshot > 0 && cache.fresh(current) && !current.personRefreshPending() &&
 		current.head.scope == job.scope && current.head.snapshot >= job.snapshot &&
 		(head.scope.StreamID == "" || sameQueryOwnedHead(current.head, head))
 	if redundant && cache.pending[project] == job {
@@ -289,7 +293,7 @@ func (s *DuckLakeStore) hydrateQueryOwnedManifest(ctx context.Context, project s
 			return
 		}
 		entry := &queryOwnedEntry{head: head, checked: checked}
-		if previous != nil && sameQueryOwnedHead(previous.head, head) && !errors.Is(previous.err, errQueryOwnedCapacity) {
+		if previous != nil && sameQueryOwnedHead(previous.head, head) && !previous.personRefreshPending() && !errors.Is(previous.err, errQueryOwnedCapacity) {
 			entry.manifest, entry.err = previous.manifest, previous.err
 		} else {
 			var manifest *queryOwnedManifest
@@ -314,7 +318,7 @@ func (s *DuckLakeStore) hydrateQueryOwnedManifest(ctx context.Context, project s
 		behindCommit := job.scope == head.scope && job.snapshot > head.snapshot
 		if wrongScope || behindCommit {
 			current := cache.projects[project]
-			if cache.fresh(current) && current.head.scope == job.scope && current.head.snapshot >= job.snapshot {
+			if cache.fresh(current) && !current.personRefreshPending() && current.head.scope == job.scope && current.head.snapshot >= job.snapshot {
 				delete(cache.pending, project)
 				cache.mu.Unlock()
 				return
@@ -326,9 +330,13 @@ func (s *DuckLakeStore) hydrateQueryOwnedManifest(ctx context.Context, project s
 		// A local delta or another validated head may already have made this
 		// job redundant. Do not replace its publication generation.
 		if current := cache.projects[project]; cache.fresh(current) && current.head.scope == head.scope && sameQueryOwnedHead(current.head, head) && !errors.Is(current.err, errQueryOwnedCapacity) {
-			delete(cache.pending, project)
-			cache.mu.Unlock()
-			return
+			// A same-head optional registry hydration may replace the exact
+			// fallback manifest, but failure must never evict it.
+			if !current.personRefreshPending() || entry.err != nil {
+				delete(cache.pending, project)
+				cache.mu.Unlock()
+				return
+			}
 		}
 		job.err = entry.err
 		if entry.err == nil || errors.Is(entry.err, errQueryOwnedUnsupported) ||
@@ -402,7 +410,13 @@ func (s *DuckLakeStore) refreshQueryOwnedMetadata(ctx context.Context) error {
 			current := *entry
 			current.checked = checked
 			cache.projects[project] = &current
-			continue
+			if !entry.personRefreshPending() {
+				continue
+			}
+			// The exact file manifest is still current even if its optional
+			// dictionary could not load. Retry the dictionary while leaving
+			// the usable fallback fresh.
+			before[project] = &current
 		}
 		reload = append(reload, head)
 	}

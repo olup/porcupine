@@ -113,7 +113,7 @@ func TestDuckLakeS3SharedPostgresCompactionJobWireBudget(t *testing.T) {
 		t.Fatalf("missing direct job timings: claim=%f timing=%+v", claimed.ClaimMS, timing)
 	}
 	trace := wire.take()
-	assertPersonCompactionJobWireBudget(t, trace)
+	assertPersonCompactionJobWireBudget(t, trace, false)
 	var state, manifest, input string
 	var ledger, activity int
 	var nativePending bool
@@ -207,7 +207,7 @@ func TestDuckLakeS3SharedPostgresCompactionJobWireBudget(t *testing.T) {
 		stats.JobTiming.Upload <= 0 || stats.JobTiming.Commit <= 0 {
 		t.Fatalf("closed streaming job: %+v (%v)", stats, err)
 	}
-	assertPersonCompactionJobWireBudget(t, wire.take())
+	assertPersonCompactionJobWireBudget(t, wire.take(), true)
 	if err := s.control.QueryRowContext(ctx, `SELECT state,output_manifest,
  (SELECT count(*) FROM pc_native_direct_uploads WHERE job_id=$1),
  (SELECT count(*) FROM hosted_project_activity WHERE project_id=$2 AND activity_id=$3)
@@ -243,7 +243,7 @@ func TestDuckLakeS3SharedPostgresCompactionJobWireBudget(t *testing.T) {
 	}
 }
 
-func assertPersonCompactionJobWireBudget(t *testing.T, trace hostedPostgresWireTrace) {
+func assertPersonCompactionJobWireBudget(t *testing.T, trace hostedPostgresWireTrace, closed bool) {
 	t.Helper()
 	var exchanges []hostedPostgresWireExchange
 	for _, exchange := range trace.exchanges {
@@ -251,32 +251,66 @@ func assertPersonCompactionJobWireBudget(t *testing.T, trace hostedPostgresWireT
 			exchanges = append(exchanges, exchange)
 		}
 	}
-	// Preserve one claim and one atomic optimistic commit. The fixture has
-	// only one person in each input set, so preparation may issue exactly
-	// one bulk reservation after pinning identity metadata in a read-only
-	// transaction. No additional prepares or per-event statements.
-	want := []string{
-		"SELECT claim_hosted_compaction_job(",
-		"begin isolation level repeatable read read only",
+	// One claim, one read-only identity transaction, one bulk reservation
+	// for the fixture's single person, and one atomic optimistic commit.
+	// Closed jobs also renew their upload prefix before reading objects;
+	// this pre-existing lease-fenced transaction has seven statements.
+	wantStatements := 9
+	if closed {
+		wantStatements += 7
+	}
+	if trace.statements != wantStatements {
+		t.Fatalf("compaction issued %d statements, want %d: %v", trace.statements, wantStatements, trace.exchanges)
+	}
+	take := func(match string, cachedStatement bool) hostedPostgresWireExchange {
+		t.Helper()
+		if len(exchanges) == 0 || !strings.Contains(exchanges[0].query, match) {
+			t.Fatalf("expected compaction exchange %q, remaining %v", match, exchanges)
+		}
+		got := exchanges[0]
+		exchanges = exchanges[1:]
+		// The upload-prefix transaction uses the driver's statement cache.
+		// A cold connection may first Parse/Describe, then execute the same
+		// SQL; a warm one executes immediately. Only those five pre-existing
+		// cached statements may have this extra exchange.
+		if cachedStatement && len(exchanges) > 0 && exchanges[0] == got {
+			exchanges = exchanges[1:]
+		}
+		return got
+	}
+	assertConn := func(connection int, exchange hostedPostgresWireExchange) {
+		t.Helper()
+		if exchange.connection != connection {
+			t.Fatalf("compaction transaction switched PostgreSQL connections: %v", trace.exchanges)
+		}
+	}
+	take("SELECT claim_hosted_compaction_job(", false)
+	if closed {
+		connection := take("begin", false).connection
+		for _, match := range []string{
+			"SELECT t.id FROM tenants t JOIN projects p ON p.tenant_id=t.id WHERE p.id=$1 FOR SHARE OF t",
+			"SELECT id FROM projects WHERE id=$1 AND tenant_id=$2 FOR SHARE",
+			"SELECT EXISTS(SELECT 1 FROM project_deletions WHERE project_id=$1)",
+			"SELECT id FROM hosted_jobs WHERE id=$1 AND project_id=$2 AND kind=$3",
+			"UPDATE pc_native_direct_uploads\nSET next_check_at=greatest",
+		} {
+			assertConn(connection, take(match, true))
+		}
+		assertConn(connection, take("commit", false))
+	}
+	connection := take("begin isolation level repeatable read read only", false).connection
+	for _, match := range []string{
 		".ducklake_metadata",
 		"layout_columns AS",
 		"SELECT EXISTS(SELECT 1 FROM pc_native_person_index_state",
 		"SELECT d.data_file_id,d.path,d.path_is_relative,d.record_count",
 		"rollback",
-		"SELECT id,idx FROM pc_native_reserve_person_indices(",
-		"FROM pc_native_commit_compaction_job(",
+	} {
+		assertConn(connection, take(match, false))
 	}
-	if trace.statements != len(want) || len(exchanges) != len(want) {
-		t.Fatalf("compaction issued %d statements and %d exchanges, want %d: %v", trace.statements, len(exchanges), len(want), trace.exchanges)
-	}
-	for i, match := range want {
-		if !strings.Contains(exchanges[i].query, match) {
-			t.Errorf("compaction exchange %d = %q, expected %q", i, exchanges[i].query, match)
-		}
-	}
-	for _, exchange := range exchanges[1:7] {
-		if exchange.connection != exchanges[1].connection {
-			t.Errorf("identity preparation did not use the same repeatable-read transaction: %v", trace.exchanges)
-		}
+	take("SELECT id,idx FROM pc_native_reserve_person_indices(", false)
+	take("FROM pc_native_commit_compaction_job(", false)
+	if len(exchanges) != 0 {
+		t.Fatalf("unexpected extra compaction exchanges: %v", exchanges)
 	}
 }

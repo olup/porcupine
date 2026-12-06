@@ -34,6 +34,7 @@ type queryOwnedManifest struct {
 	personUnsafeAfter int64
 	personBytes       int
 	personOverrides   *personOverrideCache
+	personRefresh     bool // missing optional registry after a local file delta
 }
 
 type queryOwnedTable struct {
