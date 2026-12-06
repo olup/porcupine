@@ -4,8 +4,6 @@ package exportstore
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -77,7 +75,7 @@ func ValidateConfig(c Config) error {
 	if (c.AccessKeyID == "") != (c.SecretAccessKey == "") || c.SessionToken != "" && c.AccessKeyID == "" {
 		return ErrConfig
 	}
-	if c.Endpoint != "" && !ValidEndpoint(c.Endpoint) {
+	if c.Endpoint != "" && !s3client.ValidEndpoint(c.Endpoint) {
 		return ErrConfig
 	}
 	return nil
@@ -96,12 +94,7 @@ func New(ctx context.Context, c Config) (*Store, error) {
 		return nil, storageError(ctx)
 	}
 
-	return &Store{client: client, presigner: s3.NewPresignClient(client), bucket: c.Bucket, prefix: prefix + "/", ownershipID: NamespaceOwnershipID(c), transport: transport}, nil
-}
-
-func NamespaceOwnershipID(c Config) string {
-	identity := sha256.Sum256([]byte(strings.Join([]string{c.Endpoint, c.Region, c.Bucket, strings.TrimSuffix(c.Prefix, "/")}, "\x00")))
-	return hex.EncodeToString(identity[:])
+	return &Store{client: client, presigner: s3.NewPresignClient(client), bucket: c.Bucket, prefix: prefix + "/", ownershipID: s3client.NamespaceOwnershipID(c.Endpoint, c.Region, c.Bucket, c.Prefix), transport: transport}, nil
 }
 
 // OwnershipID identifies the object namespace without retaining its identifying
@@ -121,23 +114,6 @@ func safePath(value string) bool {
 		}
 	}
 	return true
-}
-
-// ValidEndpoint accepts HTTPS and explicitly local HTTP stores.
-func ValidEndpoint(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" {
-		return false
-	}
-	if u.Scheme == "https" {
-		return true
-	}
-	if u.Scheme != "http" {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	ip := net.ParseIP(host)
-	return host == "localhost" || host == "minio" || strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".local") || ip != nil && (ip.IsLoopback() || ip.IsPrivate())
 }
 
 func (s *Store) objectKey(key string) (string, error) {

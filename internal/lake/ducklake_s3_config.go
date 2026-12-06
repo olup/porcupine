@@ -11,7 +11,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/olup/porcupine/internal/exportstore"
+	"github.com/olup/porcupine/internal/s3client"
 )
 
 // DuckLakeS3Config is operator-owned analytical storage, independent of result
@@ -63,7 +63,7 @@ func NormalizeDuckLakeS3(config *DuckLakeS3Config) (*DuckLakeS3Config, error) {
 		return nil, errors.New("analytical S3 credentials must include both access key ID and secret")
 	}
 	if c.Endpoint != "" {
-		if !exportstore.ValidEndpoint(c.Endpoint) {
+		if !s3client.ValidEndpoint(c.Endpoint) {
 			return nil, errors.New("invalid analytical S3 endpoint")
 		}
 		endpoint, err := url.Parse(c.Endpoint)

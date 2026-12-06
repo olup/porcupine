@@ -16,7 +16,7 @@ import (
 
 	"github.com/olup/porcupine/internal/apierr"
 	"github.com/olup/porcupine/internal/auth"
-	"github.com/olup/porcupine/internal/exportstore"
+	"github.com/olup/porcupine/internal/s3client"
 	"github.com/olup/porcupine/internal/usage"
 )
 
@@ -122,7 +122,7 @@ func newPipelineRuntime(input *PipelineConfig) (*PipelineJobs, error) {
 
 func pipelineS3Origin(raw string) (string, error) {
 	u, err := url.Parse(raw)
-	if err != nil || !exportstore.ValidEndpoint(raw) || strings.ContainsAny(raw, "?#*") || (u.EscapedPath() != "" && u.EscapedPath() != "/") {
+	if err != nil || !s3client.ValidEndpoint(raw) || strings.ContainsAny(raw, "?#*") || (u.EscapedPath() != "" && u.EscapedPath() != "/") {
 		return "", errors.New("S3 endpoint must be an exact HTTP(S) origin")
 	}
 	return u.Scheme + "://" + strings.ToLower(u.Host), nil

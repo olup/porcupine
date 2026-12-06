@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/olup/porcupine/internal/s3client"
 )
 
 type fakeS3 struct {
@@ -283,7 +284,7 @@ func TestConfigurationAndKeyValidation(t *testing.T) {
 		}
 	}
 	for _, endpoint := range []string{"http://minio:9000", "http://127.0.0.1:9000", "http://[::1]:9000", "https://s3.example.com"} {
-		if !ValidEndpoint(endpoint) {
+		if !s3client.ValidEndpoint(endpoint) {
 			t.Fatal("valid operator endpoint rejected")
 		}
 	}
