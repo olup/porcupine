@@ -38,11 +38,13 @@ type hostedCompactionScheduleResult struct {
 // exact inputs under their coordinator sessions. Each pass schedules at most
 // one native fallback, which uses the existing maintenance fence.
 func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Time, coordinator *PostgresProjectCoordinator, activity HostedCompactionActivity, nativeFallback func(context.Context, *ProjectWriteSession) (DuckLakeMaintenanceStats, error)) error {
+	dispatched := time.Now()
 	registry, ok := s.registry.(*postgresNativeRegistry)
 	if coordinator == nil || nativeFallback == nil || s.SharedCatalog == nil || !ok {
 		return ErrHostedProjectNotReady
 	}
-	ctx, cancel := context.WithTimeout(ctx, hostedCompactionTimeout)
+	parent := ctx
+	ctx, cancel := context.WithTimeout(parent, hostedCompactionTimeout)
 	defer cancel()
 	if err := s.Mu.Lock(ctx); err != nil {
 		return err
@@ -64,6 +66,7 @@ func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Tim
 	members := make([]int, 0, len(claims))
 	var groupBytes int64
 	var groupFiles int
+	closedUnit := false
 	var inventories map[int]hostedCompactionInventory
 	if !s.Config.Encrypted {
 		inventories = registry.prefetchHostedCompaction(ctx, claims, now)
@@ -94,13 +97,17 @@ func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Tim
 				continue
 			}
 			if len(unit.fileIDs) > 0 {
-				if groupBytes+unit.bytes > hostedCompactionGroupBytes || groupFiles+len(unit.fileIDs) > hostedCompactionGroupFiles {
+				// Closed periods have an independent, disk-backed execution budget.
+				// Never prepare them alongside other project units.
+				if closedUnit || (unit.isClosedEventCompaction() && len(plans) != 0) ||
+					(!unit.isClosedEventCompaction() && (groupBytes+unit.bytes > hostedCompactionGroupBytes || groupFiles+len(unit.fileIDs) > hostedCompactionGroupFiles)) {
 					results[i].stats.More = true
 					continue
 				}
 				members = append(members, i)
 				key := ProjectWriteKey{SourceID: registry.source, ProjectID: claim.ProjectID}
 				plans = append(plans, hostedCompactionPlan{key: key, units: []hostedCompactionUnit{unit}})
+				closedUnit = unit.isClosedEventCompaction()
 				groupBytes += unit.bytes
 				groupFiles += len(unit.fileIDs)
 				continue
@@ -132,6 +139,40 @@ func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Tim
 	if first := slices.Index(native, true); first >= 0 && (len(members) == 0 || first < members[0]) {
 		runFallback(first)
 	}
+	if closedUnit {
+		// Release all other claims before the long isolated preparation.
+		// Keep their computed deadlines and native fallback decisions.
+		member := members[0]
+		finished := make([]hostedCompactionScheduleResult, 0, len(claims)-1)
+		for i, claim := range claims {
+			if i == member {
+				continue
+			}
+			result, record := scheduleHostedCompactionResult(ctx, now, claim, results[i], native[i])
+			err = errors.Join(err, result.err)
+			finished = append(finished, record)
+		}
+		if len(finished) > 0 {
+			if err := registry.finishHostedCompactionGroup(ctx, attempt, now, finished); err != nil {
+				return err
+			}
+		}
+		if err := registry.extendClosedCompactionClaim(ctx, claims[member]); err != nil {
+			return err
+		}
+		// Planning is still bounded at 30 seconds; the selected unit gets
+		// its own preparation and transfer deadline, with lease coverage.
+		// The outer parent retains worker-incarnation cancellation.
+		cancel()
+		outcome := s.compactHostedGroup(parent, coordinator, activity, plans)[0]
+		if errors.Is(outcome.err, ErrDirectLiveUnsupported) && !errors.Is(outcome.err, errDirectCompactionInputBudget) {
+			native[member], outcome.err = true, nil
+		}
+		outcome, record, finishedAt := scheduleClosedCompactionResult(parent, now, time.Since(dispatched), claims[member], outcome, native[member])
+		bounded, stop := context.WithTimeout(context.WithoutCancel(parent), 2*time.Second)
+		defer stop()
+		return errors.Join(err, outcome.err, registry.finishHostedCompactionGroup(bounded, attempt, finishedAt, []hostedCompactionScheduleResult{record}))
+	}
 	if len(plans) > 0 {
 		for i, item := range s.compactHostedGroup(ctx, coordinator, activity, plans) {
 			member := members[i]
@@ -154,6 +195,15 @@ func (s *DuckLakeStore) CompactHostedGroupsDue(ctx context.Context, now time.Tim
 	record, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer stop()
 	return errors.Join(err, registry.finishHostedCompactionGroup(record, attempt, now, finished))
+}
+
+// Closed preparation may outlast the retry interval. Use elapsed monotonic
+// time to preserve the caller's scheduling clock while basing retries and
+// pending live-write deadlines on completion rather than dispatch.
+func scheduleClosedCompactionResult(ctx context.Context, dispatched time.Time, elapsed time.Duration, claim hostedGroupedCompactionClaim, result hostedCompactionOutcome, native bool) (hostedCompactionOutcome, hostedCompactionScheduleResult, time.Time) {
+	finished := dispatched.Add(elapsed)
+	result, record := scheduleHostedCompactionResult(ctx, finished, claim, result, native)
+	return result, record, finished
 }
 
 func scheduleHostedCompactionResult(ctx context.Context, now time.Time, claim hostedGroupedCompactionClaim, result hostedCompactionOutcome, native bool) (hostedCompactionOutcome, hostedCompactionScheduleResult) {
@@ -288,3 +338,15 @@ UPDATE pc_native_compaction p SET state=f.state,sweep_after=f.sweep_after,native
    ELSE f.next_attempt END
 FROM locked f
 WHERE p.source_id=$1 AND p.attempt_id=$2 AND p.project_id=f.project AND p.state='running'`
+
+// Extend only the selected running claim. The attempt ID stops a paused
+// runner from reclaiming work already reassigned to another worker.
+func (r *postgresNativeRegistry) extendClosedCompactionClaim(ctx context.Context, claim hostedGroupedCompactionClaim) error {
+	ctx, cancel := r.metadataContext(ctx)
+	defer cancel()
+	result, err := r.db.ExecContext(ctx, `UPDATE pc_native_compaction
+SET next_attempt=greatest(next_attempt, (extract(epoch FROM clock_timestamp())*1000)::bigint+$4)
+WHERE source_id=$1 AND project_id=$2 AND attempt_id=$3 AND state='running'`,
+		r.source, claim.ProjectID, claim.ID, (directClosedCompactionTimeout + 30*time.Second).Milliseconds())
+	return directUploadRowCount(result, err, 1)
+}

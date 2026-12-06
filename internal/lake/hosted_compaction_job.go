@@ -29,6 +29,8 @@ type HostedCompactionJob struct {
 
 var ErrHostedCompactionConflict = errDirectSnapshotConflict
 
+// Closed-event jobs extend the original three-minute prefix reservation
+// before beginning their longer preparation.
 const hostedCompactionJobTimeout = 2 * time.Minute
 
 // A job's maximum lifetime is strictly shorter than the upload cleanup delay.
@@ -79,7 +81,7 @@ func (s *DuckLakeStore) CompactHostedJob(ctx context.Context, coordinator *Postg
 		if len(unit.fileIDs) > 0 {
 			p := &preparedHostedCompaction{}
 			defer func() { p.catalog.releaseBuffers() }()
-			err = s.prepareHostedCompaction(ctx, hostedCompactionPlan{key: key, units: []hostedCompactionUnit{unit}}, p)
+			err = s.stageHostedCompaction(ctx, hostedCompactionPlan{key: key, units: []hostedCompactionUnit{unit}}, p)
 			if err == nil {
 				err = s.uploadHostedCompactionJob(ctx, job, p, unit, assert, record)
 			}
@@ -240,8 +242,8 @@ func (s *DuckLakeStore) uploadHostedCompactionJob(ctx context.Context, job Hoste
 	}
 	files := replacement.outputs
 	for _, f := range files {
-		if len(f.data) == 0 || f.size != int64(len(f.data)) {
-			return errors.New("invalid prepared compaction object")
+		if err := f.validateStagedObject(); err != nil {
+			return err
 		}
 		key, err := s.directUploadKey(p.scope, f.uri)
 		if err != nil {
@@ -307,7 +309,12 @@ FROM unnest($8::text[]) AS keys(k)`,
 			return err
 		}
 	}
-	u := &directGroupUpload{ctx: ctx, catalog: p.catalog, intent: intent, files: files,
+	if unit.isClosedEventCompaction() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, directClosedUploadBudget)
+		defer cancel()
+	}
+	u := &directGroupUpload{ctx: ctx, catalog: p.catalog, intent: intent, files: files, prepared: unit.isClosedEventCompaction(),
 		putCtx: ctx, results: make([]directGroupPUTResult, len(files))}
 	p.upload = u
 	s.runDirectGroupPUTs([]*directGroupUpload{u})
@@ -384,6 +391,9 @@ WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 AND catalog_id=$4
 		for _, replacement := range p.replacements {
 			stats.FilesProcessed += int64(len(replacement.inputs))
 			stats.FilesCreated += int64(len(replacement.outputs))
+			for _, input := range replacement.inputs {
+				stats.RowsCompacted += input.rows
+			}
 		}
 		if err := finishHostedCompactionJobSchedule(ctx, tx, scope.Key.SourceID, claim, hostedCompactionOutcome{stats: stats}, claim.nativePending); err != nil {
 			return err
@@ -398,11 +408,96 @@ WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 AND catalog_id=$4
 		return finish(ctx, tx, string(manifest), stats.FilesProcessed > 0 || stats.More)
 	})
 	if err != nil {
-		stats.FilesProcessed, stats.FilesCreated = 0, 0
+		stats.FilesProcessed, stats.FilesCreated, stats.RowsCompacted = 0, 0, 0
 		return stats, err
 	}
 	s.publishQueryOwnedDelta(delta)
 	stats.Completed = true
 	stats.More = true
 	return stats, nil
+}
+
+// A closed singleton that exceeds a hard preparation budget cannot be
+// reduced further. Complete only its queue entry and schedule a normal
+// sweep; the catalog and reserved prefix remain untouched.
+func (s *DuckLakeStore) deferClosedCompactionJob(ctx context.Context, job HostedCompactionJob, claim hostedGroupedCompactionClaim, unit hostedCompactionUnit,
+	assert func(context.Context, *sql.Tx) error, finish func(context.Context, *sql.Tx, string, bool) error) (stats DuckLakeMaintenanceStats, err error) {
+	if !unit.isClosedEventCompaction() || len(unit.fileIDs) != 1 || claim.ProjectID != job.ProjectID ||
+		claim.ID != fmt.Sprintf("%s:%d", job.ID, job.Attempt) ||
+		claim.catalogID != SharedNativeCatalogID(s.Config.SharedSourceID, job.ProjectID) {
+		return stats, ErrProjectWriteFenceStale
+	}
+	ctx, cancel := context.WithTimeout(ctx, directCompactionLockBudget)
+	defer cancel()
+	tx, err := s.SharedCatalog.BeginTx(ctx, nil)
+	if err != nil {
+		return stats, err
+	}
+	defer tx.Rollback()
+	if err := assert(ctx, tx); err != nil {
+		return stats, err
+	}
+	if err := finishHostedCompactionJobSchedule(ctx, tx, s.Config.SharedSourceID, claim, hostedCompactionOutcome{}, false); err != nil {
+		return stats, err
+	}
+	manifest, err := json.Marshal(struct {
+		Deferred bool    `json:"deferred"`
+		Reason   string  `json:"reason"`
+		Files    []int64 `json:"input_file_ids"`
+	}{true, "input_budget", unit.fileIDs})
+	if err != nil {
+		return stats, err
+	}
+	if err := finish(ctx, tx, string(manifest), false); err != nil {
+		return stats, err
+	}
+	if err := tx.Commit(); err != nil {
+		return stats, err
+	}
+	// The service returns the activity ticket after this zero-output
+	// attempt, as it does for the normal callback completion.
+	stats.Completed = true
+	return stats, nil
+}
+
+// Closed jobs can outlive the initial three-minute cleanup delay. Extend
+// the reserved prefix under the same lease and before any object operation.
+// A retired reservation cannot be revived by a paused or replaced runner.
+func (s *DuckLakeStore) extendClosedJobUploadReservation(ctx context.Context, job HostedCompactionJob, assert func(context.Context, *sql.Tx) error) error {
+	if job.reservation == nil || job.UploadAttempt == "" || job.reservation.ObjectPrefix == "" {
+		return ErrProjectWriteFenceStale
+	}
+	key := ProjectWriteKey{SourceID: s.Config.SharedSourceID, ProjectID: job.ProjectID}
+	scope := HostedProjectScope{Key: key, CatalogID: job.reservation.Catalog, StreamID: job.reservation.Stream}
+	if err := s.validateDirectUploadCleanupPrefix(scope, job.reservation.ObjectPrefix, job.UploadAttempt); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	tx, err := s.SharedCatalog.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := assert(ctx, tx); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE pc_native_direct_uploads
+SET next_check_at=greatest(next_check_at,clock_timestamp()+$8::bigint*interval '1 millisecond')
+WHERE source_id=$1 AND project_id=$2 AND catalog_id=$3 AND stream_id=$4
+AND job_id=$5 AND job_attempt=$6 AND attempt_id=$7 AND object_key=$9
+AND object_prefix AND state='started' AND NOT retired`,
+		key.SourceID, key.ProjectID, scope.CatalogID, scope.StreamID, job.ID, job.Attempt, job.UploadAttempt,
+		(directClosedCompactionTimeout + time.Minute).Milliseconds(), job.reservation.ObjectPrefix)
+	if err := directUploadRowCount(res, err, 1); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func hostedCompactionJobBudget(ref hostedCompactionInputRef) time.Duration {
+	if (hostedCompactionUnit{table: ref.Table, tier: ref.Tier}).isClosedEventCompaction() {
+		return directClosedCompactionTimeout
+	}
+	return hostedCompactionJobTimeout
 }

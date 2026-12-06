@@ -31,6 +31,11 @@ const (
 	hostedCompactionSweepFiles    = 32
 	hostedCompactionSweepBytes    = 8 << 20
 	hostedCompactionSweepHeads    = 120_000
+
+	// Stream closed periods independently of the live writer's memory limits.
+	directClosedCompactionInputBytes = 256 << 20
+	directClosedCompactionMaxRows    = 4_000_000
+	directClosedCompactionMaxFiles   = 128
 )
 
 type hostedCompactionPlan struct {
@@ -200,11 +205,13 @@ func hostedCompactionInventoryError(err error) error {
 
 // Newest pending inputs are selected first. The output's partial_max marks
 // the planning frontier: older remaining files are backlog rather than late
-// arrivals. A period with no pending inputs never rewrites itself.
+// arrivals. Closed periods can also consolidate undersized current-tier
+// files in pairs or larger groups. Require an old-format input for such an
+// upgrade so even a rewrite that expands to multiple new files makes progress.
 // Fold each metadata stream by file ID in one aggregate rather than joining
 // several underestimated catalog relations: PostgreSQL can otherwise choose
 // a nested loop that scans per-file partition and column statistics repeatedly.
-const hostedCompactionPlanSQL = `
+var hostedCompactionPlanSQL = `
 WITH ` + hostedCompactionHeadsInventorySQL + `, inputs AS (
  SELECT d.*,s.snapshot_time,
    $8 AND (s.snapshot_time IS NULL OR s.snapshot_time <= $9) AS old
@@ -251,49 +258,61 @@ WITH ` + hostedCompactionHeadsInventorySQL + `, inputs AS (
    max(input_snapshot) FILTER (WHERE level=target) OVER period AS final_snapshot,
    count(*) FILTER (WHERE bounded AND level<target) OVER period AS pending_count,
    sum(file_size_bytes) FILTER (WHERE bounded AND level<target) OVER period AS pending_bytes,
+   min(input_snapshot) FILTER (WHERE bounded AND level<target) OVER period AS oldest_pending_snapshot,
+   bool_or(level>0 OR legacy) FILTER (WHERE bounded AND level<target) OVER period AS pending_promotion,
+   count(*) FILTER (WHERE level=target AND NOT streamed AND file_size_bytes<=max_bytes/2 AND record_count<=max_rows/2) OVER period AS old_small_count,
    sum(file_size_bytes) OVER period AS period_bytes
- FROM event_groups
+ FROM event_bounded
  WINDOW period AS (PARTITION BY partition_id,month_start,target,period_start)
+), event_eligible AS (
+ SELECT *,final_count=0 OR pending_count>=$7 OR pending_bytes>=$15
+       OR pending_promotion OR oldest_pending_snapshot<=final_snapshot AS pending_ready
+ FROM event_ranked
 ), event_ordered AS (
  SELECT *,
    row_number() OVER candidates AS rank,
    sum(file_size_bytes) OVER candidates AS bytes_so_far,
    sum(record_count) OVER candidates AS rows_so_far
- FROM event_ranked
- WHERE bounded
+ FROM event_eligible
+ WHERE bounded AND (
+   target=1
+   OR (level<target AND pending_ready)
+   OR (level=target AND period_start IS NOT NULL AND file_size_bytes<=max_bytes/2 AND record_count<=max_rows/2
+       AND (NOT streamed OR old_small_count=1 OR pending_ready))
+ )
  WINDOW candidates AS (PARTITION BY partition_id,month_start,target,period_start
-   ORDER BY level<target DESC,input_snapshot DESC,data_file_id)
+   ORDER BY level<target DESC,CASE WHEN level=target THEN streamed END,input_snapshot DESC,data_file_id)
 ), event_units AS (
  SELECT target,period_start,min(begin_snapshot) AS oldest,max(final_count) AS finals,
    max(pending_count) AS pending,max(pending_bytes) AS pending_bytes,max(period_bytes) AS period_bytes,
-   min(promotion_due) AS promotion_due,
    array_agg(data_file_id ORDER BY rank) FILTER (WHERE fits) AS files,
    sum(file_size_bytes) FILTER (WHERE fits)::bigint AS bytes,
    count(*) FILTER (WHERE fits AND level<target) AS selected_pending,
+   count(*) FILTER (WHERE fits AND level=target AND NOT streamed) AS selected_unstreamed,
    count(*) FILTER (WHERE fits AND level<target AND (level>0 OR legacy OR input_snapshot<=final_snapshot)) AS selected_legacy,
    min(written_at) FILTER (WHERE level<target) AS raw_oldest,
    bool_or(NOT fits) AS exceeded
  FROM (
-   SELECT *,rank<=$5 AND bytes_so_far<=$2 AND rows_so_far<=$3 AS fits
-   FROM event_ordered WHERE rank<=$5+1
+   SELECT *,rank<=max_files AND bytes_so_far<=max_bytes AND rows_so_far<=max_rows AS fits
+   FROM event_ordered WHERE rank<=max_files+1
  ) bounded_groups
  GROUP BY partition_id,month_start,target,period_start
 ), event_ready AS (
  SELECT 'current_events' AS table_name,target AS tier,to_json(files) AS file_ids,bytes,oldest
  FROM event_units
  WHERE
-   selected_pending>0 AND (
-    (target=1 AND (
+   (
+    (target=1 AND selected_pending>0 AND (
       (finals=0 AND pending>=2 AND (cardinality(files)>=$5 OR exceeded OR raw_oldest<=$12))
       OR (finals>0 AND (selected_legacy>0 OR pending>=$7 OR pending_bytes>=$15))))
     OR (target>=2 AND (target=4 OR period_bytes>=$15)
-      AND (finals=0 OR selected_legacy>0 OR pending>=$7 OR pending_bytes>=$15)))
+      AND (selected_pending>0 OR (selected_unstreamed>0 AND cardinality(files)>=2))))
  ORDER BY oldest,tier,files[1] LIMIT 1
 ), event_waiting AS (
- SELECT min(least(
+ SELECT least(min(
     CASE WHEN target=1 AND finals=0 AND pending>=2 AND raw_oldest>$12
-      THEN raw_oldest+($14::timestamptz-$12::timestamptz) END,
-    CASE WHEN promotion_due>$14 THEN promotion_due END)) AS pair_time,
+      THEN raw_oldest+($14::timestamptz-$12::timestamptz) END),
+    (SELECT min(promotion_due) FROM event_groups WHERE promotion_due>$14)) AS pair_time,
    min(raw_oldest+($14::timestamptz-$12::timestamptz)) FILTER
      (WHERE target=1 AND finals=0 AND pending=1) AS singleton_time
  FROM event_units
@@ -323,7 +342,13 @@ const hostedCompactionHeadsInventorySQL = `active AS MATERIALIZED (
    AND NOT EXISTS(SELECT 1 FROM meta.ducklake_delete_file x WHERE x.table_id=d.table_id AND x.data_file_id=d.data_file_id)
 )`
 
-const hostedCompactionEventInventorySQL = `event_tables AS MATERIALIZED (
+var hostedCompactionEventInventorySQL = strings.NewReplacer(
+	"$closed_bytes", strconv.Itoa(directClosedCompactionInputBytes),
+	"$closed_rows", strconv.Itoa(directClosedCompactionMaxRows),
+	"$closed_files", strconv.Itoa(directClosedCompactionMaxFiles),
+).Replace(hostedCompactionEventInventoryTemplate)
+
+const hostedCompactionEventInventoryTemplate = `event_tables AS MATERIALIZED (
  SELECT table_id FROM meta.ducklake_table
  WHERE end_snapshot IS NULL AND table_name='current_events'
 ), event_active AS MATERIALIZED (
@@ -371,6 +396,7 @@ const hostedCompactionEventInventorySQL = `event_tables AS MATERIALIZED (
  SELECT data_file_id,begin_snapshot,partition_id,file_size_bytes,record_count,
    coalesce(partial_max,begin_snapshot) AS input_snapshot,
    path ~ '-compact-[12]\.parquet$' AS legacy,
+   path ~ '(^|/)ducklake-([0-9a-f-]{36}-)?[0-9a-f-]{36}-closed-v1(-props-v1-[A-Za-z0-9_.-]+)?-period-[234]\.parquet$' AS streamed,
    coalesce(substring(path FROM '-period-([1-4])\.parquet$')::integer,0) AS level,
    make_date(year_part::integer,month_part::integer,1)::timestamp AS month_start,
    CASE WHEN min_bound ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2} ' THEN
@@ -410,6 +436,11 @@ const hostedCompactionEventInventorySQL = `event_tables AS MATERIALIZED (
    END AS period_start,
    (CASE target WHEN 3 THEN month_end WHEN 2 THEN week_end WHEN 1 THEN least(day_close,week_end,month_end) END)
       AT TIME ZONE 'UTC' AS promotion_due,
-   file_size_bytes<=$2 AND record_count<=$3 AS bounded
+   CASE WHEN target=1 THEN $2::bigint ELSE $closed_bytes::bigint END AS max_bytes,
+   CASE WHEN target=1 THEN $3::bigint ELSE $closed_rows::bigint END AS max_rows,
+   CASE WHEN target=1 THEN $5::bigint ELSE $closed_files::bigint END AS max_files
  FROM event_targets
+), event_bounded AS (
+ SELECT *,file_size_bytes<=max_bytes AND record_count<=max_rows AS bounded
+ FROM event_groups
 )`

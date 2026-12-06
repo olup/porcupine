@@ -283,13 +283,28 @@ func validDirectCompactionPeriod(f directFile, tier int) bool {
 		len(f.partitions) == 2 && f.partitions[0] == strconv.Itoa(minTime.Year()) && f.partitions[1] == strconv.Itoa(int(minTime.Month()))
 }
 
-func (s *DuckLakeStore) writeDirectCompaction(ctx context.Context, install directCompactionInstall, stream hostedStreamState, fence ProjectWriteFence, attemptID string) (queryOwnedDelta, error) {
+func (s *DuckLakeStore) writeDirectCompaction(ctx context.Context, install directCompactionInstall, stream hostedStreamState, fence ProjectWriteFence, upload *directGroupUpload) (queryOwnedDelta, error) {
+	if upload.prepared {
+		if !slices.Equal(upload.intent.Keys, install.objectKeys) {
+			return queryOwnedDelta{}, ErrProjectWriteFenceStale
+		}
+		if err := claimPreparedImportUpload(ctx, install.catalog.tx, stream.Scope, preparedImportUpload{
+			attempt: upload.intent.AttemptID, keys: install.objectKeys,
+		}); err != nil {
+			if errors.Is(err, ErrImportPreparationStale) {
+				return queryOwnedDelta{}, errDirectSnapshotConflict
+			}
+			return queryOwnedDelta{}, err
+		}
+	}
 	delta, err := writeDirectCompactionMetadata(ctx, install, stream, fence)
 	if err != nil {
 		return queryOwnedDelta{}, err
 	}
-	if err := s.finishDirectCompactionUploads(ctx, install.catalog.tx, stream.Scope, fence, attemptID, install.objectKeys); err != nil {
-		return queryOwnedDelta{}, err
+	if !upload.prepared {
+		if err := s.finishDirectCompactionUploads(ctx, install.catalog.tx, stream.Scope, fence, upload.intent.AttemptID, install.objectKeys); err != nil {
+			return queryOwnedDelta{}, err
+		}
 	}
 	return delta, nil
 }

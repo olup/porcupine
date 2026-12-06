@@ -20,9 +20,9 @@ func hostedCompactionClaimLimits(inputBytes int64) (bytes, eventsRows, headsRows
 // it. An absent group is stale, whereas a matching group with no fitting
 // prefix reports a runner budget failure.
 //
-// A conservative quarter-workspace prefix accounts for compressed JSON
-// expansion. If that cannot fit two inputs, use the full runner budget.
-// Closed periods can promote a single file, as can a queued singleton.
+// For L1, a smaller prefix accounts for compressed JSON expansion. Closed
+// periods use their separate scratch-backed streaming bounds and scheduler
+// ordering, including eligible legacy final-tier files.
 var hostedCompactionClaimPlanSQL = strings.NewReplacer(
 	"), ready AS (", "),"+hostedCompactionClaimSelectionSQL+", ready AS (",
 	"SELECT * FROM (SELECT * FROM event_ready UNION ALL SELECT * FROM heads_ready) candidates\n ORDER BY oldest,table_name LIMIT 1",
@@ -39,10 +39,17 @@ claim_candidates AS (
  UNION ALL
  SELECT 'current_events',target,partition_id,period_start,month_start,
    begin_snapshot,data_file_id,file_size_bytes,record_count,
-   least($2::bigint,$18::bigint),least($3::bigint,$19::bigint),$5::bigint,least($2::bigint,$18::bigint/4),
+   least(max_bytes,$18::bigint),least(max_rows,$19::bigint),max_files,least(max_bytes,$18::bigint/4),
    level<target,-input_snapshot
  FROM event_ranked
- WHERE $21::text='current_events' AND target=$17 AND bounded
+ WHERE $21::text='current_events' AND target=$17 AND target=1 AND bounded
+ UNION ALL
+ SELECT 'current_events',target,partition_id,period_start,month_start,
+   begin_snapshot,data_file_id,file_size_bytes,record_count,
+   max_bytes,max_rows,max_files,0::bigint,
+   level<target OR NOT streamed,rank
+ FROM event_ordered
+ WHERE $21::text='current_events' AND target=$17 AND target>=2
 ), claim_groups AS (
  SELECT *,
    count(*) FILTER (WHERE data_file_id=ANY($16::bigint[])) OVER period AS anchors

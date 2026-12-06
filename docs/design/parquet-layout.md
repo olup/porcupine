@@ -197,8 +197,12 @@ additive layout.
 Event outputs carry a period-tier suffix. Their unchanged native partition is
 the UTC calendar month. Within that partition the writer splits at the
 target UTC hour, day, Monday-start week or month, then sorts by event and
-occurrence time. It preserves row and snapshot IDs and uses the existing
-ZSTD-1 compression with at most 100,000 rows per row group.
+occurrence time. It preserves row and snapshot IDs and uses ZSTD-1
+compression. The L1 writer retains the existing small input and output
+limits; the closed-period writer sorts larger units on local scratch and
+streams bounded batches into larger row groups. It stages output files
+on disk and registers them in the upload ledger before upload. The final
+transaction revalidates the files under the project write fence.
 
 A versioned suffix in the immutable object name describes the ordered property
 key list, encoded as URL-safe base64. It is part of the catalog's existing file
@@ -208,8 +212,12 @@ names derived from the keys. They hold the results of DuckDB's original
 JSON string extraction, including SQL NULL. The writer validates the bare
 DuckDB path first: a JSON key such as `$current_url` is not necessarily a
 valid scalar arrow path. Invalid or list-valued paths do not prevent other
-keys from being materialized. The writer can omit keys for memory,
-key-length or frequency limits. It also stores a private UTC day
+keys from being materialized. Frequency, key-count and object-name limits
+apply before selection. The selected key list is fixed for the file and
+the writer extracts each selected value in bounded batches; it does not
+drop keys to satisfy a whole-file decoded-memory estimate. The suffix is
+a per-file declaration that each advertised column covers every row,
+including NULLs. It also stores a private UTC day
 timestamp to avoid repeated UTC truncation in supported queries. The base
 properties JSON and event timestamp remain authoritative.
 
@@ -228,16 +236,15 @@ Increasing the row-group size from 100,000 to 1,000,000 reduced compressed
 bytes from 124.573 to 114.409 per event. The corresponding active-small
 sample fell from 66.894 to 60.016 bytes per event. This was an offline
 encoding experiment, not a query measurement of the current writer's
-selective dictionaries or typed columns. The bounded direct compaction
-unit cannot produce a million-row group today.
+selective dictionaries or typed columns.
 
-In the product year-1 rewrite, 100 M event rows occupied 11,384,969,123
+In the first product year-1 rewrite (#261), 100 M event rows occupied 11,384,969,123
 bytes (113.85 bytes/event, compared with 221.89 raw). All 1,610 event files
 carried typed properties and UTC day. Country was present in every file;
 the plan column covered only 2,936,394 rows in 117 files because selected
 keys competed for the bounded decoded-output budget. The median file had
-65,000 rows and one row group. The 100,000-row cap is unchanged, but this
-bounded rewrite did not reach the larger target file size. See the measured
+65,000 rows and one row group. This bounded rewrite did not reach the
+larger target file size. See the measured
 reference queries in [background jobs](background-jobs.md#measured-phase-2-limits).
 
 The following acceptance gates still apply to the proposed lossless replacement

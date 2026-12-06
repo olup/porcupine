@@ -251,6 +251,7 @@ func TestDuckLakeS3SharedPostgresDirectCompactionCommitFaults(t *testing.T) {
 		if err := writer.prepareHostedCompaction(ctx, plan, &prepared[0]); err != nil {
 			t.Fatal(err)
 		}
+		defer prepared[0].catalog.releaseBuffers()
 		group := acquireDirectLiveTestGroup(t, coordinator, scope.Key)
 		group.commit = func(tx *sql.Tx) error {
 			if commit {
@@ -286,6 +287,7 @@ func TestDuckLakeS3SharedPostgresDirectCompactionCommitFaults(t *testing.T) {
 	if got := compactionTestSnapshot(t, writer, scope); got != snapshot+1 {
 		t.Fatalf("replay changed snapshot %d, want %d", got, snapshot+1)
 	}
+	expireClosedCompactionTestUploads(t, writer, scope)
 	assertDirectLiveTestOrphanCleanup(t, reader, coordinator, scope.Key, orphans, registered)
 	if got := compactionTestQuery(t, reader, scope, `SELECT count(*)::VARCHAR FROM lake.current_events`); !slices.Equal(got, []string{"6"}) {
 		t.Fatalf("compaction faults changed visible rows: %v", got)
@@ -378,6 +380,7 @@ func TestDuckLakeS3SharedPostgresDirectCompactionConcurrentWrites(t *testing.T) 
 		t.Fatalf("stale compaction left no staged output for reconciliation: %v", orphans)
 	}
 	healthyKeys := directLiveTestParquetKeys(t, writer, healthy.Key.ProjectID)
+	expireClosedCompactionTestUploads(t, writer, stale)
 	assertDirectLiveTestOrphanCleanup(t, reader, coordinator, stale.Key, orphans, healthyKeys)
 	deleteDirectLiveTestProject(t, reader, coordinator, healthy, healthyKeys)
 	if got := directLiveTestParquetKeys(t, reader, healthy.Key.ProjectID); len(got) != 0 {
@@ -616,6 +619,11 @@ func deleteCompactionTestEvent(t *testing.T, store *DuckLakeStore, session *Proj
 
 func compactionTestPauseGET(t *testing.T, fixture *duckLakeS3Fixture, project string) *maintenanceS3Pause {
 	t.Helper()
+	return compactionTestPauseRequest(t, fixture, project, http.MethodGet)
+}
+
+func compactionTestPauseRequest(t *testing.T, fixture *duckLakeS3Fixture, project, method string) *maintenanceS3Pause {
+	t.Helper()
 	target, err := url.Parse(fixture.storage.Endpoint)
 	if err != nil {
 		t.Fatal(err)
@@ -627,7 +635,8 @@ func compactionTestPauseGET(t *testing.T, fixture *duckLakeS3Fixture, project st
 	eventPath := "/" + projectLakeDigest(project) + "/main/current_events/"
 	pause := &maintenanceS3Pause{entered: make(chan struct{}), resume: make(chan struct{})}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, eventPath) && pause.armed.CompareAndSwap(true, false) {
+		if r.Method == method && strings.Contains(r.URL.Path, eventPath) &&
+			(method != http.MethodPut || strings.HasSuffix(r.URL.Path, "-period-4.parquet")) && pause.armed.CompareAndSwap(true, false) {
 			close(pause.entered)
 			select {
 			case <-pause.resume:
@@ -641,4 +650,17 @@ func compactionTestPauseGET(t *testing.T, fixture *duckLakeS3Fixture, project st
 	t.Cleanup(pause.release)
 	fixture.storage.Endpoint = server.URL
 	return pause
+}
+
+// Prepared attempts (unlike fenced train attempts) cannot be retired merely
+// because a successor acquires the project. Advance only this fixture's lease
+// to simulate the crashed runner reaching its PostgreSQL-owned deadline.
+func expireClosedCompactionTestUploads(t *testing.T, store *DuckLakeStore, scope HostedProjectScope) {
+	t.Helper()
+	if _, err := store.SharedCatalog.ExecContext(t.Context(), `UPDATE pc_native_direct_uploads
+SET prepared_until=clock_timestamp()-INTERVAL '1 second',next_check_at=clock_timestamp()-INTERVAL '1 second'
+WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 AND prepared_until IS NOT NULL`,
+		scope.Key.SourceID, scope.Key.ProjectID, scope.StreamID); err != nil {
+		t.Fatal(err)
+	}
 }

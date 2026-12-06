@@ -140,13 +140,18 @@ INSERT INTO meta.ducklake_partition_info VALUES(1,1,NULL);
 	seedEvent(one, 5, 500, 1, "file-period-2", "12", "2026-12-07 08:01:00+00")
 	seedEvent(one, 6, 600, 1, "file-period-3", "11", "2026-11-02 08:01:00+00")
 	seedEvent(one, 7, 700, 1, "file-period-4", "11", "2026-11-02 08:01:00+00")
-	seedEvent(one, 8, hostedCompactionUnitBytes+1, 1, "raw", "11", "2026-11-02 08:01:00+00")
+	seedEvent(one, 8, directClosedCompactionInputBytes+1, 1, "raw", "11", "2026-11-02 08:01:00+00")
 	seedEvent(one, 9, 900, 1, "raw", "11", "2026-11-02 08:01:00+00")
 	seedEvent(one, 10, 1000, 1, "raw", "11", "2026-11-02 08:01:00+00")
 	seedEvent(one, 11, 1100, 1, "raw", "11", "2026-11-02 08:01:00+00")
 	seedEvent(one, 12, 1200, 1, "raw", "11", "2026-11-02 08:01:00+00")
-	seedEvent(one, 13, 1300, hostedCompactionEventsRows+1, "raw", "11", "2026-11-02 08:01:00+00")
+	seedEvent(one, 13, 1300, directClosedCompactionMaxRows+1, "raw", "11", "2026-11-02 08:01:00+00")
 	seedEvent(one, 14, 1400, 1, "raw", "11", "2026-11-02 08:01:00+00")
+	// A larger closed-period input is eligible for streaming promotion
+	// even if it exceeds L1's former bounds. Current-tier rewrites still
+	// do not count as debt, by the metric's contract.
+	seedEvent(one, 15, hostedCompactionUnitBytes+1, hostedCompactionEventsRows+1, "raw", "11", "2026-11-02 08:01:00+00")
+	seedEvent(one, 16, 100, 1, "ducklake-0192d438-4775-7b8f-a5cc-113457906334-closed-v1-period-4", "11", "2026-11-02 08:01:00+00")
 	exec(`INSERT INTO ` + one + `.ducklake_delete_file VALUES(1,9,1)`)
 	exec(`UPDATE ` + one + `.ducklake_data_file SET end_snapshot=2 WHERE data_file_id=10`)
 	exec(`DELETE FROM ` + one + `.ducklake_file_partition_value WHERE data_file_id=11`)
@@ -172,7 +177,7 @@ INSERT INTO meta.ducklake_partition_info VALUES(1,1,NULL);
 		}
 	}
 	check(at, map[string]HostedFileInventory{
-		"one":   {ActiveFiles: 19, DebtFiles: 7, DebtBytes: 3400},
+		"one":   {ActiveFiles: 21, DebtFiles: 8, DebtBytes: 3400 + hostedCompactionUnitBytes + 1},
 		"two":   {ActiveFiles: 2, DebtFiles: 1, DebtBytes: 10},
 		"empty": {},
 	})
@@ -182,7 +187,7 @@ INSERT INTO meta.ducklake_partition_info VALUES(1,1,NULL);
 	}
 	// The day closes at 02:00 UTC: its hourly output now has debt too.
 	check(at.Add(12*time.Hour), map[string]HostedFileInventory{
-		"one":   {ActiveFiles: 19, DebtFiles: 8, DebtBytes: 3600},
+		"one":   {ActiveFiles: 21, DebtFiles: 9, DebtBytes: 3600 + hostedCompactionUnitBytes + 1},
 		"two":   {ActiveFiles: 2, DebtFiles: 2, DebtBytes: 30},
 		"empty": {},
 	})
@@ -190,7 +195,7 @@ INSERT INTO meta.ducklake_partition_info VALUES(1,1,NULL);
 	exec(`DROP SCHEMA ` + two + ` CASCADE`)
 	exec(`SET jit=on`)
 	check(at, map[string]HostedFileInventory{
-		"one": {ActiveFiles: 19, DebtFiles: 7, DebtBytes: 3400}, "empty": {},
+		"one": {ActiveFiles: 21, DebtFiles: 8, DebtBytes: 3400 + hostedCompactionUnitBytes + 1}, "empty": {},
 	})
 	exec(`DROP SCHEMA ` + one + ` CASCADE`)
 	if got, err := store.hostedFileInventoryAt(ctx, at); err == nil || got != nil {

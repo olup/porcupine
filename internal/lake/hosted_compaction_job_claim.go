@@ -162,6 +162,21 @@ func (s *DuckLakeStore) prepareClaimedHostedCompaction(ctx context.Context, job 
 	if err != nil {
 		return unit, err
 	}
+	if unit.isClosedEventCompaction() {
+		sortBytes, release, err := s.reserveClosedCompactionMemory(ctx)
+		if err != nil {
+			return unit, err
+		}
+		defer release()
+		catalog.compactionSortBytes = sortBytes
+		catalog.compactionCheckPressure = s.memoryBudget.UnderPressure
+		if err := catalog.enableImportScratch(s.Root); err != nil {
+			return unit, err
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, directClosedPrepareBudget)
+		defer cancel()
+	}
 	replacement := directCompactionReplacement{tier: unit.tier, inputs: inputs}
 	for {
 		replacement.outputs, err = catalog.stageCompactionAttempt(ctx, replacement.inputs, unit.tier, job.UploadAttempt)
@@ -172,6 +187,12 @@ func (s *DuckLakeStore) prepareClaimedHostedCompaction(ctx context.Context, job 
 		// smaller safe event prefix than the catalog sizes predict.
 		if ctx.Err() != nil || unit.table != "current_events" || !errors.Is(err, errDirectCompactionInputBudget) || len(unit.fileIDs) <= 1 {
 			return unit, err
+		}
+		if unit.isClosedEventCompaction() {
+			catalog.releaseBuffers()
+			if err := catalog.enableImportScratch(s.Root); err != nil {
+				return unit, err
+			}
 		}
 		unit.fileIDs, replacement.inputs = shrinkDirectCompactionInputs(unit.fileIDs, replacement.inputs)
 		unit.bytes = 0
@@ -205,7 +226,15 @@ func (s *DuckLakeStore) CompactClaimedHostedJob(ctx context.Context, coordinator
 	if job.reservation.Status == "stale" {
 		return DuckLakeMaintenanceStats{Completed: true, JobRoute: "stale"}, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, hostedCompactionJobTimeout)
+	budget := hostedCompactionJobTimeout
+	var ref hostedCompactionInputRef
+	if job.reservation.Status == "direct" {
+		if err := json.Unmarshal([]byte(job.InputRef), &ref); err != nil {
+			return stats, err
+		}
+		budget = hostedCompactionJobBudget(ref)
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	start := time.Now()
 	defer func() { stats.CompactMS = float64(time.Since(start)) / float64(time.Millisecond) }()
@@ -221,8 +250,26 @@ func (s *DuckLakeStore) CompactClaimedHostedJob(ctx context.Context, coordinator
 		defer func() { p.catalog.releaseBuffers() }()
 		directStage := "prepare"
 		phaseStarted := time.Now()
+		if budget > hostedCompactionJobTimeout {
+			if err := s.extendClosedJobUploadReservation(ctx, job, assert); err != nil {
+				return stats, err
+			}
+		}
 		unit, err := s.prepareClaimedHostedCompaction(withHostedCompactionTiming(ctx, trace), job, p)
 		trace.recordPrepare(time.Since(phaseStarted))
+		claim := hostedGroupedCompactionClaim{nativeCleanupAttempt: nativeCleanupAttempt{ProjectID: job.ProjectID, ID: fmt.Sprintf("%s:%d", job.ID, job.Attempt)},
+			catalogID: job.reservation.Catalog, sweep: time.UnixMilli(job.reservation.Sweep), nativePending: job.reservation.NativePending, threshold: job.reservation.Threshold}
+		if ctx.Err() == nil && unit.isClosedEventCompaction() && len(unit.fileIDs) == 1 && errors.Is(err, errDirectCompactionInputBudget) {
+			// Neither a smaller prefix nor a retry of the identical unit
+			// can help this singleton. Leave the file active and defer it
+			// to the next sweep or new publication hint.
+			p.catalog.releaseBuffers()
+			route, reason, stage = "deferred", "runner_budget", "prepare"
+			phaseStarted = time.Now()
+			stats, err = s.deferClosedCompactionJob(ctx, job, claim, unit, assert, finish)
+			trace.phases.Commit = time.Since(phaseStarted)
+			return stats, err
+		}
 		if err == nil {
 			directStage = "upload"
 			phaseStarted = time.Now()
@@ -232,15 +279,13 @@ func (s *DuckLakeStore) CompactClaimedHostedJob(ctx context.Context, coordinator
 		if err == nil {
 			directStage = "commit"
 			phaseStarted = time.Now()
-			claim := hostedGroupedCompactionClaim{nativeCleanupAttempt: nativeCleanupAttempt{ProjectID: job.ProjectID, ID: fmt.Sprintf("%s:%d", job.ID, job.Attempt)},
-				catalogID: job.reservation.Catalog, sweep: time.UnixMilli(job.reservation.Sweep), nativePending: job.reservation.NativePending, threshold: job.reservation.Threshold}
 			stats, err = s.commitHostedCompactionJobBatch(ctx, job, claim, p)
 			trace.phases.Commit = time.Since(phaseStarted)
 			if err == nil {
 				return stats, nil
 			}
 		}
-		if !errors.Is(err, ErrDirectLiveUnsupported) {
+		if !errors.Is(err, ErrDirectLiveUnsupported) || (unit.isClosedEventCompaction() && errors.Is(err, errDirectCompactionInputBudget)) {
 			return stats, err
 		}
 		route, reason, stage = "native", boundedCompactionNativeReason(DirectLiveFallbackReason(err)), directStage

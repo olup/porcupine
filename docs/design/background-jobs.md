@@ -6,9 +6,9 @@ Status: the hosted compaction queue and optional roles were introduced in v0.38.
 
 The initial implementation is for the hosted PostgreSQL profile. Standalone mode retains its current SQLite-backed, in-process maintenance path. Phase 1 schedules the period-bounded compactor with typed columns introduced in phase 2. It does not move imports or exports to this queue or introduce adaptive trains or external orchestrator integrations. Main has a separate opt-in adaptive flush setting; the phase 1 throughput measurements leave it disabled.
 
-Phase 1 uses the existing hosted compaction planner and writer, including the phase 2 tiers. The second pass removes the enqueue trigger from the publication train. The train keeps the same SQL as main, including the existing native deadlines. A source-wide scheduler runs every 20 seconds. It plans due projects and idle projects with at least sixteen pending file hints, without changing the train. It queues only eligible compaction groups. The existing phase 2 thresholds and absolute period deadlines determine eligibility. The runner rechecks the selected group at claim and includes eligible files in the same period within the existing resource limits. Direct Go compaction reserves a project- and attempt-specific object prefix in the upload ledger with the claim, then validates the selected inputs and installs all period outputs in the optimistic catalog commit that finishes the unit. New files alone do not invalidate the unit. A recorded native continuation does not prevent an eligible direct group from running; direct commits preserve the continuation until the scheduler drains direct work and checks native inventory. The attempt log reports the actual route, a bounded fallback reason and elapsed claim, preparation, read/decode, merge/encode, upload and commit times. Parallel reader work sums are reported separately. At claim, event groups prefer a compressed-byte bound of one quarter of the detected decoding workspace; if fewer than two files fit, the original bound is tried. Heads retain their original bounds.
+Phase 1 uses the existing hosted compaction planner and writer, including the phase 2 tiers. The second pass removes the enqueue trigger from the publication train. The train keeps the same SQL as main, including the existing native deadlines. A source-wide scheduler runs every 20 seconds. It plans due projects and idle projects with at least sixteen pending file hints, without changing the train. It queues only eligible compaction groups. The existing phase 2 thresholds and absolute period deadlines determine eligibility. The runner rechecks the selected group at claim and includes eligible files in the same period within the existing resource limits. Direct Go compaction reserves a project- and attempt-specific object prefix in the upload ledger with the claim, then validates the selected inputs and installs all period outputs in the optimistic catalog commit that finishes the unit. New files alone do not invalidate the unit. A recorded native continuation does not prevent an eligible direct group from running; direct commits preserve the continuation until the scheduler drains direct work and checks native inventory. The attempt log reports the actual route, a bounded fallback reason and elapsed claim, preparation, read/decode, merge/encode, upload and commit times. Parallel reader work sums are reported separately. At claim, L1 event groups prefer a compressed-byte bound of one quarter of the detected decoding workspace; if fewer than two files fit, the original bound is tried. Closed-period event groups instead use the larger streaming bounds described below. Heads retain their original bounds.
 
-The DuckDB fallback for incompatible layouts retains its existing bounded write fence and does not yet finish the job in the same transaction as its catalog change. It can retry maintenance after an interrupted queue completion. The second-pass direct path reads the required metadata and authorizes the pre-upload ledger in one claim statement. A single installation statement takes the project fence, validates the input witness, installs the replacement and finishes the job. A lease renewal runs after 15 seconds when preparation is still in progress. The exceptional native fallback still uses additional statements. Completed unit records remain in PostgreSQL until project deletion. Superseded attempts retain their prefix ledger for late PUT discovery; cleanup checks discovered exact keys against the restore floor. A bounded history and unresolved-prefix retention policy remains open.
+The DuckDB fallback for incompatible layouts retains its existing bounded write fence and does not yet finish the job in the same transaction as its catalog change. It can retry maintenance after an interrupted queue completion. The second-pass direct path reads the required metadata and authorizes the pre-upload ledger in one claim statement. A single installation statement takes the project fence, validates the input witness, installs the replacement and finishes the job. A lease renewal runs after 15 seconds when preparation is still in progress. Closed-period streaming attempts additionally extend the lifetime of the prefix reservation under the current job lease before preparation. The exceptional native fallback still uses additional statements. Completed unit records remain in PostgreSQL until project deletion. Superseded attempts retain their prefix ledger for late PUT discovery; cleanup checks discovered exact keys against the restore floor. A bounded history and unresolved-prefix retention policy remains open.
 
 The historical pre-phase-2 measurements below do not measure the integrated layout. The first phase 1 OVH measurements used `9f1d37d`, based on main `51f8766` (including compaction-only ZSTD from #256). Each capture-silent arm ran once for 30 minutes at 1,000 offered events/s and the default 30-second train cadence. The five-minute q2 arm used colocated jobs, the placement with higher capture.
 
@@ -163,36 +163,61 @@ and week groups below 8 MiB wait for the next tier.
 
 Once a period has a current-tier output, a new late group waits for seven
 pending files or 8 MiB. Older backlog and lower-tier outputs can still
-advance. A group with no pending inputs is not rewritten merely because
-it contains many current-tier files.
+advance. Closed periods can also consolidate the small files written by
+the first implementation of phase 2. Newly written closed-period files
+carry a layout marker so that a sweep does not keep rewriting a period
+with no eligible inputs.
 
-Phase 2 provides the bounded preparation step called by both the legacy worker
-maintenance path and the leased job runner. A replacement may have several
-output files. The fence, upload ledger and snapshot transaction validate and
-install the entire replacement together, preserving the original DuckLake row
-and snapshot IDs. Adaptive publication and window-dependent query freshness
-are separate changes.
+The leased job runner and legacy maintenance path share bounded preparation.
+A replacement may have several output files. Closed-period preparation has a
+five-minute deadline and upload has a separate 90-second deadline. The job
+runner extends its already-reserved object prefix under the active lease
+before preparation, so cleanup cannot retire it before the longer attempt
+ends. Claimed-job output keys carry the attempt UUID and a unique file UUID. Legacy
+maintenance instead registers exact keys in the prepared upload ledger. Both
+paths upload before taking the existing project fence. The jobs path retains
+the existing job lease and activity protocol. The snapshot transaction validates
+the selected input files and claims the exact uploaded objects. It installs
+the entire replacement together, preserving the DuckLake row and snapshot
+IDs. L1 and heads retain their bounded preparation. Adaptive publication and
+window-dependent query freshness remain separate changes.
 
-The current Go writer retains its existing memory limits. Units contain at
-most 100,000 event rows and 32 MiB of compressed input; decoded data, Arrow
-buffers and staged output have separate limits. The writer uses ZSTD-1 and
-row groups of up to 100,000 rows. It keeps each period together within
-a 56 MiB estimated decoded event-output budget where possible. If a
-selected event unit exceeds the input memory limit before staging, the
-writer retries a smaller newest-input prefix and leaves the other inputs
-active for the next pass. This does not yet implement the proposed
-256 MiB monthly output target or streaming merge of large inputs. On the
-year-1 PostgreSQL catalog, the planner inventory aggregation executed in
-81 ms in an EXPLAIN diagnostic, down from 4.86 s when PostgreSQL repeatedly
-scanned partition metadata inside a nested loop.
+L1 retains the 100,000-row and 32 MiB compressed input limits. Closed-period
+units select up to 256 MiB of compressed input, 4 million rows or 128 files.
+The writer validates and sorts local input Parquet directly in a spill-bounded
+DuckDB workspace, then releases that engine before property extraction.
+Each runner admits one closed preparation at a time. Closed preparation reserves spare native memory (up to 384 MiB for the sort,
+plus engine overhead) against the worker's existing engine budget. It does not
+evict foreground engines to start and releases the reservation before upload.
+It streams bounded batches into row groups (131,072 rows by default) and splits
+outputs around a 192 MiB target, with a 256 MiB file limit. Smaller periods
+produce smaller files. It does not hold all decoded rows, typed values or
+staged objects in the Go heap. A unit that
+exceeds its preparation limits can retry a smaller input prefix without
+retiring the remaining files. If the last single input still exceeds a
+hard preparation budget, the job records a bounded-input deferral with no
+output and leaves the source file active for the next sweep or publication hint. On the year-1 PostgreSQL catalog, the first
+phase-2 planner inventory aggregation executed in 81 ms in an EXPLAIN
+diagnostic, down from 4.86 s when PostgreSQL repeatedly scanned partition
+metadata inside a nested loop.
 
 Each project-scoped rewrite counts property keys in its selected input rows.
 It materializes frequent keys as VARCHAR next to the unchanged JSON, with
-a default minimum share of 1% and a maximum of 50 keys per file. Resource
-and object-key limits can reduce that count. Columns may differ between files
-as the key distribution changes. The private file name records the period tier
-and ordered key list in catalog metadata. The compact writer also records UTC
-midnight per row; the owned engine can use it for UTC day truncation.
+a default minimum share of 1% and a maximum of 50 keys per file. The writer
+validates the SQL paths and fits the key list within the object-name limit
+before encoding. Once selected, every key has a value or SQL NULL on every
+row in the output file. If legacy malformed JSON cannot be extracted, the
+writer discards the staged typed output and preserves the original JSON
+branch. The extraction engine returns one indexed list of exact values per
+row. Its lifetime is bounded by processed bytes and batch count because
+DuckDB can retain temporary-table allocations after truncation. Memory
+pressure is handled by smaller extraction batches or a failed preparation,
+not by dropping a prefix of the key list.
+Columns may differ between files as the key distribution changes. The
+private file name records the period tier and ordered key list in catalog
+metadata, which declares full row coverage for those columns. The compact
+writer also records UTC midnight per row; the owned engine can use it for
+UTC day truncation.
 
 The owned reader uses typed columns only for supported, unambiguous expressions
 and evaluates the original JSON expression for files without the column.
@@ -207,7 +232,7 @@ format and remaining work.
 
 #### Measured phase 2 limits
 
-The product compactor rewrote all 100 M year-1 event rows in the OVH bench
+The first phase-2 implementation (#261) rewrote all 100 M year-1 event rows in the OVH bench
 on 6 December 2026. The catalog retained the same logical counts. The
 event inventory went from 1,572 raw files to 1,610 compacted files; the
 existing bounded units did not consolidate the large monthly groups.
