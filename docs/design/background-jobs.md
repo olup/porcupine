@@ -161,6 +161,26 @@ The shorter fence improves live visibility, but throughput fell 6.3%, PostgreSQL
 
 **Pass 2 profile (bench F):** one freshly initialized 8,192-row range on the pass-1 candidate took 2.958 s, including 715 ms to read/parse source, 30 ms to canonicalize, 35 ms to look up receipts, 116 ms to load/reduce/project identity, 5 ms to reserve IDs, 158 ms to encode, 903 ms for object uploads, 372 ms to validate/install the catalog and 190 ms for remaining commit/publication. The traced interval counted 198 PostgreSQL statements (24,170 per million rows when normalized to this single small range). The profile ran without live load and does not characterize a mature catalog. The bench was restored after the profile. Raw trace and methodology are in `artifacts/import-jobs-2026-12-05/pass2/PROFILE.md`.
 
+**Pass 2 bench F result:** the candidate `1909325` (rebased onto v0.35.0 `a1ed8a3`) processed the same 30 M-row input on the same worker and restored seed. It was cancelled at the same one-hour sealed cutoff. The earlier main and pass 1 candidate ran on v0.33.1; no new v0.35.0 main control was measured, so changes in main also contribute to the comparison.
+
+| Metric | Pass 1 main | Pass 1 candidate | Pass 2 candidate |
+| --- | ---: | ---: | ---: |
+| Rows accepted at sealed one-hour cutoff | 2,008,192 | 1,881,920 | 11,200,000 |
+| Observed accepted/s after seal | 557.7 | 522.6 | 3,109.9 |
+| Observed accepted/s including source upload | 417.1 | 355.9 | 2,111.7 |
+| CLI source upload/preflight (s) | 1,214 | 1,686 | 1,702 |
+| PG statements per million accepted, sealed interval (approximate) | 62,934 | 91,371 | 14,194 |
+| Worker mean CPU cores | 0.27 | 0.32 | 0.88 |
+| Sampled worker peak RSS (MiB) | 841 | 747 | 934 |
+| Worker cgroup peak (MiB) | 882 | 795 | 1,838 |
+| Import project advisory lock occupancy (1 Hz) | 99.89% | 32.38% | 36.82% |
+| Exact final-phase fence mean, p50/p95/p99 bucket bounds (s) | unavailable | 0.62, ≤1/1/2.5 | 1.18, ≤2.5/2.5/2.5 |
+| Capture acknowledged by cutoff | 99.923% | 99.801% | 99.911% |
+| Capture 503 responses | 130 | 85 | 5 |
+| Live projects visible after drain | 4/100 | 69/100 | 73/100 |
+
+The pass 2 rate was 5.58 times the measured main rate and 5.95 times pass 1, but the final ten minutes slowed to 1,330 accepted/s. The 10× review threshold and 50,000/s target both failed. Capture met 99.9%, but was 0.012 percentage points below old main. PG statements include concurrent capture and background activity. The capture window covered 300 seconds at 1,000 offered events/s on other projects; it does not establish throughput with live writes to the same import project. No arm completed all 30 M rows. The censored runs cannot support an exact completion-time forecast or a full-source parity comparison. The new mixed-period parity/recovery and format/overlap integration tests passed on the real shared PG/S3 CI suite. Evidence and raw counts are in `artifacts/import-jobs-2026-12-05/pass2/BENCHMARK.md` and `comparison.json`.
+
 **Target protocol (not all implemented):**
 
 The durable import design (#246) keeps its caller contract, source blocks on S3, sealed manifest and job state. Only processing changes:
