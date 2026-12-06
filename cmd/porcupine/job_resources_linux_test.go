@@ -1,13 +1,20 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestLinuxExportJobResourcesFallback(t *testing.T) {
@@ -65,45 +72,138 @@ func TestLinuxExportChildResumesBeforeShutdown(t *testing.T) {
 	}
 }
 
-func TestLinuxStoppedExportDiesWithSpawningThread(t *testing.T) {
+const stoppedExportParentHelper = "PORCUPINE_TEST_STOPPED_EXPORT_PARENT_HELPER"
+
+func TestLinuxStoppedExportDiesWithParent(t *testing.T) {
 	t.Parallel()
-	command := exec.Command("sleep", "60")
-	attachJobResources(command, nil, true)
-	started := make(chan error, 1)
-	release := make(chan struct{})
-	go func() {
-		runtime.LockOSThread()
-		// Deliberately omit UnlockOSThread: ending this goroutine
-		// terminates the task creating the child, as on parent loss.
-		started <- command.Start()
-		<-release
-	}()
-	if err := <-started; err != nil {
-		close(release)
+	executable, err := os.Executable()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := command.Process.Signal(syscall.SIGSTOP); err != nil {
-		close(release)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	parent := exec.CommandContext(ctx, executable, "-test.run=^TestLinuxStoppedExportParentHelper$")
+	parent.Env = append(os.Environ(), stoppedExportParentHelper+"=1")
+	parent.Stderr = os.Stderr
+	stdin, err := parent.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := parent.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := parent.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	defer func() {
+		// Before acquiring the PID handle, EOF lets the helper clean
+		// up its running child itself. Never signal a bare PID.
+		_ = stdin.Close()
+		if !waited {
+			_ = parent.Wait()
+		}
+	}()
+	var pid int
+	if _, err := fmt.Fscan(bufio.NewReader(stdout), &pid); err != nil || pid <= 0 {
+		t.Fatalf("helper did not report its child's PID: %d, %v", pid, err)
+	}
+	fd, err := unix.PidfdOpen(pid, 0)
+	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) {
+		t.Skip("kernel does not support pidfd")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	statusPath := fmt.Sprintf("/proc/%d/status", pid)
+	statusBytes, err := os.ReadFile(statusPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Err() != nil || !strings.Contains(string(statusBytes), fmt.Sprintf("\nPPid:\t%d\n", parent.Process.Pid)) {
+		t.Fatal("child is not owned by the live test parent")
+	}
+	defer func() {
+		// Even if the production death signal fails, kill the stopped
+		// child through the verified handle, never a reused PID.
+		_ = unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0)
+	}()
+	if err := unix.PidfdSendSignal(fd, unix.SIGSTOP, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		status, err := os.ReadFile(statusPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(status), "\nState:\tT") {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("child did not enter stopped state")
+		case <-ticker.C:
+		}
+	}
+	// The helper really dies as a process, not merely by returning
+	// from a goroutine (which need not kill its OS thread).
+	if err := parent.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	result := parent.Wait()
+	waited = true
+	exit, ok := result.(*exec.ExitError)
+	if !ok {
+		t.Fatalf("parent did not die from a signal: %v", result)
+	}
+	status, ok := exit.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
+		t.Fatalf("parent did not die from SIGKILL: %v", result)
+	}
+	events := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	for ctx.Err() == nil {
+		n, err := unix.Poll(events, 50)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A readable pidfd proves this process exited, even if its
+		// reparented zombie has not yet been reaped by init.
+		if n > 0 && events[0].Revents&(unix.POLLIN|unix.POLLHUP) != 0 {
+			return
+		}
+	}
+	t.Fatal("stopped child survived parent process death")
+}
+
+func TestLinuxStoppedExportParentHelper(t *testing.T) {
+	t.Parallel()
+	if os.Getenv(stoppedExportParentHelper) != "1" {
+		t.Skip("subprocess helper")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	command := exec.Command("sleep", "30")
+	attachJobResources(command, nil, true)
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
 		_ = command.Process.Kill()
 		_ = command.Wait()
+	}()
+	if _, err := fmt.Fprintln(os.Stdout, command.Process.Pid); err != nil {
 		t.Fatal(err)
 	}
-	close(release)
-	done := make(chan error, 1)
-	go func() { done <- command.Wait() }()
-	select {
-	case result := <-done:
-		exit, ok := result.(*exec.ExitError)
-		if !ok {
-			t.Fatalf("child did not exit from signal: %v", result)
-		}
-		status, ok := exit.Sys().(syscall.WaitStatus)
-		if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
-			t.Fatalf("child did not die with spawning thread: %v", result)
-		}
-	case <-time.After(2 * time.Second):
-		_ = command.Process.Kill()
-		<-done
-		t.Fatal("stopped child survived loss of spawning thread")
+	// Stay alive until the test kills us, or clean up on EOF
+	// if the test could not safely acquire the child handle.
+	if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+		t.Fatal(err)
 	}
 }
