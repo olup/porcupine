@@ -1,6 +1,6 @@
 # Host Porcupine
 
-Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.35.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
+Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.36.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
 
 <a id="choose-a-storage-mode"></a>
 
@@ -63,6 +63,22 @@ Review [persistent storage and memory settings](reference/hosting-options.md#per
 ## Upgrade
 
 Follow the steps for your installed version.
+
+### Upgrade from v0.35.0
+
+Hosted startup applies PostgreSQL native registry migration 15. This installs notification triggers for existing and newly created DuckLake catalog streams and project lifecycle changes. Workers with query-owned metadata refresh affected tracked manifests on committed notifications, reconcile after reconnecting, and check tracked catalog heads periodically if notifications are missed. A project without a tracked manifest hydrates its metadata on query demand. Budget one additional PostgreSQL connection per worker with query-owned metadata enabled. [Hosted query caches](reference/shared-deployment.md#hosted-query-caches)
+
+The control schemas, standalone SQLite schemas, worker journal format, analytical file layouts, and public SQL contract are unchanged. Restart standalone instances on the new image.
+
+Use a fleet-wide stop and restart rather than a rolling upgrade. The previous version cannot open registry schema 15.
+
+1. Pause producers and other mutations. Stop submitting new imports. Wait for expected events to become queryable, then remove every worker from ingress and drain it. Verify delivery and resolve any drain or recovery errors before continuing. [Drain a worker](reference/shared-deployment.md#drain-a-worker)
+2. Stop all v0.35.0 workers. Take a complete pre-upgrade recovery point covering PostgreSQL control and DuckLake metadata, the referenced S3 objects (including import sources), and persistent worker journals. Keep the v0.35.0 image and private configuration. [Hosted recovery](reference/shared-deployment.md#recovery-and-retention)
+3. Run `porcupine config check` with the new image. Start v0.36.0 using the existing storage and each durable worker's original journal volume. Wait for readiness and confirm that `SELECT version FROM pc_native_registry_version WHERE id=1;` returns 15 in the analytical metadata database.
+4. Verify ingestion, SQL visibility on every worker, and progress of resumed imports before restoring normal traffic. [Verify delivery](reference/instance-status.md#verify-delivery-before-routing-traffic)
+5. For several workers, prefer project-based rendezvous affinity in the ingress for live capture and interactive queries, with fallback to another ready worker with available capacity. Affinity is a routing preference, not project ownership or authorization. Porcupine does not implement the balancer. [Route several workers](reference/shared-deployment.md#route-several-workers)
+
+v0.35.0 refuses to start against the migrated PostgreSQL native registry, even if query-owned metadata is disabled. To return to v0.35.0, pause producers and other mutations, drain and stop the new fleet, and preserve the newer recovery state for reconciliation. Restore the complete pre-upgrade recovery point on compatible storage, including PostgreSQL and its referenced S3 objects. A PostgreSQL restore does not roll back a local worker journal; restore matching journal copies rather than opening the newer journals against older shared state. Reconcile events, mutations, imports, credential changes, deletions, and jobs since the recovery point before resuming traffic. Writes committed after that point are not restored automatically. [Restore PostgreSQL and S3 together](reference/shared-deployment.md#restore-postgresql-and-s3-together)
 
 ### Upgrade from v0.34.0
 

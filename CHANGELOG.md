@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## 0.36.0
+
+- Hosted workers with query-owned metadata listen for PostgreSQL notifications of committed DuckLake catalog changes, settings, and project lifecycle changes. They refresh affected tracked manifests and reconcile tracked catalog heads after reconnecting and periodically to recover missed notifications. Projects without tracked manifests hydrate on query demand rather than on write activity. Notifications are hints, not a replacement for verified catalog state. The flush interval is not a visibility guarantee. [PR #273](https://github.com/olup/porcupine/pull/273) · [Hosted query caches](docs/reference/shared-deployment.md#hosted-query-caches)
+- The hosted deployment guide recommends project-based rendezvous affinity at the ingress for capture and queries across several workers, with health and capacity-aware fallback. No project owner or built-in balancer is introduced. [PR #272](https://github.com/olup/porcupine/pull/272) · [Routing several workers](docs/reference/shared-deployment.md#route-several-workers)
+- Hosted startup applies PostgreSQL native registry migration 15. The control schemas, standalone schemas, worker journals, analytical file layouts, and public SQL contract are unchanged. Stop the fleet and take a complete recovery point before upgrading; older binaries refuse the newer registry. [Upgrade from v0.35.0](docs/hosting.md#upgrade-from-v0350)
+
+### OVH benchmark measurements
+
+One five-minute measured run per configuration after one minute of warmup, on three workers limited to two vCPUs and 2 GiB of memory each, sharing PostgreSQL and S3. Both runs used capture and query rendezvous affinity and the same seed of 106.9 million events in 103 projects. The workload offered 3,000 events/s, two scheduled queries/s, and three eight-panel dashboard openings. The measured comparison is the matched branch base `fe1f03f` against candidate `264412b`. The later correction to trigger installation on replayed bookkeeping cutovers is not included in the measurements.
+
+| Metric | Matched control | With #273 |
+| --- | ---: | ---: |
+| PostgreSQL top-level statements/s | 124.16 | 83.36 |
+| Capture acknowledged by cutoff | 99.962% | 99.980% |
+| Successful queries | 617/624 | 613/624 |
+| Successful query p50 / p95 | 195.4 / 733.3 ms | 185.5 / 734.7 ms |
+| Routed visibility p50 / p95 | 10.58 / 20.33 s | 8.11 / 16.10 s |
+| Direct cross-worker visibility p50 / p95 | 8.28 / 30.56 s | 8.58 / 24.86 s |
+
+PostgreSQL statement rate fell by 32.9%, but remained above the 30 statements/s target. Query success fell by four requests. Direct cross-worker p95 is the largest of six remote observations per run, not evidence of a general latency bound. The two values for capture measure acknowledgment by cutoff, not final retained event counts. These single paired runs are not throughput, recovery, or visibility guarantees.
+
 ## 0.35.0
 
 - With durable admission, hosted direct flush trains seal newly selected journal batches in one SQLite transaction before transferring them to the writer. This reduces the time capture must wait for the queue lock. Whole requests, stable batch IDs, and acknowledgment after the journal commit are unchanged. [PR #265](https://github.com/olup/porcupine/pull/265)
