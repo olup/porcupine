@@ -137,7 +137,25 @@ The final commit reconciles pending proofs, rechecks the job revision and execut
 
 This is a first step toward period jobs, not the period protocol below. The source-order chunk limit is still 8,192 rows. UUID ownership is project-wide, including deleted events, and historical identity reduction can depend on an earlier source row in another period. A period-only lookup or a reorder of those decisions would change import results. Receipt checks are global and exact. For an initially empty stream, the runner can maintain a bounded temporary SQLite index keyed by stream and logical high water mark. It advances the index only after a successful owned native commit, outside the writer fence. An intervening logical write, index failure, or project change discards the index and falls back to DuckLake. The current writer does not yet use per-file identifier filters or validate only the changed identifiers and identity heads after a logical write. Prepared import uploads are authorized by a bounded ledger attempt instead of a writer tenure. Live upload authorization is unchanged.
 
-The `porcupine_hosted_import_fence_hold_seconds` histogram measures the final held phase per chunk through proof publication. The `porcupine_hosted_import_receipt_cache_chunks_total` counter distinguishes the exact temporary index from native receipt lookup. The 30 M event comparison has not completed. Bench F is assigned while the fleet restores its seed. The benchmark harness and progress are in the external artifacts directory `artifacts/import-jobs-2026-12-05/BENCHMARK.md`. The earlier 1,150 events/s measurement is context only. The throughput and capture targets remain unverified.
+The `porcupine_hosted_import_fence_hold_seconds` histogram measures the final held phase per chunk through proof publication. The `porcupine_hosted_import_receipt_cache_chunks_total` counter distinguishes the exact temporary index from native receipt lookup.
+
+**Bench F result, 6 December 2026:** main `3f6ca22` and candidate `c83570f` each received the same 30 M-row heavy-2 source through the product CLI. Both runs slowed substantially and were cancelled after one hour of sealed processing. Neither completed the dataset. Each arm included a fixed five-minute window of live capture at 1,000 events/s on the 103-project seed. There was one measurement per configuration; the bench was restored afterward.
+
+| Metric | Main | Candidate |
+| --- | ---: | ---: |
+| Rows accepted at one hour | 2,008,192 | 1,881,920 |
+| Observed accepted events/s after seal | 557.7 | 522.6 |
+| CLI source upload and preflight | 1,214 s | 1,686 s |
+| PostgreSQL statements during processing, approximate | 126,384 | 171,953 |
+| Average worker CPU during processing | 0.270 cores | 0.316 cores |
+| Peak sampled worker RSS | 841 MiB | 747 MiB |
+| Import project advisory lock occupied, 1 Hz samples | 99.889% | 32.380% |
+| Capture acknowledged by cutoff | 299,770 / 300,000 (99.923%) | 299,402 / 300,000 (99.801%) |
+| Live projects visible after 45 s drain | 4 / 100 | 69 / 100 |
+
+The candidate recorded 298 final fence holds with mean 0.617 s, p95 at most 1 s, and p99 at most 2.5 s. Main has no comparable exact per-chunk histogram. The common one-second advisory-lock samples estimate occupancy, not individual hold times; reacquisitions on the same backend can appear continuous. The candidate used its exact receipt index for 418 measured chunks.
+
+The shorter fence improves live visibility, but throughput fell 6.3%, PostgreSQL statements rose 36.1%, and the capture cutoff rate fell 0.123 percentage points. The 90 M / 30-minute target and capture-isolation target were not met. Neither censored run supports a reliable 30 M or 90 M completion-time extrapolation. The raw comparison, harness, and timing evidence are in the external artifacts directory `artifacts/import-jobs-2026-12-05/REPORT.md`.
 
 **Target protocol:**
 
