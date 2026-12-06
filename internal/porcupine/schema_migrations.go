@@ -229,6 +229,7 @@ EXECUTE FUNCTION invalidate_hosted_capture();`
 // 42: atomic hosted compaction claim and upload reservation.
 // 43: refresh the bounded queued group at the runner's claim snapshot.
 // 44: report bounded native claim reasons without changing the claim exchange.
+// 46: invalidate hosted flag snapshots in the shared worker authority cache.
 var sharedControlSteps = []string{
 	controlSchema + sharedControlSchema,
 	tenantDeletionSchema,
@@ -289,6 +290,9 @@ FOR EACH ROW WHEN (OLD.generation IS DISTINCT FROM NEW.generation) EXECUTE FUNCT
 	hostedCompactionJobClaimV43SQL,
 	hostedCompactionJobClaimV44SQL,
 	hostedCompactionJobClaimPeriodSQL,
+	`CREATE CONSTRAINT TRIGGER hosted_feature_flag_change
+AFTER INSERT OR UPDATE OR DELETE ON project_feature_flags
+DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION invalidate_hosted_capture();`,
 }
 
 // sqliteMetadataHas reports whether metadata holds key, and value when one is given.
