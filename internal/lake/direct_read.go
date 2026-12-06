@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strconv"
 )
 
 func (c *directCatalog) read(ctx context.Context, table string, selectColumns []string, visit func(directReadRow) error) error {
@@ -43,19 +42,9 @@ func (c *directCatalog) readRowsSince(ctx context.Context, name string, selectCo
 	return c.readFilteredRows(ctx, name, selectColumns, directReadFilter{keys: keys, after: after}, visit)
 }
 
-func (c *directCatalog) readInt64Matching(ctx context.Context, name string, selectColumns []string, key int64, visit func(directReadRow) error) error {
-	return c.readFilteredRows(ctx, name, selectColumns, directReadFilter{integer: &key, after: -1}, func(row directReadRow) error {
-		if row.Values[0] == key {
-			return visit(row)
-		}
-		return nil
-	})
-}
-
 type directReadFilter struct {
-	keys    []string
-	integer *int64
-	after   int64
+	keys  []string
+	after int64
 }
 
 func (c *directCatalog) readFilteredRows(ctx context.Context, name string, selectColumns []string, filter directReadFilter, visit func(directReadRow) error) error {
@@ -72,7 +61,7 @@ func (c *directCatalog) readFilteredRows(ctx context.Context, name string, selec
 		cols[i] = table.columns[at]
 	}
 	var statCol any
-	if len(filter.keys) > 0 || filter.integer != nil {
+	if len(filter.keys) > 0 {
 		statCol = cols[0].id
 	}
 	files, err := c.visibleFiles(ctx, table, statCol, filter)
@@ -180,11 +169,6 @@ ORDER BY d.data_file_id,df.delete_file_id`), table.id, c.snapshot.id, statCol, f
 }
 
 func (f directReadFilter) excludes(minimum, maximum string) bool {
-	if f.integer != nil {
-		min, minErr := strconv.ParseInt(minimum, 10, 64)
-		max, maxErr := strconv.ParseInt(maximum, 10, 64)
-		return minErr == nil && maxErr == nil && min <= max && (*f.integer < min || *f.integer > max)
-	}
 	if len(f.keys) == 0 || minimum > maximum {
 		return false
 	}

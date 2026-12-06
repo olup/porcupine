@@ -2,7 +2,6 @@ package porcupine
 
 import (
 	"context"
-	"database/sql"
 	"io/fs"
 	"net/http/httptest"
 	"path/filepath"
@@ -26,59 +25,6 @@ func cleanupParquetFiles(t *testing.T, directory string) []string {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
-	}
-	return paths
-}
-
-// Inspect decoded Parquet rows, not compressed file bytes, to prove that the
-// deleted payload is no longer in any managed data file.
-func assertCleanupPayloadAbsent(t *testing.T, directory, marker string) {
-	t.Helper()
-	db, err := sql.Open("duckdb", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	files := cleanupParquetFiles(t, directory)
-	if len(files) == 0 {
-		t.Fatal("expected surviving Parquet data")
-	}
-	for _, path := range files {
-		var found int
-		if err := db.QueryRow("SELECT count(*) FROM read_parquet(?) t WHERE contains(to_json(t)::VARCHAR,?)", path, marker).Scan(&found); err != nil {
-			t.Fatal(err)
-		}
-		if found != 0 {
-			t.Fatalf("deleted payload still in %s", filepath.Base(path))
-		}
-	}
-}
-
-func cleanupEventFiles(t *testing.T, s *lakeapi.DuckLakeStore, id string) []string {
-	t.Helper()
-	p, release, err := s.LeaseProject(context.Background(), id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer release()
-	rows, err := p.DB.Query("SELECT data_file FROM ducklake_list_files('lake','current_events')")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	var paths []string
-	for rows.Next() {
-		var path string
-		if err := rows.Scan(&path); err != nil {
-			t.Fatal(err)
-		}
-		paths = append(paths, path)
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	if len(paths) == 0 {
-		t.Fatal("expected event data file")
 	}
 	return paths
 }

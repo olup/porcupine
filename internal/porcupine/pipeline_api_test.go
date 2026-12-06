@@ -301,13 +301,6 @@ func testS3RunPage(s *Service, ctx context.Context, project, pipeline string, li
 	}
 	return r.Runs, nil
 }
-func testS3Run(s *Service, ctx context.Context, project, pipeline, id string) (output.PipelineRun, error) {
-	r, err := s.pipelines.Run(ctx, project, pipeline, id)
-	if err != nil {
-		return output.PipelineRun{}, err
-	}
-	return *r, nil
-}
 
 type testPipelineManifest struct {
 	Version       int

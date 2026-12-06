@@ -2,13 +2,9 @@ package porcupine
 
 import (
 	"context"
-	"strings"
 	"testing"
 )
 
-func poisonBody(token, uuid string) string {
-	return strings.Replace(captureBody(token, uuid), `"purchase"`, `"poison"`, 1)
-}
 func quarantineCount(t *testing.T, s *Service) int {
 	t.Helper()
 	var n int

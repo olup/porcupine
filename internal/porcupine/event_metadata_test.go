@@ -2,21 +2,11 @@ package porcupine
 
 import (
 	"context"
-	"encoding/json"
 	"strconv"
 	"testing"
 
 	lakeapi "github.com/olup/porcupine/internal/lake"
 )
-
-func metadataProperties(t *testing.T, value any) json.RawMessage {
-	t.Helper()
-	raw, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return raw
-}
 
 func TestMetadataNativeSQLColumnsAndProjectionRoundTrip(t *testing.T) {
 	t.Parallel()

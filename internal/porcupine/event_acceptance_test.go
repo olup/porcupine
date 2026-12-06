@@ -274,15 +274,3 @@ func journalAdmissionSnapshot(t *testing.T, s *Service) string {
 	}
 	return string(raw)
 }
-
-func sharedIdentityBatch(t *testing.T, project, prefix string) acceptance.Batch {
-	t.Helper()
-	batch, err := prepareLiveBatch(project, "", eventBatch{
-		{UUID: prefix + "-identify", Event: "$identify", DistinctID: "person", Properties: map[string]any{"$anon_distinct_id": "visitor", "$set": map[string]any{"plan": prefix}}},
-		{UUID: prefix + "-page", Event: "visited", DistinctID: "visitor", Properties: map[string]any{}},
-	}, time.Now(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return batch
-}

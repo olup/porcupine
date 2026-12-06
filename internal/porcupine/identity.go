@@ -34,10 +34,6 @@ type identityControl = identityapi.Command
 
 const identityControlIgnored = identityapi.Ignored
 
-func parseIdentityControl(event eventapi.Event) (identityControl, error) {
-	return identityapi.Parse(event.Event, event.DistinctID, event.Properties)
-}
-
 func applyParsedIdentityState(ctx context.Context, tx *sql.Tx, event eventapi.Event, control identityControl, snapshot *lakeapi.IdentitySnapshot) (bool, error) {
 	decision, err := identityapi.Evaluate(ctx, control, sqliteIdentityReader{tx: tx, project: event.ProjectID})
 	if err != nil {
