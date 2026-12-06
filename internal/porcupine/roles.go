@@ -66,6 +66,11 @@ func (r RoleSet) String() string {
 	return strings.Join(names, ",")
 }
 
+const (
+	DefaultJobMaxRecommendedRunners       = 16
+	DefaultJobPostgresStatementsPerSecond = 20
+)
+
 func (c *Config) validateRoles() error {
 	c.Roles = c.Roles.Effective()
 	if c.Roles&^AllRoles != 0 {
@@ -76,6 +81,18 @@ func (c *Config) validateRoles() error {
 	}
 	if c.JobConcurrency == 0 {
 		c.JobConcurrency = 1
+	}
+	if c.JobMaxRecommendedRunners < 0 || c.JobMaxRecommendedRunners > 10000 {
+		return errors.New("jobs maximum recommended runners must be between 1 and 10000")
+	}
+	if c.JobPostgresStatementsPerSecond < 0 || c.JobPostgresStatementsPerSecond > 1000000 {
+		return errors.New("jobs PostgreSQL statement budget must be between 1 and 1000000 per second")
+	}
+	if c.JobMaxRecommendedRunners == 0 {
+		c.JobMaxRecommendedRunners = DefaultJobMaxRecommendedRunners
+	}
+	if c.JobPostgresStatementsPerSecond == 0 {
+		c.JobPostgresStatementsPerSecond = DefaultJobPostgresStatementsPerSecond
 	}
 	if c.JobExportConcurrency == 0 {
 		c.JobExportConcurrency = 1

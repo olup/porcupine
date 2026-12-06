@@ -15,6 +15,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/olup/porcupine/internal/porcupine"
 )
 
 func TestJobCommandOptions(t *testing.T) {
@@ -401,5 +403,31 @@ func TestColocatedChildControlPressureAndShutdown(t *testing.T) {
 				t.Fatal("shutdown left a suspended child")
 			}
 		})
+	}
+}
+
+func TestJobAutoscalingConfig(t *testing.T) {
+	t.Parallel()
+	maximum, budget, err := (settings{}).jobAutoscalingConfig()
+	if err != nil || maximum != porcupine.DefaultJobMaxRecommendedRunners || budget != porcupine.DefaultJobPostgresStatementsPerSecond {
+		t.Fatalf("defaults: %d %d %v", maximum, budget, err)
+	}
+	values, err := readSettings(strings.NewReader(`{"jobs":{"max_recommended_runners":8,"postgres_statements_per_second":12}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	maximum, budget, err = values.jobAutoscalingConfig()
+	if err != nil || maximum != 8 || budget != 12 {
+		t.Fatalf("configured: %d %d %v", maximum, budget, err)
+	}
+	for _, values := range []settings{
+		{"PORCUPINE_JOB_MAX_RECOMMENDED_RUNNERS": "0"},
+		{"PORCUPINE_JOB_MAX_RECOMMENDED_RUNNERS": "10001"},
+		{"PORCUPINE_JOB_POSTGRES_STATEMENTS_PER_SECOND": "-1"},
+		{"PORCUPINE_JOB_POSTGRES_STATEMENTS_PER_SECOND": "invalid"},
+	} {
+		if _, _, err := values.jobAutoscalingConfig(); err == nil {
+			t.Fatalf("accepted %v", values)
+		}
 	}
 }

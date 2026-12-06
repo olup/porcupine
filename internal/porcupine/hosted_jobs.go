@@ -204,11 +204,14 @@ func hostedJobTransition(result sql.Result, err error) error {
 }
 
 type hostedJobBacklog struct {
-	Kind            hostedJobKind
-	ConfiguredSlots int64
-	Pending         int64
-	Running         int64
-	OldestPendingAt time.Time
+	Kind                 hostedJobKind
+	ConfiguredSlots      int64
+	Pending              int64
+	Running              int64
+	OldestPendingAt      time.Time
+	ArrivalsPerMinute    float64
+	CompletionsPerMinute float64
+	MeanDurationSeconds  float64
 }
 
 func (q hostedJobQueue) backlog(ctx context.Context) ([]hostedJobBacklog, error) {
@@ -222,11 +225,27 @@ func (q hostedJobQueue) backlog(ctx context.Context) ([]hostedJobBacklog, error)
 ), slots AS (
  SELECT coalesce(sum(compact_slots),0) AS compact,coalesce(sum(export_slots),0) AS export
  FROM hosted_worker_incarnations WHERE expires_at>statement_timestamp()
+), arrivals AS (
+ SELECT kind,count(*)::double precision/$1 AS rate FROM hosted_jobs
+ WHERE created_at>=statement_timestamp()-$1*interval '1 minute'
+ AND created_at<=statement_timestamp()
+ GROUP BY kind
+), completions AS (
+ SELECT kind,count(*)::double precision/$1 AS rate,
+ avg(extract(epoch FROM finished_at-started_at)) FILTER (
+  WHERE output_manifest<>'{"stale_input":true}' AND finished_at>=started_at
+ ) AS mean_duration
+ FROM hosted_jobs WHERE state='done'
+ AND finished_at>=statement_timestamp()-$1*interval '1 minute'
+ AND finished_at<=statement_timestamp()
+ GROUP BY kind
 )
-SELECT kinds.kind,case kinds.kind when 'compact' then slots.compact when 'export' then slots.export else 0 end,
- coalesce(t.pending,0),coalesce(t.running,0),t.oldest
+SELECT kinds.kind,case kinds.kind when 'compact' then slots.compact when 'export' then slots.export else 0 end,coalesce(t.pending,0),coalesce(t.running,0),t.oldest,
+ coalesce(a.rate,0),coalesce(c.rate,0),coalesce(c.mean_duration,0)::double precision
 FROM (VALUES ('compact'),('import'),('export'),('backfill'),('cleanup')) AS kinds(kind)
-LEFT JOIN totals t ON t.kind=kinds.kind CROSS JOIN slots ORDER BY kinds.kind`)
+LEFT JOIN totals t ON t.kind=kinds.kind CROSS JOIN slots
+LEFT JOIN arrivals a ON a.kind=kinds.kind
+LEFT JOIN completions c ON c.kind=kinds.kind ORDER BY kinds.kind`, hostedJobRateWindowMinutes)
 	if err != nil {
 		return nil, err
 	}
@@ -235,11 +254,42 @@ LEFT JOIN totals t ON t.kind=kinds.kind CROSS JOIN slots ORDER BY kinds.kind`)
 	for rows.Next() {
 		var entry hostedJobBacklog
 		var oldest sql.NullTime
-		if err := rows.Scan(&entry.Kind, &entry.ConfiguredSlots, &entry.Pending, &entry.Running, &oldest); err != nil {
+		if err := rows.Scan(&entry.Kind, &entry.ConfiguredSlots, &entry.Pending, &entry.Running, &oldest,
+			&entry.ArrivalsPerMinute, &entry.CompletionsPerMinute, &entry.MeanDurationSeconds); err != nil {
 			return nil, err
 		}
 		entry.OldestPendingAt = oldest.Time
 		result = append(result, entry)
 	}
 	return result, rows.Err()
+}
+
+// directFilesRetired returns net reduction in active files by project,
+// using only successful direct commits with a complete immutable file set.
+// Stale, native, older manifest formats and non-compaction jobs are excluded.
+func (q hostedJobQueue) directFilesRetired(ctx context.Context, since, until time.Time) (map[string]int64, error) {
+	rows, err := q.control.QueryContext(ctx, `WITH completed AS MATERIALIZED (
+	SELECT project_id,output_manifest::jsonb AS manifest FROM hosted_jobs
+	WHERE kind='compact' AND state='done' AND finished_at>$1 AND finished_at<=$2
+	AND output_manifest LIKE '%"input_file_ids":%' AND output_manifest LIKE '%"objects":%'
+)
+SELECT project_id,coalesce(sum(jsonb_array_length(manifest->'input_file_ids')-
+	jsonb_array_length(manifest->'objects')),0)::bigint
+FROM completed
+WHERE jsonb_typeof(manifest->'input_file_ids')='array' AND jsonb_typeof(manifest->'objects')='array'
+GROUP BY project_id`, since, until)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	retired := make(map[string]int64)
+	for rows.Next() {
+		var project string
+		var files int64
+		if err := rows.Scan(&project, &files); err != nil {
+			return nil, err
+		}
+		retired[project] = files
+	}
+	return retired, rows.Err()
 }

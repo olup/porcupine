@@ -1,6 +1,6 @@
 # Host Porcupine
 
-Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.39.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
+Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.40.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
 
 <a id="choose-a-storage-mode"></a>
 
@@ -67,6 +67,12 @@ Follow the steps for your installed version.
 ### Newer-schema refusal during rollback
 
 For binaries with the newer-schema diagnostic, the startup error names the schema, the stored and supported schema versions, and the running binary version. It ends with "this database was upgraded by a newer Porcupine; restore the pre-upgrade recovery point or run the newer version". The refused schema is not modified. Older, already published binaries may only log a generic startup failure. Follow the rollback steps for your version below rather than trying to downgrade the schema in place.
+
+### Upgrade from v0.39.0
+
+v0.40.0 applies control migration 47, which records each worker's compaction and export job capacity. The native registry, worker journals, analytical layouts and public SQL contract are unchanged. Stop the hosted fleet, take a recovery point, and start v0.40.0 on the same storage and journal volumes. Older binaries refuse the newer control schema, so returning to v0.39.0 needs the pre-upgrade PostgreSQL recovery point.
+
+Asynchronous exports and scheduled SQL-to-S3 pipelines now run as background jobs on the jobs role instead of interactive query slots, with their own capacity (`jobs.export_concurrency`, default 1) separate from compaction (`jobs.concurrency`). Large or frequent exports are best served by a dedicated runner (`--roles jobs`); on a single small worker a long export competes for CPU with capture and compaction. [Hosted background job roles](reference/configuration.md#hosted-background-job-roles)
 
 ### Upgrade from v0.38.0
 

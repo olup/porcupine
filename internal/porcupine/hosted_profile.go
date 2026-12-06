@@ -21,6 +21,8 @@ import (
 )
 
 type hostedRuntime struct {
+	jobScaling      JobScalingConfig
+	jobSampling     hostedJobSampling
 	maintenance     *hostedMaintenance
 	jobScheduler    *hostedMaintenance
 	jobWorker       *hostedMaintenance
@@ -72,7 +74,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		return nil, err
 	}
 	s.queries.ConfigureHostedResults(results)
-	h := &hostedRuntime{flushInterval: buffer.FlushInterval, recoveryFloor: c.HostedRecoveryFloor, nativeGrace: hostedNativeReturnGrace}
+	h := &hostedRuntime{jobScaling: JobScalingConfig{SlotsPerRunner: c.JobConcurrency, ExportSlotsPerRunner: c.JobExportConcurrency, MaxRunners: c.JobMaxRecommendedRunners, PostgresStatementsPerSecond: c.JobPostgresStatementsPerSecond}, flushInterval: buffer.FlushInterval, recoveryFloor: c.HostedRecoveryFloor, nativeGrace: hostedNativeReturnGrace}
 	s.hosted = h
 	s.shared = &sharedRuntime{workerID: eventapi.NewID()}
 	control, err := openSharedControl(ctx, *c.Shared)

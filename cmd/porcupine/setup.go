@@ -143,6 +143,8 @@ func run(args []string, input io.Reader, output io.Writer) error {
 		defaults["PORCUPINE_JOB_CONCURRENCY"] = strconv.Itoa(concurrency)
 		defaults["PORCUPINE_JOB_EXPORT_CONCURRENCY"] = strconv.Itoa(exportConcurrency)
 		defaults["PORCUPINE_JOB_MEMORY_MB"] = strconv.Itoa(jobMemoryMB)
+		defaults["PORCUPINE_JOB_MAX_RECOMMENDED_RUNNERS"] = strconv.Itoa(config.JobMaxRecommendedRunners)
+		defaults["PORCUPINE_JOB_POSTGRES_STATEMENTS_PER_SECOND"] = strconv.Itoa(config.JobPostgresStatementsPerSecond)
 		defaults["PORCUPINE_METRICS_ENABLED"] = strconv.FormatBool(config.MetricsEnabled)
 		if config.MetricsEnabled {
 			defaults["PORCUPINE_METRICS_LISTEN"] = metricsAddr
