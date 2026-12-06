@@ -20,11 +20,6 @@ type webhookLimits struct {
 	TimeoutSeconds         int
 }
 
-type webhookDestination struct {
-	Endpoint string            `json:"endpoint"`
-	Headers  map[string]string `json:"headers,omitempty"`
-}
-
 // sqliteWebhookQueue owns delivery attempts and their journal transitions. Acceptance
 // and event mutation retain ownership of their transactions through Enqueue and
 // CancelWebhookEvent.

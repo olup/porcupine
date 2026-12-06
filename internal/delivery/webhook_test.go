@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 type webhookTransport func(*http.Request) (*http.Response, error)
@@ -32,5 +33,38 @@ func TestSendWebhookHeadersAndBoundedResponse(t *testing.T) {
 				t.Fatalf("got %d %s", status, code)
 			}
 		})
+	}
+}
+
+func TestRetryableWebhookStatus(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		status int
+		retry  bool
+	}{
+		{0, true}, {200, false}, {204, false}, {307, false},
+		{400, false}, {407, false}, {408, true}, {409, false},
+		{424, false}, {425, true}, {426, false}, {428, false},
+		{429, true}, {430, false}, {499, false}, {500, true}, {599, true},
+	} {
+		if got := RetryableWebhookStatus(tc.status); got != tc.retry {
+			t.Errorf("status %d: retry = %t; want %t", tc.status, got, tc.retry)
+		}
+	}
+}
+
+func TestWebhookBackoff(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		attempt int
+		delay   time.Duration
+	}{
+		{0, time.Second}, {1, time.Second}, {2, 2 * time.Second},
+		{3, 4 * time.Second}, {12, 2048 * time.Second},
+		{13, time.Hour}, {100, time.Hour},
+	} {
+		if got := WebhookBackoff(tc.attempt); got != tc.delay {
+			t.Errorf("attempt %d: delay = %s; want %s", tc.attempt, got, tc.delay)
+		}
 	}
 }
