@@ -34,19 +34,6 @@ func openSnapshotDB(t *testing.T) *sql.DB {
 	return db
 }
 
-func writeSnapshot(t *testing.T, s *Store, db *sql.DB, project, key string, flag *Flag) error {
-	t.Helper()
-	tx, err := db.BeginTx(t.Context(), nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := s.Update(t.Context(), tx, project, key, flag); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
 func TestStoreConcurrentWriters(t *testing.T) {
 	t.Parallel()
 	db := openSnapshotDB(t)
@@ -55,7 +42,7 @@ func TestStoreConcurrentWriters(t *testing.T) {
 	for i := range 8 {
 		writers.Go(func() {
 			key := fmt.Sprintf("flag-%d", i)
-			if err := writeSnapshot(t, &s, db, "project", key, &Flag{Key: key}); err != nil {
+			if err := s.Update(t.Context(), db, "project", key, &Flag{Key: key}, nil); err != nil {
 				t.Error(err)
 			}
 		})
@@ -102,7 +89,7 @@ func TestStoreCacheTracksCommittedRevisions(t *testing.T) {
 		}
 	}
 	flag := Flag{Key: "active", Active: true}
-	if err := writeSnapshot(t, &writer, db, "project", flag.Key, &flag); err != nil {
+	if err := writer.Update(t.Context(), db, "project", flag.Key, &flag, nil); err != nil {
 		t.Fatal(err)
 	}
 	assertRevision(1)
@@ -113,7 +100,7 @@ func TestStoreCacheTracksCommittedRevisions(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if err := writer.Update(ctx, tx, "project", flag.Key, nil); err != nil {
+	if err := writer.update(ctx, tx, "project", flag.Key, nil); err != nil {
 		t.Fatal(err)
 	}
 	assertRevision(1)
@@ -126,12 +113,12 @@ func TestStoreCacheTracksCommittedRevisions(t *testing.T) {
 		t.Fatal("accepted a snapshot older than the requested revision")
 	}
 
-	if err := writeSnapshot(t, &writer, db, "project", flag.Key, nil); err != nil {
+	if err := writer.Update(t.Context(), db, "project", flag.Key, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	assertRevision(2)
 	assertActive(2)
-	if err := writeSnapshot(t, &writer, db, "project", flag.Key, &flag); err != nil {
+	if err := writer.Update(t.Context(), db, "project", flag.Key, &flag, nil); err != nil {
 		t.Fatal(err)
 	}
 	assertRevision(3)
@@ -155,10 +142,10 @@ func TestStoreCacheTracksRevisionAfterRestore(t *testing.T) {
 	var store Store
 	ctx := t.Context()
 	flag := Flag{Key: "removed-after-backup", Active: true}
-	if err := writeSnapshot(t, &store, db, "project", flag.Key, &flag); err != nil {
+	if err := store.Update(t.Context(), db, "project", flag.Key, &flag, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeSnapshot(t, &store, db, "project", flag.Key, nil); err != nil {
+	if err := store.Update(t.Context(), db, "project", flag.Key, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if flags, err := store.Active(ctx, db, "project", 2); err != nil || len(flags) != 0 {
@@ -174,7 +161,7 @@ func TestStoreCacheTracksRevisionAfterRestore(t *testing.T) {
 	}
 
 	newFlag := Flag{Key: "added-after-restore", Active: true}
-	if err := writeSnapshot(t, &store, db, "project", newFlag.Key, &newFlag); err != nil {
+	if err := store.Update(t.Context(), db, "project", newFlag.Key, &newFlag, nil); err != nil {
 		t.Fatal(err)
 	}
 	if flags, err := store.Active(ctx, db, "project", 2); err != nil || len(flags) != 2 || flags[0].Key != newFlag.Key {
@@ -189,7 +176,7 @@ func TestStoreCacheDiscardsLoadSupersededByAbsentRevision(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	flag := Flag{Key: "active", Active: true}
-	if err := writeSnapshot(t, &store, db, "project", flag.Key, &flag); err != nil {
+	if err := store.Update(t.Context(), db, "project", flag.Key, &flag, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -242,14 +229,14 @@ func TestStoreFences(t *testing.T) {
 	var writer Store
 	ctx := t.Context()
 	flag := Flag{Key: "active", Active: true}
-	if err := writeSnapshot(t, &writer, db, "project", flag.Key, &flag); err != nil {
+	if err := writer.Update(t.Context(), db, "project", flag.Key, &flag, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`INSERT INTO project_deletions VALUES ('project'); INSERT INTO tenant_deletions VALUES ('other_tenant');`); err != nil {
 		t.Fatal(err)
 	}
 	for _, project := range []string{"project", "other", "missing"} {
-		if err := writeSnapshot(t, &writer, db, project, "active", &Flag{Key: "active"}); !errors.Is(err, ErrNotFound) {
+		if err := writer.Update(t.Context(), db, project, "active", &Flag{Key: "active"}, nil); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("fenced %s update = %v", project, err)
 		}
 	}
@@ -261,17 +248,66 @@ func TestStoreFences(t *testing.T) {
 	}
 }
 
+func TestStoreUpdateFenceTransaction(t *testing.T) {
+	t.Parallel()
+	db := openSnapshotDB(t)
+	ctx := t.Context()
+	var store Store
+	flag := Flag{Key: "active", Active: true}
+	for _, project := range []string{"project", "other"} {
+		if err := store.Update(ctx, db, project, flag.Key, &flag, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var calls int
+	fenceErr := errors.New("fence denied")
+	for _, wantErr := range []error{nil, fenceErr} {
+		// A write through the fence tests that the subsequent mutation
+		// observes the same transaction, even before the fence commits.
+		lock := func(ctx context.Context, tx *sql.Tx, project string) error {
+			calls++
+			if project != "project" {
+				t.Fatalf("locked %q, want project", project)
+			}
+			if _, err := tx.ExecContext(ctx, "INSERT INTO project_deletions VALUES ($1)", project); err != nil {
+				return err
+			}
+			return wantErr
+		}
+		expect := wantErr
+		if expect == nil {
+			expect = ErrNotFound
+		}
+		if err := store.Update(ctx, db, "project", flag.Key, nil, lock); !errors.Is(err, expect) {
+			t.Fatalf("Update = %v, want %v", err, expect)
+		}
+		var count int
+		if err := db.QueryRow("SELECT count(*) FROM project_deletions").Scan(&count); err != nil || count != 0 {
+			t.Fatalf("fence was not rolled back: %d, %v", count, err)
+		}
+		for _, project := range []string{"project", "other"} {
+			revision, flags, err := loadSnapshot(ctx, db, project)
+			if err != nil || revision != 1 || len(flags) != 1 || flags[0].Key != flag.Key || !flags[0].Active {
+				t.Fatalf("%s snapshot changed: %d, %v, %v", project, revision, flags, err)
+			}
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("fence ran %d times, want 2", calls)
+	}
+}
+
 func TestWarmSnapshotDoesNotQueryStorage(t *testing.T) {
 	t.Parallel()
 	db := openSnapshotDB(t)
 	var s Store
 	ctx := t.Context()
 	flag := Flag{Key: "warm", Active: true, Groups: []Group{{}}}
-	if err := writeSnapshot(t, &s, db, "project", flag.Key, &flag); err != nil {
+	if err := s.Update(t.Context(), db, "project", flag.Key, &flag, nil); err != nil {
 		t.Fatal(err)
 	}
 	inactive := Flag{Key: "inactive"}
-	if err := writeSnapshot(t, &s, db, "project", inactive.Key, &inactive); err != nil {
+	if err := s.Update(t.Context(), db, "project", inactive.Key, &inactive, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Active(ctx, db, "project", 2); err != nil {
@@ -294,18 +330,18 @@ func TestStoreLimits(t *testing.T) {
 	var s Store
 	for i := range maxFlagsPerProject {
 		key := fmt.Sprintf("flag-%02d", i)
-		if err := writeSnapshot(t, &s, db, "project", key, &Flag{Key: key}); err != nil {
+		if err := s.Update(t.Context(), db, "project", key, &Flag{Key: key}, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := writeSnapshot(t, &s, db, "project", "extra", &Flag{Key: "extra"}); !errors.Is(err, ErrLimit) {
+	if err := s.Update(t.Context(), db, "project", "extra", &Flag{Key: "extra"}, nil); !errors.Is(err, ErrLimit) {
 		t.Fatalf("too many flags = %v", err)
 	}
 	payload := json.RawMessage("\"" + strings.Repeat("a", 15*1024) + "\"")
 	for i := range 3 {
 		key := fmt.Sprintf("large-%d", i)
 		flag := Flag{Key: key, Variants: []Variant{{Key: "variant"}}, Payloads: map[string]json.RawMessage{"true": payload, "variant": payload}}
-		err := writeSnapshot(t, &s, db, "other", key, &flag)
+		err := s.Update(t.Context(), db, "other", key, &flag, nil)
 		if i < 2 && err != nil || i == 2 && !errors.Is(err, ErrLimit) {
 			t.Fatalf("large flag %d = %v", i, err)
 		}

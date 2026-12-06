@@ -91,20 +91,11 @@ func featureFlagError(err error) error {
 }
 
 func (s *Service) updateFeatureFlag(ctx context.Context, project, key string, flag *featureflags.Flag) error {
-	tx, err := s.control.BeginTx(ctx, nil)
-	if err != nil {
-		return featureFlagError(err)
-	}
-	defer tx.Rollback()
+	var lock func(context.Context, *sql.Tx, string) error
 	if s.shared != nil {
-		if _, err := lockActiveHostedProject(ctx, tx, project); err != nil {
-			return featureFlagError(err)
-		}
+		lock = lockHostedControlProject
 	}
-	if err := s.featureFlags.Update(ctx, tx, project, key, flag); err != nil {
-		return featureFlagError(err)
-	}
-	if err := tx.Commit(); err != nil {
+	if err := s.featureFlags.Update(ctx, s.control, project, key, flag, lock); err != nil {
 		return featureFlagError(err)
 	}
 	s.invalidateHostedCapture()

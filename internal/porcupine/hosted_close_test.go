@@ -104,7 +104,7 @@ func TestSharedHostedCloseDrainsBufferBeforeWaitingForCatalogRefresh(t *testing.
 			refreshEntered <- ctx
 			<-releaseRefresh.Done()
 		}
-		return lockHostedCatalogProject(ctx, tx, project)
+		return lockHostedControlProject(ctx, tx, project)
 	})
 	s.eventCatalogRefresh = refresh
 	t.Cleanup(func() {
