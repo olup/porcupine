@@ -12,6 +12,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/olup/porcupine/internal/apierr"
 	"github.com/olup/porcupine/internal/auth"
+	controlapi "github.com/olup/porcupine/internal/control"
 )
 
 type TenantDeletion struct {
@@ -147,7 +148,7 @@ func (s *Service) beginTenantDeletion(ctx context.Context, tenant string) error 
 SELECT id,tenant_id,0 FROM projects WHERE tenant_id=$1 ON CONFLICT(project_id) DO NOTHING`, tenant); err != nil {
 		return err
 	}
-	projects, err := tenantProjectIDs(ctx, tx, tenant)
+	projects, err := controlapi.TenantProjectIDs(ctx, tx, tenant)
 	if err != nil {
 		return err
 	}
@@ -228,23 +229,6 @@ func subset(values, allowed []string) bool {
 		}
 	}
 	return true
-}
-
-func tenantProjectIDs(ctx context.Context, query oauthQueryer, tenant string) ([]string, error) {
-	rows, err := query.QueryContext(ctx, `SELECT id FROM projects WHERE tenant_id=$1 ORDER BY id`, tenant)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	ids := []string{}
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
 }
 
 func (s *Service) resumeTenantDeletions(ctx context.Context) {
