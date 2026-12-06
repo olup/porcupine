@@ -27,6 +27,7 @@ type exportTestS3 struct {
 	mu                         sync.Mutex
 	seq                        int
 	parts                      map[string][][]byte
+	uploadKeys                 map[string]string
 	objects                    map[string][]byte
 	aborts, deletes, completes int
 	onComplete                 func()
@@ -39,6 +40,7 @@ func (f *exportTestS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if f.parts == nil {
 		f.parts = map[string][][]byte{}
 		f.objects = map[string][]byte{}
+		f.uploadKeys = map[string]string{}
 	}
 	switch {
 	case r.Method == "GET" && r.URL.Query().Has("versions"):
@@ -55,8 +57,17 @@ func (f *exportTestS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.mu.Unlock()
 		io.WriteString(w, versions.String())
 	case r.Method == "GET" && r.URL.Query().Has("uploads"):
+		prefix := r.URL.Query().Get("prefix")
+		var uploads strings.Builder
+		uploads.WriteString(`<ListMultipartUploadsResult><IsTruncated>false</IsTruncated>`)
+		for id, key := range f.uploadKeys {
+			if strings.HasPrefix(key, prefix) {
+				fmt.Fprintf(&uploads, `<Upload><Key>%s</Key><UploadId>%s</UploadId></Upload>`, key, id)
+			}
+		}
+		uploads.WriteString(`</ListMultipartUploadsResult>`)
 		f.mu.Unlock()
-		io.WriteString(w, `<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>`)
+		io.WriteString(w, uploads.String())
 	case r.Method == "GET" && r.URL.Query().Has("uploadId"):
 		_, exists := f.parts[r.URL.Query().Get("uploadId")]
 		f.mu.Unlock()
@@ -70,6 +81,8 @@ func (f *exportTestS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.seq++
 		id := fmt.Sprintf("upload-%d", f.seq)
 		f.parts[id] = nil
+		_, key, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+		f.uploadKeys[id] = key
 		f.mu.Unlock()
 		fmt.Fprintf(w, `<InitiateMultipartUploadResult><UploadId>%s</UploadId></InitiateMultipartUploadResult>`, id)
 	case r.Method == "PUT":
@@ -83,6 +96,7 @@ func (f *exportTestS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		id := r.URL.Query().Get("uploadId")
 		f.objects[r.URL.Path] = bytes.Join(f.parts[id], nil)
 		delete(f.parts, id)
+		delete(f.uploadKeys, id)
 		hook, fail := f.onComplete, f.failComplete
 		f.mu.Unlock()
 		if hook != nil {
@@ -97,6 +111,7 @@ func (f *exportTestS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "DELETE" && r.URL.Query().Has("uploadId"):
 		f.aborts++
 		delete(f.parts, r.URL.Query().Get("uploadId"))
+		delete(f.uploadKeys, r.URL.Query().Get("uploadId"))
 		f.mu.Unlock()
 		w.WriteHeader(204)
 	case r.Method == "DELETE":
