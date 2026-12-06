@@ -151,16 +151,6 @@ func loadEmailHuman(ctx context.Context, query oauthQueryer, id string) (auth.Pr
 	return activeHumanAuthority(ctx, query, a)
 }
 
-func (s *Service) lookupActiveEmailID(ctx context.Context, email string) (string, error) {
-	var id string
-	address, err := auth.NormalizeEmail(email)
-	if err != nil {
-		return "", err
-	}
-	err = s.control.QueryRowContext(ctx, `SELECT k.id FROM email_humans h JOIN access_keys k ON k.id=h.principal_id WHERE h.email=$1 AND k.revoked_at IS NULL`, address).Scan(&id)
-	return id, err
-}
-
 func (s *Service) registerEmailAccounts(api huma.API, op func(string, string, string, string, auth.OperationAccess, int) huma.Operation) {
 	if s.oauth == nil || s.oauth.config.Email == nil {
 		return

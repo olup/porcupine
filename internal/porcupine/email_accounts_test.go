@@ -270,3 +270,13 @@ func TestEmailAdminInviteWithoutSeedMailbox(t *testing.T) {
 	}
 	request(t, s, "POST", "/api/v1/humans", admin, `{"email":"new@example.test","projects":["*"],"permissions":["instance:admin"]}`, 201)
 }
+
+func (s *Service) lookupActiveEmailID(ctx context.Context, email string) (string, error) {
+	var id string
+	address, err := auth.NormalizeEmail(email)
+	if err != nil {
+		return "", err
+	}
+	err = s.control.QueryRowContext(ctx, `SELECT k.id FROM email_humans h JOIN access_keys k ON k.id=h.principal_id WHERE h.email=$1 AND k.revoked_at IS NULL`, address).Scan(&id)
+	return id, err
+}
