@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/olup/porcupine/internal/acceptance"
 	"github.com/olup/porcupine/internal/importer"
 	ingestfmt "github.com/olup/porcupine/internal/ingest"
 	lakeapi "github.com/olup/porcupine/internal/lake"
@@ -62,12 +63,12 @@ func saveImportedPerson(ctx context.Context, tx *sql.Tx, project, distinct strin
 func (rules *eventRules) AcceptHistoricalTx(ctx context.Context, tx *sql.Tx, project string, row importer.Row, known map[string]int64) (ImportRowResult, error) {
 	var result ImportRowResult
 	if rules == nil || rules.statements == nil {
-		return result, errJournalStatementsUnavailable
+		return result, acceptance.ErrJournalStatementsUnavailable
 	}
 	if row.Kind != "events" && row.Kind != "persons" {
 		return result, importer.ErrRow
 	}
-	duplicate, err := rules.statements.hasLocalReceipt(ctx, tx, project, row.Event.UUID)
+	duplicate, err := rules.statements.HasLocalReceipt(ctx, tx, project, row.Event.UUID)
 	if err != nil {
 		return result, err
 	}
@@ -102,14 +103,14 @@ func (rules *eventRules) AcceptHistoricalTx(ctx context.Context, tx *sql.Tx, pro
 	event.ProjectID = project
 	event.ReceivedAt = acceptedAt.Format(time.RFC3339Nano)
 	event = lakeapi.EventWithMetadata(event)
-	var pending, pendingBytes int64
-	if err = tx.QueryRowContext(ctx, `SELECT pending_count,pending_bytes FROM queue_usage WHERE id=1`).Scan(&pending, &pendingBytes); err != nil {
+	pending, pendingBytes, err := acceptance.SQLiteQueueUsage(ctx, tx)
+	if err != nil {
 		return result, err
 	}
-	if pending >= int64(rules.queueMax) || queueEventBytes(event) > rules.queueMaxBytes-pendingBytes {
+	if pending >= int64(rules.queueMax) || acceptance.SQLiteQueueEventBytes(event, encodeIngestionMetadata(event)) > rules.queueMaxBytes-pendingBytes {
 		return result, errors.New("import ingestion queue is full")
 	}
-	event.ID, err = rules.statements.insertAcceptedEvent(ctx, tx, event)
+	event.ID, err = rules.statements.InsertAcceptedEvent(ctx, tx, event, encodeIngestionMetadata(event))
 	if err != nil {
 		return result, err
 	}
@@ -149,7 +150,7 @@ func (rules *eventRules) AcceptHistoricalTx(ctx context.Context, tx *sql.Tx, pro
 			return result, err
 		}
 	}
-	if queueEventBytes(event) > rules.queueMaxBytes-pendingBytes {
+	if acceptance.SQLiteQueueEventBytes(event, encodeIngestionMetadata(event)) > rules.queueMaxBytes-pendingBytes {
 		return result, errors.New("import ingestion queue is full")
 	}
 	var exceptions int64

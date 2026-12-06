@@ -17,37 +17,6 @@ import (
 // ErrBootstrapTokenRequired indicates first initialization needs a valid bootstrap token.
 var ErrBootstrapTokenRequired = errors.New("PORCUPINE_BOOTSTRAP_TOKEN must contain at least 16 characters")
 
-func validateLocalDatabasePaths(journal, control string) error {
-	if journal == ":memory:" || control == ":memory:" {
-		if journal != control {
-			return errors.New("local control and journal must both be persistent or both in memory")
-		}
-		return nil
-	}
-	first, err := filepath.Abs(journal)
-	if err != nil {
-		return err
-	}
-	second, err := filepath.Abs(control)
-	if err != nil {
-		return err
-	}
-	if first == second {
-		return errors.New("control and ingestion journal require distinct SQLite files")
-	}
-	for _, suffix := range []string{"-wal", "-shm", "-journal", ".writer.lock", ".projection.lock"} {
-		if first+suffix == second || second+suffix == first {
-			return errors.New("control and ingestion journal must not overlap SQLite auxiliary files")
-		}
-	}
-	left, leftErr := os.Stat(first)
-	right, rightErr := os.Stat(second)
-	if leftErr == nil && rightErr == nil && os.SameFile(left, right) {
-		return errors.New("control and ingestion journal refer to the same SQLite file")
-	}
-	return nil
-}
-
 func localControlPath(journal string) string {
 	if journal == ":memory:" {
 		return ":memory:"
@@ -125,37 +94,6 @@ func initializeLocalControl(ctx context.Context, db *sql.DB, bootstrap string, q
 		return err
 	}
 	return tx.Commit()
-}
-
-func (s *Service) bindLocalControl(ctx context.Context) error {
-	var source string
-	if err := s.control.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='local_control_source_id'`).Scan(&source); err != nil || source == "" {
-		return errors.New("local control identity unavailable")
-	}
-	var journal string
-	err := s.db.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='journal_source_id'`).Scan(&journal)
-	if errors.Is(err, sql.ErrNoRows) {
-		journal = eventapi.NewID()
-		if _, err := s.db.ExecContext(ctx, `INSERT INTO metadata(key,value) VALUES('journal_source_id',$1)`, journal); err != nil {
-			return err
-		}
-	} else if err != nil {
-		return err
-	}
-	if _, err := s.control.ExecContext(ctx, `INSERT INTO metadata(key,value) VALUES('local_journal_source_id',$1) ON CONFLICT(key) DO NOTHING`, journal); err != nil {
-		return err
-	}
-	var paired string
-	if err := s.control.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='local_journal_source_id'`).Scan(&paired); err != nil || paired != journal {
-		return errors.New("local control belongs to another ingestion journal; restore both databases together")
-	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO metadata(key,value) VALUES('local_control_source_id',$1) ON CONFLICT(key) DO NOTHING`, source); err != nil {
-		return err
-	}
-	if err := s.db.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='local_control_source_id'`).Scan(&paired); err != nil || paired != source {
-		return errors.New("ingestion journal belongs to another local control database; restore both databases together")
-	}
-	return nil
 }
 
 // A standalone worker refreshes authoritative policy for every acceptance batch.
