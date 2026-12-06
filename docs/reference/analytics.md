@@ -197,4 +197,4 @@ Native engine errors are classified without returning their raw text, candidate 
 
 ### Analytical S3 request deadlines
 
-On native S3 deployments, `limits.object_storage_request_timeout_seconds` reports the per-request object-storage timeout. Automatic native HTTP retries are disabled. Cancellation does not immediately abort every native HTTP request, so an in-flight object read can extend the SQL deadline by this interval. This field is omitted for local analytical storage. [S3 configuration](ducklake-s3.md)
+On S3 deployments, `limits.object_storage_request_timeout_seconds` reports the configured object-storage I/O timeout. Go Parquet reads use it to limit waits for headers and body progress, not the total transfer duration. Automatic native HTTP retries are disabled. Cancellation does not immediately abort every native HTTP request, so the SQL deadline can pass while native I/O is still active. This field is omitted for local analytical storage. [S3 configuration](ducklake-s3.md)

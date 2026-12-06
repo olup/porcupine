@@ -1,6 +1,8 @@
 package lake
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -67,11 +69,16 @@ func (s *hostedParquetS3Fixture) total() int {
 
 func hostedQueryParquetFixture(t *testing.T, root string, maxBytes int64) (*hostedQueryParquetCache, *hostedParquetS3Fixture) {
 	t.Helper()
+	return hostedQueryParquetFixtureWithTimeout(t, root, maxBytes, 5)
+}
+
+func hostedQueryParquetFixtureWithTimeout(t *testing.T, root string, maxBytes int64, timeoutSeconds int) (*hostedQueryParquetCache, *hostedParquetS3Fixture) {
+	t.Helper()
 	fixture := &hostedParquetS3Fixture{objects: map[string]string{}}
 	server := httptest.NewServer(fixture)
 	t.Cleanup(server.Close)
 	remote, err := newDuckLakeObjectStore(t.Context(), DuckLakeS3Config{
-		Bucket: "bucket", Prefix: "archive", Region: "us-east-1", Endpoint: server.URL, RequestTimeoutSeconds: 5,
+		Bucket: "bucket", Prefix: "archive", Region: "us-east-1", Endpoint: server.URL, RequestTimeoutSeconds: timeoutSeconds,
 		AccessKeyID: "test-id", SecretAccessKey: "test-storage-secret", UsePathStyle: true,
 	}, "53618192-534e-44cd-8faf-d47d100b138c")
 	if err != nil {
@@ -449,4 +456,230 @@ func hostedQueryParquetDiskBytes(t *testing.T, dir string) int64 {
 		t.Fatal(err)
 	}
 	return result
+}
+
+func TestHostedQueryParquetProgressingWholeAndRangeReads(t *testing.T) {
+	t.Parallel()
+	for _, ranged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("range=%v", ranged), func(t *testing.T) {
+			t.Parallel()
+			cache, fixture := hostedQueryParquetFixtureWithTimeout(t, t.TempDir(), 16, 1)
+			source, project := cache.remote.sourceID, "project"
+			scope := HostedProjectScope{
+				Key: ProjectWriteKey{SourceID: source, ProjectID: project}, CatalogID: SharedNativeCatalogID(source, project), StreamID: "stream",
+			}
+			const object = "slow.parquet"
+			key := cache.remote.ProjectPrefix(project) + object
+			fixture.mu.Lock()
+			fixture.objects[key] = "abcdefgh"
+			fixture.onGet = func(_ string, w http.ResponseWriter) bool {
+				w.Header().Set("Content-Length", "8")
+				if ranged {
+					w.Header().Set("Content-Range", "bytes 0-7/8")
+					w.WriteHeader(http.StatusPartialContent)
+				}
+				for i := 0; i < 4; i++ {
+					if i != 0 {
+						time.Sleep(400 * time.Millisecond)
+					}
+					fmt.Fprint(w, "abcdefgh"[2*i:2*i+2])
+					w.(http.Flusher).Flush()
+				}
+				return true
+			}
+			fixture.mu.Unlock()
+			if ranged {
+				url, bearer, revoke, err := cache.registerOwned(scope)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer revoke()
+				paths, release, err := cache.bindOwnedRanges(t.Context(), url, scope, []queryOwnedObject{{path: object, size: 8}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer release()
+				checkHostedParquetResponse(t, hostedParquetRequest(http.MethodGet, paths[object], bearer, "bytes=0-5"), http.StatusPartialContent, "abcdef")
+			} else {
+				file, err := cache.pinQueryOwnedFile(t.Context(), scope, queryOwnedObject{path: object, size: 8})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cache.unpinQueryOwnedFiles([]*hostedQueryParquetFile{file})
+				content, err := os.ReadFile(file.path)
+				if err != nil || string(content) != "abcdefgh" {
+					t.Fatalf("whole download = %q, %v", content, err)
+				}
+			}
+			if fixture.total() != 1 || hostedQueryParquetDiskBytes(t, cache.dir) != 8 {
+				t.Fatal("progressing response did not leave a complete cache entry")
+			}
+		})
+	}
+}
+
+func TestHostedQueryParquetIdleDiscardsPartialAndRetryRecovers(t *testing.T) {
+	t.Parallel()
+	cache, fixture := hostedQueryParquetFixtureWithTimeout(t, t.TempDir(), 8, 1)
+	url, bearer, _ := registerHostedQueryParquet(t, cache, "project")
+	key := cache.remote.ProjectPrefix("project") + "a.parquet"
+	fixture.mu.Lock()
+	fixture.objects[key] = "abcdefgh"
+	fixture.onGet = func(_ string, w http.ResponseWriter) bool {
+		w.Header().Set("Content-Length", "8")
+		fmt.Fprint(w, "abc")
+		w.(http.Flusher).Flush()
+		time.Sleep(1300 * time.Millisecond)
+		return true
+	}
+	fixture.mu.Unlock()
+	checkHostedParquetResponse(t, hostedParquetRequest(http.MethodGet, url+"a.parquet", bearer, ""), http.StatusGatewayTimeout, "")
+	if hostedQueryParquetDiskBytes(t, cache.dir) != 0 {
+		t.Fatal("idle response left partial bytes on disk")
+	}
+	fixture.mu.Lock()
+	fixture.onGet = nil
+	fixture.mu.Unlock()
+	checkHostedParquetResponse(t, hostedParquetRequest(http.MethodGet, url+"a.parquet", bearer, ""), http.StatusOK, "abcdefgh")
+	if fixture.count(http.MethodGet, key, "") != 2 || hostedQueryParquetDiskBytes(t, cache.dir) != 8 {
+		t.Fatal("failed request did not release its reservation for retry")
+	}
+}
+
+func TestHostedQueryParquetSharedFillCancellation(t *testing.T) {
+	t.Parallel()
+	cache, fixture := hostedQueryParquetFixture(t, t.TempDir(), 8)
+	source, project := cache.remote.sourceID, "project"
+	scope := HostedProjectScope{
+		Key: ProjectWriteKey{SourceID: source, ProjectID: project}, CatalogID: SharedNativeCatalogID(source, project), StreamID: "stream",
+	}
+	const name = "a.parquet"
+	obj := queryOwnedObject{path: name, size: 8}
+	key := hostedQueryParquetKey{catalogID: scope.CatalogID, object: cache.remote.ProjectPrefix(project) + name, stream: scope.StreamID}
+	entered, resume := make(chan struct{}), make(chan struct{})
+	var resumeOnce sync.Once
+	unblock := func() { resumeOnce.Do(func() { close(resume) }) }
+	defer unblock()
+	fixture.mu.Lock()
+	fixture.objects[key.object] = "abcdefgh"
+	fixture.onGet = func(_ string, w http.ResponseWriter) bool {
+		close(entered)
+		<-resume
+		return false
+	}
+	fixture.mu.Unlock()
+	ctxA, cancelA := context.WithCancel(t.Context())
+	defer cancelA()
+	ctxB, cancelB := context.WithCancel(t.Context())
+	defer cancelB()
+	first, second := make(chan error, 1), make(chan error, 1)
+	pin := func(ctx context.Context, ch chan<- error) {
+		f, err := cache.pinQueryOwnedFile(ctx, scope, obj)
+		cache.unpinQueryOwnedFiles([]*hostedQueryParquetFile{f})
+		ch <- err
+	}
+	go pin(ctxA, first)
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fill did not start")
+	}
+	go pin(ctxB, second)
+	wait := time.After(2 * time.Second)
+	for {
+		cache.mu.Lock()
+		download := cache.downloads[key]
+		both := download != nil && download.waiters == 2
+		cache.mu.Unlock()
+		if both {
+			break
+		}
+		select {
+		case <-wait:
+			t.Fatal("second waiter did not join the fill")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	cancelA()
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled waiter returned %v", err)
+	}
+	unblock()
+	if err := <-second; err != nil {
+		t.Fatal(err)
+	}
+	if fixture.total() != 1 || hostedQueryParquetDiskBytes(t, cache.dir) != 8 {
+		t.Fatal("cancelling one waiter interrupted the shared fill")
+	}
+}
+
+func TestHostedQueryParquetCancelledRangeLeaseStopsLastWaiter(t *testing.T) {
+	t.Parallel()
+	cache, fixture := hostedQueryParquetFixture(t, t.TempDir(), 16)
+	source, project := cache.remote.sourceID, "project"
+	scope := HostedProjectScope{
+		Key: ProjectWriteKey{SourceID: source, ProjectID: project}, CatalogID: SharedNativeCatalogID(source, project), StreamID: "stream",
+	}
+	url, bearer, revoke, err := cache.registerOwned(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer revoke()
+	const object = "slow.parquet"
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	paths, release, err := cache.bindOwnedRanges(ctx, url, scope, []queryOwnedObject{{path: object, size: 8}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	entered, resume := make(chan struct{}), make(chan struct{})
+	defer close(resume)
+	fixture.mu.Lock()
+	fixture.objects[cache.remote.ProjectPrefix(project)+object] = "abcdefgh"
+	fixture.onGet = func(_ string, w http.ResponseWriter) bool {
+		w.Header().Set("Content-Length", "8")
+		w.Header().Set("Content-Range", "bytes 0-7/8")
+		w.WriteHeader(http.StatusPartialContent)
+		fmt.Fprint(w, "abc")
+		w.(http.Flusher).Flush()
+		close(entered)
+		<-resume
+		return true
+	}
+	fixture.mu.Unlock()
+	result := make(chan hostedParquetHTTPResult, 1)
+	go func() {
+		result <- hostedParquetRequest(http.MethodGet, paths[object], bearer, "bytes=0-5")
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("range fill did not reach S3")
+	}
+	key := hostedQueryParquetKey{catalogID: scope.CatalogID, object: cache.remote.ProjectPrefix(project) + object,
+		stream: scope.StreamID, rangeSize: 8, objectSize: 8}
+	cache.mu.Lock()
+	fill := cache.downloads[key]
+	cache.mu.Unlock()
+	if fill == nil {
+		t.Fatal("range fill not registered")
+	}
+	// The native client hasn't closed its socket: the bound query context is
+	// nevertheless the lifetime of this request.
+	cancel()
+	select {
+	case got := <-result:
+		checkHostedParquetResponse(t, got, http.StatusBadGateway, "")
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled query did not release the loopback request")
+	}
+	select {
+	case <-fill.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("last waiter did not cancel the upstream fill")
+	}
+	if hostedQueryParquetDiskBytes(t, cache.dir) != 0 {
+		t.Fatal("cancelled range left partial bytes on disk")
+	}
 }

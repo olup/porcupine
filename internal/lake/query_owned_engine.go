@@ -8,6 +8,12 @@ import (
 	"path/filepath"
 )
 
+// Owned range requests are tied to their query lease. Allow the loopback
+// response to wait for an upstream cache fill; the Go client guards S3
+// progress and the lease enforces the SQL deadline. Keep a finite native
+// guard just beyond the maximum supported interactive execution time (60s).
+const queryOwnedLoopbackTimeoutSeconds = 61
+
 func (r *HostedReader) leaseInteractive(ctx context.Context, project string) (analyticalProject, func(), error) {
 	if r.store.queryOwned == nil {
 		return attachedProjectLease(r.leaseDuckLakeQuery)(ctx, project)
@@ -96,7 +102,7 @@ func (s *DuckLakeStore) attachQueryOwnedEngine(ctx context.Context, p *ProjectLa
 	for _, statement := range []string{
 		"SET GLOBAL http_proxy=''",
 		"SET GLOBAL http_retries=0",
-		fmt.Sprintf("SET GLOBAL http_timeout=%d", s.Remote.Config.RequestTimeoutSeconds),
+		fmt.Sprintf("SET GLOBAL http_timeout=%d", queryOwnedLoopbackTimeoutSeconds),
 		"CREATE SECRET pc_query_parquet (TYPE http, SCOPE " + LakeLiteral(dataPath) + ", BEARER_TOKEN " + LakeLiteral(bearer) + ")",
 		"SET allowed_directories=[" + LakeLiteral(localDir+string(os.PathSeparator)) + "," + LakeLiteral(p.directory+string(os.PathSeparator)) + "," + LakeLiteral(dataPath) + "]",
 		"SET enable_external_access=false",

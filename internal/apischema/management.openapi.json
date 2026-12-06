@@ -252,7 +252,7 @@
             "type": "integer"
           },
           "object_storage_request_timeout_seconds": {
-            "description": "Native object-storage I/O timeout. Cancellation cannot immediately interrupt an in-flight HTTP request; it may extend the SQL execution deadline by this interval. Automatic HTTP retries are disabled.",
+            "description": "Configured object-storage I/O timeout. Go Parquet reads use it to bound waits for headers and body progress, not total transfer duration. Native HTTP retries are disabled; native I/O can outlast SQL cancellation.",
             "format": "int64",
             "type": "integer"
           },
