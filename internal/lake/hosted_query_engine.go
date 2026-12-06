@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/olup/porcupine/internal/buildinfo"
 )
 
 type hostedQueryHead struct {
@@ -377,6 +378,10 @@ func (s *DuckLakeStore) refreshHostedQueryEngine(ctx context.Context, p *Project
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		var newerSchema *buildinfo.NewerSchemaError
+		if errors.As(err, &newerSchema) {
+			return nil, fmt.Errorf("%w: %w", errHostedQueryCacheUnavailable, newerSchema)
 		}
 		return nil, errHostedQueryCacheUnavailable
 	}

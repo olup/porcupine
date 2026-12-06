@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/olup/porcupine/internal/apierr"
+	"github.com/olup/porcupine/internal/buildinfo"
 	lakeapi "github.com/olup/porcupine/internal/lake"
 	"github.com/olup/porcupine/internal/query"
 )
@@ -70,7 +71,7 @@ func (s *Service) getInstanceStatus(ctx context.Context, _ *struct{}) (*Instance
 	}
 
 	result := InstanceStatus{
-		Status: "ok", Version: Version, CheckedAt: time.Now().UTC().Format(time.RFC3339),
+		Status: "ok", Version: buildinfo.Version, CheckedAt: time.Now().UTC().Format(time.RFC3339),
 		Checks: InstanceChecks{SQLite: dependencyOK, DuckLake: dependencyNotConfigured},
 		Configuration: InstanceConfiguration{
 			ExternalAuthentication: s.externalAuthEnabled(),

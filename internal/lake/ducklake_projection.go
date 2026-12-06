@@ -12,6 +12,7 @@ import (
 	"time"
 
 	duckdb "github.com/duckdb/duckdb-go/v2"
+	"github.com/olup/porcupine/internal/buildinfo"
 	"github.com/olup/porcupine/internal/event"
 )
 
@@ -609,7 +610,7 @@ func applicationCatalogVersion(ctx context.Context, db interface {
 			return 0, errors.New("invalid DuckLake catalog schema version")
 		}
 		if stored.Int64 > hostedLakeSchemaVersion {
-			return 0, fmt.Errorf("DuckLake catalog schema version %d is newer than this server supports (%d)", stored.Int64, hostedLakeSchemaVersion)
+			return 0, buildinfo.SchemaTooNew("DuckLake catalog", int(stored.Int64), hostedLakeSchemaVersion)
 		}
 		version = int(stored.Int64)
 	}

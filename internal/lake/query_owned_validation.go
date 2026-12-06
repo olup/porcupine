@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"slices"
+
+	"github.com/olup/porcupine/internal/buildinfo"
 )
 
 var (
@@ -130,8 +132,11 @@ SELECT (SELECT count(*) FROM identity), (SELECT min(id) FROM identity),
 	if identityCount != 1 || !actualIdentity.Valid || actualIdentity.String != m.head.scope.CatalogID {
 		return fmt.Errorf("%w: DuckLake project catalog identity", errQueryOwnedIntegrity)
 	}
-	if versionCount != 1 || !actualVersion.Valid || actualVersion.Int64 < 1 || actualVersion.Int64 > hostedLakeSchemaVersion {
+	if versionCount != 1 || !actualVersion.Valid || actualVersion.Int64 < 1 {
 		return fmt.Errorf("%w: DuckLake application schema version", errQueryOwnedIntegrity)
+	}
+	if actualVersion.Int64 > hostedLakeSchemaVersion {
+		return fmt.Errorf("%w: %w", errQueryOwnedIntegrity, buildinfo.SchemaTooNew("DuckLake catalog", int(actualVersion.Int64), hostedLakeSchemaVersion))
 	}
 	return nil
 }

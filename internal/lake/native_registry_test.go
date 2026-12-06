@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/olup/porcupine/internal/buildinfo"
 	"github.com/olup/porcupine/internal/event"
 )
 
@@ -87,14 +88,25 @@ func TestSharedNativeRegistryNumberedMigrations(t *testing.T) {
 			if got := registrySchemaShape(t, db); got != expected {
 				t.Fatal("numbered schema differs from initialization", got, expected)
 			}
-			if _, err := db.Exec(`UPDATE pc_native_registry_version SET version=$1`, len(nativeRegistrySteps)+1); err != nil {
+			future := len(nativeRegistrySteps) + 1
+			if _, err := db.Exec(`UPDATE pc_native_registry_version SET version=$1`, future); err != nil {
 				t.Fatal(err)
 			}
-			if err := migrateNativeRegistry(t.Context(), db); err == nil || !strings.Contains(err.Error(), "newer") {
-				t.Fatal("future schema accepted", err)
+			if _, err := db.Exec(`INSERT INTO pc_native_sources(source_id,fingerprint,encrypted) VALUES('future-source','future-binding',true)`); err != nil {
+				t.Fatal(err)
 			}
-			if registrySchemaShape(t, db) != expected {
-				t.Fatal("future version refusal modified schema")
+			want := fmt.Sprintf("PostgreSQL native registry schema version %d is newer than Porcupine %s supports (%d); this database was upgraded by a newer Porcupine; restore the pre-upgrade recovery point or run the newer version", future, buildinfo.Version, len(nativeRegistrySteps))
+			if err := migrateNativeRegistry(t.Context(), db); err == nil || err.Error() != want {
+				t.Fatalf("future schema refusal: got %v, want %q", err, want)
+			}
+			var version int
+			if err := db.QueryRow(`SELECT version FROM pc_native_registry_version WHERE id=1`).Scan(&version); err != nil || version != future || registrySchemaShape(t, db) != expected {
+				t.Fatal("future version refusal modified schema", version, err)
+			}
+			var fingerprint string
+			var encrypted bool
+			if err := db.QueryRow(`SELECT fingerprint,encrypted FROM pc_native_sources WHERE source_id='future-source'`).Scan(&fingerprint, &encrypted); err != nil || fingerprint != "future-binding" || !encrypted {
+				t.Fatal("future version refusal modified registry data", fingerprint, encrypted, err)
 			}
 		})
 	}

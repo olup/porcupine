@@ -13,6 +13,7 @@ import (
 
 	"github.com/olup/porcupine/internal/acceptance"
 	"github.com/olup/porcupine/internal/auth"
+	"github.com/olup/porcupine/internal/buildinfo"
 	"github.com/olup/porcupine/internal/exportstore"
 	lakeapi "github.com/olup/porcupine/internal/lake"
 	"github.com/olup/porcupine/internal/output"
@@ -32,7 +33,7 @@ func TestInstanceStatusHTTPPermissionsAndPrivacy(t *testing.T) {
 	request(t, s, "GET", "/api/v1/status", writer, "", 403)
 	request(t, s, "GET", "/api/v1/status", eventsOnly, "", 403)
 	result := request(t, s, "GET", "/api/v1/status", reader, "", 200)
-	if result["status"] != "ok" || result["version"] != Version {
+	if result["status"] != "ok" || result["version"] != buildinfo.Version {
 		t.Fatalf("unexpected instance status: %+v", result)
 	}
 	if _, err := time.Parse(time.RFC3339, result["checked_at"].(string)); err != nil {

@@ -2,9 +2,12 @@ package lake
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/olup/porcupine/internal/buildinfo"
 )
 
 func TestNativeRestoreRefusesUnknownApplicationVersionBeforeTargetWrites(t *testing.T) {
@@ -34,8 +37,9 @@ func TestNativeRestoreRefusesUnknownApplicationVersionBeforeTargetWrites(t *test
 	reader := &LocalNativeBackupReader{directory: filepath.Dir(checkpoint.Directory)}
 	manifest := NativeBackupManifest{ID: filepath.Base(checkpoint.Directory)}
 	target := openLakeStorageTest(t, t.TempDir(), 1)
-	if err := RestoreNativeProject(ctx, target, reader, manifest, catalog, checkpoint.Directory); err == nil {
-		t.Fatal("restored unsupported application version with matching columns")
+	want := fmt.Sprintf("DuckLake catalog schema version 99 is newer than Porcupine %s supports (%d); this database was upgraded by a newer Porcupine; restore the pre-upgrade recovery point or run the newer version", buildinfo.Version, hostedLakeSchemaVersion)
+	if err := RestoreNativeProject(ctx, target, reader, manifest, catalog, checkpoint.Directory); err == nil || err.Error() != want {
+		t.Fatalf("future schema refusal: got %v, want %q", err, want)
 	}
 	var catalogs int
 	if err := target.Registry.QueryRowContext(ctx, "SELECT count(*) FROM catalogs").Scan(&catalogs); err != nil || catalogs != 0 {

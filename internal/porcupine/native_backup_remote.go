@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/olup/porcupine/internal/buildinfo"
 	eventapi "github.com/olup/porcupine/internal/event"
 	lakeapi "github.com/olup/porcupine/internal/lake"
 )
@@ -51,7 +52,7 @@ func (s *Service) createNativeS3Backup(ctx context.Context, writerID string) (re
 			result = errors.Join(result, destination.Remove(cleanup, id))
 		}
 	}()
-	manifest := lakeapi.NativeBackupManifest{Format: "porcupine-native-v2", ID: id, Version: Version, SourceID: checkpoint.SourceID, CreatedAt: now(), CapturedAt: checkpoint.CapturedAt, SQLitePath: "acceptance.sqlite", ControlSQLitePath: "control.sqlite", DuckLakeDirectory: "ducklake", Catalogs: checkpoint.Catalogs, SourceStorage: checkpoint.Storage}
+	manifest := lakeapi.NativeBackupManifest{Format: "porcupine-native-v2", ID: id, Version: buildinfo.Version, SourceID: checkpoint.SourceID, CreatedAt: now(), CapturedAt: checkpoint.CapturedAt, SQLitePath: "acceptance.sqlite", ControlSQLitePath: "control.sqlite", DuckLakeDirectory: "ducklake", Catalogs: checkpoint.Catalogs, SourceStorage: checkpoint.Storage}
 	for _, p := range []string{"acceptance.sqlite", "control.sqlite", "ducklake/registry.sqlite"} {
 		if err := lakeapi.ValidateBackupSQLite(ctx, filepath.Join(checkpoint.Directory, filepath.FromSlash(p))); err != nil {
 			return err

@@ -4,9 +4,12 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/olup/porcupine/internal/buildinfo"
 )
 
 func TestQueryOwnedEncryptionKeyLayout(t *testing.T) {
@@ -29,7 +32,7 @@ func TestDuckLakeS3SharedPostgresQueryOwnedCatalogValidation(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)
 
-	ctx, writer, _, config := sharedNativeStores(t)
+	ctx, writer, cold, config := sharedNativeStores(t)
 	selected := newCompactionTestProject(t, writer, config.SharedSourceID, "marker-selected")
 	sibling := newCompactionTestProject(t, writer, config.SharedSourceID, "marker-sibling")
 	project := selected.Key.ProjectID
@@ -105,7 +108,38 @@ func TestDuckLakeS3SharedPostgresQueryOwnedCatalogValidation(t *testing.T) {
 	write(`DELETE FROM lake.catalog_identity; INSERT INTO lake.catalog_identity VALUES (` + LakeLiteral(selected.CatalogID) + `)`)
 	previous = load(selected, previous, nil, "")
 	write(`UPDATE lake.schema_version SET version=?`, hostedLakeSchemaVersion+1)
-	load(selected, previous, errQueryOwnedIntegrity, "schema version")
+	want := fmt.Sprintf("DuckLake catalog schema version %d is newer than Porcupine %s supports (%d); this database was upgraded by a newer Porcupine; restore the pre-upgrade recovery point or run the newer version", hostedLakeSchemaVersion+1, buildinfo.Version, hostedLakeSchemaVersion)
+	snapshot := compactionTestSnapshot(t, writer, selected)
+	if _, release, err := cold.LeaseProject(ctx, project); err == nil {
+		release()
+		t.Fatal("cold shared worker accepted the future catalog")
+	} else if err.Error() != want {
+		t.Fatalf("cold shared worker: got %v, want %q", err, want)
+	}
+	attached := openQueryOwnedRound7Reader(t, config, false)
+	if _, release, err := attached.leaseDuckLakeQuery(ctx, project); err == nil {
+		release()
+		t.Fatal("hosted query attachment accepted the future catalog")
+	} else if err.Error() != want {
+		t.Fatalf("hosted query attachment: got %v, want %q", err, want)
+	}
+	want = "invalid query-owned catalog: " + want
+	heads, err := store.checkQueryOwnedHeads(ctx, []HostedProjectScope{selected})
+	if err != nil || len(heads) != 1 {
+		t.Fatal("lookup future schema head", heads, err)
+	}
+	manifest, err := store.loadQueryOwnedManifest(ctx, heads[0], previous)
+	if manifest != nil || !errors.Is(err, errQueryOwnedIntegrity) || err.Error() != want {
+		t.Fatalf("future schema refusal: got manifest %t, %v, want %q", manifest != nil, err, want)
+	}
+	after, err := store.checkQueryOwnedHeads(ctx, []HostedProjectScope{selected})
+	if err != nil || len(after) != 1 || !sameQueryOwnedHead(heads[0], after[0]) {
+		t.Fatal("refusing future schema modified catalog head", after, err)
+	}
+	var stored int
+	if err := p.DB.QueryRowContext(ctx, `SELECT version FROM lake.schema_version`).Scan(&stored); err != nil || stored != hostedLakeSchemaVersion+1 || compactionTestSnapshot(t, writer, selected) != snapshot {
+		t.Fatal("refusing future schema modified catalog", stored, err)
+	}
 	write(`UPDATE lake.schema_version SET version=?`, hostedLakeSchemaVersion)
 	load(selected, previous, nil, "")
 	load(sibling, peer, nil, "")

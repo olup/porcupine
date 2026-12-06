@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/olup/porcupine/internal/buildinfo"
 	eventapi "github.com/olup/porcupine/internal/event"
 	lakeapi "github.com/olup/porcupine/internal/lake"
 )
@@ -295,7 +296,7 @@ func (s *Service) createNativeBackup(ctx context.Context) (result error) {
 			}
 		}
 	}
-	manifest := lakeapi.NativeBackupManifest{Format: "porcupine-native-v2", ID: id, Version: Version, SourceID: sourceID, CreatedAt: now(), CapturedAt: capturedAt, SQLitePath: "acceptance.sqlite", ControlSQLitePath: "control.sqlite", DuckLakeDirectory: "ducklake", Catalogs: checkpoint.Catalogs, SourceStorage: checkpoint.Storage}
+	manifest := lakeapi.NativeBackupManifest{Format: "porcupine-native-v2", ID: id, Version: buildinfo.Version, SourceID: sourceID, CreatedAt: now(), CapturedAt: capturedAt, SQLitePath: "acceptance.sqlite", ControlSQLitePath: "control.sqlite", DuckLakeDirectory: "ducklake", Catalogs: checkpoint.Catalogs, SourceStorage: checkpoint.Storage}
 	if err := filepath.WalkDir(stage, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr

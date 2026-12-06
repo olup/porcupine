@@ -64,6 +64,10 @@ Review [persistent storage and memory settings](reference/hosting-options.md#per
 
 Follow the steps for your installed version.
 
+### Newer-schema refusal during rollback
+
+For binaries with the newer-schema diagnostic, the startup error names the schema, the stored and supported schema versions, and the running binary version. It ends with "this database was upgraded by a newer Porcupine; restore the pre-upgrade recovery point or run the newer version". The refused schema is not modified. Older, already published binaries may only log a generic startup failure. Follow the rollback steps for your version below rather than trying to downgrade the schema in place.
+
 ### Upgrade from v0.37.0
 
 Hosted compaction now runs as leased background jobs. The default hosted deployment keeps capture and queries in the serving process and starts a supervised compaction child. Imports, exports and history cleanup retain their existing execution paths. Review the [role settings](reference/configuration.md#hosted-background-job-roles) and [runner placement and sizing](reference/shared-deployment.md#place-and-size-compaction-runners) before splitting the fleet. No role changes are required for an existing deployment.

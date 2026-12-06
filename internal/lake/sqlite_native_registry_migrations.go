@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+
+	"github.com/olup/porcupine/internal/buildinfo"
 )
 
 const (
@@ -52,7 +54,7 @@ func migrateSQLiteNativeRegistry(ctx context.Context, db *sql.DB) error {
 	case version < 0:
 		return errors.New("invalid SQLite native registry schema version")
 	case version > len(sqliteNativeRegistrySteps):
-		return fmt.Errorf("SQLite native registry schema version %d is newer than supported version %d", version, len(sqliteNativeRegistrySteps))
+		return buildinfo.SchemaTooNew("SQLite native registry", version, len(sqliteNativeRegistrySteps))
 	}
 	for ; version < len(sqliteNativeRegistrySteps); version++ {
 		if _, err := tx.ExecContext(ctx, sqliteNativeRegistrySteps[version]); err != nil {

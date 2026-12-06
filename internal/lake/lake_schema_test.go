@@ -4,9 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/olup/porcupine/internal/buildinfo"
 )
 
 // A catalog written with the duplicated payload column is upgraded in place:
@@ -86,8 +89,9 @@ func TestLakeCatalogRefusesNewerSchema(t *testing.T) {
 	path := filepath.Join(store.ProjectDirectory("a"), "catalog.ducklake")
 	before := catalogDigest(t, path)
 	reopened := openLakeStorageTest(t, directory, 2)
-	if _, err := reopened.Load(ctx, "a", "x"); err == nil {
-		t.Fatal("opened a catalog written by a newer release")
+	want := fmt.Sprintf("DuckLake catalog schema version 99 is newer than Porcupine %s supports (%d); this database was upgraded by a newer Porcupine; restore the pre-upgrade recovery point or run the newer version", buildinfo.Version, hostedLakeSchemaVersion)
+	if _, err := reopened.Load(ctx, "a", "x"); err == nil || err.Error() != want {
+		t.Fatalf("future schema refusal: got %v, want %q", err, want)
 	}
 	if err := reopened.Close(); err != nil {
 		t.Fatal(err)

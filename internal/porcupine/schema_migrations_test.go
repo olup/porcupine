@@ -1,14 +1,19 @@
 package porcupine
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/olup/porcupine/internal/buildinfo"
 	"github.com/olup/porcupine/internal/query"
+	"github.com/olup/porcupine/internal/syncx"
 )
 
 // assertSQLiteUnchanged checks that a rejected database kept its version and tables.
@@ -79,26 +84,91 @@ func TestStartupSchemaMatchesVersionedSteps(t *testing.T) {
 
 func TestNewerSchemaVersionIsRefusedBeforeChanges(t *testing.T) {
 	t.Parallel()
-	path := filepath.Join(t.TempDir(), "events.db")
-	s, err := Open(Config{DBPath: path, BootstrapToken: adminToken})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.Close()
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`PRAGMA user_version=99`); err != nil {
-		t.Fatal(err)
-	}
-	db.Close()
-	if s, err = Open(Config{DBPath: path, BootstrapToken: adminToken}); err == nil {
-		s.Close()
-		t.Fatal("opened a journal written by a newer release")
-	}
-	if !strings.Contains(err.Error(), "newer than this server supports") {
-		t.Fatalf("unexpected error: %v", err)
+	for _, store := range []schemaStore{journalSchema, localControlSchema, hostedJournalSchema} {
+		t.Run(store.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "events.db")
+			config := Config{DBPath: path, BootstrapToken: adminToken}
+			start := func() error {
+				s, err := Open(config)
+				if err != nil {
+					return err
+				}
+				return s.Close()
+			}
+			switch store.name {
+			case "control":
+				path = localControlPath(path)
+			case "hosted ingestion journal":
+				if !syncx.FileLockSupported() {
+					t.Skip("worker journal requires flock")
+				}
+				start = func() error {
+					db, unlock, err := openHostedJournal(t.Context(), path, "shared-test")
+					if err != nil {
+						return err
+					}
+					return errors.Join(db.Close(), unlock())
+				}
+			}
+			if err := start(); err != nil {
+				t.Fatal(err)
+			}
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			version := len(store.steps) + 1
+			if _, err := db.Exec(fmt.Sprintf(`CREATE TABLE future_schema_state(value TEXT); INSERT INTO future_schema_state VALUES('retain me'); PRAGMA user_version=%d`, version)); err != nil {
+				t.Fatal(err)
+			}
+			if store.name == "journal" {
+				// A future release can change columns used by old layout checks.
+				if _, err := db.Exec(`ALTER TABLE metadata RENAME COLUMN value TO future_value`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := fmt.Sprintf("%s database schema version %d is newer than Porcupine %s supports (%d); this database was upgraded by a newer Porcupine; restore the pre-upgrade recovery point or run the newer version", store.name, version, buildinfo.Version, len(store.steps))
+			if err := start(); err == nil || err.Error() != want {
+				t.Fatalf("expected future schema refusal %q, got %v", want, err)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(before, after) {
+				t.Fatal("refused database was modified")
+			}
+			if store.name != "hosted ingestion journal" {
+				backup, err := sql.Open("sqlite", path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want = "backup " + want
+				err = verifyRestoreDatabaseSchema(t.Context(), store, backup)
+				if closeErr := backup.Close(); closeErr != nil {
+					t.Fatal(closeErr)
+				}
+				if err == nil || err.Error() != want {
+					t.Fatalf("expected future backup schema refusal %q, got %v", want, err)
+				}
+				after, err = os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(before, after) {
+					t.Fatal("refused backup database was modified")
+				}
+			}
+		})
 	}
 }
 
@@ -179,11 +249,32 @@ func TestSharedControlRecordsAndEnforcesSchemaVersion(t *testing.T) {
 	if err := initializeSharedControl(ctx, db, adminToken, queries, false); err != nil {
 		t.Fatal("restart at the current version failed:", err)
 	}
-	if _, err := db.Exec(`UPDATE metadata SET value='99' WHERE key='schema_version'`); err != nil {
+	future := len(sharedControlSteps) + 1
+	if _, err := db.Exec(`UPDATE metadata SET value=$1 WHERE key='schema_version'`, fmt.Sprint(future)); err != nil {
 		t.Fatal(err)
 	}
-	if err := initializeSharedControl(ctx, db, adminToken, queries, false); err == nil || !strings.Contains(err.Error(), "newer than this server supports") {
-		t.Fatalf("newer shared schema accepted: %v", err)
+	if _, err := db.Exec(`CREATE TABLE future_schema_state(value TEXT); INSERT INTO future_schema_state VALUES('retain me')`); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := func() [3]string {
+		t.Helper()
+		var state [3]string
+		if err := db.QueryRow(`SELECT
+ (SELECT string_agg(c.relname || ':' || c.relkind::text || ':' || c.oid::text, ',' ORDER BY c.relname)
+  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema()),
+ (SELECT jsonb_agg(jsonb_build_array(key,value,xmin::text) ORDER BY key)::text FROM metadata),
+ (SELECT jsonb_agg(jsonb_build_array(value,xmin::text) ORDER BY value)::text FROM future_schema_state)`).Scan(&state[0], &state[1], &state[2]); err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+	before := snapshot()
+	want := fmt.Sprintf("shared control database schema version %d is newer than Porcupine %s supports (%d); this database was upgraded by a newer Porcupine; restore the pre-upgrade recovery point or run the newer version", future, buildinfo.Version, len(sharedControlSteps))
+	if err := initializeSharedControl(ctx, db, adminToken, queries, false); err == nil || err.Error() != want {
+		t.Fatalf("expected future shared schema refusal %q, got %v", want, err)
+	}
+	if after := snapshot(); after != before {
+		t.Fatal("refused shared control database was modified")
 	}
 }
 

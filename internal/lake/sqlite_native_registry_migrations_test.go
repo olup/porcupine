@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/olup/porcupine/internal/buildinfo"
 )
 
 const legacySQLiteRegistry = `CREATE TABLE IF NOT EXISTS source (id TEXT PRIMARY KEY);
@@ -45,7 +47,8 @@ func TestSQLiteNativeRegistryNumberedMigrations(t *testing.T) {
 	for start := range len(sqliteNativeRegistrySteps) + 1 {
 		t.Run(fmt.Sprint(start), func(t *testing.T) {
 			t.Parallel()
-			db := openSQLiteRegistryTestDB(t, filepath.Join(t.TempDir(), "registry.sqlite"))
+			path := filepath.Join(t.TempDir(), "registry.sqlite")
+			db := openSQLiteRegistryTestDB(t, path)
 			for i := range start {
 				if _, err := db.Exec(sqliteNativeRegistrySteps[i]); err != nil {
 					t.Fatal(err)
@@ -64,11 +67,16 @@ func TestSQLiteNativeRegistryNumberedMigrations(t *testing.T) {
 			if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", future)); err != nil {
 				t.Fatal(err)
 			}
-			if err := migrateSQLiteNativeRegistry(t.Context(), db); err == nil || !strings.Contains(err.Error(), "newer") {
-				t.Fatal("future schema accepted", err)
+			if _, err := db.Exec(`INSERT INTO source(id) VALUES('future-source')`); err != nil {
+				t.Fatal(err)
+			}
+			before := catalogDigest(t, path)
+			want := fmt.Sprintf("SQLite native registry schema version %d is newer than Porcupine %s supports (%d); this database was upgraded by a newer Porcupine; restore the pre-upgrade recovery point or run the newer version", future, buildinfo.Version, len(sqliteNativeRegistrySteps))
+			if err := migrateSQLiteNativeRegistry(t.Context(), db); err == nil || err.Error() != want {
+				t.Fatalf("future schema refusal: got %v, want %q", err, want)
 			}
 			var version int
-			if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != future || sqliteRegistrySchema(t, db) != expected {
+			if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != future || sqliteRegistrySchema(t, db) != expected || catalogDigest(t, path) != before {
 				t.Fatal("future version refusal modified the registry", version, err)
 			}
 		})

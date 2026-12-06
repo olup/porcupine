@@ -12,6 +12,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/olup/porcupine/internal/buildinfo"
 	lakeapi "github.com/olup/porcupine/internal/lake"
 )
 
@@ -54,7 +55,7 @@ func RestoreNativeBackup(ctx context.Context, c NativeRestoreConfig) (result Nat
 	if err != nil {
 		return result, err
 	}
-	if manifest.Version != Version {
+	if manifest.Version != buildinfo.Version {
 		return result, errors.New("backup release version differs from this server; native restore does not migrate formats")
 	}
 	if manifest.ID != r.BackupID || (r.SourceID != "" && manifest.SourceID != r.SourceID) {
