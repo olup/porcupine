@@ -84,23 +84,16 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 			if selection == nil {
 				event = statement.RequiredEvent()
 				rewritten, materialized = p.rewriteQueryOwnedExpressions(ctx, conn, statement, limits.TimeRange)
+				if result, used, err := p.queryOwnedPartitions(ctx, conn, statement, canonical, rewritten, args, event, materialized, limits, start); used {
+					return result, err
+				}
 			}
 			unbind, err := p.bindQueryOwnedViewsForEvent(ctx, conn, limits.TimeRange, event, statement.NeedsPerson(), true, materialized...)
 			if err != nil {
 				return AnalyticsResult{}, DuckLakeQueryError(ctx, err)
 			}
 			defer unbind()
-			if day := queryOwnedAlignedDayColumn(limits.TimeRange, materialized); day != "" {
-				source := "_pc_events_core"
-				if statement.NeedsPerson() {
-					source = "events"
-				}
-				prefix = eventQueryCTEForColumn(source, limits.TimeRange, day)
-			}
-			prefix = strings.ReplaceAll(prefix, "FROM main.", "FROM temp.main.")
-			if prefix == "" {
-				prefix = "WITH events AS NOT MATERIALIZED (SELECT * FROM temp.main.events) "
-			}
+			prefix = queryOwnedEventsCTE(statement.NeedsPerson())
 		} else {
 			prefix = ""
 		}
@@ -262,6 +255,14 @@ func executeAnalyticsRows(ctx context.Context, conn *sql.Conn, engineID uint64, 
 // project view or the connection. Keep it inline so scans can push filters down.
 func eventQueryCTE(source string, window *QueryTimeRange) string {
 	return eventQueryCTEForColumn(source, window, "")
+}
+
+func queryOwnedEventsCTE(person bool) string {
+	source := "_pc_events_core"
+	if person {
+		source = "events"
+	}
+	return "WITH events AS NOT MATERIALIZED (SELECT * FROM temp.main." + source + ") "
 }
 
 func queryOwnedAlignedDayColumn(window *QueryTimeRange, expressions []nativequery.MaterializedExpression) string {

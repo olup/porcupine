@@ -50,6 +50,9 @@ func (r *Runtime) sql(ctx context.Context, reader Reader, project, sql string, p
 		execution.TimeRange = timeRange
 		execution.EventSelection = selection
 		execution.InternalParameter = internalParameter
+		if selection == nil && internalParameter == "" {
+			execution.PartialCacheScope = r.partialCacheScope(ctx, project)
+		}
 		result, err = reader.Query(ctx, project, sql, params, execution)
 		return err
 	})

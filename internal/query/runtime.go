@@ -56,6 +56,7 @@ type hostedAuthorityKey struct{}
 type hostedAuthority struct {
 	project, tenant, incarnation string
 	scope                        string
+	partialScope                 func() string
 	limits                       InteractiveQueryConfig
 	check                        func(context.Context) (InteractiveQueryConfig, error)
 }
@@ -68,6 +69,24 @@ func WithHostedAuthority(ctx context.Context, project, tenant, incarnation strin
 		scope = credentialScope[0]
 	}
 	return context.WithValue(ctx, hostedAuthorityKey{}, hostedAuthority{project: project, tenant: tenant, incarnation: incarnation, limits: limits, check: check, scope: scope})
+}
+
+// WithHostedPartialCacheScope supplies a worker-independent scope digest. It is
+// evaluated only inside an admitted native read, after the authority recheck.
+func WithHostedPartialCacheScope(ctx context.Context, scope func() string) context.Context {
+	authority, ok := ctx.Value(hostedAuthorityKey{}).(hostedAuthority)
+	if !ok {
+		return ctx
+	}
+	authority.partialScope = scope
+	return context.WithValue(ctx, hostedAuthorityKey{}, authority)
+}
+
+func (r *Runtime) partialCacheScope(ctx context.Context, project string) string {
+	if authority, ok := r.authority(ctx, project); ok && authority.partialScope != nil {
+		return authority.partialScope()
+	}
+	return ""
 }
 
 func (r *Runtime) authority(ctx context.Context, project string) (hostedAuthority, bool) {
@@ -315,6 +334,7 @@ func (r *Runtime) admit(ctx context.Context, project string, op operation) (cont
 		}
 		return lake.WithHostedQueryTrace(native, func(phase string, engineID uint64) {
 			phases.trace(phase)
+			r.metrics.observeHostedPartialPhase(phase)
 			r.keeper.phase(permit, phase, engineID)
 		}), limits, reservation{permit: permit, tenant: tenant, returned: returned, finish: finish}, nil
 	}

@@ -28,9 +28,11 @@ const MaxDuckLakeOpenProjects = 64
 
 // Hosted query Parquet cache limits are per worker, in MiB.
 const (
-	DefaultHostedDuckLakeQueryParquetCacheMB = 2048
-	MaxDuckLakeQueryParquetCacheMB           = 65536
-	DisableDuckLakeQueryParquetCache         = -1
+	DefaultHostedDuckLakeQueryParquetCacheMB      = 0 // Auto-size from available scratch disk.
+	DefaultHostedDuckLakeQueryParquetCachePercent = 60
+	MaxDuckLakeQueryParquetCachePercent           = 90
+	MaxDuckLakeQueryParquetCacheMB                = 65536
+	DisableDuckLakeQueryParquetCache              = -1
 )
 
 const (
@@ -76,9 +78,11 @@ type DuckLakeConfig struct {
 	PostgresURL            string
 	SharedSourceID         string
 	MetadataTimeoutSeconds int
-	// QueryParquetCacheMB uses the hosted default at zero and disables the
-	// cache at DisableDuckLakeQueryParquetCache.
-	QueryParquetCacheMB int
+	// QueryParquetCacheMB uses automatic disk sizing at zero and disables the
+	// cache at DisableDuckLakeQueryParquetCache. An explicit positive size
+	// overrides the automatic percentage.
+	QueryParquetCacheMB      int
+	QueryParquetCachePercent int
 	// QueryOwnedMetadata defaults to true for hosted analytics with a Parquet cache.
 	QueryOwnedMetadata     *bool
 	QueryOwnedPollInterval time.Duration
@@ -102,7 +106,7 @@ func (c *DuckLakeConfig) ApplyResourceDefaults() error {
 	memory, threads, open := DefaultDuckLakeMemoryMB, DefaultDuckLakeThreads, DefaultDuckLakeMaxOpenProjects
 	if c.Hosted {
 		memory, threads, open = DefaultHostedDuckLakeMemoryMB, DefaultHostedDuckLakeThreads, DefaultHostedDuckLakeMaxOpenProjects
-		c.QueryParquetCacheMB = cmp.Or(c.QueryParquetCacheMB, DefaultHostedDuckLakeQueryParquetCacheMB)
+		c.QueryParquetCachePercent = cmp.Or(c.QueryParquetCachePercent, DefaultHostedDuckLakeQueryParquetCachePercent)
 	}
 	c.MemoryLimitMB = cmp.Or(c.MemoryLimitMB, memory)
 	c.Threads = cmp.Or(c.Threads, threads)
@@ -116,7 +120,10 @@ func (c *DuckLakeConfig) ApplyResourceDefaults() error {
 	if c.QueryParquetCacheMB < DisableDuckLakeQueryParquetCache || c.QueryParquetCacheMB > MaxDuckLakeQueryParquetCacheMB {
 		return errors.New("invalid DuckLake query Parquet cache size")
 	}
-	if c.QueryOwnedMetadataEnabled() && (!c.Hosted || c.PostgresURL == "" || c.S3 == nil || c.QueryParquetCacheMB <= 0 || c.QueryOwnedPollInterval < 0) {
+	if c.QueryParquetCachePercent < 0 || c.QueryParquetCachePercent > MaxDuckLakeQueryParquetCachePercent {
+		return errors.New("invalid DuckLake query Parquet cache percent")
+	}
+	if c.QueryOwnedMetadataEnabled() && (!c.Hosted || c.PostgresURL == "" || c.S3 == nil || c.QueryParquetCacheMB == DisableDuckLakeQueryParquetCache || c.QueryOwnedPollInterval < 0) {
 		return errors.New("query-owned metadata requires hosted DuckLake with shared storage and a local Parquet cache")
 	}
 	c.TypedPropertyMinShare = cmp.Or(c.TypedPropertyMinShare, DefaultDuckLakeTypedPropertyMinShare)

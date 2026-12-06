@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"github.com/olup/porcupine/internal/apierr"
 )
@@ -19,6 +20,7 @@ type capacity struct {
 	liveFlushes int
 	waiting     list.List
 	changed     chan struct{}
+	prefetch    atomic.Pointer[speculativePrefetch]
 }
 
 func (c *capacity) tryAcquire(tenant string, limit int) (func(), error) {
@@ -48,6 +50,7 @@ func (r *Runtime) TryBackground(ctx context.Context) (func(), bool) {
 }
 
 func (c *capacity) reserve(tenant string) func() {
+	c.cancelPrefetch()
 	c.active++
 	if tenant != "" {
 		c.byTenant[tenant]++

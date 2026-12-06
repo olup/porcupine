@@ -41,7 +41,7 @@ func TestConfigFileStrictDecoding(t *testing.T) {
 
 func TestConfigEnvironmentOverrideAndUnknownVariable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "porcupine.json")
-	if err := os.WriteFile(path, []byte(`{"listen":"127.0.0.1:7777","acceptance":{"flush_concurrency":4},"geoip_database":"/file-country.mmdb","query":{"max_rows":900,"coalesce":true,"result_cache_mb":16,"result_cache_max_bytes":262144},"ducklake":{"cleanup_enabled":false,"encrypted":true,"query_parquet_cache_mb":128,"query_owned_metadata":true,"typed_property_min_share":0.02,"typed_property_max_columns":25}}`), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"listen":"127.0.0.1:7777","acceptance":{"flush_concurrency":4},"geoip_database":"/file-country.mmdb","query":{"max_rows":900,"coalesce":true,"result_cache_mb":16,"result_cache_max_bytes":262144},"ducklake":{"cleanup_enabled":false,"encrypted":true,"query_parquet_cache_mb":128,"query_parquet_cache_percent":40,"query_owned_metadata":true,"typed_property_min_share":0.02,"typed_property_max_columns":25}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PORCUPINE_ADDR", "127.0.0.1:8888")
@@ -52,6 +52,7 @@ func TestConfigEnvironmentOverrideAndUnknownVariable(t *testing.T) {
 	t.Setenv("PORCUPINE_GEOIP_DATABASE", "/env-country.mmdb")
 	t.Setenv("PORCUPINE_DUCKLAKE_ENCRYPTED", "false")
 	t.Setenv("PORCUPINE_DUCKLAKE_QUERY_PARQUET_CACHE_MB", "0")
+	t.Setenv("PORCUPINE_DUCKLAKE_QUERY_PARQUET_CACHE_PERCENT", "75")
 	t.Setenv("PORCUPINE_DUCKLAKE_QUERY_OWNED_METADATA", "false")
 	t.Setenv("PORCUPINE_DUCKLAKE_TYPED_PROPERTY_MIN_SHARE", "0.04")
 	t.Setenv("PORCUPINE_DUCKLAKE_TYPED_PROPERTY_MAX_COLUMNS", "0")
@@ -79,6 +80,9 @@ func TestConfigEnvironmentOverrideAndUnknownVariable(t *testing.T) {
 	}
 	if cfg.DuckLake.QueryParquetCacheMB != lakeapi.DisableDuckLakeQueryParquetCache {
 		t.Fatal("environment did not disable the DuckLake query Parquet cache")
+	}
+	if cfg.DuckLake.QueryParquetCachePercent != 75 {
+		t.Fatal("environment did not override the automatic cache share")
 	}
 	if cfg.DuckLake.QueryOwnedMetadataEnabled() {
 		t.Fatal("environment did not disable query-owned metadata")

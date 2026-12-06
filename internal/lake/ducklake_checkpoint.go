@@ -319,6 +319,11 @@ func (s *DuckLakeStore) inventoryCheckpoint(ctx context.Context, checkpoint *Nat
 			for _, object := range page.Contents {
 				key, etag := aws.ToString(object.Key), aws.ToString(object.ETag)
 				relative := strings.TrimPrefix(key, prefix)
+				// Derived query partials are neither catalog data nor a
+				// recovery dependency. Never archive them in native backups.
+				if strings.HasPrefix(relative, queryOwnedPartialNamespace+"/") {
+					continue
+				}
 				if relative == key || !validCheckpointRelative(relative) || object.Size == nil || *object.Size < 0 || etag == "" || len(etag) > 1024 || strings.ContainsAny(etag, "\r\n") {
 					return errors.New("invalid native checkpoint object inventory")
 				}

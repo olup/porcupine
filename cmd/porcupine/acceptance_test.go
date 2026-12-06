@@ -383,12 +383,13 @@ func TestStandaloneConfigurationRefusesPostgresButAllowsS3(t *testing.T) {
 func TestHostedEngineResourceConfiguration(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name, resources                   string
-		memory, threads, open, queryCache int
+		name, resources                                    string
+		memory, threads, open, queryCache, queryCacheShare int
 	}{
-		{"profile defaults", ``, lakeapi.DefaultHostedDuckLakeMemoryMB, lakeapi.DefaultHostedDuckLakeThreads, lakeapi.DefaultHostedDuckLakeMaxOpenProjects, lakeapi.DefaultHostedDuckLakeQueryParquetCacheMB},
-		{"explicit values", `"memory_mb":512,"threads":2,"max_open_projects":4,"query_parquet_cache_mb":65536,`, 512, 2, 4, 65536},
-		{"disable query cache", `"query_parquet_cache_mb":0,`, lakeapi.DefaultHostedDuckLakeMemoryMB, lakeapi.DefaultHostedDuckLakeThreads, lakeapi.DefaultHostedDuckLakeMaxOpenProjects, lakeapi.DisableDuckLakeQueryParquetCache},
+		{"profile defaults", ``, lakeapi.DefaultHostedDuckLakeMemoryMB, lakeapi.DefaultHostedDuckLakeThreads, lakeapi.DefaultHostedDuckLakeMaxOpenProjects, lakeapi.DefaultHostedDuckLakeQueryParquetCacheMB, lakeapi.DefaultHostedDuckLakeQueryParquetCachePercent},
+		{"explicit values", `"memory_mb":512,"threads":2,"max_open_projects":4,"query_parquet_cache_mb":65536,`, 512, 2, 4, 65536, lakeapi.DefaultHostedDuckLakeQueryParquetCachePercent},
+		{"automatic cache share", `"query_parquet_cache_percent":75,`, lakeapi.DefaultHostedDuckLakeMemoryMB, lakeapi.DefaultHostedDuckLakeThreads, lakeapi.DefaultHostedDuckLakeMaxOpenProjects, lakeapi.DefaultHostedDuckLakeQueryParquetCacheMB, 75},
+		{"disable query cache", `"query_parquet_cache_mb":0,`, lakeapi.DefaultHostedDuckLakeMemoryMB, lakeapi.DefaultHostedDuckLakeThreads, lakeapi.DefaultHostedDuckLakeMaxOpenProjects, lakeapi.DisableDuckLakeQueryParquetCache, lakeapi.DefaultHostedDuckLakeQueryParquetCachePercent},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -408,8 +409,8 @@ func TestHostedEngineResourceConfiguration(t *testing.T) {
 			if lake.MemoryLimitMB != test.memory || lake.Threads != test.threads || lake.MaxOpenProjects != test.open {
 				t.Fatalf("hosted resources = %d MiB, %d threads, %d engines", lake.MemoryLimitMB, lake.Threads, lake.MaxOpenProjects)
 			}
-			if lake.QueryParquetCacheMB != test.queryCache {
-				t.Fatalf("hosted query Parquet cache size = %d, want %d", lake.QueryParquetCacheMB, test.queryCache)
+			if lake.QueryParquetCacheMB != test.queryCache || lake.QueryParquetCachePercent != test.queryCacheShare {
+				t.Fatalf("hosted query Parquet cache size/share = %d/%d, want %d/%d", lake.QueryParquetCacheMB, lake.QueryParquetCachePercent, test.queryCache, test.queryCacheShare)
 			}
 		})
 	}

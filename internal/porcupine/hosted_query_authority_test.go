@@ -43,6 +43,37 @@ func TestHostedQueryCredentialCacheScope(t *testing.T) {
 	}
 }
 
+func TestHostedPartialCacheScopeAcrossWorkers(t *testing.T) {
+	t.Parallel()
+	credential := hostedQueryCredential{
+		raw: "opaque-test-credential", resource: "api-resource", generation: 7,
+		actor: auth.Principal{ID: "reader", Permissions: []string{"events:read"}, Projects: []string{"a", "b"}},
+	}
+	scope := credential.partialCacheScope("a", "tenant", 18)
+	otherWorker := credential
+	otherWorker.generation = 42
+	otherWorker.actor.Projects = []string{"b", "a"}
+	if scope == "" || strings.Contains(scope, credential.raw) || scope != otherWorker.partialCacheScope("a", "tenant", 18) {
+		t.Fatal("shared partial scope depends on local authority generation or exposes credential")
+	}
+	changedGrant, changedAudience, changedCredential := credential, credential, credential
+	changedGrant.actor.Projects = []string{"a"}
+	changedAudience.resource = "mcp-resource"
+	changedCredential.raw = "another-test-credential"
+	for _, other := range []string{
+		changedGrant.partialCacheScope("a", "tenant", 18),
+		changedAudience.partialCacheScope("a", "tenant", 18),
+		changedCredential.partialCacheScope("a", "tenant", 18),
+		credential.partialCacheScope("b", "tenant", 18),
+		credential.partialCacheScope("a", "other-tenant", 18),
+		credential.partialCacheScope("a", "tenant", 19),
+	} {
+		if scope == other {
+			t.Fatal("changed authorization scope reused durable result key")
+		}
+	}
+}
+
 func TestHostedQueryPolicyRechecksEveryRequest(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -331,6 +362,10 @@ VALUES($1,'query-reader',$2,'events:read','["a","b","d"]',$5,$6),($3,'query-read
 	}
 	schemaRows(1000)
 	call(http.MethodPost, queryPath, apiToken, false, 200)
+	apiScope := limits.PartialCacheScope
+	if apiScope == "" {
+		t.Fatal("admitted authenticated query has no partial cache scope")
+	}
 	// Hold the worker's only control connection after warming authority and
 	// admission. The HTTP handler must complete without using the pool.
 	func() {
@@ -342,15 +377,24 @@ VALUES($1,'query-reader',$2,'events:read','["a","b","d"]',$5,$6),($3,'query-read
 		}
 		defer conn.Close()
 		call(http.MethodPost, queryPath, apiToken, false, 200)
+		if limits.PartialCacheScope != apiScope {
+			t.Fatal("same authorized scope changed with unavailable control connection")
+		}
 	}()
 	call(http.MethodPost, queryPath, apiToken, true, 401)
 	call(http.MethodPost, queryPath, mcpToken, true, 200)
+	if limits.PartialCacheScope == "" || limits.PartialCacheScope == apiScope {
+		t.Fatal("MCP credential reused API credential scope")
+	}
 	call(http.MethodPost, queryPath, mcpToken, false, 401)
 	call(http.MethodPost, "/api/v1/projects/c/query", apiToken, false, 403)
 	exec(`UPDATE tenants SET hot_query_max_rows=7 WHERE id='one'`)
 	schemaRows(1000)
 	refresh()
 	call(http.MethodPost, queryPath, apiToken, false, 200)
+	if limits.PartialCacheScope == "" || limits.PartialCacheScope == apiScope {
+		t.Fatal("new control version reused old scope")
+	}
 	if limits.MaxRows != 7 {
 		t.Fatalf("the lease used the previous row budget after refresh: %+v", limits)
 	}

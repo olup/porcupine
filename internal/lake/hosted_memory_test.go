@@ -72,6 +72,22 @@ func TestColocatedJobBudgetBoundsEnginesBuffersAndCache(t *testing.T) {
 	store.privateEngines = 0
 }
 
+func TestColocatedJobAutomaticCacheRespectsMemoryLimit(t *testing.T) {
+	t.Parallel()
+	store, err := NewDuckLake(DuckLakeConfig{
+		Hosted: true, Directory: t.TempDir(), HostedJobMemoryMB: 512,
+		MemoryLimitMB: 170,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	wantBudget := workermemory.Detect().Capped(512 << 20)
+	if want := int(wantBudget.EngineBytes() / 4 >> 20); store.Config.QueryParquetCacheMB != want {
+		t.Fatalf("automatic cache exceeds child budget: got %d want %d", store.Config.QueryParquetCacheMB, want)
+	}
+}
+
 func TestHostedMemoryEvictsIdleAndProtectsLeasedEngines(t *testing.T) {
 	t.Parallel()
 	store, err := NewDuckLake(DuckLakeConfig{Hosted: true, Directory: t.TempDir(), MemoryLimitMB: 256})

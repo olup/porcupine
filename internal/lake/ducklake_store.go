@@ -110,11 +110,16 @@ func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
 			return nil, errors.New("hosted worker memory limit cannot accommodate a DuckDB engine")
 		}
 		config.MemoryLimitMB = min(config.MemoryLimitMB, maxEngineMB)
-		if config.HostedJobMemoryMB > 0 && config.QueryParquetCacheMB > 0 {
+		if config.HostedJobMemoryMB > 0 && config.QueryParquetCacheMB != DisableDuckLakeQueryParquetCache {
 			// File cache pages can be charged to the parent cgroup even though
 			// the child has its own RSS watchdog. Leave headroom for Go and
 			// native allocations instead of counting only DuckDB's memory.
-			config.QueryParquetCacheMB = min(config.QueryParquetCacheMB, config.MemoryLimitMB, int(budget.EngineBytes()/4>>20))
+			cacheLimitMB := min(config.MemoryLimitMB, int(budget.EngineBytes()/4>>20))
+			if config.QueryParquetCacheMB == 0 {
+				config.QueryParquetCacheMB = cacheLimitMB
+			} else {
+				config.QueryParquetCacheMB = min(config.QueryParquetCacheMB, cacheLimitMB)
+			}
 		}
 	}
 	root, err := filepath.Abs(config.Directory)
@@ -231,8 +236,8 @@ func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
 			return fail(err)
 		}
 	}
-	if config.Hosted && s.Remote != nil && config.QueryParquetCacheMB > 0 {
-		s.queryParquet, err = newHostedQueryParquetCache(root, s.Remote, int64(config.QueryParquetCacheMB)<<20)
+	if config.Hosted && s.Remote != nil && config.QueryParquetCacheMB != DisableDuckLakeQueryParquetCache {
+		s.queryParquet, err = newHostedQueryParquetCacheBudget(root, s.Remote, int64(config.QueryParquetCacheMB)<<20, config.QueryParquetCachePercent)
 		if err != nil {
 			slog.Warn("hosted query disk cache unavailable")
 		}

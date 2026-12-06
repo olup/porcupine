@@ -21,26 +21,27 @@ import (
 )
 
 type hostedRuntime struct {
-	jobScaling      JobScalingConfig
-	jobSampling     hostedJobSampling
-	maintenance     *hostedMaintenance
-	jobScheduler    *hostedMaintenance
-	jobWorker       *hostedMaintenance
-	flushInterval   time.Duration
-	maintenanceWake chan struct{}
-	incarnation     *hostedIncarnation
-	native          *lakeapi.DuckLakeStore
-	flusher         *hostedLiveFlusher
-	buffer          *acceptance.Buffer
-	capture         *hostedCaptureCache
-	captureDone     chan struct{}
-	stopBuffer      context.CancelFunc
-	stopRecovery    context.CancelFunc
-	recoveryDone    chan struct{}
-	scratch         string
-	recoveryFloor   HostedRecoveryFloor
-	projectCleanup  hostedProjectCleanupProgress
-	nativeGrace     time.Duration
+	jobScaling        JobScalingConfig
+	jobSampling       hostedJobSampling
+	maintenance       *hostedMaintenance
+	jobScheduler      *hostedMaintenance
+	jobWorker         *hostedMaintenance
+	flushInterval     time.Duration
+	maintenanceWake   chan struct{}
+	incarnation       *hostedIncarnation
+	native            *lakeapi.DuckLakeStore
+	flusher           *hostedLiveFlusher
+	buffer            *acceptance.Buffer
+	capture           *hostedCaptureCache
+	captureDone       chan struct{}
+	stopBuffer        context.CancelFunc
+	stopQueryPrefetch context.CancelFunc
+	stopRecovery      context.CancelFunc
+	recoveryDone      chan struct{}
+	scratch           string
+	recoveryFloor     HostedRecoveryFloor
+	projectCleanup    hostedProjectCleanupProgress
+	nativeGrace       time.Duration
 }
 
 func hostedInteractiveQueryConfig(raw *query.InteractiveQueryConfig, lakeConfig lakeapi.DuckLakeConfig, procs int, engineBytes int64) (query.InteractiveQueryConfig, error) {
@@ -100,9 +101,8 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	if c.Roles == RoleJobs && lakeConfig.QueryParquetCacheMB != lakeapi.DisableDuckLakeQueryParquetCache {
 		// The runner's separate range cache must fit its own engine budget.
 		// File cache pages count against the same cgroup as capture when colocated.
-		lakeConfig.QueryParquetCacheMB = min(
-			cmp.Or(lakeConfig.QueryParquetCacheMB, lakeapi.DefaultHostedDuckLakeQueryParquetCacheMB),
-			cmp.Or(lakeConfig.MemoryLimitMB, lakeapi.DefaultHostedDuckLakeMemoryMB))
+		cacheLimitMB := cmp.Or(lakeConfig.MemoryLimitMB, lakeapi.DefaultHostedDuckLakeMemoryMB)
+		lakeConfig.QueryParquetCacheMB = min(cmp.Or(lakeConfig.QueryParquetCacheMB, cacheLimitMB), cacheLimitMB)
 	}
 	if !c.Roles.Has(RoleQuery) && !c.Roles.Has(RoleJobs) {
 		owned := false
@@ -280,6 +280,13 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 			return nil, err
 		}
 		s.acceptance = h.buffer
+	}
+	if c.Roles.Has(RoleQuery) {
+		h.stopQueryPrefetch = h.native.StartQueryPrefetch(
+			s.queryWorkerMembership, func() string {
+				id, _ := inc.current()
+				return id
+			}, s.runQueryPrefetchIfIdle)
 	}
 	s.startDeletionRecovery()
 	s.startHostedRecovery(lakeConfig.MaintenanceInterval)
@@ -518,6 +525,9 @@ func (s *Service) BeginDrain() {
 	}
 	if s.hosted != nil && s.hosted.stopRecovery != nil {
 		s.hosted.stopRecovery()
+	}
+	if s.hosted != nil && s.hosted.stopQueryPrefetch != nil {
+		s.hosted.stopQueryPrefetch()
 	}
 	s.queries.Drain()
 	if s.eventCatalogRefresh != nil {

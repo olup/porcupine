@@ -104,7 +104,8 @@ func (s *DuckLakeStore) publishQueryOwnedDelta(delta queryOwnedDelta) {
 		at := slices.IndexFunc(file.table.columns, func(col directColumn) bool { return col.name == "event_time" })
 		if at >= 0 && at < len(file.stats) {
 			stat := file.stats[at]
-			if stat.min != nil && stat.max != nil {
+			if !stat.unknown && stat.min != nil && stat.max != nil {
+				newFile.timeNonNull = stat.nulls == 0
 				newFile.minTime, newFile.maxTime = queryOwnedTimeBounds(*stat.min, *stat.max)
 			}
 		}

@@ -188,6 +188,9 @@ SET pending_files=16,next_attempt=$3,sweep_after=$4 WHERE source_id=$1 AND proje
 	if jobs.hosted.buffer != nil || jobs.hosted.capture != nil || jobs.hosted.scratch == "" || jobs.hosted.scratch == config.DuckLake.Directory {
 		t.Fatal("jobs-only runner opened the capture or shared local runtime")
 	}
+	if limit, _, _, _, _ := jobs.lake.HostedQueryParquetStats(); limit <= 0 || limit > int64(config.DuckLake.MemoryLimitMB)<<20 {
+		t.Fatalf("jobs-only runner's automatic cache limit %d exceeds or disables its memory budget", limit)
+	}
 	response := httptest.NewRecorder()
 	jobs.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/capture/", nil))
 	if response.Code != http.StatusNotFound {

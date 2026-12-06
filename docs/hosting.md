@@ -213,7 +213,7 @@ Hosted startup applies PostgreSQL control migrations 35 through 40 and native re
 
 1. Pause producers and remove the old workers from the ingress. Drain all old workers and verify that the expected events are queryable. Resolve drain or recovery errors before continuing.
 2. Stop all old workers. Take a complete recovery point covering PostgreSQL, analytical S3 objects, import sources, and persistent worker journals. Keep the old image and configuration. [Hosted recovery](reference/shared-deployment.md#recovery-and-retention)
-3. Budget private worker scratch space for the new query Parquet cache, which defaults to 2,048 MiB per worker. Use `ducklake.query_parquet_cache_mb: 0` to disable it. Run `porcupine config check` with the new image. [Hosted query caches](reference/shared-deployment.md#hosted-query-caches)
+3. Budget private worker scratch space for the new query Parquet cache, which in v0.32.0 defaults to 2,048 MiB per worker. Use `ducklake.query_parquet_cache_mb: 0` to disable it. Run `porcupine config check` with the new image. [Hosted query caches](reference/shared-deployment.md#hosted-query-caches)
 4. Start v0.32.0 with the existing storage and, in durable mode, the same journal volumes. Wait for readiness. Verify ingestion and SQL visibility on a test event before restoring normal traffic. Check progress on any resumed import jobs. [Verify delivery](reference/instance-status.md#verify-delivery-before-routing-traffic)
 
 Older workers refuse the upgraded PostgreSQL schemas. To return to v0.31.1, drain and stop the v0.32.0 fleet, restore the complete pre-upgrade recovery point, and reconcile writes accepted since the upgrade before resuming producers.

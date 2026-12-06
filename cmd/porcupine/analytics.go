@@ -60,6 +60,7 @@ func (s settings) analyticsConfiguration() (*lakeapi.DuckLakeConfig, error) {
 		{"PORCUPINE_DUCKLAKE_MEMORY_MB", &config.MemoryLimitMB, 64, 32768},
 		{"PORCUPINE_DUCKLAKE_THREADS", &config.Threads, 1, 4},
 		{"PORCUPINE_DUCKLAKE_MAX_OPEN_PROJECTS", &config.MaxOpenProjects, 1, lakeapi.MaxDuckLakeOpenProjects},
+		{"PORCUPINE_DUCKLAKE_QUERY_PARQUET_CACHE_PERCENT", &config.QueryParquetCachePercent, 1, lakeapi.MaxDuckLakeQueryParquetCachePercent},
 		{"PORCUPINE_DUCKLAKE_METADATA_TIMEOUT_SECONDS", &config.MetadataTimeoutSeconds, 2, 60},
 	} {
 		value, err := s.analyticsInteger(field.name, 0, field.min, field.max)

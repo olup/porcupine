@@ -60,7 +60,8 @@ Native resource settings are deployment controls. The configuration file uses `d
 | `PORCUPINE_DUCKLAKE_THREADS` | 2 | 1 | 1 through 4 per engine |
 | `PORCUPINE_DUCKLAKE_MAX_OPEN_PROJECTS` | 4 | 64 | 1 through 64 resident engines |
 | `PORCUPINE_DUCKLAKE_QUERY_OWNED_METADATA` | Hosted only | true when Parquet cache is enabled | true or false. Requires hosted shared storage and a nonzero cache when enabled. |
-| `PORCUPINE_DUCKLAKE_QUERY_PARQUET_CACHE_MB` | Hosted only | 2,048 MiB per worker | 0 through 65,536 MiB on [disposable scratch storage](shared-deployment.md#hosted-query-caches) |
+| `PORCUPINE_DUCKLAKE_QUERY_PARQUET_CACHE_MB` | Hosted only | Automatic (up to 65,536 MiB per worker) | 0 through 65,536 MiB on [disposable scratch storage](shared-deployment.md#hosted-query-caches); 0 disables |
+| `PORCUPINE_DUCKLAKE_QUERY_PARQUET_CACHE_PERCENT` | Hosted only | 60% of available scratch disk at startup | 1 through 90; used only when the MiB setting is unset |
 | `PORCUPINE_DUCKLAKE_MAINTENANCE_INTERVAL` | 2 seconds | [Hosted maintenance](ducklake-cleanup.md#hosted-profile) | 1 second through 24 hours |
 | `PORCUPINE_ACCEPTANCE_FLUSH_INTERVAL` | Hosted only | 30 seconds durable, 2 seconds buffered | 1 through 30 seconds |
 | `PORCUPINE_ACCEPTANCE_ADAPTIVE_FLUSH` | Hosted durable direct writer only | false | true or false |

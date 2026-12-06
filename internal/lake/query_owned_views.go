@@ -26,16 +26,20 @@ func (p analyticalProject) bindQueryOwnedViews(ctx context.Context, conn *sql.Co
 }
 
 func (p analyticalProject) bindQueryOwnedViewsForEvent(ctx context.Context, conn *sql.Conn, window *QueryTimeRange, event *string, person, projectViews bool, materialized ...nativequery.MaterializedExpression) (func(), error) {
-	return p.bindQueryOwnedViewsWithStorage(ctx, conn, window, event, person, projectViews, false, materialized...)
+	return p.bindQueryOwnedViewsSelected(ctx, conn, window, event, person, projectViews, nil, false, materialized...)
 }
 
 // A retained export may reuse the range reader but must not eagerly stage
 // entire files for a long, potentially narrow SQL scan.
 func (p analyticalProject) bindQueryOwnedExportViews(ctx context.Context, conn *sql.Conn, event *string, person bool) (func(), error) {
-	return p.bindQueryOwnedViewsWithStorage(ctx, conn, nil, event, person, false, true)
+	return p.bindQueryOwnedViewsWithStorage(ctx, conn, nil, event, person, false, nil, false, true)
 }
 
-func (p analyticalProject) bindQueryOwnedViewsWithStorage(ctx context.Context, conn *sql.Conn, window *QueryTimeRange, event *string, person, projectViews, rangeOnly bool, materialized ...nativequery.MaterializedExpression) (func(), error) {
+func (p analyticalProject) bindQueryOwnedViewsSelected(ctx context.Context, conn *sql.Conn, window *QueryTimeRange, event *string, person, projectViews bool, selected map[int64]bool, forceRanges bool, materialized ...nativequery.MaterializedExpression) (func(), error) {
+	return p.bindQueryOwnedViewsWithStorage(ctx, conn, window, event, person, projectViews, selected, forceRanges, false, materialized...)
+}
+
+func (p analyticalProject) bindQueryOwnedViewsWithStorage(ctx context.Context, conn *sql.Conn, window *QueryTimeRange, event *string, person, projectViews bool, selected map[int64]bool, forceRanges, rangeOnly bool, materialized ...nativequery.MaterializedExpression) (func(), error) {
 	s := p.sharedStore
 	m := p.manifest
 	if m == nil || m.head.scope != p.query.head.scope {
@@ -47,17 +51,23 @@ func (p analyticalProject) bindQueryOwnedViewsWithStorage(ctx context.Context, c
 		tables = append(tables, "identity_links", "identity_profiles")
 	}
 	chosen := make(map[string][]queryOwnedFile, len(tables))
-	objects := make([]queryOwnedObject, 0, len(m.files))
-	for _, id := range slices.Sorted(maps.Keys(m.files)) {
+	var ids []int64
+	if selected != nil && !person {
+		ids = slices.Sorted(maps.Keys(selected))
+	} else {
+		ids = slices.Sorted(maps.Keys(m.files))
+	}
+	objects := make([]queryOwnedObject, 0, len(ids))
+	for _, id := range ids {
 		file := m.files[id]
-		if !slices.Contains(tables, file.table) || file.table == "current_events" && (!file.overlaps(window) || !file.matchesEvent(event)) {
+		if !slices.Contains(tables, file.table) || file.table == "current_events" && (!file.overlaps(window) || !file.matchesEvent(event) || selected != nil && !selected[id]) {
 			continue
 		}
 		chosen[file.table] = append(chosen[file.table], file)
 		objects = append(objects, file.queryOwnedObject)
 		objects = append(objects, file.deletes...)
 	}
-	useRanges := queryOwnedUseRanges(objects, s.queryParquet.maxBytes)
+	useRanges := forceRanges || queryOwnedUseRanges(objects, s.queryParquet.maxBytes)
 	if rangeOnly {
 		budgetMB := s.Config.MemoryLimitMB
 		if s.Config.HostedJobMemoryMB > 0 {
@@ -133,7 +143,17 @@ func (p analyticalProject) bindQueryOwnedViewsWithStorage(ctx context.Context, c
 		if name == "current_events" {
 			expressions = materialized
 		}
-		readSQL := queryOwnedMaterializedTableSQL(m.tables[name], chosen[name], paths, m.head.snapshot, expressions)
+		var residualWindow *QueryTimeRange
+		if name == "current_events" && projectViews {
+			residualWindow = window
+			for _, file := range chosen[name] {
+				if file.inside(window) {
+					HostedQueryPhase(ctx, "query_owned_residual", p.engineID)
+					break
+				}
+			}
+		}
+		readSQL := queryOwnedWindowTableSQL(m.tables[name], chosen[name], paths, m.head.snapshot, expressions, residualWindow)
 		if name == "current_events" {
 			readSQL = "SELECT * FROM (" + readSQL + ") WHERE project_id=" + LakeLiteral(p.projectID)
 		}
@@ -209,6 +229,10 @@ func queryOwnedTableSQL(table queryOwnedTable, files []queryOwnedFile, paths map
 }
 
 func queryOwnedMaterializedTableSQL(table queryOwnedTable, files []queryOwnedFile, paths map[string]string, snapshot int64, expressions []nativequery.MaterializedExpression) string {
+	return queryOwnedWindowTableSQL(table, files, paths, snapshot, expressions, nil)
+}
+
+func queryOwnedWindowTableSQL(table queryOwnedTable, files []queryOwnedFile, paths map[string]string, snapshot int64, expressions []nativequery.MaterializedExpression, window *QueryTimeRange) string {
 	schema, nulls, names := queryOwnedColumns(table.columns)
 	if len(files) == 0 {
 		for i, expression := range expressions {
@@ -223,15 +247,26 @@ func queryOwnedMaterializedTableSQL(table queryOwnedTable, files []queryOwnedFil
 	// Files without deletes can share a multi-file scan of the same layout.
 	// Position deletes must apply to their original file row numbers.
 	type scanGroup struct {
-		key, schema, projection, layout string
+		key, schema, projection, layout, predicate string
 	}
 	groups := make(map[scanGroup][]string)
+	var residual string
+	if window != nil {
+		residual = eventTimeBound(window.From, true) + " AND " + eventTimeBound(window.To, false)
+		if day := queryOwnedAlignedDayColumn(window, expressions); day != "" {
+			residual = day + " >= make_timestamptz(" + strconv.FormatInt(window.From.UnixMicro(), 10) + ") AND " + day + " < make_timestamptz(" + strconv.FormatInt(window.To.UnixMicro(), 10) + ")"
+		}
+	}
 	var branches []string
 	for _, file := range files {
 		local := paths[file.path]
 		fileSchema, projection, layout := queryOwnedMaterializedProjection(file, schema, names, expressions)
+		predicate := residual
+		if file.inside(window) {
+			predicate = ""
+		}
 		if len(file.deletes) == 0 {
-			group := scanGroup{file.key, fileSchema, projection, layout}
+			group := scanGroup{file.key, fileSchema, projection, layout, predicate}
 			groups[group] = append(groups[group], local)
 			continue
 		}
@@ -244,7 +279,7 @@ func queryOwnedMaterializedTableSQL(table queryOwnedTable, files []queryOwnedFil
 			deletes = append(deletes, fmt.Sprintf("SELECT CASE WHEN pos IS NULL OR pos<0 OR pos>=%d THEN error('invalid Parquet position delete') ELSE pos END AS pos FROM %s WHERE _ducklake_internal_snapshot_id IS NULL OR _ducklake_internal_snapshot_id<=%d",
 				file.rows, scan, snapshot))
 		}
-		branches = append(branches, "SELECT "+projection+" FROM "+data+" AS data ANTI JOIN ("+strings.Join(deletes, " UNION ALL ")+") AS deleted ON data.file_row_number=deleted.pos")
+		branches = append(branches, queryOwnedResidualSQL("SELECT "+projection+" FROM "+data+" AS data ANTI JOIN ("+strings.Join(deletes, " UNION ALL ")+") AS deleted ON data.file_row_number=deleted.pos", predicate))
 	}
 	keys := slices.Collect(maps.Keys(groups))
 	slices.SortFunc(keys, func(a, b scanGroup) int {
@@ -254,12 +289,22 @@ func queryOwnedMaterializedTableSQL(table queryOwnedTable, files []queryOwnedFil
 		if c := strings.Compare(a.layout, b.layout); c != 0 {
 			return c
 		}
-		return strings.Compare(a.projection, b.projection)
+		if c := strings.Compare(a.projection, b.projection); c != 0 {
+			return c
+		}
+		return strings.Compare(a.predicate, b.predicate)
 	})
 	for _, group := range keys {
-		branches = append(branches, "SELECT "+group.projection+" FROM "+queryOwnedParquetSQL(groups[group], group.schema, group.key, false))
+		branches = append(branches, queryOwnedResidualSQL("SELECT "+group.projection+" FROM "+queryOwnedParquetSQL(groups[group], group.schema, group.key, false), group.predicate))
 	}
 	return strings.Join(branches, " UNION ALL ")
+}
+
+func queryOwnedResidualSQL(scan, predicate string) string {
+	if predicate == "" {
+		return scan
+	}
+	return "SELECT * FROM (" + scan + ") WHERE " + predicate
 }
 
 func queryOwnedParquetSQL(paths []string, schema, key string, rowNumber bool) string {

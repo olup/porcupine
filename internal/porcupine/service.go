@@ -629,6 +629,13 @@ func (s *Service) registerCaptureRoutes(m *http.ServeMux) map[string][]string {
 	register := func(path string, headers []string, handler http.HandlerFunc) {
 		admit := limitConcurrent(s.captureSlots, handler)
 		if s.captureWaiters != nil {
+			if s.hosted != nil && s.hosted.stopQueryPrefetch != nil {
+				next := handler
+				handler = func(w http.ResponseWriter, r *http.Request) {
+					s.queries.CancelPrefetch()
+					next(w, r)
+				}
+			}
 			admit = limitHostedCapture(s.captureSlots, s.captureWaiters, handler)
 		}
 		m.HandleFunc("POST "+path, func(w http.ResponseWriter, r *http.Request) {

@@ -2,10 +2,12 @@ package porcupine
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -196,6 +198,46 @@ func (credential hostedQueryCredential) cacheScope() string {
 	return fmt.Sprintf("%x:%x:%d", key.bearer, key.selector, credential.generation)
 }
 
+// A durable result key must not depend on the worker-local authority generation
+// or worker incarnation. The credential and actual grant still isolate data
+// even when different workers have observed a different control version.
+func (credential hostedQueryCredential) partialCacheScope(project, tenant string, version int64) string {
+	key := hostedAuthorityKey(hostedQueryCredentialKind, credential.raw, credential.resource)
+	actor := credential.actor
+	// The verified external token is represented by its credential digest;
+	// only the resolved grant is needed here.
+	actor.External = nil
+	ordered := func(items []string) []string {
+		if len(items) == 0 {
+			return nil
+		}
+		items = slices.Clone(items)
+		slices.Sort(items)
+		return slices.Compact(items)
+	}
+	actor.Permissions = ordered(actor.Permissions)
+	actor.Projects = ordered(actor.Projects)
+	actor.TenantAdmins = ordered(actor.TenantAdmins)
+	actor.TenantIDs = ordered(actor.TenantIDs)
+	if actor.ProjectPermissions != nil {
+		grants := make(map[string][]string, len(actor.ProjectPermissions))
+		for id, permissions := range actor.ProjectPermissions {
+			grants[id] = ordered(permissions)
+		}
+		actor.ProjectPermissions = grants
+	}
+	body, err := json.Marshal(struct {
+		Bearer, Audience [sha256.Size]byte
+		Actor            auth.Principal
+		Project, Tenant  string
+		Version          int64
+	}{key.bearer, key.selector, actor, project, tenant, version})
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(body))
+}
+
 func (s *Service) authenticateHostedQuery(ctx context.Context, cache *hostedCaptureCache, raw, resource string) (hostedQueryCredential, error) {
 	serviceKey := strings.HasPrefix(raw, serviceKeyPrefix)
 	if raw == "" || serviceKey && (s.resources == nil || len(raw) != len(serviceKeyPrefix)+43) {
@@ -322,10 +364,23 @@ func (s *Service) hostedQueryContext(ctx context.Context, cache *hostedCaptureCa
 		return nil, err
 	}
 	ctx = context.WithValue(ctx, hostedQueryPolicyKey{}, policy)
-	return query.WithHostedAuthority(ctx, project, policy.tenant.ID, incarnation, hostedQueryLimits(policy.tenant), func(ctx context.Context) (query.InteractiveQueryConfig, error) {
+	ctx = query.WithHostedAuthority(ctx, project, policy.tenant.ID, incarnation, hostedQueryLimits(policy.tenant), func(ctx context.Context) (query.InteractiveQueryConfig, error) {
 		err := policy.check(ctx)
 		return hostedQueryLimits(policy.tenantSnapshot()), err
-	}, credential.cacheScope()), nil
+	}, credential.cacheScope())
+	return query.WithHostedPartialCacheScope(ctx, func() string {
+		policy.mu.Lock()
+		defer policy.mu.Unlock()
+		cache.mu.RLock()
+		current := credential.generation == cache.generation && generation == cache.generation &&
+			time.Since(cache.checked) < hostedCaptureFreshness
+		version := cache.version
+		cache.mu.RUnlock()
+		if !current || !credential.expires.IsZero() && !cache.clock().Before(credential.expires) {
+			return ""
+		}
+		return credential.partialCacheScope(project, policy.tenant.ID, version)
+	}), nil
 }
 
 func hostedQueryLimits(tenant Tenant) query.InteractiveQueryConfig {

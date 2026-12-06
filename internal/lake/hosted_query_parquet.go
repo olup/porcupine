@@ -30,28 +30,34 @@ import (
 const hostedQueryParquetObjectLimit = 32 << 20
 
 type hostedQueryParquetCache struct {
-	remote   *DuckLakeObjectStore
-	dir      string
-	maxBytes int64
-	address  string
-	server   *http.Server
-	ctx      context.Context
-	cancel   context.CancelFunc
+	remote         *DuckLakeObjectStore
+	dir            string
+	maxBytes       int64
+	diskHeadroom   int64
+	availableBytes func() (int64, error)
+	address        string
+	server         *http.Server
+	ctx            context.Context
+	cancel         context.CancelFunc
 
-	mu        sync.Mutex
-	closed    bool
-	routes    map[string]hostedQueryParquetRoute
-	files     map[hostedQueryParquetKey]*list.Element
-	blocks    map[hostedQueryParquetKey]*list.Element
-	downloads map[hostedQueryParquetKey]*hostedQueryParquetDownload
-	lru       list.List
-	usedBytes int64 // Includes reserved download bytes and files held by readers.
+	mu           sync.Mutex
+	closed       bool
+	routes       map[string]hostedQueryParquetRoute
+	files        map[hostedQueryParquetKey]*list.Element
+	blocks       map[hostedQueryParquetKey]*list.Element
+	downloads    map[hostedQueryParquetKey]*hostedQueryParquetDownload
+	lru          list.List
+	usedBytes    int64 // Includes reserved download bytes and files held by readers.
+	pendingBytes int64 // Full sizes reserved by downloads, including partial writes.
 
-	requests      sync.WaitGroup
-	closeOnce     sync.Once
-	closeErr      error
-	downloadBytes atomic.Uint64
-	bypassedBytes atomic.Uint64
+	requests          sync.WaitGroup
+	closeOnce         sync.Once
+	closeErr          error
+	hits              atomic.Uint64
+	downloadBytes     atomic.Uint64
+	bypassedBytes     atomic.Uint64
+	prefetchedBytes   atomic.Uint64
+	prefetchedObjects atomic.Uint64
 }
 
 type hostedQueryParquetRoute struct {
@@ -79,10 +85,11 @@ type hostedQueryParquetKey struct {
 }
 
 type hostedQueryParquetFile struct {
-	key     hostedQueryParquetKey
-	path    string
-	size    int64
-	readers int
+	key        hostedQueryParquetKey
+	path       string
+	size       int64
+	readers    int
+	prefetched bool
 }
 
 type hostedQueryParquetDownload struct {
@@ -94,7 +101,11 @@ type hostedQueryParquetDownload struct {
 }
 
 func newHostedQueryParquetCache(root string, remote *DuckLakeObjectStore, maxBytes int64) (*hostedQueryParquetCache, error) {
-	if root == "" || remote == nil || remote.client == nil || maxBytes <= 0 || remote.Config.RequestTimeoutSeconds <= 0 {
+	return newHostedQueryParquetCacheBudget(root, remote, maxBytes, DefaultHostedDuckLakeQueryParquetCachePercent)
+}
+
+func newHostedQueryParquetCacheBudget(root string, remote *DuckLakeObjectStore, maxBytes int64, share int) (*hostedQueryParquetCache, error) {
+	if root == "" || remote == nil || remote.client == nil || maxBytes < 0 || share < 1 || share > MaxDuckLakeQueryParquetCachePercent || remote.Config.RequestTimeoutSeconds <= 0 {
 		return nil, errors.New("invalid hosted query Parquet cache configuration")
 	}
 	dir := filepath.Join(root, "hosted-query-parquet")
@@ -106,13 +117,22 @@ func newHostedQueryParquetCache(root string, remote *DuckLakeObjectStore, maxByt
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
+	availableBytes := func() (int64, error) { return queryDiskAvailable(dir) }
+	available, err := availableBytes()
+	if err != nil {
+		return nil, errors.Join(err, os.RemoveAll(dir))
+	}
+	maxBytes, headroom := queryParquetDiskBudget(available, maxBytes, share)
+	if maxBytes <= 0 {
+		return nil, errors.Join(errors.New("no scratch disk space available for hosted query cache"), os.RemoveAll(dir))
+	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return nil, errors.Join(err, os.RemoveAll(dir))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &hostedQueryParquetCache{
-		remote: remote, dir: dir, maxBytes: maxBytes, address: listener.Addr().String(), ctx: ctx, cancel: cancel,
+		remote: remote, dir: dir, maxBytes: maxBytes, diskHeadroom: headroom, availableBytes: availableBytes, address: listener.Addr().String(), ctx: ctx, cancel: cancel,
 		routes: make(map[string]hostedQueryParquetRoute), files: make(map[hostedQueryParquetKey]*list.Element),
 		downloads: make(map[hostedQueryParquetKey]*hostedQueryParquetDownload),
 		blocks:    make(map[hostedQueryParquetKey]*list.Element),
@@ -255,7 +275,7 @@ func (c *hostedQueryParquetCache) serveHead(w http.ResponseWriter, r *http.Reque
 		if size <= 0 {
 			size = elem.Value.(*hostedQueryParquetFile).size
 		}
-		c.lru.MoveToFront(elem)
+		c.touch(elem)
 	}
 	c.mu.Unlock()
 	if size <= 0 {
@@ -278,6 +298,7 @@ func (c *hostedQueryParquetCache) serveGet(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	elem := c.files[key]
+	hit := elem != nil
 	download := c.downloads[key]
 	if elem == nil {
 		if download == nil {
@@ -300,7 +321,10 @@ func (c *hostedQueryParquetCache) serveGet(w http.ResponseWriter, r *http.Reques
 		f, err := os.Open(file.path)
 		if err == nil {
 			file.readers++
-			c.lru.MoveToFront(elem)
+			if hit {
+				c.hits.Add(1)
+			}
+			c.touch(elem)
 			c.mu.Unlock()
 			defer func() {
 				_ = f.Close()
@@ -363,6 +387,53 @@ func (c *hostedQueryParquetCache) projectDir(catalogID string) string {
 }
 
 func (c *hostedQueryParquetCache) download(ctx context.Context, key hostedQueryParquetKey, size int64, wholeFile bool) int {
+	return c.downloadFile(ctx, key, size, wholeFile, false)
+}
+
+// Prefetch never waits for or displaces foreground work. Foreground downloads
+// can proceed while a speculative download is running; only one may publish.
+func (c *hostedQueryParquetCache) downloadPrefetch(ctx context.Context, key hostedQueryParquetKey, size int64) bool {
+	c.mu.Lock()
+	if size <= 0 || size > c.maxBytes || c.closed || ctx.Err() != nil || c.prefetchConflict(key, size) {
+		c.mu.Unlock()
+		return false
+	}
+	c.requests.Add(1)
+	c.mu.Unlock()
+	defer c.requests.Done()
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.ctx, cancel)
+	defer stop()
+	defer cancel()
+	return c.downloadFile(ctx, key, size, true, true) == 0 && c.prefetchCached(key)
+}
+
+// Called with mu held. Whole objects and aligned spans must not overlap
+// foreground downloads or existing copies.
+func (c *hostedQueryParquetCache) prefetchConflict(key hostedQueryParquetKey, size int64) bool {
+	whole := key
+	whole.rangeStart, whole.rangeSize, whole.objectSize = 0, 0, 0
+	if c.files[whole] != nil || c.downloads[whole] != nil {
+		return true
+	}
+	span := key
+	if span.rangeSize == 0 {
+		span.rangeSize, span.objectSize = size, size
+	}
+	conflict := false
+	c.eachOwnedBlock(span, func(block hostedQueryParquetKey) {
+		conflict = conflict || c.blocks[block] != nil || c.downloads[block] != nil
+	})
+	return conflict
+}
+
+func (c *hostedQueryParquetCache) prefetchCached(key hostedQueryParquetKey) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.files[key] != nil
+}
+
+func (c *hostedQueryParquetCache) downloadFile(ctx context.Context, key hostedQueryParquetKey, size int64, wholeFile, prefetch bool) int {
 	input := &s3.GetObjectInput{Bucket: aws.String(c.remote.Config.Bucket), Key: aws.String(key.object)}
 	if key.rangeSize > 0 {
 		input.Range = aws.String(queryOwnedRangeHeader(key.rangeStart, key.rangeSize))
@@ -374,16 +445,17 @@ func (c *hostedQueryParquetCache) download(ctx context.Context, key hostedQueryP
 		}
 		size, input.IfMatch = *head.ContentLength, head.ETag
 	}
-	if size == 0 || (!wholeFile && size > hostedQueryParquetObjectLimit) || !c.reserve(size) {
+	if size == 0 || (!wholeFile && size > hostedQueryParquetObjectLimit) || !c.reserve(size, prefetch) {
 		return 0
 	}
 	var keepReservation bool
 	defer func() {
+		c.mu.Lock()
+		c.pendingBytes -= size
 		if !keepReservation {
-			c.mu.Lock()
 			c.usedBytes -= size
-			c.mu.Unlock()
 		}
+		c.mu.Unlock()
 	}()
 	localDir := c.projectDir(key.catalogID)
 	if err := os.Mkdir(localDir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -443,31 +515,77 @@ func (c *hostedQueryParquetCache) download(ctx context.Context, key hostedQueryP
 	}
 	digest := sha256.Sum256([]byte(digestInput))
 	filename := filepath.Join(localDir, hex.EncodeToString(digest[:]))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if prefetch && (c.closed || ctx.Err() != nil || c.prefetchConflict(key, size)) {
+		return 0
+	}
 	if err := os.Rename(temp.Name(), filename); err != nil {
 		return 0
 	}
-	c.mu.Lock()
-	elem := c.lru.PushFront(&hostedQueryParquetFile{key: key, path: filename, size: size})
+	file := &hostedQueryParquetFile{key: key, path: filename, size: size, prefetched: prefetch}
+	var elem *list.Element
+	if prefetch {
+		// Demand entries stay ahead of speculative entries in the LRU.
+		// Among speculative entries, keep the newest copies first.
+		mark := c.lru.Back()
+		for mark != nil && mark.Value.(*hostedQueryParquetFile).prefetched {
+			mark = mark.Prev()
+		}
+		if mark == nil {
+			elem = c.lru.PushFront(file)
+		} else {
+			elem = c.lru.InsertAfter(file, mark)
+		}
+	} else {
+		elem = c.lru.PushFront(file)
+	}
 	c.files[key] = elem
 	c.eachOwnedBlock(key, func(block hostedQueryParquetKey) {
 		c.blocks[block] = elem
 	})
-	c.mu.Unlock()
 	keepReservation = true
+	if prefetch {
+		c.prefetchedBytes.Add(uint64(size))
+		c.prefetchedObjects.Add(1)
+	}
 	return 0
 }
 
-func (c *hostedQueryParquetCache) reserve(size int64) bool {
+// Called with mu held. A demand hit promotes a speculative entry to the
+// normal LRU and protects it from later speculative fills.
+func (c *hostedQueryParquetCache) touch(elem *list.Element) {
+	elem.Value.(*hostedQueryParquetFile).prefetched = false
+	c.lru.MoveToFront(elem)
+}
+
+func (c *hostedQueryParquetCache) reserve(size int64, prefetch bool) bool {
 	if size > c.maxBytes {
 		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for elem := c.lru.Back(); elem != nil && size > c.maxBytes-c.usedBytes; {
+	if c.closed {
+		return false
+	}
+	available, err := c.availableBytes()
+	if err != nil {
+		return false
+	}
+	// In-flight files may not yet be reflected in free space. Charge their
+	// full reservation conservatively to preserve space for capture/spill.
+	space := available - c.diskHeadroom - c.pendingBytes
+	evicted := false
+	for elem := c.lru.Back(); elem != nil && (size > c.maxBytes-c.usedBytes || size > space); {
 		previous := elem.Prev()
 		file := elem.Value.(*hostedQueryParquetFile)
+		if prefetch && !file.prefetched {
+			break
+		}
 		if file.readers == 0 {
 			if err := os.Remove(file.path); err == nil || errors.Is(err, os.ErrNotExist) {
+				evicted = true
+				space += file.size
 				c.usedBytes -= file.size
 				delete(c.files, file.key)
 				c.eachOwnedBlock(file.key, func(block hostedQueryParquetKey) {
@@ -478,10 +596,18 @@ func (c *hostedQueryParquetCache) reserve(size int64) bool {
 		}
 		elem = previous
 	}
-	if size > c.maxBytes-c.usedBytes {
+	if evicted {
+		available, err = c.availableBytes()
+		if err != nil {
+			return false
+		}
+		space = available - c.diskHeadroom - c.pendingBytes
+	}
+	if size > c.maxBytes-c.usedBytes || size > space {
 		return false
 	}
 	c.usedBytes += size
+	c.pendingBytes += size
 	return true
 }
 
@@ -541,4 +667,18 @@ func hostedQueryObjectStatus(err error) int {
 		}
 	}
 	return http.StatusBadGateway
+}
+
+// HostedQueryParquetStats returns the configured cache limit, the charged
+// disk bytes (including in-flight reservations), successful demand lookup
+// hits, cache fill bytes and streamed bypass bytes since worker startup.
+func (s *DuckLakeStore) HostedQueryParquetStats() (limit, used int64, hits, downloaded, bypassed uint64) {
+	if s == nil || s.queryParquet == nil {
+		return 0, 0, 0, 0, 0
+	}
+	c := s.queryParquet
+	c.mu.Lock()
+	used = c.usedBytes
+	c.mu.Unlock()
+	return c.maxBytes, used, c.hits.Load(), c.downloadBytes.Load(), c.bypassedBytes.Load()
 }
