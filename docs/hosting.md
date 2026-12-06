@@ -1,6 +1,6 @@
 # Host Porcupine
 
-Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.42.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
+Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.43.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
 
 <a id="choose-a-storage-mode"></a>
 
@@ -67,6 +67,12 @@ Follow the steps for your installed version.
 ### Newer-schema refusal during rollback
 
 For binaries with the newer-schema diagnostic, the startup error names the schema, the stored and supported schema versions, and the running binary version. It ends with "this database was upgraded by a newer Porcupine; restore the pre-upgrade recovery point or run the newer version". The refused schema is not modified. Older, already published binaries may only log a generic startup failure. Follow the rollback steps for your version below rather than trying to downgrade the schema in place.
+
+### Upgrade from v0.42.0
+
+v0.43.0 applies no migrations. The control schemas, native registry, worker journals, analytical layouts and public SQL contract are unchanged. Drain and restart the hosted fleet. To return to v0.42.0, restart on the previous image with the same storage.
+
+The hosted query Parquet cache now defaults to 60% of the available scratch disk at startup, capped at 64 GiB, instead of 2,048 MiB. Check that the scratch volume has room, or set `ducklake.query_parquet_cache_mb` (or `query_parquet_cache_percent`) explicitly. Workers also write small immutable partial results for closed months to the project's S3 prefix and sweep old versions. [Hosted query caches](reference/shared-deployment.md#hosted-query-caches)
 
 ### Upgrade from v0.41.0
 
