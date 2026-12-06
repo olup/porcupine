@@ -210,7 +210,7 @@ func (w *hostedPipelineDelivery) deliver(ctx context.Context, key lakeapi.Projec
 		status, code = delivery.SendWebhook(attempt, w.client, delivery.WebhookMessage{Endpoint: secret.Endpoint, Headers: secret.Headers, DeliveryID: d.Claim.ID, Payload: string(frozen.payload)})
 		cancel()
 	}
-	retry := code != "" && (status == 0 && code != "invalid_destination" || status == 408 || status == 425 || status == 429 || status >= 500)
+	retry := code != "" && (status != 0 || code != "invalid_destination") && delivery.RetryableWebhookStatus(status)
 	completion, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	session, err := f.coordinator.Acquire(completion, key)

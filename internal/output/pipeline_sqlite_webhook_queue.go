@@ -109,7 +109,7 @@ func (s *sqliteWebhookQueue) Step(ctx context.Context) (progress bool, resultErr
 	}
 	defer finish()
 	secret, err := s.openSecret(d.ProjectID, d.PipelineID, d.Secret)
-	var destination webhookDestination
+	var destination WebhookPipelineSecret
 	if err != nil || json.Unmarshal(secret, &destination) != nil || delivery.ValidateWebhookEndpoint(destination.Endpoint) != nil || delivery.ValidateWebhookHeaders(destination.Headers) != nil {
 		return true, s.Complete(ctx, d, 0, "invalid_destination", false)
 	}
@@ -144,7 +144,7 @@ func (s *sqliteWebhookQueue) Step(ctx context.Context) (progress bool, resultErr
 		_, err = s.db.ExecContext(cleanup, `UPDATE webhook_deliveries SET state='queued',next_attempt_ms=$1 WHERE id=$2 AND state='sending' AND attempt_id=$3`, s.clock().UnixMilli(), d.ID, d.AttemptID)
 		return true, err
 	}
-	retry := code != "" && (status == 0 || status == 408 || status == 425 || status == 429 || status >= 500)
+	retry := code != "" && delivery.RetryableWebhookStatus(status)
 	return true, s.Complete(ctx, d, status, code, retry)
 }
 
@@ -157,7 +157,7 @@ func (s *sqliteWebhookQueue) Complete(ctx context.Context, d *webhookAttempt, st
 	} else if retry && d.Attempts < s.limits.MaxAttempts {
 		state = "queued"
 		completed = 0
-		next = s.clock().Add(webhookBackoff(d.Attempts)).UnixMilli()
+		next = s.clock().Add(delivery.WebhookBackoff(d.Attempts)).UnixMilli()
 	}
 	payload := d.Payload
 	size := len(payload)
@@ -188,7 +188,7 @@ func (s *sqliteWebhookQueue) Complete(ctx context.Context, d *webhookAttempt, st
 			return err
 		}
 		failures = min(max(failures, 0), 15) + 1
-		until := s.clock().Add(webhookBackoff(max(failures, d.Attempts))).UnixMilli()
+		until := s.clock().Add(delivery.WebhookBackoff(max(failures, d.Attempts))).UnixMilli()
 		if _, err = tx.ExecContext(ctx, `INSERT INTO webhook_cooldowns(pipeline_id,not_before_ms,failures) VALUES($1,$2,$3) ON CONFLICT(pipeline_id) DO UPDATE SET not_before_ms=excluded.not_before_ms,failures=excluded.failures`, d.PipelineID, until, failures); err != nil {
 			return err
 		}
@@ -203,9 +203,6 @@ func (s *sqliteWebhookQueue) Complete(ctx context.Context, d *webhookAttempt, st
 		}
 	}
 	return tx.Commit()
-}
-func webhookBackoff(attempt int) time.Duration {
-	return min(time.Second*time.Duration(1<<min(max(attempt-1, 0), 12)), time.Hour)
 }
 
 func (s *sqliteWebhookQueue) Retry(ctx context.Context, project, pipeline, id string) (bool, error) {

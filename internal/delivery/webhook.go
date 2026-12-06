@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 )
 
 type WebhookMessage struct {
@@ -41,4 +42,14 @@ func SendWebhook(ctx context.Context, client *http.Client, message WebhookMessag
 		return response.StatusCode, "http_rejected"
 	}
 	return response.StatusCode, ""
+}
+
+// RetryableWebhookStatus identifies transport failures and transient HTTP responses.
+// The caller decides whether the delivery error permits a retry.
+func RetryableWebhookStatus(status int) bool {
+	return status == 0 || status == 408 || status == 425 || status == 429 || status >= 500
+}
+
+func WebhookBackoff(attempt int) time.Duration {
+	return min(time.Second*time.Duration(1<<min(max(attempt-1, 0), 12)), time.Hour)
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"time"
 
+	"github.com/olup/porcupine/internal/delivery"
 	"github.com/olup/porcupine/internal/usage"
 )
 
@@ -69,7 +70,7 @@ func (p *PGPipelineEffects) CompleteDeliveryTx(ctx context.Context, tx *sql.Tx, 
 		state = "succeeded"
 	} else if retry && d.Attempts+1 < maxAttempts {
 		state = "pending"
-		delay = webhookBackoff(d.Attempts + 1)
+		delay = delivery.WebhookBackoff(d.Attempts + 1)
 	}
 	var completedAt sql.NullTime
 	err := tx.QueryRowContext(ctx, `UPDATE pipeline_effect_jobs SET state=$11,version=version+1,lease_until=NULL,
@@ -91,7 +92,7 @@ func (p *PGPipelineEffects) CompleteDeliveryTx(ctx context.Context, tx *sql.Tx, 
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE pipeline_effect_cooldowns SET not_before=clock_timestamp()+$4*interval '1 millisecond'
  WHERE project_id=$1 AND pipeline_id=$2 AND destination_revision=$3`, c.Scope.ProjectID, d.Target.ID, d.Target.DestinationRevision,
-			webhookBackoff(max(failures, d.Attempts+1)).Milliseconds())
+			delivery.WebhookBackoff(max(failures, d.Attempts+1)).Milliseconds())
 		return err
 	}
 	if code != "" {
