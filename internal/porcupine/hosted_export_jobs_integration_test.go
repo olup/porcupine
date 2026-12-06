@@ -150,6 +150,10 @@ VALUES ('interrupted-export-runner','jobs',clock_timestamp()+interval '1 minute'
 	if jobs.hosted.buffer != nil || jobs.hosted.capture != nil {
 		t.Fatal("jobs-only export worker opened capture runtime")
 	}
+	incarnation, err := jobs.hosted.incarnation.current()
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Revoke this creator after its data object has reached S3, but before
 	// the publication transaction authorizes the manifest/usage. The HTTP
 	// fixture invokes the hook synchronously before acknowledging completion.
@@ -203,6 +207,13 @@ VALUES ('interrupted-export-runner','jobs',clock_timestamp()+interval '1 minute'
 	// The attempt is still active, but must not occupy the tenant's sole
 	// interactive slot or prevent another project from committing capture.
 	assertDomain(p1, success1, output.ExportRunning, -1)
+	var runningAttempt bool
+	if err := capture.control.QueryRowContext(ctx, `SELECT EXISTS(
+SELECT 1 FROM hosted_project_activity a JOIN export_jobs e
+ ON e.project_id=a.project_id AND e.attempt_id=a.activity_id
+WHERE e.id=$1 AND a.incarnation_id=$2)`, success1, incarnation).Scan(&runningAttempt); err != nil || !runningAttempt {
+		t.Fatalf("paused export lacks its runner activity: active=%t err=%v", runningAttempt, err)
+	}
 	sharedJourneyHTTP(t, queryHTTP.URL, "GET", base(p1)+"/"+success1+"/files", reader1, nil, nil, 409)
 	hostedCleanupWrite(t, capture, p2, "during-export")
 	assertInteractiveCount := func(project, token, want string) {
@@ -236,11 +247,14 @@ VALUES ('interrupted-export-runner','jobs',clock_timestamp()+interval '1 minute'
 	assertQueue(p2, revokedJob, "done", 1)
 	assertQueue(p2, midRevokedJob, "done", 1)
 	assertQueue(p2, cancelled, "done", 1)
+	// Interactive admission may retain reusable project activities after
+	// the requests return. Only the jobs-only runner's activities belong
+	// to the export attempts whose cleanup is under test here.
 	for _, job := range []output.ExportJob{one, two} {
 		var publishedBytes, activeAttempts int64
 		if err := capture.control.QueryRowContext(ctx, `SELECT
 (SELECT coalesce(sum(export_bytes),0) FROM usage_rollups WHERE project_id=$1),
-(SELECT count(*) FROM hosted_project_activity WHERE project_id=$1)`, job.ProjectID).Scan(&publishedBytes, &activeAttempts); err != nil ||
+(SELECT count(*) FROM hosted_project_activity WHERE project_id=$1 AND incarnation_id=$2)`, job.ProjectID, incarnation).Scan(&publishedBytes, &activeAttempts); err != nil ||
 			job.Bytes <= 0 || publishedBytes != job.Bytes || activeAttempts != 0 {
 			t.Fatalf("wrong usage or activity for project %s: successful bytes=%d, billed=%d, active=%d, err=%v",
 				job.ProjectID, job.Bytes, publishedBytes, activeAttempts, err)
