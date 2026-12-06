@@ -16,8 +16,14 @@ import (
 // allowlist, so a newly supported setting cannot be forgotten by validation.
 type FileConfig struct {
 	ImportSource ImportSourceFileConfig `json:"import_source"`
-	Profile      string                 `json:"profile,omitempty" env:"PORCUPINE_PROFILE"`
-	Acceptance   struct {
+	Roles        []string               `json:"roles,omitempty" env:"PORCUPINE_ROLES"`
+	Jobs         struct {
+		Kinds       []string `json:"kinds,omitempty" env:"PORCUPINE_JOB_KINDS"`
+		Concurrency *int     `json:"concurrency,omitempty" env:"PORCUPINE_JOB_CONCURRENCY"`
+		MemoryMB    *int     `json:"memory_mb,omitempty" env:"PORCUPINE_JOB_MEMORY_MB"`
+	} `json:"jobs"`
+	Profile    string `json:"profile,omitempty" env:"PORCUPINE_PROFILE"`
+	Acceptance struct {
 		Mode             string `json:"mode,omitempty" env:"PORCUPINE_ACCEPTANCE_MODE"`
 		FlushInterval    string `json:"flush_interval,omitempty" env:"PORCUPINE_ACCEPTANCE_FLUSH_INTERVAL"`
 		AdaptiveFlush    *bool  `json:"adaptive_flush,omitempty" env:"PORCUPINE_ACCEPTANCE_ADAPTIVE_FLUSH"`

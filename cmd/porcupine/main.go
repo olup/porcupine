@@ -73,7 +73,7 @@ func (l serverLog) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-func serve(config porcupine.Config, addr, metricsAddr string) (result error) {
+func serve(config porcupine.Config, addr, metricsAddr string, child *childJobs) (result error) {
 	s, err := porcupine.Open(config)
 	if err != nil {
 		return &serverFailure{stage: "open_storage", err: err}
@@ -100,6 +100,15 @@ func serve(config porcupine.Config, addr, metricsAddr string) (result error) {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if child != nil {
+		childCtx, cancelChild := context.WithCancel(ctx)
+		childDone := make(chan struct{})
+		go func() {
+			defer close(childDone)
+			child.supervise(childCtx, s.JobsShouldPause)
+		}()
+		defer func() { cancelChild(); <-childDone }()
+	}
 	api := &http.Server{
 		Handler: s.Handler(), ErrorLog: log.New(serverLog{"api"}, "", 0),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,

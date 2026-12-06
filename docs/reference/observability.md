@@ -269,6 +269,30 @@ that reach their watchdog deadline. `porcupine_query_project_recoveries_total`
 counts quarantines that clear. `porcupine_query_unhealthy_projects` reports
 the number of quarantined projects on this worker.
 
+## Hosted background jobs
+
+Hosted workers with metrics enabled sample the shared job queue and active
+catalog file counts every minute.
+
+| Metric | Meaning |
+| --- | --- |
+| `porcupine_jobs_pending{kind}` | Units waiting to run or retry, including expired running leases. |
+| `porcupine_jobs_running{kind}` | Units with unexpired running leases. |
+| `porcupine_jobs_oldest_pending_seconds{kind}` | Age of the oldest pending unit when sampled, or zero when none are pending. |
+| `porcupine_jobs_active_files{project_id}` | Active data-file count for each ready project catalog in the shared analytical source. Retired files and delete files are excluded. |
+| `porcupine_jobs_sample_timestamp_seconds` | Unix timestamp of the last successful job queue sample, or zero before the first successful sample. |
+| `porcupine_jobs_active_files_sample_timestamp_seconds` | Unix timestamp of the last successful file-count sample, or zero before the first successful sample. |
+
+The job metrics describe shared state, not each worker's local activity.
+Use one worker's fresh sample, or aggregate with `max` across workers instead
+of summing. A failed metadata read leaves the previous sample and its timestamp
+unchanged. When a catalog is deleted, its project series disappears on the
+next successful sample. The active-files metric includes project IDs; keep
+the metrics listener and storage accessible only to deployment operators.
+
+Use [the operator job backlog](instance-status.md#hosted-job-backlog)
+for fresh counts and the leased worker role inventory.
+
 ## Collect server logs
 
 Watchdog entries include `project_id`, `operation`, the last recorded `phase`,

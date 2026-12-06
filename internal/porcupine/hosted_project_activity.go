@@ -94,6 +94,13 @@ WHERE incarnation_id=` + param + ` AND expires_at>clock_timestamp()))`
 // acknowledgement is safe to retry. A ticket whose incarnation lease was
 // reclaimed is already gone, so the retry deletes nothing.
 func finishHostedProjectActivity(ctx context.Context, db *sql.DB, project, activityID string) error {
+	if project == "" {
+		// Only an unreturned compaction claim uses this path. The globally
+		// unique ticket identifies the activity even without its project ID.
+		// It was not dispatched and may safely be acknowledged.
+		_, err := db.ExecContext(ctx, `DELETE FROM hosted_project_activity WHERE activity_id=$1`, pgx.QueryExecModeExec, activityID)
+		return err
+	}
 	_, err := db.ExecContext(ctx, `DELETE FROM hosted_project_activity WHERE project_id=$1 AND activity_id=$2`, project, activityID)
 	return err
 }

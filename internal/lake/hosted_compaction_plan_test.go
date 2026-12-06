@@ -210,6 +210,51 @@ WHERE data_file_id=282 AND partition_key_index=1`)
 		t.Fatal("attached delete was not reserved for native compaction", native, err)
 	}
 
+	// Claim-time budget and period anchors are independent of queue order.
+	// The same hour may grow, but an adjacent hour cannot enter the unit.
+	claim := func(table string, tier int, anchors []int64, bytes, rows int64, want ...int64) hostedCompactionUnit {
+		t.Helper()
+		args := append(hostedCompactionPlanArgs(at, table == "heads" && tier == 3), anchors, tier, bytes, rows, hostedCompactionHeadsRows, table)
+		var inv hostedCompactionInventory
+		if err := db.QueryRowContext(ctx, strings.ReplaceAll(hostedCompactionClaimPlanSQL, "meta.", schema+"."),
+			directCatalogArgs(args)...).Scan(inv.fields()...); err != nil {
+			t.Fatal(err)
+		}
+		if err := inv.decode(); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(inv.unit.fileIDs, want) {
+			t.Fatalf("claim %#v for anchors %v, want %v", inv.unit, anchors, want)
+		}
+		return inv.unit
+	}
+	seed(500, 3, 3, 60, 16000, "12", "", "2026-12-16 11:02:00+00", "2026-12-16 11:59:00+00")
+	seed(510, 2, 1, 60, 16000, "12", "", "2026-12-16 12:02:00+00", "2026-12-16 12:59:00+00")
+	seed(520, 1, 2, 60, 16000, "12", "", "2026-12-16 11:02:00+00", "2026-12-16 11:59:00+00")
+	claim("current_events", 1, []int64{500, 501}, 1<<20, 10000, 500, 501, 502, 520)
+	claim("current_events", 1, []int64{500, 501}, 64_000, 10000, 500, 501, 502, 520) // full budget when quarter fits just one
+	claim("current_events", 1, []int64{500, 501}, 192_000, 10000, 500, 501, 502)     // quarter fits three
+	claim("current_events", 1, []int64{500, 501}, 1<<20, 120, 500, 501)              // row budget
+	if unit := claim("current_events", 1, []int64{500, 510}, 1<<20, 10000); unit.table != "" {
+		t.Fatalf("cross-period anchors must be stale: %#v", unit)
+	}
+	if unit := claim("current_events", 1, []int64{500, 501}, 1000, 10000); unit.table != "current_events" {
+		t.Fatalf("matching but over-budget anchors are not stale: %#v", unit)
+	}
+	exec(`UPDATE ` + schema + `.ducklake_data_file SET end_snapshot=3 WHERE data_file_id=501`)
+	if unit := claim("current_events", 1, []int64{500, 501}, 1<<20, 10000); unit.table != "" {
+		t.Fatalf("retired anchor must be stale: %#v", unit)
+	}
+	retire()
+	seed(600, 1, 1, 1000, hostedCompactionSmallBytes, "12", "-period-1", "2026-12-15 08:00:00+00", "2026-12-15 08:59:00+00")
+	claim("current_events", 2, []int64{600}, hostedCompactionUnitBytes, 10000, 600)
+	retire()
+	// An hour-spanning flush has a NULL period_start; keep its month scope.
+	seed(610, 2, 1, 60, 16000, "12", "", "2026-12-16 10:15:00+00", "2026-12-16 12:00:00+00")
+	seed(620, 2, 1, 60, 16000, "12", "", "2026-12-16 10:15:00+00", "2026-12-16 11:00:00+00")
+	claim("current_events", 1, []int64{610, 620}, 1<<20, 10000, 610, 611, 620, 621)
+	retire()
+
 	// Heads retain their original age- and sweep-based compaction.
 	exec(`INSERT INTO ` + schema + `.ducklake_data_file VALUES
  (2,400,1,NULL,1000,50,NULL,'heads-raw-a.parquet',NULL,'parquet',NULL,NULL),
@@ -225,6 +270,8 @@ WHERE data_file_id=282 AND partition_key_index=1`)
 			t.Fatal("heads policy changed", unit, err)
 		}
 	}
+	claim("heads", 1, []int64{400, 401}, 1<<20, 10000, 400, 401)
+	claim("heads", 3, []int64{400, 401, 402}, 1<<20, 10000, 400, 401, 402)
 	retire()
 
 	// Group prefetch and single-project planning agree, including native gating.

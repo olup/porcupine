@@ -19,7 +19,11 @@ func TestHostedMaintenanceErrorCode(t *testing.T) {
 		err  error
 		code string
 	}{
+		{nil, "none"},
 		{errors.Join(errors.New(secret), fmt.Errorf("private: %w", lakeapi.ErrHostedEngineMemory)), "engine_memory"},
+		{lakeapi.ErrHostedCompactionConflict, "compaction_conflict"},
+		{errHostedJobLeaseLost, "job_lease_lost"},
+		{lakeapi.ErrHostedCompactionLeaseLost, "job_lease_lost"},
 		{context.DeadlineExceeded, "deadline"},
 		{context.Canceled, "canceled"},
 		{lakeapi.ErrProjectWriteFenceStale, "fence_stale"},

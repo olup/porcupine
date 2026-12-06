@@ -262,7 +262,13 @@ func (r *postgresNativeRegistry) finishHostedCompactionGroup(ctx context.Context
 	}
 	// Live groups can increment several of these rows in one catalog
 	// transaction. Finish locks the same rows in project ID order.
-	_, err = r.db.ExecContext(ctx, `
+	_, err = r.db.ExecContext(ctx, finishHostedCompactionGroupSQL,
+		pgx.QueryExecModeExec, r.source, attempt, string(encoded), now.UnixMilli(), hostedCompactionTierOneFiles,
+		hostedCompactionGroupBytes, hostedCompactionDispatchSpread.Milliseconds(), hostedCompactionTierOneAge.Milliseconds())
+	return err
+}
+
+const finishHostedCompactionGroupSQL = `
 WITH results AS (
  SELECT * FROM jsonb_to_recordset($3::jsonb) AS f(
    project text,state text,next_attempt bigint,sweep_after bigint,raw_singleton_after bigint,native_pending boolean)
@@ -281,8 +287,4 @@ UPDATE pc_native_compaction p SET state=f.state,sweep_after=f.sweep_after,native
      ELSE $4::bigint+$8::bigint END)
    ELSE f.next_attempt END
 FROM locked f
-WHERE p.source_id=$1 AND p.attempt_id=$2 AND p.project_id=f.project AND p.state='running'`,
-		pgx.QueryExecModeExec, r.source, attempt, string(encoded), now.UnixMilli(), hostedCompactionTierOneFiles,
-		hostedCompactionGroupBytes, hostedCompactionDispatchSpread.Milliseconds(), hostedCompactionTierOneAge.Milliseconds())
-	return err
-}
+WHERE p.source_id=$1 AND p.attempt_id=$2 AND p.project_id=f.project AND p.state='running'`

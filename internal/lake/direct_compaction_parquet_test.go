@@ -99,12 +99,22 @@ func TestDirectCompactionParquetPreservesSortedRows(t *testing.T) {
 	}
 	t.Cleanup(transport.CloseIdleConnections)
 	catalog := &directCatalog{dataPath: dataPath, remote: &DuckLakeObjectStore{Config: cfg, client: client}, compactionPropertyMinShare: .5}
-	results, err := catalog.stageCompaction(ctx, sourced, 1)
+	const attempt = "0192d438-4775-7b8f-a5cc-113457906334"
+	results, err := catalog.stageCompactionAttempt(ctx, sourced, 1, attempt)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(results) != 2 {
 		t.Fatalf("got %d period outputs", len(results))
+	}
+	prefix := table.path + "year=2026/month=12/ducklake-" + attempt + "-"
+	for _, result := range results {
+		if !strings.HasPrefix(result.uri, prefix) || !validDirectUploadSuffix(result.path) {
+			t.Fatalf("invalid reserved attempt output %q", result.uri)
+		}
+	}
+	if results[0].uri == results[1].uri {
+		t.Fatal("attempt outputs reused an immutable object key")
 	}
 	split := results[1]
 	if split.rows != 1 || !slices.Equal(split.partitions, partitions) || split.begin != 7 || split.partialMax.Int64 != 15 {
@@ -426,7 +436,14 @@ func TestDirectCompactionFilenameMetadata(t *testing.T) {
 	if got := directTypedProperties(name); !slices.Equal(got, keys) || directCompactionPeriodTier(name) != 3 {
 		t.Fatalf("decoded %q as %v", name, got)
 	}
+	attemptBase := base + "-0192d438-4775-7b8f-a5cc-113457906335"
+	attemptName := attemptBase + directTypedPropertySuffix(keys) + "-period-3.parquet"
+	if got := directTypedProperties(attemptName); !slices.Equal(got, keys) || directCompactionPeriodTier(attemptName) != 3 || !validDirectUploadSuffix(attemptName) {
+		t.Fatalf("decoded attempt output %q as %v", attemptName, got)
+	}
 	for _, bad := range []string{
+		base + "-0192d438-4775-4b8f-a5cc-113457906335-period-3.parquet",
+		attemptBase + "-0192d438-4775-7b8f-a5cc-113457906336-period-3.parquet",
 		base + "-props-v2-cGxhbg-period-3.parquet",
 		base + "-props-v1-cGxhbg=.cGxhbg-period-3.parquet",
 		base + "-props-v1-cGxhbg.cGxhbg-period-3.parquet",
@@ -437,6 +454,21 @@ func TestDirectCompactionFilenameMetadata(t *testing.T) {
 		if got := directCompactionPeriodTier(bad); got != 0 {
 			t.Fatalf("recognized unsupported filename %q: tier %d", bad, got)
 		}
+	}
+}
+
+func TestClaimedCompactionTypedPropertyKeyBudget(t *testing.T) {
+	t.Parallel()
+	const dataPath = "s3://fixture/projects/a/"
+	c := &directCatalog{dataPath: dataPath, remote: &DuckLakeObjectStore{Config: DuckLakeS3Config{Bucket: "fixture"}}}
+	table := &directTable{path: dataPath + "main/current_events/"}
+	parts := []string{"2026", "12"}
+	const attempt = "0192d438-4775-7b8f-a5cc-113457906334"
+	keys := []string{strings.Repeat("a", 640), strings.Repeat("b", 20)}
+	before := c.fitDirectPropertyKeys(table, parts, "-period-1.parquet", keys, "")
+	after := c.fitDirectPropertyKeys(table, parts, "-period-1.parquet", keys, attempt)
+	if len(before) != 2 || len(after) != 1 || after[0] != keys[0] {
+		t.Fatalf("before=%d after=%d: attempt prefix must consume object key space", len(before), len(after))
 	}
 }
 

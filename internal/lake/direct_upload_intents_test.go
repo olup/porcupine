@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/olup/porcupine/internal/event"
 )
 
@@ -299,5 +300,77 @@ func TestDirectUploadPeriodSuffix(t *testing.T) {
 		if validDirectUploadSuffix(base + suffix) {
 			t.Errorf("accepted invalid compact file %q", suffix)
 		}
+	}
+}
+
+func TestDirectUploadPrefixBounds(t *testing.T) {
+	t.Parallel()
+	const attempt = "0195e082-c000-7000-8000-000000000001"
+	const prefix = "test/project/main/current_events/year=2026/month=1/ducklake-" + attempt + "-"
+	const child = "0195e082-c000-7000-8000-000000000002"
+	store := &DuckLakeStore{Remote: &DuckLakeObjectStore{Namespace: "test/"}}
+	scope := HostedProjectScope{Key: ProjectWriteKey{ProjectID: "project"}}
+	reserved := store.Remote.ProjectPrefix(scope.Key.ProjectID) + strings.TrimPrefix(prefix, "test/project/")
+	if err := store.validateDirectUploadCleanupPrefix(scope, reserved, attempt); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.validateDirectUploadCleanupPrefix(scope, reserved, child); err == nil {
+		t.Fatal("another attempt could own the reservation")
+	}
+	for _, suffix := range []string{child + "-period-1.parquet", child + "-props-v1-cGxhbg-period-3.parquet", child + "-compact-1.parquet"} {
+		key := reserved + suffix
+		if !directUploadPrefixOwns(reserved, key) || store.validateDirectUploadCleanupKey(scope, key) != nil {
+			t.Fatalf("reserved compaction output rejected: %q", key)
+		}
+	}
+	for _, key := range []string{reserved, reserved + "period-1.parquet", reserved + child + ".parquet", reserved + child + "-delete.parquet",
+		reserved + "folder/" + child + "-period-1.parquet", strings.Replace(reserved, "month=1", "month=2", 1) + child + "-period-1.parquet"} {
+		if directUploadPrefixOwns(reserved, key) {
+			t.Fatalf("non-member accepted: %q", key)
+		}
+	}
+}
+
+func TestSharedNativeDirectUploadPrefixDiscovery(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store, registry := directUploadTestStore(t)
+	scope, _ := directUploadTestProject(t, store, registry, "prefix")
+	attempt := uuid.Must(uuid.NewV7()).String()
+	prefix := store.Remote.ProjectPrefix(scope.Key.ProjectID) + "main/current_events/year=2026/month=1/ducklake-" + attempt + "-"
+	first := prefix + uuid.Must(uuid.NewV7()).String() + "-period-1.parquet"
+	late := prefix + uuid.Must(uuid.NewV7()).String() + "-period-1.parquet"
+	db := registry.db
+	if _, err := db.ExecContext(ctx, `INSERT INTO pc_native_direct_uploads
+(source_id,project_id,catalog_id,stream_id,fence_epoch,fence_nonce,attempt_id,object_key,state,retired,job_id,job_attempt,object_prefix)
+VALUES($1,$2,$3,$4,1,'job',$5,$6,'started',true,'job',1,true)`,
+		scope.Key.SourceID, scope.Key.ProjectID, scope.CatalogID, scope.StreamID, attempt, prefix); err != nil {
+		t.Fatal(err)
+	}
+	discover := func(keys ...string) {
+		t.Helper()
+		if err := registry.discoverDirectUploadKeys(ctx, scope, prefix, keys, time.Now().Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	discover(first)
+	var initial sql.NullTime
+	if err := db.QueryRowContext(ctx, `SELECT witnessed_at FROM pc_native_direct_uploads WHERE object_key=$1`, first).Scan(&initial); err != nil || !initial.Valid {
+		t.Fatalf("discovered object lacks restore witness: %v %v", initial, err)
+	}
+	discover(first, late)
+	var unchanged, second sql.NullTime
+	if err := db.QueryRowContext(ctx, `SELECT witnessed_at,(SELECT witnessed_at FROM pc_native_direct_uploads WHERE object_key=$2)
+FROM pc_native_direct_uploads WHERE object_key=$1`, first, late).Scan(&unchanged, &second); err != nil || unchanged != initial || !second.Valid {
+		t.Fatalf("late discovery changed prior witness or did not discover late child: %v %v %v", unchanged, second, err)
+	}
+	var count int
+	// A prefix itself is never settled by one observed object or by an empty listing.
+	discover()
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pc_native_direct_uploads WHERE attempt_id=$1 AND object_prefix AND state='started' AND witnessed_at IS NULL`, attempt).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("late PUT reservation lost: %d %v", count, err)
+	}
+	if err := registry.discoverDirectUploadKeys(ctx, scope, prefix, []string{strings.Replace(late, "month=1", "month=2", 1)}, time.Now()); !errors.Is(err, ErrProjectWriteFenceStale) {
+		t.Fatalf("neighbor key accepted: %v", err)
 	}
 }

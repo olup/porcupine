@@ -63,6 +63,8 @@ func runDirectCompactionPITR(t *testing.T, bin, restorePoint string, before bool
 	}
 	pg.backup()
 	config := hostedJourneyConfig(t, pg.dsn("hosted"), fixture)
+	// Keep compaction under explicit control between the restore points.
+	config.Roles = RoleCapture | RoleQuery
 	config.HostedLiveWriter = HostedLiveWriterDirect
 	config.OAuth = &OAuthConfig{Issuer: "https://porcupine-pitr-hosted.invalid"}
 	s, host, closePrimary := hostedCleanupWorker(t, config)
@@ -153,6 +155,7 @@ func runSharedHostedPostgresPITR(t *testing.T, writer HostedLiveWriter) {
 	// The base backup predates all service records and migrations.
 	pg.backup()
 	hostedConfig := hostedJourneyConfig(t, pg.dsn("hosted"), fixture)
+	hostedConfig.Roles = RoleCapture | RoleQuery
 	hostedConfig.HostedLiveWriter = writer
 	hostedConfig.OAuth = &OAuthConfig{Issuer: "https://porcupine-pitr-hosted.invalid"}
 	hostedConfig.DuckLake.MaintenanceInterval = time.Hour

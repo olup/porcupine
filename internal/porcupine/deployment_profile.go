@@ -61,7 +61,7 @@ func validateDeploymentProfile(c Config) error {
 				return errors.New("a hosted storage.journal requires acceptance.mode durable")
 			}
 		case AcceptanceModeDurable:
-			if strings.TrimSpace(c.DBPath) == "" || c.DBPath == ":memory:" {
+			if c.Roles.Has(RoleCapture) && (strings.TrimSpace(c.DBPath) == "" || c.DBPath == ":memory:") {
 				return errors.New("hosted durable acceptance requires a persistent storage.journal path")
 			}
 		default:

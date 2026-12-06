@@ -68,22 +68,23 @@ type directSnapshot struct {
 }
 
 type directCatalog struct {
-	preparedLiveStats          []byte
-	bookkeepingChange          string
-	tx                         *sql.Tx
-	stats                      *DirectLiveCycleStats
-	remote                     *DuckLakeObjectStore
-	meta                       string
-	dataPath                   string
-	snapshot                   directSnapshot
-	tables                     map[string]*directTable
-	stagedCapacity             int64
-	importScratch              *directImportScratch
-	bufferBudget               *semaphore.Weighted
-	stageLimit                 int64
-	compactionInputBytes       int64
-	compactionPropertyMinShare float64
-	compactionPropertyMaxKeys  int
+	preparedLiveStats                                   []byte
+	bookkeepingChange                                   string
+	tx                                                  *sql.Tx
+	stats                                               *DirectLiveCycleStats
+	remote                                              *DuckLakeObjectStore
+	meta                                                string
+	dataPath                                            string
+	snapshot                                            directSnapshot
+	tables                                              map[string]*directTable
+	stagedCapacity                                      int64
+	importScratch                                       *directImportScratch
+	bufferBudget                                        *semaphore.Weighted
+	stageLimit                                          int64
+	compactionInputBytes                                int64
+	compactionPropertyMinShare                          float64
+	compactionPropertyMaxKeys                           int
+	compactionLayoutColumns, compactionLayoutPartitions []byte
 }
 
 type directTable struct {
@@ -170,6 +171,9 @@ func openDirectCatalogWithOptions(ctx context.Context, store *DuckLakeStore, sco
 	}
 	if err := layout.apply(c); err != nil {
 		return nil, err
+	}
+	if optionsSQL == directCompactionCatalogOptionsSQL {
+		c.compactionLayoutColumns, c.compactionLayoutPartitions = layout.columns, layout.partitions
 	}
 	return c, nil
 }

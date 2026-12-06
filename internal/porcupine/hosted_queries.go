@@ -24,6 +24,9 @@ func (s *Service) initializeHostedQueries(store *lake.DuckLakeStore, register fu
 }
 
 func (s *Service) interactiveReader() query.Reader {
+	if !s.roles.Has(RoleQuery) {
+		return nil
+	}
 	if s.hostedReader != nil {
 		return s.hostedReader
 	}

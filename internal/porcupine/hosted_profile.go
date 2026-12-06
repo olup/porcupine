@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"runtime"
 	"time"
@@ -21,6 +22,9 @@ import (
 
 type hostedRuntime struct {
 	maintenance     *hostedMaintenance
+	jobScheduler    *hostedMaintenance
+	jobWorker       *hostedMaintenance
+	flushInterval   time.Duration
 	maintenanceWake chan struct{}
 	incarnation     *hostedIncarnation
 	native          *lakeapi.DuckLakeStore
@@ -68,7 +72,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		return nil, err
 	}
 	s.queries.ConfigureHostedResults(results)
-	h := &hostedRuntime{recoveryFloor: c.HostedRecoveryFloor, nativeGrace: hostedNativeReturnGrace}
+	h := &hostedRuntime{flushInterval: buffer.FlushInterval, recoveryFloor: c.HostedRecoveryFloor, nativeGrace: hostedNativeReturnGrace}
 	s.hosted = h
 	s.shared = &sharedRuntime{workerID: eventapi.NewID()}
 	control, err := openSharedControl(ctx, *c.Shared)
@@ -90,11 +94,16 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		return nil, err
 	}
 	lakeConfig.Hosted = true
+	if !c.Roles.Has(RoleQuery) {
+		owned := false
+		lakeConfig.QueryOwnedMetadata = &owned
+		lakeConfig.QueryParquetCacheMB = lakeapi.DisableDuckLakeQueryParquetCache
+	}
 	lakeConfig.QueryOwnedPollInterval = buffer.FlushInterval
 	if err := control.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key='shared_source_id'").Scan(&lakeConfig.SharedSourceID); err != nil {
 		return nil, errors.New("hosted analytical source identity unavailable")
 	}
-	if lakeConfig.Directory == "" {
+	if lakeConfig.Directory == "" || c.Roles == RoleJobs {
 		h.scratch, err = os.MkdirTemp("", "porcupine-ducklake-")
 		if err != nil {
 			return nil, err
@@ -122,7 +131,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	if err := s.initializeUsage(ctx, c.Usage); err != nil {
 		return nil, err
 	}
-	h.incarnation, err = startHostedIncarnation(ctx, control, defaultHostedIncarnationTiming)
+	h.incarnation, err = startHostedIncarnation(ctx, control, defaultHostedIncarnationTiming, c.Roles)
 	if err != nil {
 		return nil, err
 	}
@@ -199,6 +208,12 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	if err := s.configureHostedExports(c.Exports, inc.registerTx, endActivity, h.exportSnapshotCut); err != nil {
 		return nil, err
 	}
+	// A jobs-only runner shares the project authority and native catalog, not
+	// the worker's live acceptance journal, recovery loops, or HTTP workload.
+	if c.Roles == RoleJobs {
+		h.jobScheduler = s.startHostedJobScheduler()
+		return s, nil
+	}
 	buffer.Clock, buffer.ClassifyFlushError = s.clock, hostedFlushError
 	if s.metrics != nil {
 		buffer.Metrics = s.metrics.Registry
@@ -228,31 +243,50 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		defer close(h.captureDone)
 		h.capture.run(lifetime)
 	}()
-	keys := (&hostedCookielessKeys{db: control, capture: h.capture}).CookielessKey
-	if c.AcceptanceMode == AcceptanceModeDurable {
-		db, unlock, openErr := openHostedJournal(ctx, c.DBPath, lakeConfig.SharedSourceID)
-		if openErr != nil {
-			return nil, openErr
+	s.acceptance = disabledCapture{durability: acceptance.Durability(c.AcceptanceMode)}
+	if c.Roles.Has(RoleCapture) {
+		keys := (&hostedCookielessKeys{db: control, capture: h.capture}).CookielessKey
+		if c.AcceptanceMode == AcceptanceModeDurable {
+			db, unlock, openErr := openHostedJournal(ctx, c.DBPath, lakeConfig.SharedSourceID)
+			if openErr != nil {
+				return nil, openErr
+			}
+			h.flusher.liveDurability = acceptance.Durable
+			h.buffer, err = acceptance.NewJournalBuffer(ctx, lifetime, buffer, flushLive, h.capture.lockAdmission, keys, db, unlock)
+			if err != nil {
+				err = errors.Join(err, db.Close(), unlock())
+			}
+		} else {
+			h.buffer, err = acceptance.NewBuffer(lifetime, buffer, flushLive, h.capture.lockAdmission, keys)
 		}
-		h.flusher.liveDurability = acceptance.Durable
-		h.buffer, err = acceptance.NewJournalBuffer(ctx, lifetime, buffer, flushLive, h.capture.lockAdmission, keys, db, unlock)
 		if err != nil {
-			err = errors.Join(err, db.Close(), unlock())
+			return nil, err
 		}
-	} else {
-		h.buffer, err = acceptance.NewBuffer(lifetime, buffer, flushLive, h.capture.lockAdmission, keys)
+		s.acceptance = h.buffer
 	}
-	if err != nil {
-		return nil, err
-	}
-	s.acceptance = h.buffer
 	s.startDeletionRecovery()
 	s.startHostedRecovery(lakeConfig.MaintenanceInterval)
 	h.maintenance = s.startHostedMaintenance(max(lakeConfig.MaintenanceInterval, buffer.FlushInterval))
-	s.pipelines.Start()
-	s.exports.Start()
 	s.startUsage()
-	s.startCatalogRefresh()
+	if c.Roles.Has(RoleQuery) {
+		s.pipelines.Start()
+		s.exports.Start()
+		s.startCatalogRefresh()
+	} else {
+		s.pipelines.StartWebhookOnly()
+	}
+	h.jobScheduler = s.startHostedJobScheduler()
+	if c.Roles.Has(RoleJobs) {
+		ctx, stop := context.WithCancel(context.Background())
+		h.jobWorker = &hostedMaintenance{stop: stop, done: make(chan struct{})}
+		go func() {
+			defer close(h.jobWorker.done)
+			if err := s.RunHostedJobs(ctx, c.JobKinds, c.JobConcurrency, false, s.JobsShouldPause); err != nil && ctx.Err() == nil {
+				slog.Warn("hosted jobs runner stopped")
+			}
+		}()
+	}
+	s.startHostedJobSampling(lifetime)
 	return s, nil
 }
 
@@ -303,6 +337,7 @@ func (s *Service) closeHosted() error {
 	// Admission stops and analytical work is canceled without waiting for
 	// native calls to return, so a stuck call cannot delay the buffer drain.
 	s.BeginDrain()
+	s.stopHostedJobSampling()
 	var drainErr error
 	if h.buffer != nil {
 		ctx, stop := context.WithTimeout(context.Background(), hostedDrainTimeout)
@@ -344,6 +379,11 @@ func (s *Service) closeHosted() error {
 	}
 	// Every executor has returned once the native store closes.
 	if h.incarnation != nil {
+		if h.flusher != nil && s.roles == RoleJobs {
+			ctx, cancel := context.WithTimeout(context.Background(), hostedActivityControlTimeout)
+			h.flusher.flushReturnedProjectActivities(ctx)
+			cancel()
+		}
 		h.incarnation.close()
 	}
 	var cleanupErr error
@@ -358,6 +398,13 @@ func (s *Service) closeHosted() error {
 // waited for: their permits keep renewing until the process exits.
 func (s *Service) awaitHostedNativeReturn(grace time.Duration) error {
 	var maintenance <-chan struct{}
+	var jobScheduler, jobWorker <-chan struct{}
+	if s.hosted.jobScheduler != nil {
+		jobScheduler = s.hosted.jobScheduler.done
+	}
+	if s.hosted.jobWorker != nil {
+		jobWorker = s.hosted.jobWorker.done
+	}
 	var catalog <-chan struct{}
 	var recovery <-chan struct{}
 	if s.hosted.stopRecovery != nil {
@@ -375,6 +422,15 @@ func (s *Service) awaitHostedNativeReturn(grace time.Duration) error {
 	defer poll.Stop()
 	for {
 		running := false
+		for _, done := range []<-chan struct{}{jobScheduler, jobWorker} {
+			if done != nil {
+				select {
+				case <-done:
+				default:
+					running = true
+				}
+			}
+		}
 		if maintenance != nil {
 			select {
 			case <-maintenance:
@@ -452,6 +508,13 @@ func (s *Service) BeginDrain() {
 	s.queries.Drain()
 	if s.eventCatalogRefresh != nil {
 		s.eventCatalogRefresh.Stop()
+	}
+	if s.hosted != nil {
+		for _, worker := range []*hostedMaintenance{s.hosted.jobScheduler, s.hosted.jobWorker} {
+			if worker != nil {
+				worker.stop()
+			}
+		}
 	}
 	if s.hosted != nil && s.hosted.maintenance != nil {
 		s.hosted.maintenance.stop()
