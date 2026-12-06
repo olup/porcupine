@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+## 0.38.0
+
+- Hosted servers run compaction as leased, project- and period-scoped background jobs. Default roles stay `capture,query,jobs`; the server supervises a lower-priority child process with a memory budget and pauses new child claims under capture pressure. Operators can opt into separate capture/query workers and jobs-only runners (`porcupine serve --roles jobs`), or run `porcupine job run --kinds compact --until-idle`. Only compaction uses the new queue; imports, exports and cleanup retain their previous execution paths. Standalone maintenance is unchanged. [PR #255](https://github.com/olup/porcupine/pull/255) · [Role settings](docs/reference/configuration.md#hosted-background-job-roles)
+- An independent twenty-second scheduler plans eligible groups without adding enqueue work to live publication trains. The claim authorizes an attempt-specific upload prefix in PostgreSQL. The common direct path uses one claim and one commit statement; the latter validates the processed inputs, installs all period outputs, consumes the current attempt's upload reservation and finishes the job atomically. Concurrent appends alone do not invalidate the input witness. Lease renewal, empty polls, retries and exceptional native fallback incur additional statements. Abandoned prefixes retain their cleanup and restore-floor protection; the history and unresolved-prefix retention policy is not yet bounded.
+- The new operator operation `get-job-backlog` (HTTP `GET /api/v1/jobs/backlog`, CLI and MCP) requires `instance:admin` and reports pending and running units, oldest pending age, active file counts and unexpired worker roles. Private metrics provide sampled queue and file counts with timestamps. [Status](docs/reference/instance-status.md#hosted-job-backlog) · [Metrics](docs/reference/observability.md#hosted-background-jobs)
+- Hosted startup applies PostgreSQL control migrations 41–45 and native registry migrations 17–23. Standalone schemas, durable worker journals, capture acknowledgment and the public SQL contract are unchanged. Stop the entire hosted fleet and take a complete recovery point before upgrading. Older binaries refuse these schemas; rollback requires restore. [Upgrade from v0.37.0](docs/hosting.md#upgrade-from-v0370)
+
+### OVH benchmark measurements
+
+Bench C measured the integrated candidate `4dec6012` once in each placement, on three workers capped at 2 vCPUs and 2 GiB each, with separate PostgreSQL and S3, project-affine ingress and four job slots per runner. Each twenty-minute capture-only arm offered 2,000 events/s to 100 projects from the same reset seed of 106,945,000 events in 103 projects. Colocated used all roles on three workers; dedicated used two capture/query workers and one jobs-only runner. Both acknowledged every offered event after drain.
+
+| Metric | Colocated | Dedicated |
+| --- | ---: | ---: |
+| Capture acknowledged by cutoff | 2,399,889/2,400,000 (99.995375%) | 2,399,889/2,400,000 (99.995375%) |
+| Loaded-project active event files at minutes 0 / 10 / 20 | 684 / 1,951 / 1,486 | 616 / 882 / 1,562 |
+| Loaded-project active file slope / delta, final 10 minutes | −85.25/min / −465 | +61.62/min / +680 |
+| All-catalog active file slope / delta, final 10 minutes | −109.22/min / −718 | +32.83/min / +382 |
+| Direct / native completions | 1,303 / 4 | 1,329 / 3 |
+| Direct unit p95 | 4.596 s | 3.661 s |
+| PostgreSQL statements/s | 38.179 | 25.648 |
+| Observed trains, all two exchanges | 248 | 171 |
+
+Both arms passed the 99.9% capture threshold and the direct-path PostgreSQL budget. Colocated passed the final-ten-minute loaded-file trend gate. Dedicated lowered PostgreSQL traffic but **failed the file-growth gate** despite matching capture. Both inventories grew over the full twenty minutes, so neither result establishes indefinite stability. Keep colocated jobs as the default; size and validate dedicated runners separately before relying on them. No completed current-attempt direct prefix remained in sampled ledger checks; superseded attempts await restore-safe cleanup.
+
+One five-minute colocated q2 run from the same reset seed offered 2,000 events/s with query and dashboard traffic: 599,920/600,000 captures by cutoff (99.986667%), all after drain, zero capture 503s, 610/624 successful queries (14 tenant-limited 429s; no query deadlines), successful p50/p95 of 149/556 ms and one of three dashboards complete under two seconds. PostgreSQL averaged 72.647 statements/s; 318 direct units completed without renewals and all 65 trains used two exchanges. The five-minute loaded-file slope was +85.26/min and is not a ten-minute gate. These single runs compare placement on the integrated code, not v0.37.0 against v0.38.0, and do not establish a sustained throughput or latency guarantee. [Benchmark details](docs/design/background-jobs.md#integrated-phase-1-and-2-bench-c)
+
 ## 0.37.0
 
 - The hosted import runner for supported unencrypted direct-writer layouts prepares sorted, ZSTD-compressed monthly Parquet files before taking the project write fence. An upload ledger tracks the prepared objects, and the final commit validates the pinned logical state and installs the files with the durable import cursor and proof. Global exact deduplication and historical identity effects still follow source order. Physical month files commit together; they are not independently committable import units. A conflicting logical write retries from the durable cursor. Other layouts retain the existing writer. [PR #266](https://github.com/olup/porcupine/pull/266) · [Import guide](docs/imports.md#resume-after-interruption)
