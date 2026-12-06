@@ -44,6 +44,7 @@ type directClosedSort struct {
 	columns                          []directColumn
 	path                             string
 	eventName, eventTime, properties int
+	personIndex                      int
 	types                            []string
 	appenderTable                    bool
 }
@@ -67,7 +68,7 @@ func openDirectClosedSort(ctx context.Context, dir string, columns []directColum
 		db.Close()
 		return nil, closedSortError(ctx, "connect", err)
 	}
-	s := &directClosedSort{db: db, conn: conn, columns: slices.Clone(columns), path: filepath.Join(dir, "sorted.parquet"), eventName: -1, eventTime: -1, properties: -1}
+	s := &directClosedSort{db: db, conn: conn, columns: slices.Clone(columns), path: filepath.Join(dir, "sorted.parquet"), eventName: -1, eventTime: -1, properties: -1, personIndex: -1}
 	types := make([]string, len(columns))
 	for i, col := range columns {
 		switch col.name {
@@ -77,6 +78,8 @@ func openDirectClosedSort(ctx context.Context, dir string, columns []directColum
 			s.eventTime = i
 		case "properties":
 			s.properties = i
+		case "person_idx":
+			s.personIndex = i
 		}
 		var typ string
 		switch col.kind {
@@ -267,7 +270,11 @@ func (s *directClosedSort) sortProjection(ctx context.Context, relation, period 
 		names[i] = col.name
 		ids[i] = fmt.Sprintf("%s:%d", col.name, col.id)
 	}
-	query := "COPY (SELECT " + strings.Join(names, ",") + " FROM " + relation + " ORDER BY " + period + ",COALESCE(" + names[s.eventName] + ",''::BLOB)," + names[s.eventTime] + "," + names[len(names)-2] + ") TO " + LakeLiteral(s.path) +
+	order := period + ",COALESCE(" + names[s.eventName] + ",''::BLOB),"
+	if s.personIndex >= 0 {
+		order += fmt.Sprintf("COALESCE(%s // %d,-1),", names[s.personIndex], directPersonBucketWidth)
+	}
+	query := "COPY (SELECT " + strings.Join(names, ",") + " FROM " + relation + " ORDER BY " + order + names[s.eventTime] + "," + names[len(names)-2] + ") TO " + LakeLiteral(s.path) +
 		" (FORMAT PARQUET,COMPRESSION UNCOMPRESSED,ROW_GROUP_SIZE 8192,FIELD_IDS {" + strings.Join(ids, ",") + "})"
 	if _, err := s.conn.ExecContext(ctx, query); err != nil {
 		var engine *duckdb.Error
@@ -471,7 +478,15 @@ func (c *directCatalog) stageClosedCompaction(ctx context.Context, inputs []dire
 		return nil, err
 	}
 	defer os.RemoveAll(sortDir)
-	sorter, err := openDirectClosedSort(ctx, sortDir, columns, c.compactionSortBytes)
+	actor := personActorColumn(columns)
+	if c.compactionPersons != nil && actor < 0 {
+		return nil, directUnsupported(directFallbackLayout, "person layout requires distinct_id")
+	}
+	sortColumns := columns
+	if c.personBucketed(tier) {
+		sortColumns = slices.Insert(slices.Clone(columns), len(columns)-2, directPersonColumn)
+	}
+	sorter, err := openDirectClosedSort(ctx, sortDir, sortColumns, c.compactionSortBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -488,6 +503,18 @@ func (c *directCatalog) stageClosedCompaction(ctx context.Context, inputs []dire
 	fingerprint := directClosedFingerprint{seed: maphash.MakeSeed()}
 	validUTF8 := true
 	var visited int64
+	var actors []string
+	var actorBytes int
+	registerActors := func() error {
+		if len(actors) == 0 {
+			return nil
+		}
+		err := c.compactionPersons.register(ctx, actors)
+		clear(actors)
+		actors = actors[:0]
+		actorBytes = 0
+		return err
+	}
 	visit := func(row []any) error {
 		at, ok := row[sorter.eventTime].(time.Time)
 		if !ok || strconv.Itoa(at.UTC().Year()) != partitions[0] || strconv.Itoa(int(at.UTC().Month())) != partitions[1] {
@@ -505,6 +532,17 @@ func (c *directCatalog) stageClosedCompaction(ctx context.Context, inputs []dire
 		if typed {
 			if err := counter.add(ctx, [][]any{row}, sorter.properties); err != nil {
 				return err
+			}
+		}
+		if c.compactionPersons != nil {
+			if id, ok := row[actor].(string); ok {
+				actors = append(actors, strings.Clone(id))
+				actorBytes += len(id)
+				if len(actors) >= personIndexBatch || actorBytes >= 8<<20 {
+					if err := registerActors(); err != nil {
+						return err
+					}
+				}
 			}
 		}
 		visited++
@@ -551,6 +589,9 @@ func (c *directCatalog) stageClosedCompaction(ctx context.Context, inputs []dire
 			return nil, err
 		}
 	}
+	if err := registerActors(); err != nil {
+		return nil, err
+	}
 	readDone = true
 	if trace != nil {
 		trace.phases.Download += time.Since(readStarted)
@@ -574,12 +615,13 @@ func (c *directCatalog) stageClosedCompaction(ctx context.Context, inputs []dire
 	if err := c.checkClosedCompactionPressure(); err != nil {
 		return nil, err
 	}
-	if validUTF8 {
+	if validUTF8 && !c.personBucketed(tier) {
 		err = sorter.sortInputs(ctx, sources, columns, tier)
 	} else {
 		// A legacy VARCHAR containing invalid UTF-8 may be unreadable by
-		// DuckDB's Parquet scanner. Keep the exact byte-preserving path only
-		// for those rare files; never normalize malformed text.
+		// DuckDB's Parquet scanner. Preserve bytes in the appender path.
+		// Experimental buckets also use this path to attach the pinned
+		// index before sorting rather than joining the event relation.
 		err = c.sortClosedLegacyInputs(ctx, sorter, sources, columns, tier)
 	}
 	if err != nil {
@@ -606,7 +648,7 @@ func (c *directCatalog) stageClosedCompaction(ctx context.Context, inputs []dire
 		if err != nil {
 			return nil, err
 		}
-		keys = c.fitDirectPropertyKeys(table, partitions, c.closedCompactionMarker()+fmt.Sprintf("-period-%d.parquet", tier), keys, attempt)
+		keys = c.fitDirectPropertyKeys(table, partitions, c.closedCompactionMarker()+c.personMarker(tier, true)+fmt.Sprintf("-period-%d.parquet", tier), keys, attempt)
 	}
 	target := c.compactionFileTarget
 	if target == 0 {
@@ -622,6 +664,7 @@ func (c *directCatalog) stageClosedCompaction(ctx context.Context, inputs []dire
 }
 
 func (c *directCatalog) sortClosedLegacyInputs(ctx context.Context, sorter *directClosedSort, sources []directClosedSource, columns []directColumn, tier int) error {
+	actor := personActorColumn(columns)
 	budget := directCompactionReadBudget{inputBytes: directClosedCompactionDecodedLimit, readWorkers: 1}
 	var batch [][]any
 	var batchBytes int64
@@ -662,6 +705,10 @@ func (c *directCatalog) sortClosedLegacyInputs(ctx context.Context, sorter *dire
 				if text, ok := value.(string); ok {
 					row[i] = strings.Clone(text)
 				}
+			}
+			if sorter.personIndex >= 0 {
+				person := c.resolvedCompactionPerson(row, actor)
+				row = slices.Insert(row, sorter.personIndex, person)
 			}
 			batch = append(batch, row)
 			batchBytes += n
@@ -712,6 +759,13 @@ func (c *directCatalog) writeClosedCompaction(ctx context.Context, sorter *direc
 		}
 	}()
 	outputColumns := append(slices.Clone(columns), directCompactionDayColumn)
+	actor := personActorColumn(columns)
+	if c.compactionPersons != nil {
+		outputColumns = append(outputColumns, directPersonColumn)
+	}
+	if c.personBucketed(tier) {
+		outputColumns = append(outputColumns, directPersonBucketColumn)
+	}
 	for i, key := range keys {
 		outputColumns = append(outputColumns, directTypedPropertyColumn(i, key))
 	}
@@ -802,9 +856,21 @@ func (c *directCatalog) writeClosedCompaction(ctx context.Context, sorter *direc
 	}
 	var previousPeriod, previousTime time.Time
 	var previousName string
-	var previousID int64
+	var previousID, previousBucket int64
 	var visited int64
 	err = scanDirectParquet(ctx, reader, directFile{rows: rows}, sorter.columns, nil, &directCompactionAllocator{limit: directClosedCompactionArrowLimit}, func(row directReadRow) error {
+		// Scratch person is a derived value, never part of the canonical row.
+		var person any
+		if sorter.personIndex >= 0 {
+			person = row.Values[sorter.personIndex]
+			row.Values = slices.Delete(row.Values, sorter.personIndex, sorter.personIndex+1)
+			if person != c.resolvedCompactionPerson(row.Values, actor) {
+				return directUnsupported(directFallbackParquet, "closed compaction person differs from pinned mapping")
+			}
+		} else if c.compactionPersons != nil {
+			person = c.resolvedCompactionPerson(row.Values, actor)
+		}
+		bucket := directPersonBucket(person)
 		if expected != nil {
 			actual.add(row.Values)
 		}
@@ -817,6 +883,9 @@ func (c *directCatalog) writeClosedCompaction(ctx context.Context, sorter *direc
 			if order == 0 {
 				order = strings.Compare(name, previousName)
 			}
+			if order == 0 && c.personBucketed(tier) {
+				order = cmp.Compare(bucket, previousBucket)
+			}
 			if order == 0 {
 				order = at.Compare(previousTime)
 			}
@@ -827,7 +896,15 @@ func (c *directCatalog) writeClosedCompaction(ctx context.Context, sorter *direc
 				return directUnsupported(directFallbackParquet, "closed compaction sorted rows are out of order")
 			}
 		}
+		if active != nil && active.period == period && c.personBucketed(tier) &&
+			(name != previousName || bucket != previousBucket) {
+			if err := flush(); err != nil {
+				return err
+			}
+			active.stream.groupBreak = true
+		}
 		previousPeriod, previousName, previousTime, previousID = period, name, at, rowID
+		previousBucket = bucket
 		visited++
 		if active == nil || active.period != period {
 			if err := flush(); err != nil {
@@ -841,6 +918,16 @@ func (c *directCatalog) writeClosedCompaction(ctx context.Context, sorter *direc
 			}
 		}
 		fields := append(row.Values, directCompactionPeriod(at, 2))
+		if c.compactionPersons != nil {
+			fields = append(fields, person)
+		}
+		if c.personBucketed(tier) {
+			if person == nil {
+				fields = append(fields, nil)
+			} else {
+				fields = append(fields, bucket)
+			}
+		}
 		n := directParquetRowBytes(fields)
 		if len(batch) > 0 && batchBytes+n > batchLimit {
 			if err := flush(); err != nil {

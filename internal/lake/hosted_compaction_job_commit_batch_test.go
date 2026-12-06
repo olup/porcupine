@@ -15,6 +15,16 @@ import (
 func TestDuckLakeS3SharedPostgresHostedCompactionJobBatchCommit(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)
+	for _, kind := range []string{"compact", "squash"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			testHostedCompactionJobBatchCommit(t, kind)
+		})
+	}
+}
+
+func testHostedCompactionJobBatchCommit(t *testing.T, kind string) {
+	t.Helper()
 	ctx, writer, reader, config := sharedNativeStores(t)
 	db := writer.SharedCatalog
 	coordinator := directLiveTestCoordinator(t, db)
@@ -53,9 +63,9 @@ $$;
 INSERT INTO tenants VALUES('tenant');
 INSERT INTO hosted_worker_incarnations VALUES('owner',clock_timestamp()+interval '5 minutes');`)
 	exec("INSERT INTO projects VALUES($1,'tenant')", scope.Key.ProjectID)
-	job := HostedCompactionJob{ID: "job", ProjectID: scope.Key.ProjectID, Attempt: 1, LeaseOwner: "owner", ActivityID: "activity"}
+	job := HostedCompactionJob{ID: "job", Kind: kind, ProjectID: scope.Key.ProjectID, Attempt: 1, LeaseOwner: "owner", ActivityID: "activity"}
 	exec(`INSERT INTO hosted_jobs(id,project_id,kind,unit_key,attempt,lease_owner,lease_expires_at,state)
-VALUES($1,$2,'compact','native-compaction',1,'owner',clock_timestamp()+interval '5 minutes','running')`, job.ID, job.ProjectID)
+VALUES($1,$2,$3,'native-compaction',1,'owner',clock_timestamp()+interval '5 minutes','running')`, job.ID, job.ProjectID, kind)
 	assert := func(ctx context.Context, tx *sql.Tx) error {
 		var one int
 		return tx.QueryRowContext(ctx, `SELECT 1 FROM hosted_jobs WHERE id=$1 AND attempt=$2 AND state='running' FOR UPDATE`, job.ID, job.Attempt).Scan(&one)
@@ -65,9 +75,18 @@ VALUES($1,$2,'compact','native-compaction',1,'owner',clock_timestamp()+interval 
 		return err
 	}
 	exec(`UPDATE pc_native_compaction SET native_pending=true WHERE project_id=$1`, scope.Key.ProjectID)
-	claim, err := writer.claimHostedCompactionJob(ctx, config.SharedSourceID, job, assert)
-	if err != nil {
-		t.Fatal(err)
+	claim := hostedGroupedCompactionClaim{
+		nativeCleanupAttempt: nativeCleanupAttempt{ProjectID: job.ProjectID, ID: "job:1"},
+		catalogID:            scope.CatalogID,
+	}
+	var err error
+	if kind == "compact" {
+		claim, err = writer.claimHostedCompactionJob(ctx, config.SharedSourceID, job, assert)
+		if err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		exec("UPDATE pc_native_compaction SET attempt_id='other-compaction',pending_files=7,state='running' WHERE project_id=$1", job.ProjectID)
 	}
 	plan := compactionTestPlan(t, writer, scope, "current_events", "1")
 	plan.units[0].tier = 1
@@ -107,6 +126,10 @@ VALUES($1,$2,$3,$4,1,$5,$6,$7,'started',$5,1,true)`, scope.Key.SourceID, scope.K
 	// An unrelated new file and epoch may arrive during preparation.
 	appendCompactionTestEvents(t, reader, coordinator, scope, checkpoint, 3, 1)
 	snapshot := compactionTestSnapshot(t, reader, scope)
+	var pendingBefore int
+	if err := db.QueryRowContext(ctx, "SELECT pending_files FROM pc_native_compaction WHERE project_id=$1", job.ProjectID).Scan(&pendingBefore); err != nil {
+		t.Fatal(err)
+	}
 	unchanged := func() {
 		t.Helper()
 		var state string
@@ -182,6 +205,13 @@ VALUES($1,$2,$3,$4,1,$5,$6,$7,'started',$5,1,true)`, scope.Key.SourceID, scope.K
 	var nativePending bool
 	if err := db.QueryRowContext(ctx, "SELECT native_pending FROM pc_native_compaction WHERE project_id=$1", scope.Key.ProjectID).Scan(&nativePending); err != nil || !nativePending {
 		t.Fatalf("direct commit lost native continuation: %v %v", nativePending, err)
+	}
+	if kind == "squash" {
+		var attempt string
+		var pending int
+		if err := db.QueryRowContext(ctx, "SELECT attempt_id,pending_files FROM pc_native_compaction WHERE project_id=$1", job.ProjectID).Scan(&attempt, &pending); err != nil || attempt != "other-compaction" || pending != pendingBefore {
+			t.Fatalf("squash altered ordinary compaction schedule: %q %d %v", attempt, pending, err)
+		}
 	}
 	if !stats.CompletedByJobCommit {
 		t.Fatal("job and activity did not complete in catalog commit")

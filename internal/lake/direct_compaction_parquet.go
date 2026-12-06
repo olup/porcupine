@@ -18,6 +18,8 @@ import (
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/apache/arrow-go/v18/parquet/file"
+	"github.com/apache/arrow-go/v18/parquet/metadata"
+	"github.com/apache/arrow-go/v18/parquet/schema"
 	"github.com/golang/snappy"
 	"golang.org/x/sync/errgroup"
 )
@@ -204,6 +206,15 @@ func (c *directCatalog) stageCompactionAttempt(ctx context.Context, inputs []dir
 			return nil, directUnsupported(directFallbackLayout, "event compaction requires event and event_time and a recognized period")
 		}
 	}
+	actor := personActorColumn(table.columns)
+	if c.compactionPersons != nil && table.name == "current_events" {
+		if actor < 0 {
+			return nil, directUnsupported(directFallbackLayout, "person layout requires distinct_id")
+		}
+		if err := c.registerCompactionActors(ctx, merged, actor); err != nil {
+			return nil, err
+		}
+	}
 	var keys []string
 	if properties >= 0 {
 		keys = selectDirectTypedProperties(ctx, merged, properties, c.compactionPropertyMinShare, c.compactionPropertyMaxKeys)
@@ -262,14 +273,20 @@ func (c *directCatalog) stageCompactionAttempt(ctx context.Context, inputs []dir
 			outputColumns := columns
 			var suffix string
 			if eventTime >= 0 {
-				suffix = fmt.Sprintf("-period-%d.parquet", tier)
+				suffix = c.personMarker(tier, true) + fmt.Sprintf("-period-%d.parquet", tier)
 			} else {
 				suffix = fmt.Sprintf("-compact-%d.parquet", tier)
 			}
 			if eventTime >= 0 {
 				outputColumns = append(slices.Clone(columns), directCompactionDayColumn)
+				if c.compactionPersons != nil {
+					outputColumns = append(outputColumns, directPersonColumn)
+				}
 				for i, row := range outputRows {
 					outputRows[i] = append(row, directCompactionPeriod(row[eventTime].(time.Time), 2))
+					if c.compactionPersons != nil {
+						outputRows[i] = append(outputRows[i], c.resolvedCompactionPerson(row, actor))
+					}
 				}
 			}
 			if eventTime >= 0 {
@@ -459,6 +476,13 @@ func validateCompactionParquet(reader *file.Reader, input directCompactionInput,
 	if directCompactionPeriodTier(name) > 0 {
 		expected[directCompactionDayColumn.id] = directCompactionDayColumn
 	}
+	layout := parseDirectCompactionFilename(name)
+	if layout.persons {
+		expected[directPersonColumn.id] = directPersonColumn
+	}
+	if layout.bucketed {
+		expected[directPersonBucketColumn.id] = directPersonBucketColumn
+	}
 	for i, key := range directTypedProperties(name) {
 		column := directTypedPropertyColumn(i, key)
 		expected[column.id] = column
@@ -470,6 +494,13 @@ func validateCompactionParquet(reader *file.Reader, input directCompactionInput,
 		column, found := expected[fieldID]
 		if !found || node.Name() != column.name || node.Parent() != meta.Schema.Root() {
 			return directUnsupported(directFallbackParquet, fmt.Sprintf("unexpected compaction Parquet field %q (%d)", node.Name(), fieldID))
+		}
+		if fieldID == directPersonColumn.id || fieldID == directPersonBucketColumn.id {
+			descriptor := meta.Schema.Column(i)
+			if descriptor.PhysicalType() != parquet.Types.Int64 || descriptor.MaxDefinitionLevel() != 1 ||
+				descriptor.MaxRepetitionLevel() != 0 || !descriptor.LogicalType().Equals(schema.NewIntLogicalType(64, true)) {
+				return directUnsupported(directFallbackParquet, "invalid person layout field")
+			}
 		}
 		delete(expected, fieldID)
 	}
@@ -493,6 +524,28 @@ func validateCompactionParquet(reader *file.Reader, input directCompactionInput,
 			}
 			if chunk.FilePath() != "" {
 				return directUnsupported(directFallbackParquet, "compaction Parquet data is stored in an external file")
+			}
+			fieldID := meta.Schema.Column(j).SchemaNode().FieldID()
+			if layout.complete && fieldID == directPersonColumn.id {
+				stats, err := chunk.Statistics()
+				if err != nil {
+					return err
+				}
+				ints, ok := stats.(*metadata.Int64Statistics)
+				if !ok || !ints.HasNullCount() || ints.NullCount() != 0 || !ints.HasMinMax() || ints.Min() <= 0 {
+					return directUnsupported(directFallbackParquet, "person layout completeness disagrees with file statistics")
+				}
+			}
+			if layout.bucketed && fieldID == directPersonBucketColumn.id {
+				stats, err := chunk.Statistics()
+				if err != nil {
+					return err
+				}
+				ints, ok := stats.(*metadata.Int64Statistics)
+				if !ok || !ints.HasNullCount() || (ints.NullCount() != group.NumRows() &&
+					(ints.NullCount() != 0 || !ints.HasMinMax() || ints.Min() < 0 || ints.Min() != ints.Max())) {
+					return directUnsupported(directFallbackParquet, "person bucket crosses a row group boundary")
+				}
 			}
 			if _, err := compress.GetCodec(chunk.Compression()); err != nil {
 				return directUnsupported(directFallbackParquet, err.Error())

@@ -280,18 +280,21 @@ VALUES($1,'native_evidence_gap') ON CONFLICT(project_id) DO UPDATE SET quarantin
 func TestHostedExecutableKinds(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		kinds                  []string
-		compact, export, valid bool
+		kinds                          []string
+		compact, squash, export, valid bool
 	}{
-		{nil, true, true, true},
-		{[]string{"export"}, false, true, true},
-		{[]string{"compact"}, true, false, true},
-		{[]string{"export", "compact"}, true, true, true},
-		{[]string{"export", "export"}, false, false, false},
-		{[]string{"import"}, false, false, false},
+		{nil, true, true, true, true},
+		{[]string{"export"}, false, false, true, true},
+		{[]string{"compact"}, true, false, false, true},
+		{[]string{"squash"}, false, true, false, true},
+		{[]string{"compact", "squash"}, true, true, false, true},
+		{[]string{"export", "compact"}, true, false, true, true},
+		{[]string{"export", "export"}, false, false, false, false},
+		{[]string{"squash", "squash"}, false, false, false, false},
+		{[]string{"import"}, false, false, false, false},
 	} {
 		selected, err := hostedExecutableKinds(tc.kinds)
-		if (err == nil) != tc.valid || selected[hostedJobCompact] != tc.compact || selected[hostedJobExport] != tc.export {
+		if (err == nil) != tc.valid || selected[hostedJobCompact] != tc.compact || selected[hostedJobSquash] != tc.squash || selected[hostedJobExport] != tc.export {
 			t.Fatalf("kinds %v: selected=%v err=%v", tc.kinds, selected, err)
 		}
 	}
@@ -309,6 +312,8 @@ func TestPlanHostedJobSlots(t *testing.T) {
 		{nil, 4, 2, 4, 2, true},
 		{[]string{"export"}, 4, 2, 0, 2, true},
 		{[]string{"compact"}, 4, 2, 4, 0, true},
+		{[]string{"squash"}, 4, 2, 4, 0, true},
+		{[]string{"compact", "squash"}, 4, 2, 4, 0, true},
 		{nil, 16, 16, 16, 16, true},
 		{nil, 0, 1, 0, 0, false},
 		{nil, 17, 1, 0, 0, false},
@@ -317,7 +322,7 @@ func TestPlanHostedJobSlots(t *testing.T) {
 		{[]string{"compact", "import"}, 4, 1, 0, 0, false},
 	} {
 		plan, err := planHostedJobSlots(tc.kinds, tc.compact, tc.export)
-		if (err == nil) != tc.valid || plan[hostedJobCompact] != tc.wantCompact || plan[hostedJobExport] != tc.wantExport || plan[hostedJobImport] != 0 {
+		if (err == nil) != tc.valid || plan[hostedJobCompact] != tc.wantCompact || plan[hostedJobExport] != tc.wantExport || plan[hostedJobImport] != 0 || plan[hostedJobSquash] != 0 {
 			t.Fatalf("plan kinds=%v compact=%d export=%d: %v %v", tc.kinds, tc.compact, tc.export, plan, err)
 		}
 	}

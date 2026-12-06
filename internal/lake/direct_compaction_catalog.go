@@ -237,7 +237,7 @@ func (s *DuckLakeStore) validateDirectCompactionInstall(ctx context.Context, tx 
 			if f.table != table || f.rows <= 0 || f.size <= 0 || f.footer <= 0 || f.groups <= 0 ||
 				len(f.stats) != len(table.columns) || f.rowIDStart.Valid || !f.partialMax.Valid ||
 				f.rows > count-written || begin != f.begin || end != f.partialMax.Int64 ||
-				!slices.Equal(f.partitions, current[0].partitions) || !validDirectCompactionPeriod(f, unit.tier) {
+				!slices.Equal(f.partitions, current[0].partitions) || !validDirectCompactionPeriod(f, unit.tier) || !prepared.validPersonOutput(f, unit.tier) {
 				return directCompactionInstall{}, errors.New("direct compaction output does not match its inputs")
 			}
 			written += f.rows

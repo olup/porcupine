@@ -84,6 +84,15 @@ func (s *DuckLakeStore) prepareQueryOwnedEngine(ctx context.Context, p *ProjectL
 			return nil, err
 		}
 	}
+	if err := registerPersonFunnel(ctx, db); err != nil {
+		_ = p.close()
+		return nil, err
+	}
+	p.query.personLookup, err = registerPersonRegistryLookup(ctx, db)
+	if err != nil {
+		_ = p.close()
+		return nil, err
+	}
 	return p, nil
 }
 

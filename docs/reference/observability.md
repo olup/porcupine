@@ -248,6 +248,16 @@ for labeling. Recognized values are `trends`, `funnel`, `retention`, and
 
 `porcupine_hosted_query_owned_fallbacks_total{reason}` counts fallback attempts from the in-memory manifest reader to DuckLake, including attempts whose fallback read fails. The reasons are `unsupported_layout`, `manifest_capacity`, and `project_not_ready`. The legacy `parquet_cache_capacity` label remains available; a selection larger than the disk cache now uses ranges.
 
+`porcupine_person_override_entries{project_id}` reports the conservative
+number of late identity overrides cached for person-indexed event files on a
+hosted query worker, excluding the empty-person sentinel. A project reports
+zero when no active identity-link files are newer than its oldest safe
+person-indexed file. The series is absent when the manifest or count is
+unknown, stale, or busy. Scrapes do not read PostgreSQL or build override maps.
+The count can include entries retained after a partial rewrite; it is not a
+count of current identities. Compare worker samples rather than summing, and
+keep this project-labeled data on the private operator listener.
+
 For hosted result reuse, `porcupine_hosted_query_result_cache_total{outcome}` counts the following events:
 
 | Outcome | Meaning |

@@ -2735,7 +2735,7 @@
         "additionalProperties": false,
         "properties": {
           "compact_slots": {
-            "description": "Configured compaction slots, or zero if unselected or not advertised.",
+            "description": "Configured slots shared by compact and squash, or zero if unselected or not advertised.",
             "format": "int64",
             "type": "integer"
           },
@@ -3640,12 +3640,12 @@
             "type": "number"
           },
           "configured_slots": {
-            "description": "Configured dedicated slots advertised by unexpired worker incarnations. Excludes older workers that did not advertise per-kind capacity; may be paused or busy.",
+            "description": "Configured slots advertised by unexpired worker incarnations. Compact includes the slots shared with squash; squash is not counted twice. Excludes older workers that did not advertise per-kind capacity; may be paused or busy.",
             "format": "int64",
             "type": "integer"
           },
           "kind": {
-            "description": "Background job kind. The jobs role executes compact and export units.",
+            "description": "Background job kind. The jobs role executes compact, squash, and export units.",
             "type": "string"
           },
           "mean_unit_duration_seconds": {
@@ -3669,7 +3669,7 @@
             "type": "integer"
           },
           "recommended_runners": {
-            "description": "Recommended total runner count for this kind, constrained by the configured fleet maximum and PostgreSQL budget.",
+            "description": "Recommended total runner count for this kind, constrained by the configured fleet maximum and PostgreSQL budget. Compact includes the shared squash lane.",
             "format": "int64",
             "type": "integer"
           },
@@ -3719,7 +3719,7 @@
             "type": "integer"
           },
           "slots_per_runner": {
-            "description": "Configured compaction concurrency per runner; use the same setting on reporting workers and compaction runners.",
+            "description": "Configured shared compact/squash concurrency per runner; use the same setting on reporting workers and maintenance runners.",
             "format": "int64",
             "type": "integer"
           }

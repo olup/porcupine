@@ -16,6 +16,7 @@ import (
 // wakes a project; planning selects one bounded existing partition group.
 type HostedCompactionJob struct {
 	ID, ProjectID, LeaseOwner          string
+	Kind                               string
 	UnitKey, ActivityID, UploadAttempt string
 	LeaseExpiresAt                     time.Time
 	ClaimMS                            float64

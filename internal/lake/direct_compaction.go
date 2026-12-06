@@ -221,6 +221,13 @@ func (s *DuckLakeStore) stageHostedCompaction(ctx context.Context, plan hostedCo
 		p.replacements[i].tier = unit.tier
 		p.replacements[i].inputs = inputs
 	}
+	if slices.ContainsFunc(plan.units, func(unit hostedCompactionUnit) bool { return unit.table == "current_events" }) {
+		catalog.compactionPersons, err = s.loadDirectCompactionPersons(ctx, tx, scope, catalog, plan.hasClosedEventCompaction())
+		if err != nil {
+			return err
+		}
+		defer catalog.releaseCompactionPersonMap()
+	}
 	// Reads are pinned to immutable files. The install transaction rereads
 	// the input inventory before publishing the replacement.
 	if err := tx.Rollback(); err != nil {

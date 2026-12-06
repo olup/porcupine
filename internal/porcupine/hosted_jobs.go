@@ -14,6 +14,7 @@ type hostedJobKind string
 
 const (
 	hostedJobCompact  hostedJobKind = "compact"
+	hostedJobSquash   hostedJobKind = "squash"
 	hostedJobImport   hostedJobKind = "import"
 	hostedJobExport   hostedJobKind = "export"
 	hostedJobBackfill hostedJobKind = "backfill"
@@ -242,7 +243,7 @@ func (q hostedJobQueue) backlog(ctx context.Context) ([]hostedJobBacklog, error)
 )
 SELECT kinds.kind,case kinds.kind when 'compact' then slots.compact when 'export' then slots.export else 0 end,coalesce(t.pending,0),coalesce(t.running,0),t.oldest,
  coalesce(a.rate,0),coalesce(c.rate,0),coalesce(c.mean_duration,0)::double precision
-FROM (VALUES ('compact'),('import'),('export'),('backfill'),('cleanup')) AS kinds(kind)
+FROM (VALUES ('compact'),('squash'),('import'),('export'),('backfill'),('cleanup')) AS kinds(kind)
 LEFT JOIN totals t ON t.kind=kinds.kind CROSS JOIN slots
 LEFT JOIN arrivals a ON a.kind=kinds.kind
 LEFT JOIN completions c ON c.kind=kinds.kind ORDER BY kinds.kind`, hostedJobRateWindowMinutes)

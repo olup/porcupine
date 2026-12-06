@@ -31,6 +31,31 @@ func recommendHostedJobRunners(backlog []hostedJobBacklog, compactSlotsPerRunner
 	for _, item := range backlog {
 		byKind[item.Kind] = item
 	}
+	// Compact and squash borrow the same runner slots. Estimate squash's
+	// queue demand separately, then allocate capacity once for the shared lane.
+	compact, squash := byKind[hostedJobCompact], byKind[hostedJobSquash]
+	if squash.Pending > 0 || squash.Running > 0 {
+		duration := squash.MeanDurationSeconds
+		demand := float64(squash.Running)
+		if duration > 0 {
+			demand = max(demand, (squash.ArrivalsPerMinute+float64(squash.Pending)/hostedJobDrainMinutes)*duration/60)
+		} else {
+			duration = hostedJobBootstrapSeconds
+		}
+		// Budget at the higher statement rate when both workloads compete.
+		if compactDemand > 0 || compact.Pending > 0 || compact.Running > 0 {
+			compactDuration := compact.MeanDurationSeconds
+			if compactDuration <= 0 {
+				compactDuration = hostedJobBootstrapSeconds
+			}
+			duration = min(duration, compactDuration)
+		}
+		compactDemand += max(1, int(math.Ceil(demand/float64(compactSlotsPerRunner))))
+		compact.Pending += squash.Pending
+		compact.Running += squash.Running
+		compact.MeanDurationSeconds = duration
+		byKind[hostedJobCompact] = compact
+	}
 	result := make(map[hostedJobKind]hostedJobRecommendation, len(backlog))
 	remainingRunners := maxRunners
 	remainingBudget := pgStatementsPerSecond

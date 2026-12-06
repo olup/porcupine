@@ -65,6 +65,7 @@ type hostedCompactionCommitBatch struct {
 	Catalog      string                           `json:"catalog"`
 	Stream       string                           `json:"stream"`
 	JobID        string                           `json:"job_id"`
+	JobKind      string                           `json:"job_kind"`
 	JobAttempt   int64                            `json:"job_attempt"`
 	LeaseOwner   string                           `json:"lease_owner"`
 	ActivityID   string                           `json:"activity_id"`
@@ -113,7 +114,7 @@ func (s *DuckLakeStore) prepareHostedCompactionCommitBatch(job HostedCompactionJ
 	}
 	b := hostedCompactionCommitBatch{
 		Source: p.scope.Key.SourceID, Project: p.scope.Key.ProjectID, Catalog: p.scope.CatalogID, Stream: p.scope.StreamID,
-		JobID: job.ID, JobAttempt: job.Attempt, LeaseOwner: job.LeaseOwner, ActivityID: job.ActivityID,
+		JobID: job.ID, JobKind: job.Kind, JobAttempt: job.Attempt, LeaseOwner: job.LeaseOwner, ActivityID: job.ActivityID,
 		ClaimID: claim.ID, UploadID: p.upload.intent.AttemptID, Nonce: event.NewID(),
 		DataPath: c.dataPath, Schema: c.meta, Snapshot: c.snapshot.id, Version: c.snapshot.schemaVersion,
 		Columns: c.compactionLayoutColumns, Partitions: c.compactionLayoutPartitions, TableID: table.id,
@@ -151,7 +152,7 @@ func (s *DuckLakeStore) prepareHostedCompactionCommitBatch(job HostedCompactionJ
 		if f.table != table || f.rows <= 0 || f.rows > count-written || f.size <= 0 || f.footer <= 0 || f.groups <= 0 ||
 			len(f.stats) != len(table.columns) || f.rowIDStart.Valid || !f.partialMax.Valid ||
 			begin != f.begin || end != f.partialMax.Int64 || !slices.Equal(unit.inputs[0].partitions, f.partitions) ||
-			!validDirectCompactionPeriod(f, unit.tier) {
+			!validDirectCompactionPeriod(f, unit.tier) || !c.validPersonOutput(f, unit.tier) {
 			return b, errors.New("direct compaction output does not match its inputs")
 		}
 		uri, err := c.objectURI(table.path, f.path, true)

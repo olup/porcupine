@@ -395,8 +395,8 @@ const hostedCompactionEventInventoryTemplate = `event_tables AS MATERIALIZED (
  SELECT data_file_id,begin_snapshot,partition_id,file_size_bytes,record_count,
    coalesce(partial_max,begin_snapshot) AS input_snapshot,
    path ~ '-compact-[12]\.parquet$' AS legacy,
-   path ~ '(^|/)ducklake-([0-9a-f-]{36}-)?[0-9a-f-]{36}-closed-v1(-props-v1-[A-Za-z0-9_.-]+)?-period-[234]\.parquet$' AS streamed,
-   path ~ '(^|/)ducklake-([0-9a-f-]{36}-)?[0-9a-f-]{36}-closed-small-v1(-props-v1-[A-Za-z0-9_.-]+)?-period-[234]\.parquet$' AS small_streamed,
+   path ~ '(^|/)ducklake-([0-9a-f-]{36}-)?[0-9a-f-]{36}-closed-v1(-person(-bucket)?(-full)?-v1-[0-9]+)?(-props-v1-[A-Za-z0-9_.-]+)?-period-[234]\.parquet$' AS streamed,
+   path ~ '(^|/)ducklake-([0-9a-f-]{36}-)?[0-9a-f-]{36}-closed-small-v1(-person(-bucket)?(-full)?-v1-[0-9]+)?(-props-v1-[A-Za-z0-9_.-]+)?-period-[234]\.parquet$' AS small_streamed,
    coalesce(substring(path FROM '-period-([1-4])\.parquet$')::integer,0) AS level,
    make_date(year_part::integer,month_part::integer,1)::timestamp AS month_start,
    CASE WHEN min_bound ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2} ' THEN
