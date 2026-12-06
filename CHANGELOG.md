@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.38.1
+
+- A server that finds a control, native registry or standalone schema newer than it supports stops at startup with one message naming the schema, the stored and supported versions, the binary version, and the action: restore the pre-upgrade recovery point or run the newer version. It writes nothing in that case. [PR #280](https://github.com/olup/porcupine/pull/280)
+- Analytical S3 reads time out on missing progress instead of total duration: `ducklake.s3.request_timeout_seconds` now bounds response headers and idle body reads, so large whole-file or range reads keep going while bytes arrive and stalled transfers still fail fast. Query and job deadlines still cancel transfers. [PR #282](https://github.com/olup/porcupine/pull/282) · [S3 settings](docs/reference/ducklake-s3.md)
+- No migrations. The public SQL contract is unchanged. [Upgrade from v0.38.0](docs/hosting.md#upgrade-from-v0380)
+
 ## 0.38.0
 
 - Hosted servers run compaction as leased, project- and period-scoped background jobs. Default roles stay `capture,query,jobs`; the server supervises a lower-priority child process with a memory budget and pauses new child claims under capture pressure. Operators can opt into separate capture/query workers and jobs-only runners (`porcupine serve --roles jobs`), or run `porcupine job run --kinds compact --until-idle`. Only compaction uses the new queue; imports, exports and cleanup retain their previous execution paths. Standalone maintenance is unchanged. [PR #255](https://github.com/olup/porcupine/pull/255) · [Role settings](docs/reference/configuration.md#hosted-background-job-roles)
