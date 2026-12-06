@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.43.0
+
+- Long-window queries are split into closed-month units; files entirely inside the window are read without the time predicate, and exact partial results are merged. [PR #284](https://github.com/olup/porcupine/pull/284) (included in #291)
+- The worker-owned Parquet cache is sized from the worker's scratch disk (60% of available space at startup, capped at 64 GiB) instead of 2,048 MiB, so a project's year can stay local. Each worker computes the same rendezvous ranking of projects over the live query-serving workers as an affinity ingress, and the preferred worker prefetches newly compacted files at low priority after a catalog notification.
+- Exact partial results of closed months are stored as small immutable S3 objects keyed by project, the month's file set and the normalized query with its authorization scope, filled only by real queries and reused by any worker; any change to the month's files changes the key. [PR #291](https://github.com/olup/porcupine/pull/291)
+- On the OVH bench with three two-vCPU workers and a 100-million-event year, a one-year daily trend went from 413.9 s to 0.81 s on the preferred worker and 7.19 s on another worker, and a one-year grouped SQL query from 350.1 s to 4.87 s on another worker reusing twelve shared month results, with identical results. The first cold read of a year is still slow. One 30-day trend measured 15% slower in a separate single run. These are single runs.
+- No migrations. The public SQL contract is unchanged.
+
 ## 0.42.0
 
 - Funnel, retention and distinct-person queries over long windows run in exact person buckets that each fit the engine's memory budget, and their partial results are merged exactly. Funnels are scored in one ordered pass per person, retention uses an exact per-person activity bitset, and identity is resolved with smaller joins before any blocking operator. Results are identical to earlier releases. On a 100-million-event year on the OVH bench (two vCPU, 2 GiB), 16 of 18 measured person queries completed instead of 6; one-year funnel and retention now complete (233 s and 110 s warm) where they previously failed on memory. Faster year-long person queries need the layout work described in the [long-window queries design](docs/design/long-window-queries.md). [PR #258](https://github.com/olup/porcupine/pull/258)
