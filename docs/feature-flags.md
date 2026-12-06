@@ -79,6 +79,15 @@ applicable. Reading a flag value can emit a separate `$feature_flag_called`
 exposure event. Each accepted exposure counts toward live analytics usage.
 Flag evaluation requests themselves do not count as live analytics events.
 
+On hosted workers, server-side clients can also evaluate flags. A legacy
+access key for one explicit mixed project can be supplied as the body token.
+An API service key or access token can be supplied in the Authorization Bearer
+header without a body token. These credentials must grant `events:write` on
+exactly one project; wildcard and multi-project credentials are not accepted.
+Server-only projects require an authenticated API bearer credential and never
+accept browser keys. Standalone evaluation continues to accept public mixed
+project keys only. Do not expose server credentials to browser clients.
+
 This implementation covers classic PostHog distinct-ID rollouts and the
 supported property filters. Targeting uses the properties supplied in that
 request. Group and cohort rules, saved profile lookups, and experiment reporting
@@ -88,16 +97,25 @@ the caller. Enforce permissions in the application backend.
 ## Rule changes and cache
 
 Porcupine stores project definitions in the control database. Each edit commits
-the definitions and increments their revision in the same transaction. Any
-worker sees a committed edit on its next evaluation request.
+the definitions and increments their revision in the same transaction.
 
-One indexed query checks the browser key and project status and reads the
-current rules revision. Each worker caches up to 128 project snapshots. When
-the revision is already in memory, the worker evaluates the flags with no
-further storage reads. On a cache miss or a revision change, it loads the
-definitions and their revision in one query. An evaluation never opens the
-analytics store. Credential revocation and project or tenant deletion take
-effect on subsequent evaluation requests.
+In standalone mode, one indexed query checks the browser key and project
+status and reads the current rules revision. Up to 128 project snapshots are
+cached; a cache miss or revision change loads the definitions in one query.
+The next evaluation sees committed edits, credential revocations, and deletion
+fences.
+
+Hosted workers use the shared capture authority cache and keep up to 128
+project flag snapshots in memory, including projects without flags. A warm
+evaluation reads neither PostgreSQL nor the analytics store. First-seen
+credentials and projects load their authority and definitions from PostgreSQL.
+Flag edits, credential changes, and project or tenant fences notify workers
+in the same transaction. The committing worker invalidates its cache before
+returning; other workers invalidate on notification and recheck the durable
+version every 30 seconds as a fallback. Evaluation fails closed on a known
+listener disconnect or when the last successful version check started over
+33 seconds ago. A worker rechecks the authority generation and credential
+expiry before returning an evaluation.
 
 The browser SDKs fetch flags at startup. Reads use the SDK's loaded values
 until the next fetch. Call `reloadFeatureFlags()` to refresh an open page.
