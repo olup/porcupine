@@ -207,12 +207,8 @@ Catalog covers event discovery, including recent event listings that read
 DuckLake. Admission includes reserving capacity and registering a usage start.
 Standalone commits that start before dispatch. Hosted workers publish starts in
 batches. Backend time stops when the backend returns, even if the
-request context expired earlier. In standalone, `porcupine_query_slots_used` includes
-reservations for background work. On hosted workers this gauge counts only
-interactive reservations; `porcupine_hosted_background_slots_used` is 1 while an
-export or scheduled S3 attempt holds the separate background slot (even while
-yielding to foreground pressure), and 0 otherwise. `porcupine_query_slots_capacity`
-reports the configured limit, before the hosted live-flush reservation. [Query usage accounting](usage.md#understand-the-numbers)
+request context expired earlier. Used worker slots include reservations
+for background work. [Query usage accounting](usage.md#understand-the-numbers)
 
 `porcupine_query_admissions_total` reports concurrency rejections as
 `worker_limited` or `tenant_limited` and execution-deadline errors as `timeout`.

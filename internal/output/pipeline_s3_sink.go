@@ -48,9 +48,6 @@ func newPipelineS3Sink(ctx context.Context, s *PipelineJobs, w *s3PipelineWork, 
 	sink := &pipelineS3Sink{outputSink: newOutputSink(ctx, config, w.spec.Format, prefix),
 		s: s, work: w, hosted: hosted, store: store, parts: []pipelineS3File{}}
 	sink.maxFiles, sink.limitCompressed = maxFiles, true
-	if hosted != nil {
-		sink.waitBackground = s.waitBackground
-	}
 	sink.outputSink.beginUpload, sink.completeUpload = sink.startUpload, sink.finishUpload
 	return sink
 }

@@ -33,7 +33,6 @@ type ExportDependencies struct {
 	RequireActive    func(context.Context, string) error
 	BeginActivity    func(context.Context, string) (context.Context, func(), bool)
 	Acquire          func(context.Context) (func(), bool)
-	WaitBackground   func(context.Context) error
 }
 
 type ExportJobs struct {
@@ -54,7 +53,6 @@ type ExportJobs struct {
 	requireActive  func(context.Context, string) error
 	beginActivity  func(context.Context, string) (context.Context, func(), bool)
 	acquire        func(context.Context) (func(), bool)
-	waitBackground func(context.Context) error
 	config         ExportConfig
 	store          *exportstore.Store
 	cancel         context.CancelFunc
@@ -72,7 +70,7 @@ func NewSQLiteExports(d ExportDependencies, config *ExportConfig) (*ExportJobs, 
 }
 
 func newExports(d ExportDependencies, db *sql.DB, retained RetainedExportReader, config *ExportConfig) (*ExportJobs, error) {
-	e := &ExportJobs{db: db, retained: retained, validateSQL: d.ValidateSQL, snapshotCut: d.SnapshotCut, control: d.Control, clock: d.Clock, lake: d.Reader, usage: d.Usage, issuer: d.Issuer, loadActor: d.LoadActor, loadActorTx: d.LoadActorTx, beginAttemptTx: d.BeginAttemptTx, endAttempt: d.EndAttempt, currentActor: d.CurrentActor, currentActorTx: d.CurrentActorTx, requireActive: d.RequireActive, beginActivity: d.BeginActivity, acquire: d.Acquire, waitBackground: d.WaitBackground, wake: make(chan struct{}, 1)}
+	e := &ExportJobs{db: db, retained: retained, validateSQL: d.ValidateSQL, snapshotCut: d.SnapshotCut, control: d.Control, clock: d.Clock, lake: d.Reader, usage: d.Usage, issuer: d.Issuer, loadActor: d.LoadActor, loadActorTx: d.LoadActorTx, beginAttemptTx: d.BeginAttemptTx, endAttempt: d.EndAttempt, currentActor: d.CurrentActor, currentActorTx: d.CurrentActorTx, requireActive: d.RequireActive, beginActivity: d.BeginActivity, acquire: d.Acquire, wake: make(chan struct{}, 1)}
 	if e.clock == nil {
 		e.clock = time.Now
 	}

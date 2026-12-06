@@ -39,9 +39,6 @@ func (r *Runtime) AppendGauges(gauges []observability.Gauge) []observability.Gau
 		observability.Gauge{Name: "porcupine_query_slots_used", Value: float64(r.UsedSlots())},
 		observability.Gauge{Name: "porcupine_query_slots_capacity", Value: float64(r.limits.MaxConcurrent)},
 		observability.Gauge{Name: "porcupine_query_unhealthy_projects", Value: float64(len(r.Status().UnhealthyProjects))})
-	if r.hosted != nil {
-		gauges = append(gauges, observability.Gauge{Name: "porcupine_hosted_background_slots_used", Value: r.backgroundSlotsUsed()})
-	}
 	for op, name := range operationNames {
 		gauges = append(gauges, observability.Gauge{Name: "porcupine_query_active", Value: float64(r.metrics.active[op].Load()),
 			Labels: []observability.Label{{Name: "operation", Value: name}}})

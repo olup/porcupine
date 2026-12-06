@@ -40,7 +40,7 @@ Unknown multipart uploads in the create-before-checkpoint interval need an S3 li
 
 ## Resource scope
 
-One-off exports and scheduled pipelines share a single background reservation. In standalone, it occupies a slot in the interactive pool and admission checks SQLite queue pressure and delivery health. Hosted attempts use a separate slot and start only when interactive queries and live flushes are idle. They wait before the native read and output boundaries while a flush is active, a foreground query waits, or fewer than two interactive slots are free. The attempt retains its reservation and native resources during a wait and its deadline and authority monitor continue.
+One-off exports and scheduled pipelines start their queries when the worker has no active analytical queries. A background query holds one slot in the worker pool shared with interactive queries. Standalone admission also checks SQLite queue pressure and delivery health.
 
 The worker enforces output, row, file, deadline, sink-bandwidth, pending-job, and retention budgets. Query execution shares the project's engine memory setting with its other work. This is not a per-export memory reservation or a hard process RSS limit. Physical scan quotas and per-query temporary-disk quotas are not implemented.
 

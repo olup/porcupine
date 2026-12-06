@@ -46,7 +46,7 @@ type AnalyticsSchema struct {
 	Limits           AnalyticsLimits              `json:"limits"`
 	SQL              AnalyticsSQL                 `json:"sql"`
 	TenantBudgets    TenantBudgets                `json:"tenant_budgets" doc:"Configured tenant policy; effective limits are bounded by deployment ceilings. No aggregate tenant consumption is included."`
-	DeploymentLimits query.InteractiveQueryConfig `json:"deployment_limits" doc:"Worker interactive query safety ceilings. Standalone shares analytical capacity with background output work; hosted deployments have a separate background slot and enforce tenant concurrency through PostgreSQL permits."`
+	DeploymentLimits query.InteractiveQueryConfig `json:"deployment_limits" doc:"Worker safety ceilings, including analytical capacity shared with background work. Shared deployments additionally enforce tenant concurrency through PostgreSQL permits."`
 	Delivery         lakeapi.DeliveryStatus       `json:"delivery" doc:"Project queue depth and last delivery success. A generic worker error is included only while this project has pending events."`
 }
 
