@@ -57,10 +57,17 @@ func TestColocatedJobBudgetBoundsEnginesBuffersAndCache(t *testing.T) {
 	}
 	// A retained export's engine reservation cannot be ignored by a second
 	// native open in the same child. Direct Parquet jobs do not need one.
+	if err := store.Mu.Lock(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Mu.Unlock()
 	store.privateEngines = 1
 	used, active := store.hostedEngineReservationLocked(nil)
 	if used != 2*active || used <= wantBudget.EngineBytes() {
 		t.Fatalf("overlapping native reservation used=%d active=%d limit=%d", used, active, wantBudget.EngineBytes())
+	}
+	if err := store.reserveHostedEngineLocked(nil, true); !errors.Is(err, ErrHostedEngineMemory) {
+		t.Fatalf("overcommit admission returned %v", err)
 	}
 	store.privateEngines = 0
 }
