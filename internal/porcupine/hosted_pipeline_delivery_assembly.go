@@ -140,7 +140,7 @@ func (w *hostedPipelineDelivery) assembleUnderFence(ctx context.Context, session
 func (w *hostedPipelineDelivery) prepareAssembly(ctx context.Context, scope lakeapi.HostedProjectScope, first output.PipelineFragment) (output.PipelineAssembly, error) {
 	f := w.flusher
 	p := f.publisher
-	a := output.PipelineAssembly{Scope: pipelineScope(scope), TenantID: first.Claim.TenantID, Generation: eventapi.NewID(), Attempt: eventapi.NewID(), ArtifactLimit: 512 << 10}
+	a := output.PipelineAssembly{Scope: pipelineScope(scope), TenantID: first.Claim.TenantID, Generation: eventapi.NewID(), Attempt: eventapi.NewID(), ArtifactLimit: output.WebhookAssemblyArtifactLimit(nil)}
 	var err error
 	a.Cut, _, err = p.checkpoint(ctx, scope, a.TenantID)
 	if err != nil {
@@ -167,13 +167,7 @@ func (w *hostedPipelineDelivery) prepareAssembly(ctx context.Context, scope lake
 		}
 		a.Inputs = append(a.Inputs, in)
 	}
-	var upperBound int64
-	for _, input := range a.Inputs {
-		for _, i := range input.Eligible {
-			upperBound += input.Fragment.Members[i].Bytes + 1024
-		}
-	}
-	a.ArtifactLimit += min(lakeapi.MaxImmutableEffectObjectBytes, upperBound)
+	a.ArtifactLimit = output.WebhookAssemblyArtifactLimit(a.Inputs)
 
 	return a, nil
 }
