@@ -74,14 +74,38 @@ func (c *Config) validateRoles() error {
 	if c.Profile != ProfileHosted && c.Roles != AllRoles {
 		return errors.New("split roles require the hosted profile with shared PostgreSQL and S3 storage")
 	}
-	if c.JobConcurrency < 0 || c.JobConcurrency > 16 {
-		return errors.New("jobs concurrency must be between 1 and 16")
-	}
 	if c.JobConcurrency == 0 {
 		c.JobConcurrency = 1
 	}
-	_, err := hostedExecutableKinds(c.JobKinds)
+	if c.JobExportConcurrency == 0 {
+		c.JobExportConcurrency = 1
+	}
+	_, err := planHostedJobSlots(c.JobKinds, c.JobConcurrency, c.JobExportConcurrency)
 	return err
+}
+
+// Each selected kind owns its slots; there is no borrowing between kinds.
+type hostedJobSlots map[hostedJobKind]int
+
+func planHostedJobSlots(kinds []string, compact, export int) (hostedJobSlots, error) {
+	if compact < 1 || compact > 16 {
+		return nil, errors.New("jobs compaction concurrency must be between 1 and 16")
+	}
+	if export < 1 || export > 16 {
+		return nil, errors.New("jobs export concurrency must be between 1 and 16")
+	}
+	selected, err := hostedExecutableKinds(kinds)
+	if err != nil {
+		return nil, err
+	}
+	slots := make(hostedJobSlots, len(selected))
+	if selected[hostedJobCompact] {
+		slots[hostedJobCompact] = compact
+	}
+	if selected[hostedJobExport] {
+		slots[hostedJobExport] = export
+	}
+	return slots, nil
 }
 
 func hostedExecutableKinds(kinds []string) (map[hostedJobKind]bool, error) {

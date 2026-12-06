@@ -15,7 +15,7 @@ The generated file groups settings by purpose. Keep existing generated secrets w
 | Section | Common keys and purpose |
 | --- | --- |
 | Top level | `profile`, `roles` ([hosted roles](#hosted-background-job-roles)), `listen`, `bootstrap_token`, `allowed_origins`, `trusted_proxies`, `geoip_database` |
-| `jobs` | `kinds`, `concurrency`, `memory_mb`: hosted compaction runner settings. [Hosted roles](#hosted-background-job-roles) |
+| `jobs` | `kinds`, `concurrency`, `export_concurrency`, `memory_mb`: hosted background runner settings. [Hosted roles](#hosted-background-job-roles) |
 | `metrics` | `enabled`, `listen`: private Prometheus listener. Requires a checkout with [operator monitoring](observability.md). |
 | `acceptance` | `mode` confirms the acknowledgment policy. Standalone defaults to `"durable"`. Hosted requires explicit `"durable"` or `"buffered"` and supports `flush_interval` (30s durable or 2s buffered) and `flush_concurrency` (8 per worker). Hosted durable with the direct writer can opt in to `adaptive_flush` (default false), which shortens the timer when the worker has spare capacity. [Hosted flush settings](shared-deployment.md#tune-the-hosted-flush-timer). Hosted can also set [`live_writer` and `live_dedup_window`](shared-deployment.md#choose-the-hosted-live-writer). |
 | `storage` | `journal`, `control`, `ducklake`: standalone paths. Hosted durable admission requires a private persistent `journal` path per worker. Hosted also accepts a disposable `ducklake` path. |
@@ -56,14 +56,17 @@ When serving roles and jobs share a server, the server starts a separate process
 | --- | --- | --- |
 | `roles` | `PORCUPINE_ROLES` | `capture,query,jobs` |
 | `jobs.kinds` | `PORCUPINE_JOB_KINDS` | `compact,export` |
-| `jobs.concurrency` | `PORCUPINE_JOB_CONCURRENCY` | `1` (1–16 units per runner) |
+| `jobs.concurrency` | `PORCUPINE_JOB_CONCURRENCY` | `1` (1–16 compaction slots per runner) |
+| `jobs.export_concurrency` | `PORCUPINE_JOB_EXPORT_CONCURRENCY` | `1` (1–16 export slots per runner) |
 | `jobs.memory_mb` | `PORCUPINE_JOB_MEMORY_MB` | Derived from the worker's memory budget (192–512 MiB; accepted range 192–32768 MiB) |
 
-The JSON `roles` and `jobs.kinds` fields are arrays of strings. Environment variables use comma-separated lists. The memory setting bounds the colocated child, not the dedicated runner. Set the dedicated process's container or cgroup memory limit separately. Concurrency is per runner, not per fleet; increasing it adds parallel work, not a guaranteed increase in completed units. Jobs-only runners cap their separate Parquet range cache at the configured DuckLake engine memory limit. Exports and scheduled SQL-to-S3 windows share one output slot per runner. With the default concurrency of one, an active export also delays compaction on that runner. If both must progress concurrently, use separately sized runners with different job kinds, or measure a higher concurrency on a dedicated runner before adopting it.
+The JSON `roles` and `jobs.kinds` fields are arrays of strings. Environment variables use comma-separated lists. The memory setting bounds the colocated child, not the dedicated runner. Set the dedicated process's container or cgroup memory limit separately. The runner reserves separate compaction and export slots. Exports and scheduled SQL-to-S3 windows share the export slots; neither may borrow compaction slots, even when idle. With both kinds selected, the default is two slots in total (one of each). Previously, `jobs.concurrency` counted shared slots; it now counts compaction slots only. Each selected kind receives its own configured limit, and unselected kinds receive zero slots. This prevents queue-slot starvation, not contention for CPU, memory, storage or PostgreSQL. Increase concurrency only after measuring resource use and completed units.
+
+Jobs-only runners use independent engines and Parquet caches, with the cache capped at the configured engine memory limit. The colocated child further caps its range cache to one eighth of its effective memory allocation and reserves at most half of that allocation for the combined resident engine budgets, even when cgroup delegation is unavailable. A native compaction requiring a second engine can still back off if these memory reservations do not fit. Direct Parquet compaction uses its own bounded Go staging buffers instead. The child's RSS watchdog remains a fallback, not a hard limit on file pages charged to the parent cgroup.
 
 Standalone mode continues to run its existing in-process maintenance. Split roles and the job runner require the hosted profile. A hosted process without the capture role does not need a live journal. Keep the original durable journal attached to each capture worker on restart. Changing role placement does not change the acknowledgment mode.
 
-An instance administrator can inspect the queue with `porcupine get-job-backlog` (the `GET /api/v1/jobs/backlog` operator operation). The response includes pending and running units by kind, the age of the oldest pending unit, and the active file count per project. The response also lists live worker incarnations and their roles. [Private metrics](observability.md#hosted-background-jobs) expose queue and file counts sampled once per minute. Their sample timestamps indicate staleness.
+An instance administrator can inspect the queue with `porcupine get-job-backlog` (the `GET /api/v1/jobs/backlog` operator operation). The response includes configured slots and pending and running units by kind, the age of the oldest pending unit, and the active file count per project. The response also lists live worker incarnations and their roles. [Private metrics](observability.md#hosted-background-jobs) expose queue and file counts sampled once per minute. Their sample timestamps indicate staleness.
 
 ## Hosted worker memory
 

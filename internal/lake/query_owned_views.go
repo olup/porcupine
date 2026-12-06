@@ -59,7 +59,11 @@ func (p analyticalProject) bindQueryOwnedViewsWithStorage(ctx context.Context, c
 	}
 	useRanges := queryOwnedUseRanges(objects, s.queryParquet.maxBytes)
 	if rangeOnly {
-		if !queryOwnedExportWithinBudget(objects, s.Config.MemoryLimitMB) {
+		budgetMB := s.Config.MemoryLimitMB
+		if s.Config.HostedJobMemoryMB > 0 {
+			budgetMB = min(budgetMB, int(s.queryParquet.maxBytes>>20))
+		}
+		if !queryOwnedExportWithinBudget(objects, budgetMB) {
 			HostedQueryPhase(ctx, "export_owned_selection_budget", p.engineID)
 			return nil, errQueryOwnedExportBudget
 		}

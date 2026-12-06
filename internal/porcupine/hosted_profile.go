@@ -138,7 +138,14 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	if err := s.initializeUsage(ctx, c.Usage); err != nil {
 		return nil, err
 	}
-	h.incarnation, err = startHostedIncarnation(ctx, control, defaultHostedIncarnationTiming, c.Roles)
+	var slots hostedJobSlots
+	if c.Roles.Has(RoleJobs) {
+		slots, err = planHostedJobSlots(c.JobKinds, c.JobConcurrency, c.JobExportConcurrency)
+		if err != nil {
+			return nil, err
+		}
+	}
+	h.incarnation, err = startHostedIncarnation(ctx, control, defaultHostedIncarnationTiming, c.Roles, slots)
 	if err != nil {
 		return nil, err
 	}
@@ -285,7 +292,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		h.jobWorker = &hostedMaintenance{stop: stop, done: make(chan struct{})}
 		go func() {
 			defer close(h.jobWorker.done)
-			if err := s.RunHostedJobs(ctx, c.JobKinds, c.JobConcurrency, false, s.JobsShouldPause); err != nil && ctx.Err() == nil {
+			if err := s.RunHostedJobs(ctx, c.JobKinds, c.JobConcurrency, c.JobExportConcurrency, false, s.JobsShouldPause); err != nil && ctx.Err() == nil {
 				slog.Warn("hosted jobs runner stopped")
 			}
 		}()

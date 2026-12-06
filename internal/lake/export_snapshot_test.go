@@ -152,6 +152,16 @@ func TestRetainedExportRangeSelectionBudget(t *testing.T) {
 		t.Fatalf("oversized export reached the range reader: %v, %v", err, trace.phases)
 	}
 
+	// Even if the engine has room, a colocated export must not churn its
+	// smaller, separate range cache for an oversized retained selection.
+	store.Config.HostedJobMemoryMB = 512
+	store.queryParquet.maxBytes = 32 << 20
+	trace = queryOwnedRound7Trace{}
+	unbind, err = project.bindQueryOwnedExportViews(WithHostedQueryTrace(t.Context(), trace.mark), nil, nil, false)
+	if unbind != nil || !errors.Is(err, errQueryOwnedExportBudget) || !trace.has("export_owned_selection_budget") || trace.has("query_owned_range") {
+		t.Fatalf("selection above child cache reached range reader: %v, %v", err, trace.phases)
+	}
+
 	t.Run("safe default", func(t *testing.T) {
 		t.Parallel()
 		object := queryOwnedObject{path: "default.parquet", size: int64(DefaultHostedDuckLakeMemoryMB) << 20}

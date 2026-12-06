@@ -65,7 +65,10 @@ type DuckLakeConfig struct {
 	Encrypted bool
 	// Hosted selects the fenced history cleanup in CleanupHostedDue. The
 	// unfenced CleanupDue path never runs for a hosted store.
-	Hosted                 bool
+	Hosted bool
+	// HostedJobMemoryMB is the colocated child's total allocation, including
+	// when it has to share the serving process's cgroup. Zero uses the cgroup.
+	HostedJobMemoryMB      int
 	S3                     *DuckLakeS3Config
 	PostgresURL            string
 	SharedSourceID         string
@@ -103,6 +106,9 @@ func (c *DuckLakeConfig) ApplyResourceDefaults() error {
 	c.MaxOpenProjects = cmp.Or(c.MaxOpenProjects, open)
 	if c.MemoryLimitMB < 64 || c.MemoryLimitMB > 32768 || c.Threads < 1 || c.Threads > 4 || c.MaxOpenProjects < 1 || c.MaxOpenProjects > MaxDuckLakeOpenProjects {
 		return errors.New("invalid DuckLake resource configuration")
+	}
+	if c.HostedJobMemoryMB != 0 && (!c.Hosted || c.HostedJobMemoryMB < 192 || c.HostedJobMemoryMB > 32768) {
+		return errors.New("invalid hosted jobs memory allocation")
 	}
 	if c.QueryParquetCacheMB < DisableDuckLakeQueryParquetCache || c.QueryParquetCacheMB > MaxDuckLakeQueryParquetCacheMB {
 		return errors.New("invalid DuckLake query Parquet cache size")

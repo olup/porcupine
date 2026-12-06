@@ -31,12 +31,17 @@ func (s *Service) startHostedJobScheduler() *hostedMaintenance {
 		defer ticker.Stop()
 		var nextCompaction time.Time
 		for {
-			schedule, cancel := context.WithTimeout(ctx, 15*time.Second)
-			err := s.scheduleHostedOutputs(schedule)
+			var err error
 			if now := time.Now(); !now.Before(nextCompaction) {
-				err = errors.Join(err, s.enqueueDueHostedCompactions(schedule, s.clock()))
+				schedule, cancel := context.WithTimeout(ctx, 15*time.Second)
+				err = s.enqueueDueHostedCompactions(schedule, s.clock())
+				cancel()
 				nextCompaction = now.Add(hostedJobScheduleEvery)
 			}
+			// Output reconciliation must not use up the compaction planner's
+			// deadline. Both planners get their own bounded metadata call.
+			schedule, cancel := context.WithTimeout(ctx, 15*time.Second)
+			err = errors.Join(err, s.scheduleHostedOutputs(schedule))
 			cancel()
 			if err != nil && ctx.Err() == nil {
 				slog.Warn("hosted job scheduling deferred", "error_code", hostedMaintenanceErrorCode(err))
@@ -54,49 +59,50 @@ func (s *Service) startHostedJobScheduler() *hostedMaintenance {
 // RunHostedJobs consumes only jobs of the selected kinds. In untilIdle mode
 // each slot exits when no eligible unit is immediately claimable, rather
 // than waiting indefinitely for delayed retries or other runners' leases.
-func (s *Service) RunHostedJobs(ctx context.Context, kinds []string, concurrency int, untilIdle bool, paused func() bool) error {
+func (s *Service) RunHostedJobs(ctx context.Context, kinds []string, compactConcurrency, exportConcurrency int, untilIdle bool, paused func() bool) error {
 	if !s.roles.Has(RoleJobs) {
 		return errors.New("jobs role disabled")
 	}
 	if s.hosted == nil || s.hosted.incarnation == nil || s.hosted.flusher == nil {
 		return errors.New("hosted job execution requires a hosted runtime")
 	}
-	if concurrency < 1 || concurrency > 16 {
-		return errors.New("hosted job concurrency must be between 1 and 16")
-	}
-	selected, err := hostedExecutableKinds(kinds)
+	slots, err := planHostedJobSlots(kinds, compactConcurrency, exportConcurrency)
 	if err != nil {
 		return err
 	}
 	if untilIdle {
 		schedule, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		if selected[hostedJobCompact] {
+		if slots[hostedJobCompact] > 0 {
 			if err := s.enqueueDueHostedCompactions(schedule, s.clock()); err != nil {
 				return err
 			}
 		}
-		if selected[hostedJobExport] {
+		if slots[hostedJobExport] > 0 {
 			if err := s.scheduleHostedOutputs(schedule); err != nil {
 				return err
 			}
 		}
 	}
 	queue := hostedJobQueue{control: s.control}
+	return runHostedJobSlots(ctx, slots, func(ctx context.Context, kind hostedJobKind) error {
+		return s.runHostedJobSlot(ctx, queue, kind, untilIdle, paused)
+	})
+}
+
+// Bind every worker to exactly one kind for its entire lifetime, even while
+// another kind's queue is empty. A long output never claims a compact slot.
+func runHostedJobSlots(ctx context.Context, slots hostedJobSlots, run func(context.Context, hostedJobKind) error) error {
 	workers, ctx := errgroup.WithContext(ctx)
-	// Exports and scheduled pipelines share a single local output slot. The
-	// remaining slots can compact concurrently without competing for output
-	// worker state or interactive query permits.
-	outputSlot := make(chan struct{}, 1)
-	for range concurrency {
-		workers.Go(func() error {
-			return s.runHostedJobSlot(ctx, queue, selected, outputSlot, untilIdle, paused)
-		})
+	for kind, count := range slots {
+		for range count {
+			workers.Go(func() error { return run(ctx, kind) })
+		}
 	}
 	return workers.Wait()
 }
 
-func (s *Service) runHostedJobSlot(ctx context.Context, queue hostedJobQueue, selected map[hostedJobKind]bool, outputSlot chan struct{}, untilIdle bool, paused func() bool) error {
+func (s *Service) runHostedJobSlot(ctx context.Context, queue hostedJobQueue, kind hostedJobKind, untilIdle bool, paused func() bool) error {
 	inc := s.hosted.incarnation
 	for ctx.Err() == nil {
 		// Dedicated runners do not run the live recovery loop. Retry any
@@ -112,44 +118,45 @@ func (s *Service) runHostedJobSlot(ctx context.Context, queue hostedJobQueue, se
 		}
 
 		owner, err := inc.current()
-		if err == nil && selected[hostedJobExport] {
-			select {
-			case outputSlot <- struct{}{}:
+		var job lakeapi.HostedCompactionJob
+		var claimed bool
+		if err == nil {
+			switch kind {
+			case hostedJobExport:
+				var output hostedJob
 				claimCtx, stop := context.WithTimeout(ctx, hostedActivityControlTimeout)
-				output, claimed, claimErr := queue.claim(claimCtx, hostedJobExport, owner, hostedJobLease)
+				output, claimed, err = queue.claim(claimCtx, hostedJobExport, owner, hostedJobLease)
 				stop()
 				if s.metrics != nil {
 					outcome := "empty"
-					if claimErr != nil {
+					if err != nil {
 						outcome = "error"
 					} else if claimed {
 						outcome = "claimed"
 					}
-					s.metrics.Add("porcupine_jobs_claims_total", 1, observability.Label{Name: "kind", Value: string(hostedJobExport)}, observability.Label{Name: "outcome", Value: outcome})
+					s.metrics.Add("porcupine_jobs_claims_total", 1, observability.Label{Name: "kind", Value: string(kind)}, observability.Label{Name: "outcome", Value: outcome})
 				}
-				if claimed {
+				if err == nil && claimed {
 					s.runClaimedHostedOutput(ctx, queue, output)
-				}
-				<-outputSlot
-				if claimed {
 					continue
 				}
-				err = claimErr
-			default:
-			}
-		}
-		var job lakeapi.HostedCompactionJob
-		var claimed bool
-		if err == nil && selected[hostedJobCompact] {
-			claimCtx, cancel := context.WithTimeout(ctx, hostedActivityControlTimeout)
-			job, claimed, err = s.hosted.native.ClaimHostedCompactionJob(claimCtx, owner, hostedJobLease)
-			cancel()
-			if s.metrics != nil {
-				outcome := job.ClaimOutcome()
-				if err != nil {
-					outcome = "error"
+			case hostedJobCompact:
+				claimCtx, stop := context.WithTimeout(ctx, hostedActivityControlTimeout)
+				job, claimed, err = s.hosted.native.ClaimHostedCompactionJob(claimCtx, owner, hostedJobLease)
+				stop()
+				if s.metrics != nil {
+					outcome := job.ClaimOutcome()
+					if err != nil {
+						outcome = "error"
+					}
+					s.metrics.Add("porcupine_jobs_claims_total", 1, observability.Label{Name: "kind", Value: string(kind)}, observability.Label{Name: "outcome", Value: outcome})
 				}
-				s.metrics.Add("porcupine_jobs_claims_total", 1, observability.Label{Name: "kind", Value: string(hostedJobCompact)}, observability.Label{Name: "outcome", Value: outcome})
+				if err == nil && claimed {
+					s.runClaimedHostedJob(ctx, queue, job)
+					continue
+				}
+			default:
+				return errors.New("unsupported hosted job kind")
 			}
 		}
 		if err != nil {
@@ -167,9 +174,6 @@ func (s *Service) runHostedJobSlot(ctx context.Context, queue hostedJobQueue, se
 				return err
 			}
 			slog.Warn("hosted job claim deferred", "error_code", hostedMaintenanceErrorCode(err))
-		} else if claimed {
-			s.runClaimedHostedJob(ctx, queue, job)
-			continue
 		} else if untilIdle {
 			return nil
 		}

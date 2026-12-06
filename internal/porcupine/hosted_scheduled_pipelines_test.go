@@ -103,7 +103,7 @@ FOR EACH ROW WHEN (new.state='succeeded') EXECUTE FUNCTION test_schedule_commit_
 	// The capture/query workers run their normal loops: neither has permission
 	// to execute the queued window. The dedicated runner claims it instead.
 	for _, s := range []*Service{a, b} {
-		if s.hosted.jobWorker != nil || s.RunHostedJobs(ctx, []string{"export"}, 1, true, nil) == nil {
+		if s.hosted.jobWorker != nil || s.RunHostedJobs(ctx, []string{"export"}, 1, 1, true, nil) == nil {
 			t.Fatal("non-jobs role allowed scheduled work")
 		}
 	}
@@ -128,7 +128,7 @@ FOR EACH ROW WHEN (new.state='succeeded') EXECUTE FUNCTION test_schedule_commit_
 	if err != nil || len(beforeRuns.Runs) != 0 {
 		t.Fatalf("non-jobs worker started scheduled query: %+v %v", beforeRuns, err)
 	}
-	if err := first.RunHostedJobs(ctx, []string{"export"}, 1, true, nil); err != nil {
+	if err := first.RunHostedJobs(ctx, []string{"export"}, 1, 1, true, nil); err != nil {
 		t.Fatal("first jobs worker", err)
 	}
 	runs, err := b.pipelines.Runs(ctx, scope, p.ID, 10, 0)
@@ -155,7 +155,7 @@ UPDATE hosted_jobs SET available_at=clock_timestamp()-interval '1 second' WHERE 
 	if _, err := a.pipelines.SetState(ctx, scope, p.ID, "paused"); err != nil {
 		t.Fatal(err)
 	}
-	if err := second.RunHostedJobs(ctx, []string{"export"}, 1, true, nil); err != nil {
+	if err := second.RunHostedJobs(ctx, []string{"export"}, 1, 1, true, nil); err != nil {
 		t.Fatal("paused jobs worker", err)
 	}
 	paused, err := a.pipelines.Run(ctx, scope, p.ID, id)
@@ -171,7 +171,7 @@ UPDATE hosted_jobs SET available_at=clock_timestamp()-interval '1 second' WHERE 
 	if _, err = a.control.ExecContext(ctx, `UPDATE hosted_jobs SET available_at=clock_timestamp()-interval '1 second' WHERE kind='export' AND state='pending'`); err != nil {
 		t.Fatal(err)
 	}
-	if err := second.RunHostedJobs(ctx, []string{"export"}, 1, true, nil); err != nil {
+	if err := second.RunHostedJobs(ctx, []string{"export"}, 1, 1, true, nil); err != nil {
 		t.Fatal("cold jobs worker", err)
 	}
 	run, err := a.pipelines.Run(ctx, scope, p.ID, id)

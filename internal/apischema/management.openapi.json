@@ -3454,6 +3454,11 @@
       "JobKindBacklog": {
         "additionalProperties": false,
         "properties": {
+          "configured_slots": {
+            "description": "Configured dedicated slots advertised by unexpired worker incarnations. Excludes older workers that did not advertise per-kind capacity; may be paused or busy.",
+            "format": "int64",
+            "type": "integer"
+          },
           "kind": {
             "description": "Background job kind. The jobs role executes compact and export units.",
             "type": "string"
@@ -3476,6 +3481,7 @@
         },
         "required": [
           "kind",
+          "configured_slots",
           "pending",
           "running",
           "oldest_pending_seconds"

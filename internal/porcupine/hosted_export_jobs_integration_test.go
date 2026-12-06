@@ -107,7 +107,7 @@ VALUES ('interrupted-export-runner','jobs',clock_timestamp()+interval '1 minute'
 		t.Fatal(err)
 	}
 	for _, s := range []*Service{capture, query} {
-		if s.hosted.jobWorker != nil || s.RunHostedJobs(ctx, []string{"export"}, 1, true, nil) == nil {
+		if s.hosted.jobWorker != nil || s.RunHostedJobs(ctx, []string{"export"}, 1, 1, true, nil) == nil {
 			t.Fatal("capture/query-only service could run export jobs")
 		}
 	}
@@ -162,7 +162,7 @@ VALUES ('interrupted-export-runner','jobs',clock_timestamp()+interval '1 minute'
 		}
 	}
 	destination.mu.Unlock()
-	if err := jobs.RunHostedJobs(ctx, []string{"export"}, 1, true, nil); err != nil {
+	if err := jobs.RunHostedJobs(ctx, []string{"export"}, 1, 1, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	one := assertDomain(p1, success1, output.ExportSucceeded, 1)

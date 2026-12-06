@@ -205,6 +205,7 @@ func hostedJobTransition(result sql.Result, err error) error {
 
 type hostedJobBacklog struct {
 	Kind            hostedJobKind
+	ConfiguredSlots int64
 	Pending         int64
 	Running         int64
 	OldestPendingAt time.Time
@@ -218,10 +219,14 @@ func (q hostedJobQueue) backlog(ctx context.Context) ([]hostedJobBacklog, error)
  SELECT kind,count(*) FILTER(WHERE pending) AS pending,
  count(*) FILTER(WHERE NOT pending) AS running,min(created_at) FILTER(WHERE pending) AS oldest
  FROM units GROUP BY kind
+), slots AS (
+ SELECT coalesce(sum(compact_slots),0) AS compact,coalesce(sum(export_slots),0) AS export
+ FROM hosted_worker_incarnations WHERE expires_at>statement_timestamp()
 )
-SELECT kinds.kind,coalesce(t.pending,0),coalesce(t.running,0),t.oldest
+SELECT kinds.kind,case kinds.kind when 'compact' then slots.compact when 'export' then slots.export else 0 end,
+ coalesce(t.pending,0),coalesce(t.running,0),t.oldest
 FROM (VALUES ('compact'),('import'),('export'),('backfill'),('cleanup')) AS kinds(kind)
-LEFT JOIN totals t ON t.kind=kinds.kind ORDER BY kinds.kind`)
+LEFT JOIN totals t ON t.kind=kinds.kind CROSS JOIN slots ORDER BY kinds.kind`)
 	if err != nil {
 		return nil, err
 	}
@@ -230,7 +235,7 @@ LEFT JOIN totals t ON t.kind=kinds.kind ORDER BY kinds.kind`)
 	for rows.Next() {
 		var entry hostedJobBacklog
 		var oldest sql.NullTime
-		if err := rows.Scan(&entry.Kind, &entry.Pending, &entry.Running, &oldest); err != nil {
+		if err := rows.Scan(&entry.Kind, &entry.ConfiguredSlots, &entry.Pending, &entry.Running, &oldest); err != nil {
 			return nil, err
 		}
 		entry.OldestPendingAt = oldest.Time

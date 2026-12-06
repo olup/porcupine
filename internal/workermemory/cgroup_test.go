@@ -53,3 +53,21 @@ func TestDetectWorkerMemoryLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestCappedWorkerAllocationsKeepPhysicalPressureLimit(t *testing.T) {
+	t.Parallel()
+	parent := detect(fstest.MapFS{
+		"proc/self/cgroup":         {Data: []byte("0::/\n")},
+		"sys/fs/cgroup/memory.max": {Data: []byte("2147483648\n")},
+	})
+	child := parent.Capped(512 << 20)
+	if child.EngineBytes() != 256<<20 || child.GoBytes() != (512<<20)*3/10 || child.FlushBytes() != 32<<20 || child.QueueBytes() != 64<<20 {
+		t.Fatalf("child allocations: %+v", child)
+	}
+	if child.limit != parent.limit || child.group != parent.group || child.current != parent.current {
+		t.Fatalf("child pressure measurement changed: parent %+v child %+v", parent, child)
+	}
+	if parent.EngineBytes() != 1<<30 || child.Capped(2<<30).EngineBytes() != child.EngineBytes() || child.Capped(256<<20).EngineBytes() != 128<<20 {
+		t.Fatal("allocation cap expanded an existing budget")
+	}
+}
