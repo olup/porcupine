@@ -136,6 +136,58 @@ func TestConfigDuckLakeTypedProperties(t *testing.T) {
 	}
 }
 
+func TestConfigDuckLakeExperimentalPersonBuckets(t *testing.T) {
+	const key = "PORCUPINE_DUCKLAKE_EXPERIMENTAL_PERSON_BUCKETS"
+	for _, tc := range []struct {
+		name, body, env string
+		want            bool
+	}{
+		{"default", `{}`, "", false},
+		{"JSON true", `{"ducklake":{"experimental_person_buckets":true}}`, "", true},
+		{"JSON false", `{"ducklake":{"experimental_person_buckets":false}}`, "", false},
+		{"environment true", `{"ducklake":{"experimental_person_buckets":false}}`, "true", true},
+		{"environment false", `{"ducklake":{"experimental_person_buckets":true}}`, "false", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(key, tc.env)
+			if tc.env == "" {
+				if err := os.Unsetenv(key); err != nil {
+					t.Fatal(err)
+				}
+			}
+			path := filepath.Join(t.TempDir(), "porcupine.json")
+			if err := os.WriteFile(path, []byte(tc.body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			settings, err := loadSettings(path, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			config, err := settings.analyticsConfiguration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := config.ExperimentalPersonBuckets; got != tc.want {
+				t.Fatalf("experimental person buckets = %t, want %t", got, tc.want)
+			}
+		})
+	}
+	t.Run("invalid environment", func(t *testing.T) {
+		t.Setenv(key, "not-a-bool")
+		path := filepath.Join(t.TempDir(), "porcupine.json")
+		if err := os.WriteFile(path, []byte(`{}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		settings, err := loadSettings(path, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = settings.analyticsConfiguration(); err == nil || !strings.Contains(err.Error(), key) {
+			t.Fatalf("expected invalid setting error, got %v", err)
+		}
+	})
+}
+
 func TestConfigDuckLakeEncryption(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

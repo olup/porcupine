@@ -86,8 +86,11 @@ Hosted compaction can store frequent event properties in additional VARCHAR colu
 | --- | --- | --- | --- |
 | `typed_property_min_share` | `PORCUPINE_DUCKLAKE_TYPED_PROPERTY_MIN_SHARE` | 0.01 (1%) | Greater than 0, at most 1 |
 | `typed_property_max_columns` | `PORCUPINE_DUCKLAKE_TYPED_PROPERTY_MAX_COLUMNS` | 50 | Integer 0 through 100; 0 disables new typed columns |
+| `experimental_person_buckets` | `PORCUPINE_DUCKLAKE_EXPERIMENTAL_PERSON_BUCKETS` | false | Boolean; experimental closed-period layout |
 
 The minimum share expresses the fraction of event rows in a project-scoped compaction unit in which a property key must occur to qualify. The cap limits the number of qualifying keys stored as extra columns. The original JSON remains available for all properties, including those that do not qualify.
+
+The experimental person bucket option changes newly compacted closed-period files to sort by event, person bucket, and occurrence time. It remains disabled by default pending measurement. Existing files and the public SQL relations are unchanged.
 
 ## Import source storage
 

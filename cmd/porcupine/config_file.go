@@ -70,28 +70,29 @@ type FileConfig struct {
 		MaxSnapshotBytes *int64 `json:"max_snapshot_bytes,omitempty" env:"PORCUPINE_USAGE_MAX_SNAPSHOT_BYTES"`
 	} `json:"usage"`
 	DuckLake struct {
-		Encrypted               *bool        `json:"encrypted,omitempty" env:"PORCUPINE_DUCKLAKE_ENCRYPTED"`
-		MemoryMB                *int         `json:"memory_mb,omitempty" env:"PORCUPINE_DUCKLAKE_MEMORY_MB"`
-		Threads                 *int         `json:"threads,omitempty" env:"PORCUPINE_DUCKLAKE_THREADS"`
-		MaxOpenProjects         *int         `json:"max_open_projects,omitempty" env:"PORCUPINE_DUCKLAKE_MAX_OPEN_PROJECTS"`
-		QueryParquetCacheMB     *int         `json:"query_parquet_cache_mb,omitempty" env:"PORCUPINE_DUCKLAKE_QUERY_PARQUET_CACHE_MB"`
-		QueryOwnedMetadata      *bool        `json:"query_owned_metadata,omitempty" env:"PORCUPINE_DUCKLAKE_QUERY_OWNED_METADATA"`
-		TypedPropertyMinShare   *float64     `json:"typed_property_min_share,omitempty" env:"PORCUPINE_DUCKLAKE_TYPED_PROPERTY_MIN_SHARE"`
-		TypedPropertyMaxColumns *int         `json:"typed_property_max_columns,omitempty" env:"PORCUPINE_DUCKLAKE_TYPED_PROPERTY_MAX_COLUMNS"`
-		MetadataTimeoutSeconds  *int         `json:"metadata_timeout_seconds,omitempty" env:"PORCUPINE_DUCKLAKE_METADATA_TIMEOUT_SECONDS"`
-		PostgresURL             string       `json:"postgres_url,omitempty" env:"PORCUPINE_DUCKLAKE_POSTGRES_URL" secret:"true"`
-		PostgresURLFile         string       `json:"postgres_url_file,omitempty" env:"PORCUPINE_DUCKLAKE_POSTGRES_URL_FILE" secret:"true"`
-		MaintenanceInterval     string       `json:"maintenance_interval,omitempty" env:"PORCUPINE_DUCKLAKE_MAINTENANCE_INTERVAL"`
-		CleanupEnabled          *bool        `json:"cleanup_enabled,omitempty" env:"PORCUPINE_DUCKLAKE_CLEANUP_ENABLED"`
-		SnapshotRetention       string       `json:"snapshot_retention,omitempty" env:"PORCUPINE_DUCKLAKE_SNAPSHOT_RETENTION"`
-		CleanupGrace            string       `json:"cleanup_grace,omitempty" env:"PORCUPINE_DUCKLAKE_CLEANUP_GRACE"`
-		CleanupInterval         string       `json:"cleanup_interval,omitempty" env:"PORCUPINE_DUCKLAKE_CLEANUP_INTERVAL"`
-		RestoreWindow           string       `json:"restore_window,omitempty" env:"PORCUPINE_DUCKLAKE_RESTORE_WINDOW"`
-		RestoreFloor            string       `json:"restore_floor,omitempty" env:"PORCUPINE_DUCKLAKE_RESTORE_FLOOR"`
-		RestoreFloorFile        string       `json:"restore_floor_file,omitempty" env:"PORCUPINE_DUCKLAKE_RESTORE_FLOOR_FILE"`
-		RestoreMaxReaderTime    string       `json:"restore_max_reader_time,omitempty" env:"PORCUPINE_DUCKLAKE_RESTORE_MAX_READER_TIME"`
-		RestoreSafetyMargin     string       `json:"restore_safety_margin,omitempty" env:"PORCUPINE_DUCKLAKE_RESTORE_SAFETY_MARGIN"`
-		S3                      S3FileConfig `json:"s3" envprefix:"PORCUPINE_DUCKLAKE_S3_"`
+		Encrypted                 *bool        `json:"encrypted,omitempty" env:"PORCUPINE_DUCKLAKE_ENCRYPTED"`
+		MemoryMB                  *int         `json:"memory_mb,omitempty" env:"PORCUPINE_DUCKLAKE_MEMORY_MB"`
+		Threads                   *int         `json:"threads,omitempty" env:"PORCUPINE_DUCKLAKE_THREADS"`
+		MaxOpenProjects           *int         `json:"max_open_projects,omitempty" env:"PORCUPINE_DUCKLAKE_MAX_OPEN_PROJECTS"`
+		QueryParquetCacheMB       *int         `json:"query_parquet_cache_mb,omitempty" env:"PORCUPINE_DUCKLAKE_QUERY_PARQUET_CACHE_MB"`
+		QueryOwnedMetadata        *bool        `json:"query_owned_metadata,omitempty" env:"PORCUPINE_DUCKLAKE_QUERY_OWNED_METADATA"`
+		TypedPropertyMinShare     *float64     `json:"typed_property_min_share,omitempty" env:"PORCUPINE_DUCKLAKE_TYPED_PROPERTY_MIN_SHARE"`
+		TypedPropertyMaxColumns   *int         `json:"typed_property_max_columns,omitempty" env:"PORCUPINE_DUCKLAKE_TYPED_PROPERTY_MAX_COLUMNS"`
+		ExperimentalPersonBuckets *bool        `json:"experimental_person_buckets,omitempty" env:"PORCUPINE_DUCKLAKE_EXPERIMENTAL_PERSON_BUCKETS"`
+		MetadataTimeoutSeconds    *int         `json:"metadata_timeout_seconds,omitempty" env:"PORCUPINE_DUCKLAKE_METADATA_TIMEOUT_SECONDS"`
+		PostgresURL               string       `json:"postgres_url,omitempty" env:"PORCUPINE_DUCKLAKE_POSTGRES_URL" secret:"true"`
+		PostgresURLFile           string       `json:"postgres_url_file,omitempty" env:"PORCUPINE_DUCKLAKE_POSTGRES_URL_FILE" secret:"true"`
+		MaintenanceInterval       string       `json:"maintenance_interval,omitempty" env:"PORCUPINE_DUCKLAKE_MAINTENANCE_INTERVAL"`
+		CleanupEnabled            *bool        `json:"cleanup_enabled,omitempty" env:"PORCUPINE_DUCKLAKE_CLEANUP_ENABLED"`
+		SnapshotRetention         string       `json:"snapshot_retention,omitempty" env:"PORCUPINE_DUCKLAKE_SNAPSHOT_RETENTION"`
+		CleanupGrace              string       `json:"cleanup_grace,omitempty" env:"PORCUPINE_DUCKLAKE_CLEANUP_GRACE"`
+		CleanupInterval           string       `json:"cleanup_interval,omitempty" env:"PORCUPINE_DUCKLAKE_CLEANUP_INTERVAL"`
+		RestoreWindow             string       `json:"restore_window,omitempty" env:"PORCUPINE_DUCKLAKE_RESTORE_WINDOW"`
+		RestoreFloor              string       `json:"restore_floor,omitempty" env:"PORCUPINE_DUCKLAKE_RESTORE_FLOOR"`
+		RestoreFloorFile          string       `json:"restore_floor_file,omitempty" env:"PORCUPINE_DUCKLAKE_RESTORE_FLOOR_FILE"`
+		RestoreMaxReaderTime      string       `json:"restore_max_reader_time,omitempty" env:"PORCUPINE_DUCKLAKE_RESTORE_MAX_READER_TIME"`
+		RestoreSafetyMargin       string       `json:"restore_safety_margin,omitempty" env:"PORCUPINE_DUCKLAKE_RESTORE_SAFETY_MARGIN"`
+		S3                        S3FileConfig `json:"s3" envprefix:"PORCUPINE_DUCKLAKE_S3_"`
 	} `json:"ducklake"`
 	OAuth struct {
 		Issuer                   string `json:"issuer,omitempty" env:"PORCUPINE_OAUTH_ISSUER"`
