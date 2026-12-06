@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/olup/porcupine/internal/acceptance"
 )
 
 func TestProjectQueueLimitsIsolateLiveAdmission(t *testing.T) {
@@ -144,7 +146,7 @@ INSERT INTO events(project_id,uuid,event,distinct_id,properties,timestamp,receiv
 			t.Fatal(err)
 		}
 		var actualBytes int64
-		if err := db.QueryRow(`SELECT COALESCE(sum(`+queueByteExpression("")+`),0) FROM events WHERE delivered=0 AND project_id=?`, id).Scan(&actualBytes); err != nil {
+		if err := db.QueryRow(`SELECT COALESCE(sum(`+acceptance.SQLiteQueueByteExpression()+`),0) FROM events WHERE delivered=0 AND project_id=?`, id).Scan(&actualBytes); err != nil {
 			t.Fatal(err)
 		}
 		if count != expected || bytes != actualBytes {

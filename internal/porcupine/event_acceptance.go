@@ -23,7 +23,7 @@ import (
 type eventRules struct {
 	usage             *usage.Recorder
 	receipts          *acceptance.SQLiteReceipts
-	statements        *journalStatements
+	statements        *acceptance.SQLiteJournalStatements
 	clock             func() time.Time
 	queueMax          int
 	queueMaxBytes     int64
@@ -127,7 +127,7 @@ func (*durableAcceptance) Durability() acceptance.Durability { return acceptance
 
 func (a *durableAcceptance) Accept(ctx context.Context, batch acceptance.Batch, peer acceptance.Peer, withReceipts bool) (acceptance.Result, error) {
 	if a.rules == nil || a.rules.statements == nil {
-		return nil, errJournalStatementsUnavailable
+		return nil, acceptance.ErrJournalStatementsUnavailable
 	}
 	uuids := make([]string, 0, len(batch.Events))
 	for _, input := range batch.Events {
@@ -182,7 +182,7 @@ func (a *durableAcceptance) Accept(ctx context.Context, batch acceptance.Batch, 
 	var webhookEvents []eventapi.Event
 	for _, input := range batch.Events {
 		e := input.Event
-		exists, lookupErr := a.rules.statements.hasLocalReceipt(ctx, tx, batch.ProjectID, e.UUID)
+		exists, lookupErr := a.rules.statements.HasLocalReceipt(ctx, tx, batch.ProjectID, e.UUID)
 		if lookupErr != nil {
 			return nil, &acceptance.Failure{Message: "storage unavailable"}
 		}
@@ -221,11 +221,11 @@ func (a *durableAcceptance) Accept(ctx context.Context, batch acceptance.Batch, 
 			// the canonical snapshot after validation, without redundant raw inputs.
 			e.DistinctID, e.Properties = "", json.RawMessage(`{}`)
 		}
-		size := queueEventBytes(e)
+		size := acceptance.SQLiteQueueEventBytes(e, encodeIngestionMetadata(e))
 		if err := room.check(int64(accepted)+1, acceptedBytes+size); err != nil {
 			return nil, err
 		}
-		e.ID, err = a.rules.statements.insertAcceptedEvent(ctx, tx, e)
+		e.ID, err = a.rules.statements.InsertAcceptedEvent(ctx, tx, e, encodeIngestionMetadata(e))
 		if err != nil {
 			return nil, &acceptance.Failure{Message: "storage unavailable"}
 		}
@@ -239,7 +239,7 @@ func (a *durableAcceptance) Accept(ctx context.Context, batch acceptance.Batch, 
 			if ignored {
 				identityIgnored++
 			}
-			size = queueEventBytes(e)
+			size = acceptance.SQLiteQueueEventBytes(e, encodeIngestionMetadata(e))
 			if err := room.check(int64(accepted)+1, acceptedBytes+size); err != nil {
 				return nil, err
 			}

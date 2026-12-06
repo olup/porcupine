@@ -30,6 +30,7 @@ import (
 	"github.com/olup/porcupine/internal/apierr"
 	"github.com/olup/porcupine/internal/auth"
 	"github.com/olup/porcupine/internal/catalog"
+	controlapi "github.com/olup/porcupine/internal/control"
 	"github.com/olup/porcupine/internal/featureflags"
 	ingestfmt "github.com/olup/porcupine/internal/ingest"
 	lakeapi "github.com/olup/porcupine/internal/lake"
@@ -313,7 +314,7 @@ func open(c Config, buffer acceptance.BufferConfig) (*Service, error) {
 		db.Close()
 		return nil, err
 	}
-	if err := validateLocalDatabasePaths(c.DBPath, c.ControlDBPath); err != nil {
+	if err := controlapi.ValidateLocalDatabasePaths(c.DBPath, c.ControlDBPath); err != nil {
 		control.Close()
 		db.Close()
 		return nil, err
@@ -346,7 +347,7 @@ func open(c Config, buffer acceptance.BufferConfig) (*Service, error) {
 	if err := s.initializeImportSource(context.Background(), c); err != nil {
 		return fail(err)
 	}
-	s.eventRules.statements, err = prepareJournalStatements(context.Background(), db)
+	s.eventRules.statements, err = acceptance.PrepareSQLiteJournalStatements(context.Background(), db)
 	if err != nil {
 		return fail(err)
 	}
@@ -369,7 +370,7 @@ func open(c Config, buffer acceptance.BufferConfig) (*Service, error) {
 	if err != nil {
 		return fail(err)
 	}
-	if err := s.initializeQueueUsage(context.Background()); err != nil {
+	if err := acceptance.InitializeSQLiteQueueUsage(context.Background(), db); err != nil {
 		return fail(err)
 	}
 	tx, err := db.Begin()
@@ -405,7 +406,7 @@ func open(c Config, buffer acceptance.BufferConfig) (*Service, error) {
 	if err = tx.Commit(); err != nil {
 		return txFail(err)
 	}
-	if err := s.bindLocalControl(context.Background()); err != nil {
+	if err := controlapi.BindLocalJournal(context.Background(), s.db, s.control); err != nil {
 		return fail(err)
 	}
 	s.eventRules.prepareAcceptance = s.prepareLocalAcceptance

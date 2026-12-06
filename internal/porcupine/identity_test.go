@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/olup/porcupine/internal/acceptance"
 	"github.com/olup/porcupine/internal/output"
 
 	ingestfmt "github.com/olup/porcupine/internal/ingest"
@@ -420,7 +421,7 @@ func TestIdentityControlsDiscardRawInputsBeforeSQLitePersistence(t *testing.T) {
 		t.Fatal("discarded control changed approved profile")
 	}
 	var actual int64
-	if err := s.db.QueryRow(`SELECT sum(` + queueByteExpression("") + `) FROM events`).Scan(&actual); err != nil {
+	if err := s.db.QueryRow(`SELECT sum(` + acceptance.SQLiteQueueByteExpression() + `) FROM events`).Scan(&actual); err != nil {
 		t.Fatal(err)
 	}
 	if count, stored := queueUsage(t, s); count != 3 || stored != actual || stored > s.queueMaxBytes {

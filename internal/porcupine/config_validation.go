@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/olup/porcupine/internal/auth"
+	controlapi "github.com/olup/porcupine/internal/control"
 	"github.com/olup/porcupine/internal/exportstore"
 	lakeapi "github.com/olup/porcupine/internal/lake"
 	"github.com/olup/porcupine/internal/output"
@@ -70,7 +71,7 @@ func validateConfig(c *Config) error {
 		if c.ControlDBPath == "" {
 			c.ControlDBPath = localControlPath(c.DBPath)
 		}
-		if err := validateLocalDatabasePaths(c.DBPath, c.ControlDBPath); err != nil {
+		if err := controlapi.ValidateLocalDatabasePaths(c.DBPath, c.ControlDBPath); err != nil {
 			return err
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/olup/porcupine/internal/acceptance"
 	ingestfmt "github.com/olup/porcupine/internal/ingest"
 	lakeapi "github.com/olup/porcupine/internal/lake"
 )
@@ -109,7 +110,7 @@ func TestNormalizedMetadataPersistsWithoutChangingBusinessProperties(t *testing.
 		t.Fatal("queued delivery lost immutable provenance", err)
 	}
 	var actual int64
-	s.db.QueryRow(`SELECT sum(` + queueByteExpression("") + `) FROM events`).Scan(&actual)
+	s.db.QueryRow(`SELECT sum(` + acceptance.SQLiteQueueByteExpression() + `) FROM events`).Scan(&actual)
 	if count, bytes := queueUsage(t, s); count != 1 || bytes != actual {
 		t.Fatal("private provenance is not included in queue capacity")
 	}
