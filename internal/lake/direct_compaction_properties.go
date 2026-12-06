@@ -48,7 +48,7 @@ func directTypedPropertySuffix(keys []string) string {
 func directCompactionFilename(name string) (int, []string) {
 	name = path.Base(name)
 	const uuidPrefix = "ducklake-"
-	const uuidEnd = len(uuidPrefix) + 36
+	uuidEnd := len(uuidPrefix) + 36
 	if len(name) > directTypedPropertyPathLimit || len(name) < uuidEnd ||
 		!strings.HasPrefix(name, uuidPrefix) {
 		return 0, nil
@@ -56,6 +56,15 @@ func directCompactionFilename(name string) (int, []string) {
 	id, err := uuid.Parse(name[len(uuidPrefix):uuidEnd])
 	if err != nil || id.String() != name[len(uuidPrefix):uuidEnd] || id.Version() != 7 || id.Variant() != uuid.RFC4122 {
 		return 0, nil
+	}
+	// A claimed compaction reserves its first UUID before any object
+	// operation; the second UUID identifies each immutable output.
+	if len(name) >= uuidEnd+37 && name[uuidEnd] == '-' {
+		next := name[uuidEnd+1 : uuidEnd+37]
+		id, err := uuid.Parse(next)
+		if err == nil && id.String() == next && id.Version() == 7 && id.Variant() == uuid.RFC4122 {
+			uuidEnd += 37
+		}
 	}
 	for tier := 1; tier <= 4; tier++ {
 		marker, ok := strings.CutSuffix(name[uuidEnd:], fmt.Sprintf("-period-%d.parquet", tier))
@@ -104,8 +113,12 @@ func validDirectTypedPropertyKey(key string) bool {
 	return len(key) > 0 && len(key) <= directTypedPropertyPathLimit && utf8.ValidString(key) && !strings.ContainsRune(key, 0)
 }
 
-func (c *directCatalog) fitDirectPropertyKeys(table *directTable, partitions []string, suffix string, keys []string) []string {
-	base, err := c.objectURI(table.path, "year="+partitions[0]+"/month="+partitions[1]+"/ducklake-00000000-0000-0000-0000-000000000000"+suffix, true)
+func (c *directCatalog) fitDirectPropertyKeys(table *directTable, partitions []string, suffix string, keys []string, attempt string) []string {
+	prefix := "ducklake-"
+	if attempt != "" {
+		prefix += attempt + "-"
+	}
+	base, err := c.objectURI(table.path, "year="+partitions[0]+"/month="+partitions[1]+"/"+prefix+"00000000-0000-0000-0000-000000000000"+suffix, true)
 	if err != nil {
 		return nil
 	}

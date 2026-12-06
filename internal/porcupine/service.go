@@ -42,6 +42,9 @@ import (
 )
 
 type Config struct {
+	Roles          RoleSet
+	JobKinds       []string
+	JobConcurrency int
 	ImportSource   *ImportSourceConfig
 	Profile        DeploymentProfile
 	DBPath         string
@@ -84,6 +87,7 @@ type Config struct {
 }
 
 type Service struct {
+	roles                       RoleSet
 	metrics                     *operationalMetrics
 	hosted                      *hostedRuntime
 	control                     *sql.DB
@@ -176,7 +180,7 @@ func newServiceRuntime(c Config, interactiveConfig query.InteractiveQueryConfig)
 	if err != nil {
 		slog.Warn("GeoIP enrichment disabled", "error", err)
 	}
-	s := &Service{eventRules: &eventRules{
+	s := &Service{roles: c.Roles, eventRules: &eventRules{
 		queueMax: c.QueueMaxEvents, queueMaxBytes: c.QueueMaxBytes,
 		queueProjectMaxEvents: c.QueueProjectMaxEvents, queueProjectMaxBytes: c.QueueProjectMaxBytes,
 		clock: c.Clock,
@@ -625,6 +629,10 @@ func (s *Service) registerCaptureRoutes(m *http.ServeMux) map[string][]string {
 			admit = limitHostedCapture(s.captureSlots, s.captureWaiters, handler)
 		}
 		m.HandleFunc("POST "+path, func(w http.ResponseWriter, r *http.Request) {
+			if !s.roles.Has(RoleCapture) {
+				problem(w, http.StatusServiceUnavailable, "capture role disabled")
+				return
+			}
 			// Exact paths pass the origin check before routing. ServeMux also matches legacy subpaths.
 			if r.URL.Path != path && !s.allowCaptureOrigin(w, r) {
 				return
@@ -717,6 +725,9 @@ func (s *Service) ingestionCORS(captureHeaders map[string][]string, next http.Ha
 }
 
 func (s *Service) Handler() http.Handler {
+	if s.roles.Effective() == RoleJobs {
+		return http.NotFoundHandler()
+	}
 	m := http.NewServeMux()
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { write(w, 200, map[string]string{"status": "ok"}) })
 	m.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
@@ -725,7 +736,7 @@ func (s *Service) Handler() http.Handler {
 			return
 		}
 		if s.hosted != nil {
-			if _, err := s.hosted.incarnation.current(); err != nil || !s.hosted.capture.fresh() || !s.hosted.buffer.Available() {
+			if _, err := s.hosted.incarnation.current(); err != nil || s.roles.Has(RoleCapture) && (!s.hosted.capture.fresh() || !s.hosted.buffer.Available()) {
 				problem(w, 503, "hosted ingestion unavailable")
 				return
 			}

@@ -38,6 +38,7 @@ const hostedWriteTimeout = 30 * time.Second
 // context so replacing an expired lease cannot revive work from that lease.
 type hostedIncarnation struct {
 	control  *sql.DB
+	roles    RoleSet
 	timing   hostedIncarnationTiming
 	mu       sync.Mutex
 	id       string
@@ -48,11 +49,11 @@ type hostedIncarnation struct {
 	done     chan struct{}
 }
 
-func startHostedIncarnation(ctx context.Context, control *sql.DB, timing hostedIncarnationTiming) (*hostedIncarnation, error) {
+func startHostedIncarnation(ctx context.Context, control *sql.DB, timing hostedIncarnationTiming, roles RoleSet) (*hostedIncarnation, error) {
 	if control == nil || timing.renew <= 0 || timing.lease <= timing.renew || timing.grace <= 0 {
 		return nil, errors.New("hosted worker lease requires control storage and a renewal shorter than its lease")
 	}
-	i := &hostedIncarnation{control: control, timing: timing}
+	i := &hostedIncarnation{control: control, timing: timing, roles: roles}
 	if err := i.grant(ctx); err != nil {
 		return nil, err
 	}
@@ -71,9 +72,9 @@ func (i *hostedIncarnation) grant(ctx context.Context) error {
 	id := eventapi.NewID()
 	// Start the local lease before sending the statement, conservatively.
 	sent := time.Now()
-	if _, err := i.control.ExecContext(ctx, `INSERT INTO hosted_worker_incarnations(incarnation_id,expires_at,reclaim_after)
-VALUES($1,clock_timestamp()+$2::bigint*interval '1 millisecond',clock_timestamp()+$3::bigint*interval '1 millisecond')`,
-		id, i.timing.lease.Milliseconds(), (i.timing.lease + i.timing.grace).Milliseconds()); err != nil {
+	if _, err := i.control.ExecContext(ctx, `INSERT INTO hosted_worker_incarnations(incarnation_id,expires_at,reclaim_after,roles)
+VALUES($1,clock_timestamp()+$2::bigint*interval '1 millisecond',clock_timestamp()+$3::bigint*interval '1 millisecond',$4)`,
+		id, i.timing.lease.Milliseconds(), (i.timing.lease + i.timing.grace).Milliseconds(), i.roles.String()); err != nil {
 		return err
 	}
 	i.mu.Lock()

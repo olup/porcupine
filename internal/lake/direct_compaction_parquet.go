@@ -73,6 +73,12 @@ func directCompactionParquetWriterProperties(columns []directColumn) *parquet.Wr
 }
 
 func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directCompactionInput, tier int) ([]directFile, error) {
+	return c.stageCompactionAttempt(ctx, inputs, tier, "")
+}
+
+// A claimed job reserves a namespace before decoding any input. Keep each
+// output's distinct UUID and layout suffix inside that namespace.
+func (c *directCatalog) stageCompactionAttempt(ctx context.Context, inputs []directCompactionInput, tier int, attempt string) ([]directFile, error) {
 	if len(inputs) == 0 || inputs[0].table == nil || (len(inputs) < 2 && inputs[0].table.name != "current_events") {
 		return nil, directUnsupported(directFallbackLayout, "compaction requires event files or at least two files of another table")
 	}
@@ -108,6 +114,8 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 	}
 
 	budget.decoded.Store(rows * rowBytes)
+	trace := hostedCompactionTimingFrom(ctx)
+	readStarted := time.Now()
 	batches := make([][][]any, len(inputs))
 	group, readCtx := errgroup.WithContext(ctx)
 	group.SetLimit(workers)
@@ -116,7 +124,11 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 			if err := readCtx.Err(); err != nil {
 				return err
 			}
+			started := time.Now()
 			reader, err := c.fetchParquet(readCtx, input.uri, input.size)
+			if trace != nil {
+				trace.downloadWork.Add(int64(time.Since(started)))
+			}
 			if err != nil {
 				if DirectLiveFallbackReason(err) == directFallbackFileSize {
 					return fmt.Errorf("%w: %w", errDirectCompactionInputBudget, err)
@@ -124,15 +136,27 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 				return err
 			}
 			defer reader.Close()
+			started = time.Now()
 			batches[i], err = readCompactionParquet(readCtx, reader, input, columns, &budget)
+			if trace != nil {
+				trace.decodeWork.Add(int64(time.Since(started)))
+			}
 			if err != nil {
 				return fmt.Errorf("read compaction %s file %d: %w", table.name, input.id, err)
 			}
 			return nil
 		})
 	}
-	if err := group.Wait(); err != nil {
-		return nil, err
+	readErr := group.Wait()
+	if trace != nil {
+		trace.phases.Download += time.Since(readStarted)
+	}
+	if readErr != nil {
+		return nil, readErr
+	}
+	mergeStarted := time.Now()
+	if trace != nil {
+		defer func() { trace.phases.Merge += time.Since(mergeStarted) }()
 	}
 	merged := make([][]any, 0, rows)
 	rowIDs := make(map[int64]struct{}, rows)
@@ -228,7 +252,7 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 				}
 			}
 			if properties >= 0 && len(keys) > 0 {
-				fitting := c.fitDirectPropertyKeys(table, partitions, suffix, keys)
+				fitting := c.fitDirectPropertyKeys(table, partitions, suffix, keys, attempt)
 				if len(fitting) != len(keys) {
 					slog.Debug("typed property columns skipped", "reason", "object_key_budget", "count", len(keys)-len(fitting))
 				}
@@ -254,6 +278,10 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 				return nil, err
 			}
 			result.path = strings.TrimSuffix(result.path, ".parquet") + suffix
+			if attempt != "" {
+				i := strings.LastIndexByte(result.path, '/') + 1 + len("ducklake-")
+				result.path = result.path[:i] + attempt + "-" + result.path[i:]
+			}
 			result.uri, err = c.objectURI(table.path, result.path, true)
 			if err != nil {
 				return nil, err

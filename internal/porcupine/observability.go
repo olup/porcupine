@@ -17,6 +17,8 @@ import (
 type operationalMetrics struct {
 	*observability.Registry
 	journal      atomic.Pointer[journalQueueSample]
+	jobs         atomic.Pointer[hostedJobBacklogSample]
+	activeFiles  atomic.Pointer[hostedActiveFileSample]
 	stopSampling context.CancelFunc
 	samplingDone chan struct{}
 }
@@ -99,7 +101,7 @@ func (s *Service) metricGauges() []observability.Gauge {
 	var oldest time.Time
 	eventCapacity, byteCapacity := s.queueMax, s.queueMaxBytes
 	var sampled bool
-	if s.hosted != nil {
+	if s.hosted != nil && s.hosted.buffer != nil {
 		snapshot := s.hosted.buffer.Snapshot()
 		events, bytes, oldest = int64(snapshot.Events), snapshot.Bytes, snapshot.Oldest
 		eventCapacity, byteCapacity = snapshot.CapacityEvents, snapshot.CapacityBytes
@@ -123,6 +125,9 @@ func (s *Service) metricGauges() []observability.Gauge {
 	}
 	add("queue_capacity_events", float64(eventCapacity))
 	add("queue_capacity_bytes", float64(byteCapacity))
+	if s.hosted != nil {
+		gauges = s.metrics.appendHostedJobGauges(gauges)
+	}
 	return s.queries.AppendGauges(gauges)
 }
 

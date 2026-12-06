@@ -880,6 +880,15 @@ type DuckLakeMaintenanceStats struct {
 	Completed      bool    `json:"completed"`
 	// More reports that a hosted pass stopped early and work may remain.
 	More bool `json:"more,omitempty"`
+
+	// Queue and activity were settled atomically with the catalog.
+	CompletedByJobCommit bool `json:"-"`
+
+	// Bounded labels for the hosted job attempt log, not the public stats API.
+	JobRoute          string                    `json:"-"`
+	JobFallbackReason string                    `json:"-"`
+	JobFallbackStage  string                    `json:"-"`
+	JobTiming         HostedCompactionJobTiming `json:"-"`
 }
 
 func (s *DuckLakeStore) MaintainMeasured(ctx context.Context, maxCompactions int) ([]DuckLakeMaintenanceStats, error) {

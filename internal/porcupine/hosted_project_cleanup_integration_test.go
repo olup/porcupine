@@ -24,7 +24,7 @@ func TestDuckLakeS3SharedPostgresHostedProjectCleanup(t *testing.T) {
 	lake := lakeapi.DuckLakeConfig{PostgresURL: dsn, S3: &fixture.storage, Threads: 1, MemoryLimitMB: 128, MaxOpenProjects: 2,
 		MaintenanceInterval: time.Hour, CleanupGrace: 3 * time.Second,
 		RestoreWindow: time.Second, RestoreMaxReaderTime: time.Second, RestoreSafetyMargin: time.Second}
-	base := Config{Profile: ProfileHosted, AcceptanceMode: AcceptanceModeBuffered, BootstrapToken: adminToken,
+	base := Config{Roles: RoleCapture | RoleQuery, Profile: ProfileHosted, AcceptanceMode: AcceptanceModeBuffered, BootstrapToken: adminToken,
 		Shared: &SharedConfig{DatabaseURL: dsn}, DuckLake: &lake}
 	a, host, closeA := hostedCleanupWorker(t, base)
 	project, _ := sharedJourneyProject(t, host.URL, defaultTenantID, "delete this project")

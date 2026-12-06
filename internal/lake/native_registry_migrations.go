@@ -78,6 +78,13 @@ ALTER TABLE pc_native_hosted_proofs ADD CONSTRAINT pc_native_hosted_proofs_evide
 	hostedMaintenanceWakeRegistryStep,
 	queryOwnedWakeRegistryStep,
 	nativeRegistryPreparedImportUploads,
+	hostedCompactionJobsRegistryStep,
+	hostedCompactionJobUploadsRegistryStep,
+	hostedCompactionCommitBatchRegistryStep,
+	hostedCompactionSchedulerRegistryStep,
+	hostedCompactionSchedulerReadyRegistryStep,
+	hostedCompactionSchedulerDirectRegistryStep,
+	hostedCompactionSchedulerPeriodRegistryStep,
 }
 
 // Prepared import attempts do not own a project writer fence. Only the

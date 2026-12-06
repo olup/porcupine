@@ -62,6 +62,38 @@ Fields under `configuration` describe deployment configuration. They do not prov
 
 Read query syntax and execution limits through the project's [schema operation](analytics.md#event-schema). Inspect project delivery and pipeline runs through their own APIs.
 
+## Hosted job backlog
+
+Instance administrators can call `get-job-backlog` (HTTP
+`GET /api/v1/jobs/backlog`, MCP or CLI). This operation requires
+`instance:admin`, not a project or tenant management grant.
+
+```sh
+porcupine get-job-backlog
+```
+
+The report contains:
+
+- `kinds`: instance-wide pending and running counts for each job kind, and
+  the age of the oldest pending unit. Pending includes expired running leases
+  and delayed retries. Only compaction (`compact`) currently runs on the
+  hosted jobs queue; other kinds are reserved for later phases.
+- `active_files`: active data-file counts by project ID across all ready,
+  non-deleted catalogs, including catalogs not opened by the reporting worker.
+  Retired files and delete files are excluded.
+- `workers`: worker incarnation IDs, configured roles and UTC lease expiry
+  for unexpired incarnations. The lease does not prove process liveness.
+
+The report reads shared metadata without opening an analytical engine or
+contacting object storage. The queue and catalog counts are separate
+observations. If the read fails (including a concurrent catalog drop), the
+operation returns `503` rather than a partial count. The operation is also
+unavailable on standalone deployments. It shares the bounded instance status
+check slot and returns `429` if that slot is busy.
+
+Use the [backlog metrics](observability.md#hosted-background-jobs) for
+continuous monitoring and external runner scaling.
+
 ## Health and readiness endpoints
 
 | Endpoint | Purpose |

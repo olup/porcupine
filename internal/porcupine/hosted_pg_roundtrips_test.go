@@ -17,6 +17,7 @@ import (
 
 	"github.com/olup/porcupine/internal/acceptance"
 	eventapi "github.com/olup/porcupine/internal/event"
+	lakeapi "github.com/olup/porcupine/internal/lake"
 )
 
 func TestDuckLakeS3SharedPostgresHostedRoundTrips(t *testing.T) {
@@ -36,12 +37,15 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 	config := hostedJourneyConfig(t, dsn, fixture)
 	// This wire budget isolates capture and train publication from query hydration.
 	config.DuckLake.QueryOwnedMetadata = new(false)
+	config.Roles = RoleCapture | RoleQuery
 	config.AcceptanceMode = AcceptanceModeDurable
 	config.HostedLiveWriter = HostedLiveWriterDirect
 	config.DBPath = filepath.Join(t.TempDir(), "acceptance.db")
 	buffer := acceptance.DefaultBufferConfig()
 	buffer.FlushInterval = time.Hour
 	service, host, _ := hostedCleanupWorkerWithBuffer(t, config, buffer)
+	service.hosted.jobScheduler.stop()
+	<-service.hosted.jobScheduler.done
 	service.pipelines.Stop()
 	service.exports.Stop()
 	service.stopUsage()
@@ -55,6 +59,15 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 	for i := range projects {
 		projectIDs[i], keys[i] = sharedJourneyProject(t, host.URL, defaultTenantID, fmt.Sprintf("wire count %d", i))
 		warmUUIDs[i] = hostedCleanupWrite(t, service, projectIDs[i], "warm direct writer")
+		// Place each project one publication below the existing native count
+		// threshold. Crossing it must leave only a durable deadline.
+		if _, err := service.control.ExecContext(t.Context(), `UPDATE pc_native_compaction SET pending_files=15,next_attempt=$2 WHERE project_id=$1`, projectIDs[i], time.Now().Add(time.Hour).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		var queued int
+		if err := service.control.QueryRowContext(t.Context(), `SELECT count(*) FROM hosted_jobs WHERE project_id=$1 AND kind='compact'`, projectIDs[i]).Scan(&queued); err != nil || queued != 0 {
+			t.Fatalf("below the publication threshold, expected no compact job: got %d, %v", queued, err)
+		}
 	}
 	// Observe the version that includes project creation before the cold lookup.
 	waitHostedCaptureRefresh(t, service)
@@ -106,8 +119,11 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 			train = append(train, exchange)
 		}
 	}
-	if len(train) != 2 || !strings.HasPrefix(train[0].query, "CALL reserve_hosted_direct_train(") ||
-		!strings.HasPrefix(train[1].query, "SELECT commit_hosted_direct_train(") || train[1].connection != train[0].connection {
+	// Keep the wire SQL as well as the statement count identical to the
+	// pre-jobs direct writer.
+	const reserve = "CALL reserve_hosted_direct_train($1::jsonb,$2::text,$3::text,$4::text,$5::text,$6::text,NULL::jsonb)"
+	const commit = "SELECT commit_hosted_direct_train($1::jsonb,$2::integer,$3::bigint[],$4::jsonb,$5::text,$6::text)"
+	if len(train) != 2 || train[0].query != reserve || train[1].query != commit || train[1].connection != train[0].connection {
 		t.Fatalf("warm %d-project train must reserve then commit on the same connection: %v", projects, flush.exchanges)
 	}
 	var trainExchanges int
@@ -122,6 +138,87 @@ func testHostedRoundTripBudget(t *testing.T, projects int) {
 	if trainExchanges != 2 || flush.statements != 2 {
 		t.Errorf("drain made %d train exchanges and %d statements, want two of each: %v",
 			trainExchanges, flush.statements, flush.exchanges)
+	}
+	for _, project := range projectIDs {
+		var queued int
+		if err := service.control.QueryRowContext(t.Context(), `SELECT count(*) FROM hosted_jobs WHERE project_id=$1 AND kind='compact'`, project).Scan(&queued); err != nil || queued != 0 {
+			t.Fatalf("train must not enqueue a compact job for %s, got %d: %v", project, queued, err)
+		}
+	}
+	// Wire counts alone miss server-side triggers. Check that neither
+	// threshold enqueue trigger installed by the first jobs migration remains.
+	var triggers int
+	if err := service.control.QueryRowContext(t.Context(), `SELECT count(*) FROM pg_trigger
+WHERE tgrelid='pc_native_compaction'::regclass AND tgname LIKE 'pc_native_compaction_job_threshold_%'`).Scan(&triggers); err != nil || triggers != 0 {
+		t.Fatalf("publication enqueue triggers remain: %d %v", triggers, err)
+	}
+	// The same threshold can be hit without any eligible group. Age the
+	// first project's files; the second project's young files are no-op
+	// inventory. The planner (not the train's hints) decides what to enqueue.
+	schema := lakeapi.SharedNativeSchema(lakeapi.SharedNativeCatalogID(service.hosted.native.Config.SharedSourceID, projectIDs[0]))
+	if _, err := service.control.ExecContext(t.Context(), "UPDATE "+schema+".ducklake_snapshot SET snapshot_time=clock_timestamp()-interval '20 minutes'"); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(time.Minute)
+	if _, err := service.control.ExecContext(t.Context(), `UPDATE pc_native_compaction SET next_attempt=$1,sweep_after=$2 WHERE project_id=ANY($3::text[])`, now.UnixMilli(), now.Add(time.Hour).UnixMilli(), projectIDs); err != nil {
+		t.Fatal(err)
+	}
+	wire.take()
+	if err := service.enqueueDueHostedCompactions(t.Context(), now); err != nil {
+		t.Fatal(err)
+	}
+	scheduler := wire.take()
+	if scheduler.statements != 1 {
+		t.Fatalf("scheduler made %d statements, want one: %v", scheduler.statements, scheduler.exchanges)
+	}
+	for _, exchange := range scheduler.exchanges {
+		if exchange.query != hostedPostgresPing && !strings.HasPrefix(exchange.query, "SELECT pc_native_schedule_compaction_jobs(") {
+			t.Fatalf("unexpected scheduler exchange: %v", exchange)
+		}
+	}
+	var input string
+	if err := service.control.QueryRowContext(t.Context(), `SELECT input_ref FROM hosted_jobs WHERE project_id=$1 AND kind='compact' AND state='pending'`, projectIDs[0]).Scan(&input); err != nil {
+		t.Fatalf("eligible project was not queued by the scheduler: %v", err)
+	}
+	var plan struct {
+		Table string  `json:"table"`
+		Files []int64 `json:"file_ids"`
+	}
+	if err := json.Unmarshal([]byte(input), &plan); err != nil || len(plan.Files) < 2 || plan.Table == "" {
+		t.Fatalf("scheduler must queue exact eligible inputs: %s %v", input, err)
+	}
+	if projects == 2 {
+		var queued int
+		var next int64
+		if err := service.control.QueryRowContext(t.Context(), `SELECT
+ (SELECT count(*) FROM hosted_jobs WHERE project_id=$1 AND kind='compact'),next_attempt
+ FROM pc_native_compaction WHERE project_id=$1`, projectIDs[1]).Scan(&queued, &next); err != nil || queued != 0 || next <= now.UnixMilli() {
+			t.Fatalf("ineligible project should be rescheduled without a job: queued=%d next=%d err=%v", queued, next, err)
+		}
+	}
+	// Repeat within the same scheduler interval even after making the no-op project
+	// eligible: the advisory-locked durable cadence prevents another scan.
+	if projects == 2 {
+		otherSchema := lakeapi.SharedNativeSchema(lakeapi.SharedNativeCatalogID(service.hosted.native.Config.SharedSourceID, projectIDs[1]))
+		if _, err := service.control.ExecContext(t.Context(), "UPDATE "+otherSchema+".ducklake_snapshot SET snapshot_time=clock_timestamp()-interval '20 minutes'"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := service.control.ExecContext(t.Context(), `UPDATE pc_native_compaction SET next_attempt=$2 WHERE project_id=$1`, projectIDs[1], now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		if err := service.enqueueDueHostedCompactions(t.Context(), now.Add(hostedJobScheduleEvery-time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		var queued int
+		if err := service.control.QueryRowContext(t.Context(), `SELECT count(*) FROM hosted_jobs WHERE project_id=$1 AND kind='compact'`, projectIDs[1]).Scan(&queued); err != nil || queued != 0 {
+			t.Fatalf("scheduler ran before its 20-second deadline: %d %v", queued, err)
+		}
+		if err := service.enqueueDueHostedCompactions(t.Context(), now.Add(hostedJobScheduleEvery)); err != nil {
+			t.Fatal(err)
+		}
+		if err := service.control.QueryRowContext(t.Context(), `SELECT count(*) FROM hosted_jobs WHERE project_id=$1 AND kind='compact' AND state='pending'`, projectIDs[1]).Scan(&queued); err != nil || queued != 1 {
+			t.Fatalf("scheduler missed newly eligible inputs on the next tick: %d %v", queued, err)
+		}
 	}
 	if projects == 2 {
 		at := time.Now().UTC()
