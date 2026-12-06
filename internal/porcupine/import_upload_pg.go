@@ -9,7 +9,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/olup/porcupine/internal/apierr"
 	"github.com/olup/porcupine/internal/auth"
 	eventapi "github.com/olup/porcupine/internal/event"
 	"github.com/olup/porcupine/internal/importer"
@@ -30,23 +29,6 @@ func (m *importManager) writeLock(ctx context.Context, tx *sql.Tx) error {
 	}
 	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, hostedImportAdmissionLock)
 	return err
-}
-func hostedImportError(err error) error {
-	if err == nil {
-		return nil
-	}
-	var httpErr *apierr.Error
-	var budget *tenantIngestionError
-	switch {
-	case errors.As(err, &httpErr):
-		return err
-	case errors.As(err, &budget):
-		return tenantIngestionProblem(err)
-	case errors.Is(err, lakeapi.ErrImportChunkConflict):
-		return apierr.New(409, "import progress changed")
-	default:
-		return apierr.New(503, "import storage unavailable")
-	}
 }
 
 type hostedImportParser struct {
