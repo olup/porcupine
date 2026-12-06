@@ -59,7 +59,7 @@ When serving roles and jobs share a server, the server starts a separate process
 | `jobs.concurrency` | `PORCUPINE_JOB_CONCURRENCY` | `1` (1–16 units per runner) |
 | `jobs.memory_mb` | `PORCUPINE_JOB_MEMORY_MB` | Derived from the worker's memory budget (192–512 MiB; accepted range 192–32768 MiB) |
 
-The JSON `roles` and `jobs.kinds` fields are arrays of strings. Environment variables use comma-separated lists. The memory setting bounds the colocated child, not the dedicated runner. Set the dedicated process's container or cgroup memory limit separately. Concurrency is per runner, not per fleet; increasing it adds parallel work, not a guaranteed increase in completed units.
+The JSON `roles` and `jobs.kinds` fields are arrays of strings. Environment variables use comma-separated lists. The memory setting bounds the colocated child, not the dedicated runner. Set the dedicated process's container or cgroup memory limit separately. Concurrency is per runner, not per fleet; increasing it adds parallel work, not a guaranteed increase in completed units. Jobs-only runners cap their separate Parquet range cache at the configured DuckLake engine memory limit.
 
 Standalone mode continues to run its existing in-process maintenance. Split roles and the job runner require the hosted profile. A hosted process without the capture role does not need a live journal. Keep the original durable journal attached to each capture worker on restart. Changing role placement does not change the acknowledgment mode.
 

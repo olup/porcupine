@@ -6,8 +6,10 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
+	lakeapi "github.com/olup/porcupine/internal/lake"
 	"github.com/olup/porcupine/internal/observability"
 )
 
@@ -32,6 +34,22 @@ func (s *Service) runClaimedHostedOutput(parent context.Context, queue hostedJob
 	finish := s.hosted.incarnation.cancelOnLoss(cancel)
 	defer finish()
 	started := time.Now()
+	route, fallback := "none", ""
+	var traceMu sync.Mutex
+	ctx = lakeapi.WithHostedQueryTrace(ctx, func(phase string, _ uint64) {
+		traceMu.Lock()
+		defer traceMu.Unlock()
+		switch phase {
+		case "export_query_owned_snapshot":
+			route = "owned"
+		case "query_owned_range":
+			route = "owned_ranges"
+		case "export_ducklake_snapshot":
+			route = "ducklake"
+		case "export_owned_selection_budget":
+			fallback = "selection_budget"
+		}
+	})
 	done := false
 	err := runWithHostedJobRenewal(ctx, hostedJobRenewInterval, func(ctx context.Context) error {
 		bounded, stop := context.WithTimeout(ctx, hostedActivityControlTimeout)
@@ -68,8 +86,12 @@ func (s *Service) runClaimedHostedOutput(parent context.Context, queue hostedJob
 	if err != nil {
 		outcome = "retry"
 	}
+	traceMu.Lock()
+	readRoute, fallbackReason := route, fallback
+	traceMu.Unlock()
 	slog.Info("hosted job attempt", "kind", string(job.Kind), "attempt", job.Attempt, "outcome", outcome,
-		"duration_ms", time.Since(started).Milliseconds(), "error_code", hostedMaintenanceErrorCode(err))
+		"duration_ms", time.Since(started).Milliseconds(), "error_code", hostedMaintenanceErrorCode(err),
+		"route", readRoute, "fallback_reason", fallbackReason)
 	if s.metrics != nil {
 		labels := []observability.Label{{Name: "kind", Value: string(job.Kind)}, {Name: "outcome", Value: outcome}}
 		s.metrics.Add("porcupine_jobs_attempts_total", 1, labels...)

@@ -118,6 +118,53 @@ func TestRetainedExportDoesNotStageSmallFiles(t *testing.T) {
 	}
 }
 
+func TestRetainedExportRangeSelectionBudget(t *testing.T) {
+	t.Parallel()
+	head := hostedQueryHead{scope: HostedProjectScope{Key: ProjectWriteKey{ProjectID: "selected"}}}
+	store := &DuckLakeStore{
+		Config:       DuckLakeConfig{MemoryLimitMB: 64},
+		queryParquet: &hostedQueryParquetCache{maxBytes: 256 << 20},
+	}
+	sharedDelete := queryOwnedObject{path: "deletes.parquet", size: 8 << 20}
+	project := analyticalProject{
+		ProjectLake: &ProjectLake{sharedStore: store, query: &hostedQueryEngine{head: head}},
+		manifest: &queryOwnedManifest{head: head, files: map[int64]queryOwnedFile{
+			1: {queryOwnedObject: queryOwnedObject{path: "a.parquet", size: 40 << 20}, table: "current_events", deletes: []queryOwnedObject{sharedDelete}},
+			2: {queryOwnedObject: queryOwnedObject{path: "b.parquet", size: 16 << 20}, table: "current_events", deletes: []queryOwnedObject{sharedDelete}},
+			3: {queryOwnedObject: queryOwnedObject{path: "links.parquet", size: 1 << 20}, table: "identity_links"},
+		}},
+	}
+	// Exactly 64 MiB of distinct objects: eligible for ranges, although a
+	// repeated delete reference would put the raw sum over the budget.
+	var trace queryOwnedRound7Trace
+	unbind, err := project.bindQueryOwnedExportViews(WithHostedQueryTrace(t.Context(), trace.mark), nil, nil, false)
+	// With no registered HTTP route the bind must fail safely, but only
+	// after reaching the range reader.
+	if unbind != nil || !errors.Is(err, errQueryOwnedMetadata) || !trace.has("query_owned_range") || trace.has("export_owned_selection_budget") {
+		t.Fatalf("bounded export did not reach the range path: %v, %v", err, trace.phases)
+	}
+
+	// Including identity data exceeds the budget. It must fall back before
+	// binding data views or touching the range route.
+	trace = queryOwnedRound7Trace{}
+	unbind, err = project.bindQueryOwnedExportViews(WithHostedQueryTrace(t.Context(), trace.mark), nil, nil, true)
+	if unbind != nil || !errors.Is(err, errQueryOwnedExportBudget) || !trace.has("export_owned_selection_budget") || trace.has("query_owned_range") {
+		t.Fatalf("oversized export reached the range reader: %v, %v", err, trace.phases)
+	}
+
+	t.Run("safe default", func(t *testing.T) {
+		t.Parallel()
+		object := queryOwnedObject{path: "default.parquet", size: int64(DefaultHostedDuckLakeMemoryMB) << 20}
+		if !queryOwnedExportWithinBudget([]queryOwnedObject{object}, 0) {
+			t.Fatal("default bound rejected exact budget")
+		}
+		object.size++
+		if queryOwnedExportWithinBudget([]queryOwnedObject{object}, 0) {
+			t.Fatal("default bound admitted oversized selection")
+		}
+	})
+}
+
 func TestDuckLakeS3SharedPostgresRetainedExportOwnedSnapshot(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)

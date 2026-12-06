@@ -94,6 +94,13 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		return nil, err
 	}
 	lakeConfig.Hosted = true
+	if c.Roles == RoleJobs && lakeConfig.QueryParquetCacheMB != lakeapi.DisableDuckLakeQueryParquetCache {
+		// The runner's separate range cache must fit its own engine budget.
+		// File cache pages count against the same cgroup as capture when colocated.
+		lakeConfig.QueryParquetCacheMB = min(
+			cmp.Or(lakeConfig.QueryParquetCacheMB, lakeapi.DefaultHostedDuckLakeQueryParquetCacheMB),
+			cmp.Or(lakeConfig.MemoryLimitMB, lakeapi.DefaultHostedDuckLakeMemoryMB))
+	}
 	if !c.Roles.Has(RoleQuery) && !c.Roles.Has(RoleJobs) {
 		owned := false
 		lakeConfig.QueryOwnedMetadata = &owned

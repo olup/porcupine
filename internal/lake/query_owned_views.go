@@ -58,8 +58,14 @@ func (p analyticalProject) bindQueryOwnedViewsWithStorage(ctx context.Context, c
 		objects = append(objects, file.deletes...)
 	}
 	useRanges := queryOwnedUseRanges(objects, s.queryParquet.maxBytes)
-	if rangeOnly && !useRanges {
-		return nil, errQueryOwnedExportRanges
+	if rangeOnly {
+		if !queryOwnedExportWithinBudget(objects, s.Config.MemoryLimitMB) {
+			HostedQueryPhase(ctx, "export_owned_selection_budget", p.engineID)
+			return nil, errQueryOwnedExportBudget
+		}
+		if !useRanges {
+			return nil, errQueryOwnedExportRanges
+		}
 	}
 	var paths map[string]string
 	var releaseObjects func()
@@ -151,6 +157,33 @@ func (p analyticalProject) bindQueryOwnedViewsWithStorage(ctx context.Context, c
 		}
 	}
 	return cleanup, nil
+}
+
+// Long exports can churn the range cache and its resident disk pages even
+// when DuckDB itself stays within memory_limit. Bound the compressed object
+// selection by the engine budget; a larger selection uses retained DuckLake
+// instead. Count each immutable object once, including identity and delete
+// files, without assuming how much of any file the arbitrary SQL will read.
+func queryOwnedExportWithinBudget(objects []queryOwnedObject, memoryLimitMB int) bool {
+	if memoryLimitMB <= 0 {
+		memoryLimitMB = DefaultHostedDuckLakeMemoryMB
+	}
+	remaining := int64(memoryLimitMB) << 20
+	sizes := make(map[string]int64, len(objects))
+	for _, object := range objects {
+		if size, exists := sizes[object.path]; exists {
+			if size != object.size {
+				return false
+			}
+			continue
+		}
+		if object.size <= 0 || object.size > remaining {
+			return false
+		}
+		sizes[object.path] = object.size
+		remaining -= object.size
+	}
+	return true
 }
 
 // Small files benefit from one whole-object GET rather than several

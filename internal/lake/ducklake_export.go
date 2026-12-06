@@ -89,6 +89,7 @@ func (s *DuckLakeStore) export(ctx context.Context, project, raw string, paramet
 
 var errExportOwnedSetup = errors.New("worker-owned export view setup failed")
 var errQueryOwnedExportRanges = errors.New("retained selection not eligible for cached ranges")
+var errQueryOwnedExportBudget = errors.New("retained selection exceeds cached range budget")
 
 func exportWithLease(ctx context.Context, lease analyticalProjectLease, project, raw string, parameters map[string]string, window *AnalyticalWindow, snapshot *ExportSnapshot, maxRowBytes int64, callbacks ExportStreamCallbacks) (ExportStreamResult, error) {
 	var result ExportStreamResult
