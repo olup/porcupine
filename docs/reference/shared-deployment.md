@@ -30,6 +30,32 @@ The hosted profile runs replaceable Porcupine workers behind an ingress. Postgre
 3. Configure the listener, public HTTPS ingress, and authentication. Apply gateway rate limits using verified tenant or credential identity. [Server settings](configuration.md) · [Access setup](../access.md)
 4. Run `porcupine config check --config porcupine.json`, then start each worker with `porcupine --config porcupine.json`. Exercise [PostgreSQL and S3 recovery](#recovery-and-retention) and [verify readiness and delivery](instance-status.md#verify-delivery-before-routing-traffic) before routing traffic.
 
+## Route several workers
+
+Use project affinity in your ingress when it can resolve the canonical project ID. Porcupine does not include a project-aware router. [Routing design](../design/hosted-architecture.md#routing-several-workers)
+
+The current HTTP routes expose project identity in different places:
+
+| Request | Routing input |
+| --- | --- |
+| Native capture, `POST /ingest/v1/events` | `X-Porcupine-Key` or a project-scoped bearer credential with `events:write`. |
+| PostHog capture, `POST /capture/`, `/batch/`, `/i/v0/e/`, or `/e/` | `api_key`, `token`, or `properties.token` in the root object or individual events. All nonempty keys must match. Backend clients can also supply a bearer credential. |
+| Segment capture, `POST /v1/track`, `/v1/page`, `/v1/identify`, or `/v1/batch` | HTTP Basic username with an empty password, or the root `writeKey`. If both are present, they must match. Backend clients can also supply a bearer credential. |
+| Interactive SQL, schema, catalog, and event profile requests | The `{id}` in `/api/v1/projects/{id}/...`. |
+| MCP, `/mcp` | No project ID in the URL. Affinity requires resolving the project argument or a single-project credential. |
+
+Resolve capture credentials using a private credential-to-project map, keyed by credential digest. Maintain that map across provisioning, rotation, and revocation. For a bearer credential with multiple project grants, resolve the project using a verified ingestion key as the selector and check the grant. Do not use a payload's project ID, a raw bearer token, or a client IP address as the affinity key. Never log credentials or capture bodies at the ingress. The worker's authorization remains authoritative, including when the ingress map is stale.
+
+If you decode capture bodies to find routing credentials, support the original transports and size limits. PostHog supports JSON, gzip, `compression=gzip-js`, and unmarked gzip on `/e/`. All three live adapters accept `compression=base64` with the `data` form field. Preserve the original request and headers when forwarding. There is no universal project routing header in the current API. Adding a custom header requires client changes and CORS support, and `navigator.sendBeacon` cannot set custom headers. [Native and Segment ingestion](native-and-segment-ingestion.md) · [PostHog compatibility](compatibility.md)
+
+To avoid decoding bodies, expose project-specific hostnames at the ingress, or project-specific path prefixes for clients that support them. Map each to a canonical project ID for routing and strip any added path prefix before forwarding to Porcupine. SDKs can keep their existing credential fields, body formats, and capture routes. Treat the hostname or prefix only as a routing hint. The receiving worker must still authorize the project from the credentials.
+
+Rank workers by rendezvous hashing over the project ID and a stable worker identity. Use that ranking for both capture and queries. Skip workers that fail `/readyz` or reach your ingress in-flight limit, and choose the next-ranked eligible worker before forwarding the request. The ingress can also use recent, bounded admission pressure signals to skip a worker for new requests. Set separate capture and query concurrency limits at the ingress to protect capture capacity. If you cannot resolve affinity, use ordinary load balancing across eligible workers and let the receiving worker validate the request.
+
+For forwarded capture, permit a bounded failover attempt only for a verified rejection before admission. Current implementation examples are HTTP 503 with `Retry-After: 1` and an exact JSON `error` value of `temporarily_unavailable`, `buffer is full`, `buffer is unavailable or draining`, or `project buffer is retrying a flush`. The first comes from the pre-handler concurrency guard. The others are buffer checks before accepting the request. These message strings are not a stable API contract. Verify the rejection behavior against the deployed server version before depending on it. If no eligible worker remains, return the refusal and its retry delay. Do not loop across a saturated fleet. Disable generic automatic POST retries for timeouts, connection resets, journal errors, and other 503 responses. An interrupted response does not prove that admission failed. Producers should preserve native `message_id`, PostHog `uuid`, or Segment `messageId` on retries. [Live admission and stable IDs](native-and-segment-ingestion.md#receipts-and-logical-sources)
+
+On worker removal, stop forwarding new requests to that worker and [drain it](#drain-a-worker). If a durable worker crashes, restart it with its own journal volume even if the ingress has redirected all its traffic. Affinity can change without moving the journal or waiting for its replay. A permanent volume loss cannot be recovered by routing to another worker.
+
 ## Live ingestion and delivery
 
 The worker admits or rejects each request as a unit. Live requests have a 1 MiB body limit, including after decompression. A full or draining worker returns HTTP 503 with `Retry-After`. Reuse the same producer IDs on retry. [Live acknowledgment contract](native-event-contract.md#acknowledgment-metadata)
