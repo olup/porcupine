@@ -24,12 +24,12 @@ func (s *Service) startCatalogRefresh() {
 	}
 	var lock func(context.Context, *sql.Tx, string) error
 	if s.hosted != nil {
-		lock = lockHostedCatalogProject
+		lock = lockHostedControlProject
 	}
 	s.eventCatalogRefresh = catalog.Start(s.control, s.lake, s.queries, s.clock, lock)
 }
 
-func lockHostedCatalogProject(ctx context.Context, tx *sql.Tx, project string) error {
+func lockHostedControlProject(ctx context.Context, tx *sql.Tx, project string) error {
 	_, err := lockActiveHostedProject(ctx, tx, project)
 	return err
 }

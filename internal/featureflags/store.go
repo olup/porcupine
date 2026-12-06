@@ -45,11 +45,28 @@ func loadSnapshot(ctx context.Context, db *sql.DB, project string) (int64, []Fla
 	return revision, flags, err
 }
 
-// Update replaces a flag or deletes it when flag is nil. The caller must
-// roll back on error.
-// On SQLite, call Update before any transaction reads to acquire the write
-// lock without upgrading a read transaction.
-func (*Store) Update(ctx context.Context, tx *sql.Tx, project, key string, flag *Flag) error {
+// Update replaces a flag or deletes it when flag is nil. Hosted callers must
+// supply the project lock used by deletion; it runs in the same transaction.
+// SQLite callers pass nil so the snapshot write acquires the write lock before
+// any transaction reads.
+func (s *Store) Update(ctx context.Context, db *sql.DB, project, key string, flag *Flag, lockHostedProject func(context.Context, *sql.Tx, string) error) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if lockHostedProject != nil {
+		if err := lockHostedProject(ctx, tx, project); err != nil {
+			return err
+		}
+	}
+	if err := s.update(ctx, tx, project, key, flag); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (*Store) update(ctx context.Context, tx *sql.Tx, project, key string, flag *Flag) error {
 	if flag != nil {
 		if flag.Key != key {
 			return errors.New("feature flag key does not match update key")
