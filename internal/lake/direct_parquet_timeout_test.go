@@ -10,10 +10,21 @@ import (
 	"time"
 
 	"github.com/apache/arrow-go/v18/parquet"
+	"github.com/apache/arrow-go/v18/parquet/file"
 )
 
 func TestDirectParquetReadTimeoutTracksProgress(t *testing.T) {
 	t.Parallel()
+	testDirectParquetReadTimeoutTracksProgress(t, false)
+}
+
+func TestDirectClosedCompactionReadTimeoutTracksProgress(t *testing.T) {
+	t.Parallel()
+	testDirectParquetReadTimeoutTracksProgress(t, true)
+}
+
+func testDirectParquetReadTimeoutTracksProgress(t *testing.T, closed bool) {
+	t.Helper()
 	columns := []directColumn{{id: 1, name: "value", kind: "varchar"}}
 	buf := directParquetBuffer{limit: maxDirectStagedBytes}
 	_, err := encodeDirectParquet(t.Context(), columns, [][]any{{"kept"}}, &buf, parquet.NewWriterProperties())
@@ -62,7 +73,12 @@ func TestDirectParquetReadTimeoutTracksProgress(t *testing.T) {
 			defer cancel()
 			catalog := &directCatalog{dataPath: "s3://fixture/projects/a/",
 				remote: &DuckLakeObjectStore{Config: cfg, client: client}}
-			reader, err := catalog.fetchParquet(ctx, catalog.dataPath+"test.parquet", int64(len(buf.data)))
+			var reader *file.Reader
+			if closed {
+				reader, _, err = catalog.fetchClosedCompactionParquet(ctx, directCompactionInput{directFile: directFile{uri: catalog.dataPath + "test.parquet", size: int64(len(buf.data))}}, t.TempDir())
+			} else {
+				reader, err = catalog.fetchParquet(ctx, catalog.dataPath+"test.parquet", int64(len(buf.data)))
+			}
 			if reader != nil {
 				defer reader.Close()
 			}

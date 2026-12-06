@@ -170,8 +170,9 @@ with no eligible inputs.
 
 The leased job runner and legacy maintenance path share bounded preparation.
 A replacement may have several output files. Closed-period preparation has a
-five-minute deadline and upload has a separate 90-second deadline. The job
-runner extends its already-reserved object prefix under the active lease
+five-minute deadline and upload has a separate 90-second deadline. A
+progressing S3 read may outlast the individual request timeout, but a
+stalled read is canceled within that timeout. The job runner extends its already-reserved object prefix under the active lease
 before preparation, so cleanup cannot retire it before the longer attempt
 ends. Claimed-job output keys carry the attempt UUID and a unique file UUID. Legacy
 maintenance instead registers exact keys in the prepared upload ledger. Both
@@ -197,7 +198,9 @@ a native fallback. Small-workspace outputs carry a distinct private
 advance to higher tiers in a small runner, while same-tier layout upgrades
 are eligible only for the full-workspace runner; no-work claims defer until
 the next sweep or publication hint. Large monthly-file convergence therefore
-requires sufficiently sized runners. Closed preparation reserves spare native memory (up to 384 MiB for the sort,
+requires sufficiently sized runners. Debt sampling counts larger bounded
+inputs below their target tier; same-tier upgrades remain outside that
+debt measure. Closed preparation reserves spare native memory (up to 384 MiB for the sort,
 plus engine overhead) against the worker's existing engine budget. It does not
 evict foreground engines to start and releases the reservation before upload.
 It streams bounded batches into row groups (131,072 rows by default) and splits

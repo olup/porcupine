@@ -211,8 +211,8 @@ func hostedCompactionInventoryError(err error) error {
 // Fold each metadata stream by file ID in one aggregate rather than joining
 // several underestimated catalog relations: PostgreSQL can otherwise choose
 // a nested loop that scans per-file partition and column statistics repeatedly.
-var hostedCompactionPlanSQL = `
-WITH ` + hostedCompactionHeadsInventorySQL + `, inputs AS (
+var hostedCompactionPlanSQL = strings.ReplaceAll(`
+WITH `+hostedCompactionHeadsInventorySQL+`, inputs AS (
  SELECT d.*,s.snapshot_time,
    $8 AND (s.snapshot_time IS NULL OR s.snapshot_time <= $9) AS old
  FROM active d
@@ -252,8 +252,8 @@ WITH ` + hostedCompactionHeadsInventorySQL + `, inputs AS (
  SELECT min(raw_oldest) FILTER (WHERE cardinality(files)>=2 AND raw_oldest>$6) + ($14::timestamptz-$6::timestamptz) AS pair_time,
    min(raw_oldest) FILTER (WHERE cardinality(files)=1) + ($14::timestamptz-$6::timestamptz) AS singleton_time
  FROM groups
-), ` + hostedCompactionEventInventorySQL + `, event_ranked AS (
- SELECT *,
+), `+hostedCompactionEventInventorySQL+`, event_ranked AS (
+ SELECT *,CASE WHEN target=1 THEN $5::bigint ELSE $closed_files::bigint END AS max_files,
    count(*) FILTER (WHERE level=target) OVER period AS final_count,
    max(input_snapshot) FILTER (WHERE level=target) OVER period AS final_snapshot,
    count(*) FILTER (WHERE bounded AND level<target) OVER period AS pending_count,
@@ -324,7 +324,7 @@ WITH ` + hostedCompactionHeadsInventorySQL + `, inputs AS (
  FROM heads_waiting h CROSS JOIN event_waiting e
 )
 SELECT coalesce(table_name,''),coalesce(tier,0),file_ids,coalesce(bytes,0),pair_time,singleton_time
-FROM waiting LEFT JOIN ready ON true`
+FROM waiting LEFT JOIN ready ON true`, "$closed_files", strconv.Itoa(directClosedCompactionMaxFiles))
 
 // Share the input eligibility and period target inventory with hosted file sampling.
 const hostedCompactionHeadsInventorySQL = `active AS MATERIALIZED (
@@ -345,7 +345,6 @@ const hostedCompactionHeadsInventorySQL = `active AS MATERIALIZED (
 var hostedCompactionEventInventorySQL = strings.NewReplacer(
 	"$closed_bytes", strconv.Itoa(directClosedCompactionInputBytes),
 	"$closed_rows", strconv.Itoa(directClosedCompactionMaxRows),
-	"$closed_files", strconv.Itoa(directClosedCompactionMaxFiles),
 ).Replace(hostedCompactionEventInventoryTemplate)
 
 const hostedCompactionEventInventoryTemplate = `event_tables AS MATERIALIZED (
@@ -438,8 +437,7 @@ const hostedCompactionEventInventoryTemplate = `event_tables AS MATERIALIZED (
    (CASE target WHEN 3 THEN month_end WHEN 2 THEN week_end WHEN 1 THEN least(day_close,week_end,month_end) END)
       AT TIME ZONE 'UTC' AS promotion_due,
    CASE WHEN target=1 THEN $2::bigint ELSE $closed_bytes::bigint END AS max_bytes,
-   CASE WHEN target=1 THEN $3::bigint ELSE $closed_rows::bigint END AS max_rows,
-   CASE WHEN target=1 THEN $5::bigint ELSE $closed_files::bigint END AS max_files
+   CASE WHEN target=1 THEN $3::bigint ELSE $closed_rows::bigint END AS max_rows
  FROM event_targets
 ), event_bounded AS (
  SELECT *,file_size_bytes<=max_bytes AND record_count<=max_rows AS bounded
