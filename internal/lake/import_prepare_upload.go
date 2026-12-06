@@ -15,10 +15,12 @@ import (
 // attempt with a bounded lifetime, independent of any writer fence. The
 // deadline is assigned by PostgreSQL, which also decides when to retire it.
 const preparedImportLifetime = 2 * time.Minute
+const preparedImportWindowLifetime = 15 * time.Minute
 
 type preparedImportUpload struct {
-	attempt string
-	keys    []string
+	attempt  string
+	keys     []string
+	lifetime time.Duration
 }
 
 // Limit imports to a subset of the shared PUT slots. The cap is global to
@@ -71,6 +73,9 @@ func (s *DuckLakeStore) preparedImportKeys(scope HostedProjectScope, files []dir
 }
 
 func (s *DuckLakeStore) prepareImportUpload(ctx context.Context, p *PreparedImportChunk) error {
+	if p.key.PolicyVersion == 3 {
+		return s.prepareImportWindowUpload(ctx, p)
+	}
 	r, err := s.preparedImportRegistry(p.key.Scope)
 	if err != nil {
 		return err
@@ -184,6 +189,13 @@ func (r *postgresNativeRegistry) registerPreparedImportUpload(ctx context.Contex
 }
 
 func (r *postgresNativeRegistry) registerPreparedImportUploadBatch(ctx context.Context, scope HostedProjectScope, tenant string, high int64, attempt preparedImportUpload, prior []string) error {
+	lifetime := attempt.lifetime
+	if lifetime == 0 {
+		lifetime = preparedImportLifetime
+	}
+	if lifetime != preparedImportLifetime && lifetime != preparedImportWindowLifetime {
+		return ErrImportPreparationStale
+	}
 	if prior == nil {
 		prior = []string{}
 	}
@@ -206,7 +218,7 @@ func (r *postgresNativeRegistry) registerPreparedImportUploadBatch(ctx context.C
 )
 INSERT INTO pc_native_direct_uploads(source_id,project_id,catalog_id,stream_id,attempt_id,object_key,state,prepared_until,next_check_at)
 SELECT $1,$2,$3,$4,$7,key,'started',expires,expires FROM lifetime CROSS JOIN unnest($8::text[]) AS k(key) WHERE expires>clock_timestamp()`,
-		scope.Key.SourceID, scope.Key.ProjectID, scope.CatalogID, scope.StreamID, high, tenant, attempt.attempt, attempt.keys, int64(preparedImportLifetime/time.Second), prior)
+		scope.Key.SourceID, scope.Key.ProjectID, scope.CatalogID, scope.StreamID, high, tenant, attempt.attempt, attempt.keys, int64(lifetime/time.Second), prior)
 	if err != nil {
 		return err
 	}

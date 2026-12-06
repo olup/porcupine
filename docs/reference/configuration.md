@@ -101,11 +101,12 @@ The S3 policy needs `GetObject`, `GetObjectVersion`, `PutObject`, `DeleteObject`
 | `global_encoded_bytes` | 274,877,906,944 (256 GiB), including reserved metadata |
 | `global_decoded_bytes` | 2,199,023,255,552 (2 TiB) |
 | `active_jobs` | 4 |
+| `window_rows` | 1,000,000 (hosted only; 1,000,000 through 5,000,000) |
 | `retention` | `"168h"` (seven days) |
 
 Metadata reservation adds 4,096 bytes per block and 1,024 bytes per file. Encoded capacity is independent of decoded capacity. These defaults accommodate a 9.52 GB encoded, 54.57 GB decoded source; available capacity still depends on other jobs. Source retention is separate from the maximum 24-hour external execution delegation. Completed delivery, cancellation, failure, and retention expiry schedule cleanup subject to publication, delivery, and restore holds. Terminal job status does not mean physical purge has already finished.
 
-Environment equivalents include `PORCUPINE_IMPORT_SOURCE_STORE`, `PORCUPINE_IMPORT_SOURCE_DIR`, `PORCUPINE_IMPORT_SOURCE_PROJECT_ENCODED_BYTES`, `PORCUPINE_IMPORT_SOURCE_ACTIVE_JOBS`, and `PORCUPINE_IMPORT_SOURCE_RETENTION`. S3 settings include `PORCUPINE_IMPORT_SOURCE_S3_BUCKET`, `PORCUPINE_IMPORT_SOURCE_S3_PREFIX`, and `PORCUPINE_IMPORT_SOURCE_S3_REGION`. Environment values override matching JSON values. Native batch limits are fixed in the policy stored at job creation; upload framing remains 8 MiB decoded per block.
+Environment equivalents include `PORCUPINE_IMPORT_SOURCE_STORE`, `PORCUPINE_IMPORT_SOURCE_DIR`, `PORCUPINE_IMPORT_SOURCE_PROJECT_ENCODED_BYTES`, `PORCUPINE_IMPORT_SOURCE_ACTIVE_JOBS`, and `PORCUPINE_IMPORT_SOURCE_RETENTION`. S3 settings include `PORCUPINE_IMPORT_SOURCE_S3_BUCKET`, `PORCUPINE_IMPORT_SOURCE_S3_PREFIX`, and `PORCUPINE_IMPORT_SOURCE_S3_REGION`. Environment values override matching JSON values. Native batch limits are fixed in the policy stored at job creation; upload framing remains 8 MiB decoded per block. `PORCUPINE_IMPORT_SOURCE_WINDOW_ROWS` sets the hosted source-window row ceiling. The worker can stop earlier at a file boundary or a scratch, byte, or subrange limit. Unsupported direct-writer layouts or native capacity limits use the smaller prefix fallback. Encrypted analytical stores retain version-2 processing. Changing the setting affects new jobs only.
 
 ## DuckLake Parquet encryption
 

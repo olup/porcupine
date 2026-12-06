@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"maps"
 	"math"
+	"net/url"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -247,4 +249,55 @@ func (i *importReceiptIndex) append(ctx context.Context, accepted []importReceip
 		}
 	}
 	return tx.Commit() == nil
+}
+
+// The committed window's private overlay contains exact receipts at the same
+// High. Append by bounded key runs; no window-wide in-memory entry list.
+func (c *importReceiptCache) completeWindow(index *importReceiptIndex, high int64, dir string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.index != index {
+		return
+	}
+	if index.high != high || high < 0 || high == math.MaxInt64 {
+		c.invalidateLocked()
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if !appendImportWindowReceipts(ctx, index, dir) {
+		c.invalidateLocked()
+		return
+	}
+	index.high++
+}
+
+func appendImportWindowReceipts(ctx context.Context, index *importReceiptIndex, dir string) bool {
+	uri := url.URL{Scheme: "file", Path: filepath.Join(dir, "overlay.sqlite"), RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		return false
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(ctx, "SELECT key,event_id FROM receipts ORDER BY key")
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	entries := make([]importReceiptEntry, 0, 8192)
+	for rows.Next() {
+		var key []byte
+		var id int64
+		if err := rows.Scan(&key, &id); err != nil {
+			return false
+		}
+		entries = append(entries, importReceiptEntry{key: string(key), id: id})
+		if len(entries) == cap(entries) {
+			if !index.append(ctx, entries) {
+				return false
+			}
+			entries = entries[:0]
+		}
+	}
+	return rows.Err() == nil && index.append(ctx, entries)
 }

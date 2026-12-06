@@ -14,6 +14,7 @@ import (
 type HostedProjectDeletionInventory struct {
 	ParquetKeys                  []string
 	LiveManifests, ImportParsers []ImmutableObjectRef
+	ImportReceipts               []ImmutableObjectRef
 }
 
 func (s *DuckLakeStore) hostedDeletionRegistry(scope HostedProjectScope) (*postgresNativeRegistry, error) {
@@ -128,7 +129,7 @@ WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 ORDER BY effect_seq`, scop
 	}
 	defer rows.Close()
 	var seq int64
-	live, parsers := map[ImmutableObjectRef]bool{}, map[ImmutableObjectRef]bool{}
+	live, parsers, receipts := map[ImmutableObjectRef]bool{}, map[ImmutableObjectRef]bool{}, map[ImmutableObjectRef]bool{}
 	for rows.Next() {
 		e, err := scanNativeCommitProof(rows, scope)
 		if err != nil {
@@ -155,6 +156,16 @@ WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 ORDER BY effect_seq`, scop
 				result.LiveManifests = append(result.LiveManifests, ref)
 			}
 		case NativeCommitImport:
+			for _, page := range e.Import.ReceiptPages {
+				ref := page.Object
+				if err := s.validateImportReceiptObject(scope, ref); err != nil {
+					return err
+				}
+				if !receipts[ref] {
+					receipts[ref] = true
+					result.ImportReceipts = append(result.ImportReceipts, ref)
+				}
+			}
 			prefix, err := s.HostedImportCheckpointPrefix(scope, e.Import.Key.JobID, e.Import.Key.FileID)
 			if err != nil {
 				return err

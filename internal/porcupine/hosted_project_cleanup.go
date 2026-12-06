@@ -177,7 +177,7 @@ func (s *Service) recordHostedProjectInventory(ctx context.Context, session *lak
 			return err
 		}
 		keys := native.ParquetKeys
-		for _, refs := range [][]lakeapi.ImmutableObjectRef{native.LiveManifests, native.ImportParsers} {
+		for _, refs := range [][]lakeapi.ImmutableObjectRef{native.LiveManifests, native.ImportParsers, native.ImportReceipts} {
 			for _, ref := range refs {
 				keys = append(keys, ref.Key)
 			}

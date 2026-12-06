@@ -141,25 +141,31 @@ func addImportCounts(a, b importer.ImportCounts) (importer.ImportCounts, error) 
 	return importer.ImportCounts{Rows: av[0], Accepted: av[1], Duplicates: av[2], Ignored: av[3], Unresolved: av[4], Invalid: av[5]}, nil
 }
 func validateImportOutcome(o ImportChunkOutcome) error {
-	if o.Key.PolicyVersion != 0 && o.Key.PolicyVersion != 2 {
+	if o.Key.PolicyVersion != 0 && o.Key.PolicyVersion != 2 && o.Key.PolicyVersion != 3 {
 		return errors.New("unsupported original import policy version")
 	}
 	bounds := importBounds(o.Key.PolicyVersion)
 	if o.Key.JobID == "" || len(o.Key.JobID) > 200 || o.Key.FileID == "" || len(o.Key.FileID) > 200 || !validNativeHash(o.ManifestSHA256) || !validNativeHash(o.InputSHA256) || o.SourceID == "" || o.AccountedAt.IsZero() {
 		return errors.New("invalid original native import identity")
 	}
-	if o.Key.Start < 0 || o.Previous.Offset != o.Key.Start || o.Key.ExpectedEnd < o.Key.Start || o.Key.ExpectedEnd-o.Key.Start > bounds.bytes || !((o.Key.Phase == "bytes" || o.Key.Phase == "final-bytes") && o.Key.ExpectedEnd > o.Key.Start || o.Key.Phase == "finalize" && o.Key.ExpectedEnd == o.Key.Start && o.InputSHA256 == nativeDigest(nil)) {
+	if o.Key.Start < 0 || o.Previous.Offset != o.Key.Start || o.Key.ExpectedEnd < o.Key.Start || o.Key.ExpectedEnd-o.Key.Start > bounds.bytes || !((o.Key.Phase == "bytes" || o.Key.Phase == "final-bytes") && o.Key.ExpectedEnd > o.Key.Start || o.Key.Phase == "finalize" && o.Key.ExpectedEnd == o.Key.Start && o.InputSHA256 == importFinalizeDigest(o.Key)) {
 		return errors.New("invalid original native import range")
 	}
 	if o.Previous.Generation < 0 || o.Previous.Generation == math.MaxInt64 || o.Previous.Completed || o.Next.Generation != o.Previous.Generation+1 || o.Next.Offset != o.Key.ExpectedEnd || o.Previous.LineNumber < 0 || o.Next.LineNumber == math.MaxInt64 || o.Next.LineNumber < o.Previous.LineNumber || o.Next.Completed != (o.Key.Phase != "bytes") || !validImportParserRef(o.Next.Parser) || (o.Previous.Generation > 0 && !validImportParserRef(o.Previous.Parser)) {
 		return errors.New("invalid original native import checkpoint")
 	}
-	if len(o.Rows) > bounds.rows || int64(len(o.Rows)) != o.Delta.Rows || len(o.Samples) > importer.MaxSamples || len(o.Next.Samples) > importer.MaxSamples || !validImportCounts(o.Previous.Counts) || !validImportCounts(o.Delta) || !validImportCounts(o.Next.Counts) {
+	if o.Delta.Rows > int64(bounds.rows) || len(o.Samples) > importer.MaxSamples || len(o.Next.Samples) > importer.MaxSamples || !validImportCounts(o.Previous.Counts) || !validImportCounts(o.Delta) || !validImportCounts(o.Next.Counts) {
 		return errors.New("invalid original native import counts")
 	}
 	expected, err := addImportCounts(o.Previous.Counts, o.Delta)
 	if err != nil || expected != o.Next.Counts {
 		return errors.New("invalid original import cumulative counts")
+	}
+	if o.Key.PolicyVersion == 3 {
+		return validateImportReceiptPages(o)
+	}
+	if len(o.ReceiptPages) != 0 || len(o.Rows) > bounds.rows || int64(len(o.Rows)) != o.Delta.Rows {
+		return errors.New("invalid original native import rows")
 	}
 	var accepted, duplicates, ignored, unresolved, invalid int64
 	last := int64(0)
@@ -291,10 +297,6 @@ func (s *DuckLakeStore) CommitImportChunk(ctx context.Context, fence ProjectWrit
 // prepareHistoricalImport reduces rows in source order; sorting output files must
 // never change the UUID or identity decisions recorded in this outcome.
 func prepareHistoricalImport(ctx context.Context, tx *sql.Tx, input ImportChunkInput, ids EventIDReservation, at time.Time, knownIDs map[string]int64) (ImportChunkOutcome, []PreparedLakeProjection, *historicalBatchState, int64, error) {
-	outcome := ImportChunkOutcome{Key: input.Key, ManifestSHA256: input.ManifestSHA256, SourceID: input.SourceID, Format: input.Format, InputSHA256: input.InputSHA256, Previous: input.Previous, AccountedAt: at, Delta: input.Parsed, Rows: []ImportRowOutcome{}, Samples: append([]importer.ImportRowSample(nil), input.Samples...)}
-	outcome.Next = ImportFileCheckpoint{Generation: input.Previous.Generation + 1, Offset: input.Key.ExpectedEnd, LineNumber: input.LineNumber, Completed: input.Key.Phase != "bytes", Parser: input.Parser, Samples: append([]importer.ImportRowSample(nil), input.Previous.Samples...)}
-	var exceptions int64
-	accepted := make([]PreparedLakeProjection, 0, len(input.Candidates))
 	if knownIDs == nil {
 		var err error
 		knownIDs, err = loadNativeImportHeads(ctx, tx, input.Candidates)
@@ -321,6 +323,19 @@ func prepareHistoricalImport(ctx context.Context, tx *sql.Tx, input ImportChunkI
 	if err != nil {
 		return ImportChunkOutcome{}, nil, nil, 0, err
 	}
+	budget, err := importSampleBudget(ctx, tx, input.Key.JobID)
+	if err != nil {
+		return ImportChunkOutcome{}, nil, nil, 0, err
+	}
+	return reduceHistoricalImport(input, ids, at, knownIDs, identities, budget)
+}
+
+func reduceHistoricalImport(input ImportChunkInput, ids EventIDReservation, at time.Time, knownIDs map[string]int64, identities *historicalBatchState, budget int) (ImportChunkOutcome, []PreparedLakeProjection, *historicalBatchState, int64, error) {
+	outcome := ImportChunkOutcome{Key: input.Key, ManifestSHA256: input.ManifestSHA256, SourceID: input.SourceID, Format: input.Format, InputSHA256: input.InputSHA256, Previous: input.Previous, AccountedAt: at, Delta: input.Parsed, Rows: []ImportRowOutcome{}, Samples: append([]importer.ImportRowSample(nil), input.Samples...)}
+	outcome.Next = ImportFileCheckpoint{Generation: input.Previous.Generation + 1, Offset: input.Key.ExpectedEnd, LineNumber: input.LineNumber, Completed: input.Key.Phase != "bytes", Parser: input.Parser, Samples: append([]importer.ImportRowSample(nil), input.Previous.Samples...)}
+	var exceptions int64
+	accepted := make([]PreparedLakeProjection, 0, len(input.Candidates))
+	var err error
 	for position, c := range input.Candidates {
 		rowResult := ImportRowOutcome{Position: c.Position, UUID: c.Row.Event.UUID, ReceivedAt: at, Counts: importer.ImportCounts{Rows: 1}}
 		// Canonical writes are deferred, but later rows still deduplicate against
@@ -393,10 +408,6 @@ func prepareHistoricalImport(ctx context.Context, tx *sql.Tx, input ImportChunkI
 	}
 	sort.Slice(outcome.Rows, func(i, j int) bool { return outcome.Rows[i].Position < outcome.Rows[j].Position })
 	outcome.Next.Counts, err = addImportCounts(input.Previous.Counts, outcome.Delta)
-	if err != nil {
-		return ImportChunkOutcome{}, nil, nil, 0, err
-	}
-	budget, err := importSampleBudget(ctx, tx, input.Key.JobID)
 	if err != nil {
 		return ImportChunkOutcome{}, nil, nil, 0, err
 	}

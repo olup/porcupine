@@ -84,6 +84,7 @@ func (m *importManager) openHostedImportParser(ctx context.Context, p importProj
 }
 
 const importChunkPreparationTimeout = 2 * time.Minute
+const importWindowPreparationTimeout = 20 * time.Minute
 
 var errImportNeedsInitialization = errors.New("import project needs native initialization")
 
@@ -145,6 +146,12 @@ func (m *importManager) prepareHostedImportRange(parent context.Context, key lak
 	job, found, err := m.nextRunnableJob(ctx, key.ProjectID)
 	if err != nil || !found {
 		return false, err
+	}
+	if job.Policy.Version == 3 {
+		// The larger window has its own bounded preparation deadline.
+		cancel()
+		ctx, cancel = context.WithTimeout(activityCtx, importWindowPreparationTimeout)
+		defer cancel()
 	}
 	var cachedBatch importer.Batch
 	if cached != nil {
@@ -209,6 +216,12 @@ FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p
 			f.metrics.Add("porcupine_hosted_import_source_ahead_ranges_total", 1, observability.Label{Name: "result", Value: result})
 		}
 	}()
+	var spool *importWindowSpool
+	defer func() {
+		if spool != nil {
+			err = errors.Join(err, spool.close())
+		}
+	}()
 	var prepErr error
 	if cached == nil {
 		prepErr = m.openHostedImportParser(ctx, p, &job)
@@ -246,22 +259,34 @@ FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p
 			prepared, err = f.native.PrepareImportChunk(ctx, input)
 			return err
 		}
-		prepErr = prepare(job, cached != nil)
-		if job.Policy.Version == 2 && (errors.Is(prepErr, lakeapi.ErrDirectLiveUnsupported) || errors.Is(prepErr, lakeapi.ErrImportBatchCapacity)) {
-			// A v2 job may accept a smaller source-order prefix when direct
-			// preparation is unavailable or the actual historical state is
-			// too large. This rule belongs to v2; v1 cuts never change.
+		if job.Policy.Version == 3 {
+			var window lakeapi.ImportWindowInput
+			window, spool, prepErr = m.prepareHostedWindow(ctx, p, job)
+			if prepErr == nil {
+				reason = "storage"
+				input = window.Input
+				prepared, prepErr = f.native.PrepareImportWindow(ctx, window)
+			}
+		} else {
+			prepErr = prepare(job, cached != nil)
+		}
+		if importNeedsPrefixFallback(job.Policy.Version, prepErr) {
+			// v2 and v3 freeze a bounded v2 prefix fallback when the layout
+			// is unsupported or actual native state exceeds capacity. For v3,
+			// a source capacity failure also warrants a smaller prefix. Never
+			// send a candidate-less v3 aggregate to the SQL fallback.
 			if prepared != nil {
 				prepared.Release()
 				prepared = nil
 			}
+			if spool != nil {
+				if err := spool.close(); err != nil {
+					return true, err
+				}
+				spool = nil
+			}
 			reduced := job
-			bound := importer.DefaultBatchPolicy()
-			reduced.Policy.MaxDecodedBytes = min(reduced.Policy.MaxDecodedBytes, bound.MaxDecodedBytes)
-			reduced.Policy.MaxRows = min(reduced.Policy.MaxRows, bound.MaxRows)
-			reduced.Policy.MaxIdentityRows = min(reduced.Policy.MaxIdentityRows, bound.MaxIdentityRows)
-			reduced.Policy.MaxIdentityIDs = min(reduced.Policy.MaxIdentityIDs, bound.MaxIdentityIDs)
-			reduced.Policy.MaxRetainedBytes = min(reduced.Policy.MaxRetainedBytes, bound.MaxRetainedBytes)
+			reduced.Policy = fallbackImportBatchPolicy(job.Policy)
 			// The smaller cut invalidates speculative parser state. A cached
 			// range has no opened parser, so reload before rebuilding it.
 			ahead.discard()
@@ -337,13 +362,16 @@ FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p
 			if err := m.checkImportExecution(ctx, current); err != nil {
 				return err
 			}
-			if len(input.Candidates) > 0 {
+			if len(input.Candidates) > 0 || input.Key.PolicyVersion == 3 && input.Parsed.Rows > input.Parsed.Invalid {
 				return f.policy.admit(ctx, p.tenant, 0)
 			}
 			return nil
 		}
 		var evidence lakeapi.NativeCommitEvidence
 		if errors.Is(prepErr, lakeapi.ErrDirectLiveUnsupported) {
+			if input.Key.PolicyVersion == 3 {
+				return lakeapi.ErrImportChunkConflict
+			}
 			evidence, err = f.commitImportHeld(ctx, session, fence, input, authorize)
 		} else {
 			evidence, err = f.commitPreparedImportHeld(ctx, session, fence, input, prepared, authorize)
@@ -361,6 +389,26 @@ FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p
 	return more, err
 }
 
+func importNeedsPrefixFallback(version int, err error) bool {
+	return version >= 2 && (errors.Is(err, lakeapi.ErrDirectLiveUnsupported) ||
+		errors.Is(err, lakeapi.ErrImportBatchCapacity) ||
+		version == 3 && errors.Is(err, importer.ErrBatchCapacity))
+}
+
+// The v3 fallback has the same source-prefix bounds and native policy as
+// the existing v2 fallback. The persisted job policy remains unchanged.
+func fallbackImportBatchPolicy(policy importer.BatchPolicy) importer.BatchPolicy {
+	bound := importer.DefaultBatchPolicy()
+	policy.Version = 2
+	policy.WindowRows, policy.WindowDecodedBytes, policy.WindowScratchBytes, policy.WindowRanges = 0, 0, 0, 0
+	policy.MaxDecodedBytes = min(policy.MaxDecodedBytes, bound.MaxDecodedBytes)
+	policy.MaxRows = min(policy.MaxRows, bound.MaxRows)
+	policy.MaxIdentityRows = min(policy.MaxIdentityRows, bound.MaxIdentityRows)
+	policy.MaxIdentityIDs = min(policy.MaxIdentityIDs, bound.MaxIdentityIDs)
+	policy.MaxRetainedBytes = min(policy.MaxRetainedBytes, bound.MaxRetainedBytes)
+	return policy
+}
+
 func (m *importManager) prepareHostedBatch(ctx context.Context, p importProject, job storedImportJob, batch importer.Batch) (lakeapi.ImportChunkInput, error) {
 	phase := "bytes"
 	if batch.Final {
@@ -370,8 +418,8 @@ func (m *importManager) prepareHostedBatch(ctx context.Context, p importProject,
 		}
 	}
 	key := lakeapi.ImportChunkKey{Scope: p.scope, JobID: job.ID, FileID: job.Progress.FileID, Start: job.Progress.DecodedOffset, ExpectedEnd: job.Progress.DecodedOffset + batch.ConsumedBytes, Phase: phase}
-	if job.Policy.Version == 2 {
-		key.PolicyVersion = 2
+	if job.Policy.Version >= 2 {
+		key.PolicyVersion = job.Policy.Version
 	}
 	parser := hostedImportParser{Version: 1, Generation: job.Progress.Generation + 1, Offset: key.ExpectedEnd, LineNumber: batch.State.LineNumber, Tail: batch.State.Tail, Discarding: batch.State.Discarding}
 	if batch.Final {

@@ -20,6 +20,10 @@ type BatchPolicy struct {
 	MaxDecodedBytes                          int64
 	MaxRows, MaxIdentityRows, MaxIdentityIDs int
 	MaxRetainedBytes                         int64
+	WindowRows                               int   `json:",omitempty"`
+	WindowDecodedBytes                       int64 `json:",omitempty"`
+	WindowScratchBytes                       int64 `json:",omitempty"`
+	WindowRanges                             int   `json:",omitempty"`
 }
 type Batch struct {
 	Chunk
@@ -32,7 +36,7 @@ func DefaultBatchPolicy() BatchPolicy {
 	return BatchPolicy{Version: 1, MaxDecodedBytes: 16 << 20, MaxRows: 8192, MaxIdentityRows: 1024, MaxIdentityIDs: 2048, MaxRetainedBytes: 128 << 20}
 }
 
-// HostedBatchPolicy freezes the direct preparation envelope for new hosted jobs.
+// HostedBatchPolicy defines the legacy v2 direct preparation envelope.
 // A v2 worker can fall back to a v1-sized prefix on unsupported native layouts.
 func HostedBatchPolicy() BatchPolicy {
 	return BatchPolicy{Version: 2, MaxDecodedBytes: 64 << 20, MaxRows: 100000, MaxIdentityRows: 4096, MaxIdentityIDs: 8192, MaxRetainedBytes: 384 << 20}
@@ -44,9 +48,19 @@ func ValidateBatchPolicy(p BatchPolicy) error {
 	case 1:
 		upper = DefaultBatchPolicy()
 		upper.MaxDecodedBytes = 32 << 20
-	case 2:
+	case 2, 3:
 		upper = HostedBatchPolicy()
 	default:
+		return errors.New("invalid import batch policy")
+	}
+	if p.Version == 3 {
+		if p.WindowRows < MinWindowRows || p.WindowRows > MaxWindowRows ||
+			p.WindowDecodedBytes <= 0 || p.WindowDecodedBytes > MaxWindowDecodedBytes ||
+			p.WindowScratchBytes <= 0 || p.WindowScratchBytes > MaxWindowScratchBytes ||
+			p.WindowRanges <= 0 || p.WindowRanges > MaxWindowRanges {
+			return errors.New("invalid import window policy")
+		}
+	} else if p.WindowRows != 0 || p.WindowDecodedBytes != 0 || p.WindowScratchBytes != 0 || p.WindowRanges != 0 {
 		return errors.New("invalid import batch policy")
 	}
 	if p.MaxDecodedBytes <= 0 || p.MaxDecodedBytes > upper.MaxDecodedBytes || p.MaxRows <= 0 || p.MaxRows > upper.MaxRows || p.MaxIdentityRows <= 0 || p.MaxIdentityRows > upper.MaxIdentityRows || p.MaxIdentityIDs < 2 || p.MaxIdentityIDs > upper.MaxIdentityIDs || p.MaxRetainedBytes <= 0 || p.MaxRetainedBytes > upper.MaxRetainedBytes {
@@ -131,7 +145,7 @@ func BuildBatch(ctx context.Context, r io.Reader, file ChunkState, remaining int
 // BuildBatchForSource also budgets the stored UUID after source namespacing.
 // The empty source means no known binding and conservatively reserves digest space.
 func BuildBatchForSource(ctx context.Context, r io.Reader, file ChunkState, remaining int64, policy BatchPolicy, source string) (Batch, error) {
-	return buildBatchForSource(ctx, r, file, remaining, policy, source, 0)
+	return buildBatchForSource(ctx, r, file, remaining, policy, source, 0, nil)
 }
 
 // ErrSourceAheadCapacity aborts speculative parsing without establishing a new
@@ -146,7 +160,7 @@ func BuildBatchForSourceAhead(ctx context.Context, r io.Reader, file ChunkState,
 	if maxRetainedBytes <= 0 {
 		return Batch{}, ErrSourceAheadCapacity
 	}
-	batch, err := buildBatchForSource(ctx, r, file, remaining, policy, source, maxRetainedBytes)
+	batch, err := buildBatchForSource(ctx, r, file, remaining, policy, source, maxRetainedBytes, nil)
 	if err != nil {
 		return Batch{}, err
 	}
@@ -168,11 +182,14 @@ func sourceAheadRowBytes(row Row) int64 {
 	return n
 }
 
-func buildBatchForSource(ctx context.Context, r io.Reader, file ChunkState, remaining int64, policy BatchPolicy, source string, maxAheadBytes int64) (Batch, error) {
+func buildBatchForSource(ctx context.Context, r io.Reader, file ChunkState, remaining int64, policy BatchPolicy, source string, maxAheadBytes int64, consume func(int)) (Batch, error) {
 	work := Batch{Chunk: Chunk{State: file}}
 	work.State.Tail = append([]byte(nil), file.Tail...)
 	if err := ValidateBatchPolicy(policy); err != nil {
 		return work, err
+	}
+	if policy.Version == 3 {
+		return work, errors.New("import window requires a range parser")
 	}
 	if remaining < 0 || len(file.Tail) > MaxRowBytes || file.Discarding && len(file.Tail) != 0 {
 		return work, errors.New("invalid import parser cursor")
@@ -186,7 +203,14 @@ func buildBatchForSource(ctx context.Context, r io.Reader, file ChunkState, rema
 	months := map[string]bool{}
 	ids := map[string]bool{}
 	pending := make([]byte, 0, 4096)
-	commit := func() { hash.Write(pending); work.ConsumedBytes += int64(len(pending)); pending = pending[:0] }
+	commit := func() {
+		hash.Write(pending)
+		work.ConsumedBytes += int64(len(pending))
+		if consume != nil {
+			consume(len(pending))
+		}
+		pending = pending[:0]
+	}
 	finish := func() Batch { work.InputSHA256 = hex.EncodeToString(hash.Sum(nil)); return work }
 	sample := func(reason string) {
 		pos := work.State.LineNumber + 1

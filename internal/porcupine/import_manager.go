@@ -28,6 +28,7 @@ type importManager struct {
 	sourceStore         importsource.Store
 	sourceLimits        importSourceLimits
 	batchPolicyOverride *importer.BatchPolicy
+	windowRows          int
 	quantum             syncx.ContextMutex
 	wakeWork            chan struct{}
 	stop                context.CancelFunc
@@ -64,7 +65,10 @@ func (m *importManager) importBatchPolicy() importer.BatchPolicy {
 		return *m.batchPolicyOverride
 	}
 	if m.hosted != nil {
-		return importer.HostedBatchPolicy()
+		if m.hosted.native != nil && m.hosted.native.Config.Encrypted {
+			return importer.HostedBatchPolicy()
+		}
+		return importer.HostedWindowPolicy(m.windowRows)
 	}
 	p := importer.DefaultBatchPolicy()
 	if m.hosted == nil && m.rules != nil {

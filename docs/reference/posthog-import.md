@@ -68,7 +68,7 @@ The CLI codec is `gzip-go1.26.11-best-speed-v1`: Go's pinned BestSpeed encoder, 
 
 ## Processing, authority, and recovery
 
-Submission queues server-owned work. The uploader can disconnect immediately afterward. One bounded batch may cross source blocks or end inside one; upload block boundaries do not dictate analytical transaction boundaries. The runner restores the published decoded cursor and a bounded parser checkpoint after restart. An interrupted native commit is reconciled from its immutable proof before any new acceptance.
+Submission queues server-owned work. The uploader can disconnect immediately afterward. One bounded batch may cross source blocks or end inside one; upload block boundaries do not dictate analytical transaction boundaries. Hosted version-3 jobs process a contiguous window of one or more bounded parser subranges. A window can classify up to the configured row ceiling, without crossing a file boundary. Its period files, identity changes, row receipt references, and cursor commit together. Only the committed window can advance progress. The runner restores the published decoded cursor and a bounded parser checkpoint after restart. An interrupted native commit is reconciled from its immutable proof before any new acceptance.
 
 Native machine authority is checked again for each new batch, including revocation and project binding. External human credentials grant explicit finite authority for the exact job and manifest, capped at 24 hours. Authority expiry pauses further acceptance without discarding the cursor. A fresh authorized request can renew it. The delegation is separate from the submitting JWT's expiry and from source retention. See [deferred work authorization](external-auth.md#native-machine-accounts-and-deferred-work).
 
@@ -91,7 +91,7 @@ Classified rows satisfy `rows = accepted + duplicates + ignored + invalid`. Unre
 
 Standalone acceptance occurs only after the bounded SQLite queue transaction commits. `delivery.ready` waits for analytical delivery of all project work through the import's frozen cursor, including earlier pending work. Later live traffic does not extend the cut. Hosted acceptance is durable in the analytical store at native commit and reported after proof publication. Source storage alone satisfies neither acceptance guarantee.
 
-Successful delivery, cancellation, failure, and retention expiry schedule source cleanup. Sources or parser checkpoints still required by proof publication, journal delivery, or restore holds cannot be purged yet. Audit metadata and terminal counts remain after physical cleanup.
+Successful delivery, cancellation, failure, and retention expiry schedule source cleanup. Sources or parser checkpoints still required by proof publication, journal delivery, or restore holds cannot be purged yet. Audit metadata and terminal counts remain after physical cleanup. Hosted version-3 receipt pages remain available for the lifetime of the native proof, independently of source and parser cleanup.
 
 ## Historical semantics
 

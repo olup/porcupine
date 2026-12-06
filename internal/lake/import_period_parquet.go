@@ -22,8 +22,9 @@ const (
 	importParquetEncodeWorkers = 2
 	importParquetFileRows      = 100_000
 	// Reserve room for encoded pages and footer beyond the decoded estimate.
-	importParquetInputBytes = 60 << 20
-	maxImportScratchBytes   = 1 << 30
+	importParquetInputBytes            = 60 << 20
+	maxImportScratchBytes              = 1 << 30
+	maxImportWindowParquetScratchBytes = 4 << 30
 )
 
 type directImportScratch struct {

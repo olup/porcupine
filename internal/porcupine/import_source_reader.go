@@ -24,7 +24,7 @@ type importSourcePrefetch struct {
 	ready  chan importDecodedBlock
 }
 
-// A v1 reader holds one decoded block. For v2, at most three additional blocks
+// A v1 reader holds one decoded block. For v2/v3, at most three additional blocks
 // are fetched and verified concurrently. Both expose only fully verified blocks
 // in source order; read-ahead never changes the durable cursor.
 type importRangeReader struct {
@@ -144,7 +144,7 @@ func (r *importRangeReader) startPrefetch(first int64) *importSourcePrefetch {
 }
 
 func (r *importRangeReader) nextBlock() ([]byte, error) {
-	if r.job.Policy.Version == 2 {
+	if r.job.Policy.Version >= 2 {
 		if r.readErr != nil {
 			return nil, r.readErr
 		}

@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/olup/porcupine/internal/importer"
 	"github.com/olup/porcupine/internal/importsource"
 	"github.com/olup/porcupine/internal/porcupine"
 )
@@ -21,6 +22,7 @@ type ImportSourceFileConfig struct {
 	ProjectEncodedBytes *int64                   `json:"project_encoded_bytes,omitempty" env:"PORCUPINE_IMPORT_SOURCE_PROJECT_ENCODED_BYTES"`
 	ProjectDecodedBytes *int64                   `json:"project_decoded_bytes,omitempty" env:"PORCUPINE_IMPORT_SOURCE_PROJECT_DECODED_BYTES"`
 	ActiveJobs          *int64                   `json:"active_jobs,omitempty" env:"PORCUPINE_IMPORT_SOURCE_ACTIVE_JOBS"`
+	WindowRows          *int64                   `json:"window_rows,omitempty" env:"PORCUPINE_IMPORT_SOURCE_WINDOW_ROWS"`
 	Retention           string                   `json:"retention,omitempty" env:"PORCUPINE_IMPORT_SOURCE_RETENTION"`
 }
 
@@ -62,6 +64,13 @@ func (s settings) importSourceConfiguration() (*porcupine.ImportSourceConfig, er
 			}
 			*field.value = n
 		}
+	}
+	if raw := s.get("PORCUPINE_IMPORT_SOURCE_WINDOW_ROWS"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < importer.MinWindowRows || n > importer.MaxWindowRows {
+			return nil, fmt.Errorf("PORCUPINE_IMPORT_SOURCE_WINDOW_ROWS must be between %d and %d", importer.MinWindowRows, importer.MaxWindowRows)
+		}
+		c.WindowRows = n
 	}
 	if raw := s.get("PORCUPINE_IMPORT_SOURCE_RETENTION"); raw != "" {
 		d, err := time.ParseDuration(raw)

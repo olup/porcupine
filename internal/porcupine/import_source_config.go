@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/olup/porcupine/internal/importer"
 	"github.com/olup/porcupine/internal/importsource"
 )
 
@@ -14,10 +15,11 @@ import (
 type ImportSourceLimits = importSourceLimits
 
 type ImportSourceConfig struct {
-	Store     string
-	Directory string
-	S3        *importsource.S3Config
-	Limits    ImportSourceLimits
+	Store      string
+	Directory  string
+	S3         *importsource.S3Config
+	Limits     ImportSourceLimits
+	WindowRows int // Hosted only; zero selects the default.
 }
 
 func (s *Service) initializeImportSource(ctx context.Context, c Config) error {
@@ -33,6 +35,9 @@ func (s *Service) initializeImportSource(ctx context.Context, c Config) error {
 			return errors.New("import source limits must not be negative")
 		}
 	}
+	if err := importer.ValidateBatchPolicy(importer.HostedWindowPolicy(config.WindowRows)); err != nil {
+		return err
+	}
 	if config.Store == "" {
 		if c.Profile == ProfileHosted || config.S3 != nil {
 			config.Store = "s3"
@@ -46,6 +51,7 @@ func (s *Service) initializeImportSource(ctx context.Context, c Config) error {
 	m := s.imports
 	m.service = s
 	m.sourceLimits = config.Limits.withDefaults()
+	m.windowRows = config.WindowRows
 	m.wakeWork = make(chan struct{}, 1)
 	switch config.Store {
 	case "local":

@@ -38,7 +38,7 @@ WHERE source_id=$1 AND project_id=$2 AND catalog_id=$3 AND stream_id=$4 AND reti
 			keys = append(keys, discovered...)
 			continue
 		}
-		if err := s.validateDirectUploadCleanupKey(scope, c.key); err != nil {
+		if err := s.validateDirectUploadOwnedKey(scope, c.key, c.attempt); err != nil {
 			return nil, err
 		}
 		if c.state == "started" && !c.witness.Valid {
@@ -86,7 +86,7 @@ func (s *DuckLakeStore) CleanupHostedRetiredDirectUploads(ctx context.Context, n
 		if scope.CatalogID != SharedNativeCatalogID(scope.Key.SourceID, scope.Key.ProjectID) || s.Remote.sourceID != scope.Key.SourceID {
 			return false, ErrProjectWriteFenceStale
 		}
-		validate := s.validateDirectUploadCleanupKey(scope, candidate.key)
+		validate := s.validateDirectUploadOwnedKey(scope, candidate.key, candidate.attempt)
 		if candidate.prefix {
 			validate = s.validateDirectUploadCleanupPrefix(scope, candidate.key, candidate.attempt)
 		}

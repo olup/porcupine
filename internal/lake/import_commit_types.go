@@ -65,6 +65,7 @@ type ImportChunkOutcome struct {
 	Next                                          ImportFileCheckpoint
 	Delta                                         importer.ImportCounts
 	Rows                                          []ImportRowOutcome
+	ReceiptPages                                  []ImportReceiptPageRef `json:",omitempty"`
 	Samples                                       []importer.ImportRowSample
 	AccountedAt                                   time.Time
 }

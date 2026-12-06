@@ -43,12 +43,18 @@ func (p *PreparedImportChunk) Release() {
 		return
 	}
 	p.released = true
-	p.catalog.releaseBuffers()
-	p.files, p.deletes = nil, nil
 	if p.receiptIndex != nil {
-		p.store.importReceipts.complete(p.receiptIndex, p.high, p.receiptCommitted, p.receiptEntries)
+		if p.key.PolicyVersion == 3 {
+			if p.receiptCommitted {
+				p.store.importReceipts.completeWindow(p.receiptIndex, p.high, p.catalog.importScratch.dir)
+			}
+		} else {
+			p.store.importReceipts.complete(p.receiptIndex, p.high, p.receiptCommitted, p.receiptEntries)
+		}
 		p.receiptIndex, p.receiptEntries = nil, nil
 	}
+	p.catalog.releaseBuffers()
+	p.files, p.deletes = nil, nil
 }
 
 // PrepareImportChunk pins one native snapshot. Reserve candidate IDs after
@@ -65,6 +71,13 @@ func (s *DuckLakeStore) PrepareImportChunk(ctx context.Context, input ImportChun
 	if err != nil {
 		return nil, err
 	}
+	return s.prepareImport(ctx, input, fingerprint, nil)
+}
+
+func (s *DuckLakeStore) prepareImport(ctx context.Context, input ImportChunkInput, fingerprint string, window *ImportWindowInput) (_ *PreparedImportChunk, err error) {
+	scope := input.Key.Scope
+	ids := EventIDReservation{ids: make([]int64, len(input.Candidates))}
+	var starts []int64
 	if err := s.checkDirectLiveCatalog(scope.Key); err != nil {
 		return nil, err
 	}
@@ -109,7 +122,12 @@ func (s *DuckLakeStore) PrepareImportChunk(ctx context.Context, input ImportChun
 	if _, err = s.Remote.ReadImmutableImportCheckpoint(ctx, scope, input.Key.JobID, input.Key.FileID, input.Parser); err != nil {
 		return nil, err
 	}
-	if err = reservePreparedImportIDs(ctx, s.SharedCatalog, ids.ids); err != nil {
+	if window != nil {
+		starts, err = reservePreparedImportBlocks(ctx, s.SharedCatalog, window.Candidates)
+	} else {
+		err = reservePreparedImportIDs(ctx, s.SharedCatalog, ids.ids)
+	}
+	if err != nil {
 		return nil, err
 	}
 	project, release, err := s.leaseHostedProjectExisting(ctx, scope.Key.ProjectID)
@@ -137,16 +155,25 @@ func (s *DuckLakeStore) PrepareImportChunk(ctx context.Context, input ImportChun
 	}
 	var accepted []PreparedLakeProjection
 	var identities *historicalBatchState
-	var knownIDs map[string]int64
-	knownIDs, p.receiptIndex = s.importReceipts.lookup(ctx, tx, scope, state.High, input.Candidates)
-	p.outcome, accepted, identities, p.exceptions, err = prepareHistoricalImport(ctx, tx, input, ids, s.liveCommitTime(), knownIDs)
-	if err != nil {
-		return nil, err
-	}
-	if p.receiptIndex != nil {
-		p.receiptEntries = make([]importReceiptEntry, len(accepted))
-		for i, row := range accepted {
-			p.receiptEntries[i] = importReceiptEntry{key: importReceiptKey(row.projection.UUID), id: row.projection.ID}
+	var identityFiles []directFile
+	deletions := make(directDeletions)
+	if window != nil {
+		p.files, deletions, err = s.reduceImportWindow(ctx, tx, p, *window, starts)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var knownIDs map[string]int64
+		knownIDs, p.receiptIndex = s.importReceipts.lookup(ctx, tx, scope, state.High, input.Candidates)
+		p.outcome, accepted, identities, p.exceptions, err = prepareHistoricalImport(ctx, tx, input, ids, s.liveCommitTime(), knownIDs)
+		if err != nil {
+			return nil, err
+		}
+		if p.receiptIndex != nil {
+			p.receiptEntries = make([]importReceiptEntry, len(accepted))
+			for i, row := range accepted {
+				p.receiptEntries[i] = importReceiptEntry{key: importReceiptKey(row.projection.UUID), id: row.projection.ID}
+			}
 		}
 	}
 	// Ensure the native reader actually reduced the same pinned state.
@@ -165,10 +192,11 @@ func (s *DuckLakeStore) PrepareImportChunk(ctx context.Context, input ImportChun
 			return nil, err
 		}
 	}
-	deletions := make(directDeletions)
-	identityFiles, err := identities.stageHistoricalImport(ctx, p.catalog, deletions)
-	if err != nil {
-		return nil, err
+	if window == nil {
+		identityFiles, err = identities.stageHistoricalImport(ctx, p.catalog, deletions)
+		if err != nil {
+			return nil, err
+		}
 	}
 	fileHead, err := p.catalog.stageImportFileHead(ctx, input, p.outcome, state.High+1, deletions)
 	if err != nil {
@@ -182,7 +210,13 @@ func (s *DuckLakeStore) PrepareImportChunk(ctx context.Context, input ImportChun
 		return nil, err
 	}
 	p.catalog.tx = nil
-	if input.Key.PolicyVersion == 2 {
+	if window != nil {
+		p.files = append(p.files, fileHead)
+		if len(p.files)+len(p.deletes) > maxImportWindowFiles {
+			return nil, ErrImportBatchCapacity
+		}
+		err = s.prepareImportUpload(ctx, p)
+	} else if input.Key.PolicyVersion == 2 {
 		err = s.prepareImportPeriodUpload(ctx, p, append(identityFiles, fileHead), accepted)
 	} else {
 		p.files, err = p.catalog.stageDirectEventsLayout(ctx, accepted, true)
@@ -201,10 +235,21 @@ func (s *DuckLakeStore) PrepareImportChunk(ctx context.Context, input ImportChun
 // nextval is nontransactional. A stale preparation consumes its unused blocks,
 // just like a failed fenced reservation; IDs are never reused.
 func reservePreparedImportIDs(ctx context.Context, db *sql.DB, ids []int64) error {
-	if len(ids) == 0 {
-		return nil
+	starts, err := reservePreparedImportBlocks(ctx, db, len(ids))
+	if err != nil {
+		return err
 	}
-	blocks := (int64(len(ids)) + SharedEventIDBlockSize - 1) / SharedEventIDBlockSize
+	for i := range ids {
+		ids[i] = starts[i/int(SharedEventIDBlockSize)] + int64(i)%SharedEventIDBlockSize
+	}
+	return nil
+}
+
+func reservePreparedImportBlocks(ctx context.Context, db *sql.DB, count int) ([]int64, error) {
+	if count == 0 {
+		return nil, nil
+	}
+	blocks := (int64(count) + SharedEventIDBlockSize - 1) / SharedEventIDBlockSize
 	rows, err := db.QueryContext(ctx, `
 WITH checked AS MATERIALIZED (
  SELECT to_regclass(format('%I.%I',schemaname,sequencename)) AS sequence
@@ -213,35 +258,36 @@ WITH checked AS MATERIALIZED (
 )
 SELECT nextval(sequence) FROM checked CROSS JOIN generate_series(1::bigint,$2) ORDER BY 1`, SharedEventIDBlockSize, blocks)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
-	i := 0
+	starts := make([]int64, 0, blocks)
 	var prior int64
 	for rows.Next() {
 		var start int64
 		if err := rows.Scan(&start); err != nil {
-			return err
+			return nil, err
 		}
-		if !validEventIDBlock(start) || (prior != 0 && start-prior < SharedEventIDBlockSize) || i == len(ids) {
-			return errNativeEventIDRange
+		if !validEventIDBlock(start) || prior != 0 && start-prior < SharedEventIDBlockSize || int64(len(starts)) == blocks {
+			return nil, errNativeEventIDRange
 		}
-		for offset := int64(0); offset < SharedEventIDBlockSize && i < len(ids); offset++ {
-			ids[i] = start + offset
-			i++
-		}
+		starts = append(starts, start)
 		prior = start
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return nil, err
 	}
-	if i != len(ids) {
-		return errNativeEventIDRange
+	if int64(len(starts)) != blocks {
+		return nil, errNativeEventIDRange
 	}
-	return nil
+	return starts, nil
 }
 
 func (s *historicalBatchState) stageHistoricalImport(ctx context.Context, c *directCatalog, deletes directDeletions) ([]directFile, error) {
+	return s.stageHistoricalImportWithBatches(ctx, c, deletes, false)
+}
+
+func (s *historicalBatchState) stageHistoricalImportWithBatches(ctx context.Context, c *directCatalog, deletes directDeletions, split bool) ([]directFile, error) {
 	var files []directFile
 	for _, change := range []struct {
 		table    string
@@ -287,6 +333,14 @@ func (s *historicalBatchState) stageHistoricalImport(ctx context.Context, c *dir
 			rows = append(rows, change.row(id))
 		}
 		table := c.tables[change.table]
+		if split {
+			batch, err := c.stageImportParquetBatch(ctx, table, rows, nil)
+			if err != nil {
+				return nil, err
+			}
+			files = append(files, batch...)
+			continue
+		}
 		f, err := c.stageParquetWithProperties(ctx, table, table.columns, rows, nil, false, directCompactionParquetWriterProperties(table.columns))
 		if err != nil {
 			return nil, err

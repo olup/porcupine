@@ -58,6 +58,25 @@ func (s *DuckLakeStore) validateDirectUploadCleanupKey(scope HostedProjectScope,
 	return nil
 }
 
+// Receipt pages use a separate namespace. Only an exact prepared-attempt
+// ledger row can authorize their orphan cleanup; ordinary catalog upload
+// path validation remains Parquet-only.
+func (s *DuckLakeStore) validateDirectUploadOwnedKey(scope HostedProjectScope, key, attempt string) error {
+	if s.validateDirectUploadCleanupKey(scope, key) == nil {
+		return nil
+	}
+	hash, ok := strings.CutSuffix(path.Base(key), ".json")
+	if !ok {
+		return errImportReceiptPage
+	}
+	ref := ImmutableObjectRef{Key: key, SHA256: hash, Bytes: 1}
+	owner, valid := importReceiptAttempt(scope, ref)
+	if !valid || owner != attempt {
+		return errImportReceiptPage
+	}
+	return s.Remote.validateImportReceiptObject(scope, ref)
+}
+
 func (s *DuckLakeStore) validateDirectUploadCleanupPrefix(scope HostedProjectScope, key, attempt string) error {
 	suffix, ok := strings.CutPrefix(key, s.Remote.ProjectPrefix(scope.Key.ProjectID))
 	if !ok || !safeHostedDeletionSuffix(suffix) || !directUploadPrefixName.MatchString(path.Base(suffix)) ||
@@ -246,7 +265,7 @@ func (s *DuckLakeStore) reconcileDirectUploads(ctx context.Context, scope Hosted
 			}
 			continue
 		}
-		if err := s.validateDirectUploadCleanupKey(scope, c.key); err != nil {
+		if err := s.validateDirectUploadOwnedKey(scope, c.key, c.attempt); err != nil {
 			return 0, more, err
 		}
 		names = append(names, path.Base(c.key))
@@ -255,9 +274,19 @@ func (s *DuckLakeStore) reconcileDirectUploads(ctx context.Context, scope Hosted
 	if err != nil {
 		return 0, more, err
 	}
+	var receiptKeys []string
+	for _, c := range candidates {
+		if strings.HasSuffix(c.key, ".json") {
+			receiptKeys = append(receiptKeys, c.key)
+		}
+	}
+	pinnedReceipts, err := r.importReceiptReferences(ctx, scope, receiptKeys)
+	if err != nil {
+		return 0, more, err
+	}
 	var removed int64
 	for _, c := range candidates {
-		if !c.prefix && referenced[path.Base(c.key)] {
+		if !c.prefix && (referenced[path.Base(c.key)] || pinnedReceipts[c.key]) {
 			if err := r.deferDirectUploadCheck(ctx, scope, c.key, false, now.Add(time.Minute)); err != nil {
 				return removed, more, err
 			}

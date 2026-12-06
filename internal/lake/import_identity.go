@@ -34,6 +34,10 @@ type nativeImportBounds struct {
 }
 
 func importBounds(version int) nativeImportBounds {
+	if version == 3 {
+		p := importer.HostedBatchPolicy()
+		return nativeImportBounds{importer.MaxWindowDecodedBytes, importer.MaxWindowRows, p.MaxIdentityRows, p.MaxIdentityIDs, p.MaxRetainedBytes}
+	}
 	if version == 2 {
 		p := importer.HostedBatchPolicy()
 		return nativeImportBounds{p.MaxDecodedBytes, p.MaxRows, p.MaxIdentityRows, p.MaxIdentityIDs, p.MaxRetainedBytes}
