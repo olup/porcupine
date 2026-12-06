@@ -76,6 +76,7 @@ func validateConfig(c *Config) error {
 	}
 	if c.DuckLake != nil {
 		cleanup := *c.DuckLake
+		cleanup.Hosted = c.Profile == ProfileHosted
 		if err := lakeapi.ValidateSharedNativeSettings(&cleanup); err != nil {
 			return err
 		}

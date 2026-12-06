@@ -20,6 +20,19 @@ func (s settings) analyticsConfiguration() (*lakeapi.DuckLakeConfig, error) {
 	config := &lakeapi.DuckLakeConfig{
 		Directory: directory, S3: remote, Hosted: s.get("PORCUPINE_PROFILE") == "hosted",
 	}
+	switch s.get("PORCUPINE_DUCKLAKE_RESTORE_FLOOR") {
+	case "":
+	case "none":
+		if !config.Hosted {
+			return nil, errors.New("PORCUPINE_DUCKLAKE_RESTORE_FLOOR requires the hosted profile")
+		}
+		if s.get("PORCUPINE_DUCKLAKE_RESTORE_FLOOR_FILE") != "" {
+			return nil, errors.New("PORCUPINE_DUCKLAKE_RESTORE_FLOOR and PORCUPINE_DUCKLAKE_RESTORE_FLOOR_FILE are mutually exclusive")
+		}
+		config.RestoreFloorNone = true
+	default:
+		return nil, errors.New("PORCUPINE_DUCKLAKE_RESTORE_FLOOR must be none or unset")
+	}
 	if raw := s.get("PORCUPINE_DUCKLAKE_ENCRYPTED"); raw != "" {
 		encrypted, err := strconv.ParseBool(raw)
 		if err != nil {
@@ -105,7 +118,11 @@ func (s settings) analyticsConfiguration() (*lakeapi.DuckLakeConfig, error) {
 	} {
 		if raw := s.get(field.name); raw != "" {
 			duration, err := time.ParseDuration(raw)
-			if err != nil || duration < time.Second {
+			if config.RestoreFloorNone && field.target == &config.RestoreWindow {
+				if err != nil || duration < 0 {
+					return nil, errors.New(field.name + " must be a nonnegative duration")
+				}
+			} else if err != nil || duration < time.Second {
 				return nil, errors.New(field.name + " must be a duration of at least 1s")
 			}
 			*field.target = duration

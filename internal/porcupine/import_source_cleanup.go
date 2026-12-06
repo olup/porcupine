@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/olup/porcupine/internal/importsource"
+	lakeapi "github.com/olup/porcupine/internal/lake"
 )
 
 var errImportSourceCleanupPending = errors.New("import source cleanup pending")
@@ -40,7 +41,7 @@ func (m *importManager) cleanupImportSources(ctx context.Context) error {
 	}
 	for _, scope := range scopes {
 		err := m.cleanupImportSourceScopeActive(ctx, scope)
-		if err != nil && !errors.Is(err, errImportSourceCleanupPending) {
+		if err != nil && !importCleanupPendingOnly(err) {
 			result = errors.Join(result, err)
 		}
 		if ctx.Err() != nil {
@@ -104,14 +105,20 @@ func (m *importManager) cleanupProjectImportSources(ctx context.Context, project
 		// work for deletion recovery, without an unbounded DELETE handler.
 		passes = 3
 	}
+	var waiting error
 	for range passes {
 		scopes, err := m.listImportSourceCleanup(ctx, project, importSourceCleanupJobs)
 		if err != nil {
 			return err
 		}
 		for _, scope := range scopes {
-			if err := m.cleanupImportSourceScope(ctx, scope); err != nil && !errors.Is(err, errImportSourceCleanupPending) {
-				return err
+			if err := m.cleanupImportSourceScope(ctx, scope); err != nil {
+				if !importCleanupPendingOnly(err) {
+					return err
+				}
+				if lakeapi.CleanupWaitingReason(err) != "" {
+					waiting = err
+				}
 			}
 		}
 	}
@@ -120,6 +127,9 @@ func (m *importManager) cleanupProjectImportSources(ctx context.Context, project
 		return err
 	}
 	if pending {
+		if waiting != nil {
+			return waiting
+		}
 		return errImportSourceCleanupPending
 	}
 	return nil
@@ -159,12 +169,17 @@ func (m *importManager) sourceRecoveryFloor(ctx context.Context, marked time.Tim
 		return nil
 	}
 	if m.service == nil || m.service.hosted == nil || marked.IsZero() {
-		return errHostedRecoveryFloor
+		return lakeapi.ErrCleanupPolicyInvalid
 	}
 	return m.service.hosted.checkCleanupRecoveryFloor(ctx, m.rules.clock(), marked)
 }
 
-func (m *importManager) cleanupImportSourceScope(ctx context.Context, c importSourceCleanup) error {
+func (m *importManager) cleanupImportSourceScope(ctx context.Context, c importSourceCleanup) (err error) {
+	key := importCleanupKey{scope: c.Scope}
+	defer func() {
+		m.cleanupStatus.record(m.rules.clock(), key, err)
+	}()
+
 	if m.sourceStore == nil || m.sourceStore.ID() != c.StoreID {
 		return errImportSourceStoreChanged
 	}
@@ -188,7 +203,7 @@ func (m *importManager) cleanupImportSourceScope(ctx context.Context, c importSo
 		return errImportSourceCleanupPending
 	}
 	if err := m.sourceRecoveryFloor(ctx, c.MarkedAt); err != nil {
-		return errors.Join(err, m.postponeImportSourceCleanup(ctx, c.Scope, c.Revision, m.rules.clock().Add(time.Minute)))
+		return m.postponeSourceRecoveryWait(ctx, c, err)
 	}
 	if m.hosted != nil && !c.ParserComplete {
 		var deleting bool
@@ -200,6 +215,9 @@ func (m *importManager) cleanupImportSourceScope(ctx context.Context, c importSo
 		// separate bounded acquisition, never recursively take that session.
 		if !deleting {
 			if err := m.cleanupTerminalImportParsers(ctx, c); err != nil {
+				if lakeapi.CleanupWaitingReason(err) != "" {
+					return m.postponeSourceRecoveryWait(ctx, c, err)
+				}
 				return err
 			}
 			return errImportSourceCleanupPending
@@ -274,47 +292,58 @@ func sweepImportSourceArtifacts(ctx context.Context, store importsource.Store, s
 	return false, errImportSourceCleanupPending
 }
 
+// Preserve real metadata failures even if the floor is also blocking cleanup.
+func (m *importManager) postponeSourceRecoveryWait(ctx context.Context, c importSourceCleanup, floorErr error) error {
+	postponeErr := m.postponeImportSourceCleanup(ctx, c.Scope, c.Revision, m.rules.clock().Add(time.Minute))
+	if postponeErr != nil && lakeapi.CleanupWaitingReason(floorErr) != "" {
+		return postponeErr
+	}
+	return errors.Join(floorErr, postponeErr)
+}
+
 func (m *importManager) cleanupRetiredImportWrites(ctx context.Context) error {
 	writes, err := m.listRetiredImportWrites(ctx, importSourceCleanupJobs)
 	if err != nil {
 		return err
 	}
+	var result error
 	for _, w := range writes {
-		if m.sourceStore == nil || m.sourceStore.ID() != w.StoreID {
-			return errImportSourceStoreChanged
+		err := m.cleanupRetiredImportWrite(ctx, w)
+		m.cleanupStatus.record(m.rules.clock(), importCleanupKey{scope: w.Scope, intent: w.IntentID}, err)
+		if err != nil && !importCleanupPendingOnly(err) {
+			result = errors.Join(result, err)
 		}
-		held, err := m.importSourceHeld(ctx, w.Scope)
-		if err != nil {
-			return err
-		}
-		if held {
-			if err := m.postponeRetiredImportWrite(ctx, w, m.rules.clock().Add(time.Minute)); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := m.sourceRecoveryFloor(ctx, w.MarkedAt); err != nil {
-			if err := m.postponeRetiredImportWrite(ctx, w, m.rules.clock().Add(time.Minute)); err != nil {
-				return err
-			}
-			continue
-		}
-		empty, err := sweepImportSourceArtifacts(ctx, m.sourceStore, w.Scope, w.IntentID)
-		if err != nil {
-			return err
-		}
-		if !empty {
-			continue
-		}
-		if w.Round == 0 {
-			if err := m.deferRetiredImportWrite(ctx, w, m.rules.clock().Add(importSourceLateWriteWindow)); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := m.finishRetiredImportWrite(ctx, w); err != nil {
-			return err
+		if ctx.Err() != nil {
+			return errors.Join(result, ctx.Err())
 		}
 	}
-	return nil
+	return result
+}
+
+func (m *importManager) cleanupRetiredImportWrite(ctx context.Context, w retiredImportSourceWrite) error {
+	if m.sourceStore == nil || m.sourceStore.ID() != w.StoreID {
+		return errImportSourceStoreChanged
+	}
+	held, err := m.importSourceHeld(ctx, w.Scope)
+	if err != nil {
+		return err
+	}
+	if held {
+		return m.postponeRetiredImportWrite(ctx, w, m.rules.clock().Add(time.Minute))
+	}
+	if err := m.sourceRecoveryFloor(ctx, w.MarkedAt); err != nil {
+		postponeErr := m.postponeRetiredImportWrite(ctx, w, m.rules.clock().Add(time.Minute))
+		if postponeErr != nil && lakeapi.CleanupWaitingReason(err) != "" {
+			return postponeErr
+		}
+		return errors.Join(err, postponeErr)
+	}
+	empty, err := sweepImportSourceArtifacts(ctx, m.sourceStore, w.Scope, w.IntentID)
+	if err != nil || !empty {
+		return err
+	}
+	if w.Round == 0 {
+		return m.deferRetiredImportWrite(ctx, w, m.rules.clock().Add(importSourceLateWriteWindow))
+	}
+	return m.finishRetiredImportWrite(ctx, w)
 }

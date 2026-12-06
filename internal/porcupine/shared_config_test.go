@@ -1,6 +1,7 @@
 package porcupine
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -105,6 +106,46 @@ func TestSharedNativeConfigurationValidationWithoutEngine(t *testing.T) {
 			copy := *c
 			tc.change(&copy)
 			assertPrivateSharedConfigError(t, lakeapi.ValidateSharedNativeConfig(&copy))
+		})
+	}
+}
+
+func TestHostedRestoreFloorNoneConfiguration(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		change func(*Config)
+		valid  bool
+	}{
+		{name: "no restore window", change: func(c *Config) {}, valid: true},
+		{name: "ignored restore window", change: func(c *Config) { c.DuckLake.RestoreWindow = 10 * time.Hour }, valid: true},
+		{name: "conflicting recovery floor provider", change: func(c *Config) {
+			c.HostedRecoveryFloor = func(context.Context) (time.Time, error) { return time.Now(), nil }
+		}},
+		{name: "negative window", change: func(c *Config) { c.DuckLake.RestoreWindow = -time.Second }},
+		{name: "missing maximum reader time", change: func(c *Config) { c.DuckLake.RestoreMaxReaderTime = 0 }},
+		{name: "missing safety margin", change: func(c *Config) { c.DuckLake.RestoreSafetyMargin = 0 }},
+		{name: "grace covers maximum reader time and margin", change: func(c *Config) { c.DuckLake.CleanupGrace = 2 * time.Hour }, valid: true},
+		{name: "grace shorter than reader horizon", change: func(c *Config) { c.DuckLake.CleanupGrace = 2*time.Hour - time.Second }},
+		{name: "standalone", change: func(c *Config) {
+			*c = Config{Profile: ProfileStandalone, DuckLake: &lakeapi.DuckLakeConfig{RestoreFloorNone: true}}
+		}},
+		{name: "default without window", change: func(c *Config) { c.DuckLake.RestoreFloorNone = false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := sharedConfigurationFixture()
+			c.DuckLake.RestoreFloorNone = true
+			c.DuckLake.RestoreWindow = 0
+			tc.change(&c)
+			err := ValidateConfig(c)
+			if tc.valid {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				assertPrivateSharedConfigError(t, err)
+			}
 		})
 	}
 }

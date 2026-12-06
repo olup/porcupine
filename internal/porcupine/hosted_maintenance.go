@@ -77,9 +77,9 @@ func (s *Service) startHostedMaintenance(spacing time.Duration) *hostedMaintenan
 				}
 				nextProbe = s.runDueHostedMaintenance(ctx, now)
 			}
-			if h.recoveryFloor != nil && !h.native.Config.DisableCleanup && !now.Before(nextRetiredSweep) {
+			if (h.recoveryFloor != nil || h.native.Config.RestoreFloorNone) && !h.native.Config.DisableCleanup && !now.Before(nextRetiredSweep) {
 				var more bool
-				floor, err := h.recoveryFloor(ctx)
+				floor, err := h.cleanupRecoveryFloor(ctx)
 				if err == nil {
 					more, err = h.native.CleanupHostedRetiredDirectUploads(ctx, now, floor)
 				}
@@ -145,12 +145,9 @@ func (s *Service) compactHostedProject(ctx context.Context, session *lakeapi.Pro
 // missing, unreadable or future floor deletes nothing.
 func (s *Service) cleanupHostedHistory(ctx context.Context, session *lakeapi.ProjectWriteSession, now time.Time) (stats lakeapi.HostedCleanupStats, err error) {
 	h := s.hosted
-	if h.recoveryFloor == nil {
-		return stats, lakeapi.ErrHostedCleanupGuard
-	}
-	floor, err := h.recoveryFloor(ctx)
+	floor, err := h.cleanupRecoveryFloor(ctx)
 	if err != nil {
-		return stats, errors.Join(lakeapi.ErrHostedCleanupGuard, err)
+		return stats, err
 	}
 	err = h.flusher.runActiveHostedProject(ctx, session, session.Fence("").Key.ProjectID, func(ctx context.Context) error {
 		stats, err = h.native.CleanupHostedProject(ctx, session, now, floor)
@@ -184,7 +181,7 @@ func hostedMaintenanceErrorCode(err error) string {
 		return "session_lost"
 	case errors.Is(err, lakeapi.ErrProjectWriteBusy):
 		return "writer_busy"
-	case errors.Is(err, lakeapi.ErrHostedCleanupGuard):
+	case lakeapi.CleanupWaitingReason(err) != "":
 		return "restore_guard"
 	}
 	var pg *pgconn.PgError

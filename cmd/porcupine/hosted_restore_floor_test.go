@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/olup/porcupine/internal/porcupine"
 )
 
 func TestHostedRecoveryFloorFile(t *testing.T) {
@@ -43,5 +45,55 @@ func TestHostedRecoveryFloorFile(t *testing.T) {
 	}
 	if floor, err := read(t.Context()); err != nil || !floor.Equal(want) {
 		t.Fatalf("refreshed file returned %v: %v", floor, err)
+	}
+}
+
+func TestHostedRestoreFloorMode(t *testing.T) {
+	t.Parallel()
+	hosted := strings.Replace(hostedConfigurationJSON, `"restore_window":"168h",`, "", 1)
+	withMode := func(fields string) string {
+		return strings.Replace(hosted, `"ducklake":{`, `"ducklake":{`+fields+",", 1)
+	}
+	for _, tc := range []struct {
+		name, body, wantError string
+		none, file            bool
+	}{
+		{name: "default", body: hostedConfigurationJSON},
+		{name: "missing window by default", body: hosted, wantError: "explicit recovery window"},
+		{name: "file", body: strings.Replace(hostedConfigurationJSON, `"ducklake":{`, `"ducklake":{"restore_floor_file":"/run/porcupine/restore-floor",`, 1), file: true},
+		{name: "none", body: withMode(`"restore_floor":"none"`), none: true},
+		{name: "none with zero window", body: withMode(`"restore_floor":"none","restore_window":"0s"`), none: true},
+		{name: "none with existing window", body: withMode(`"restore_floor":"none","restore_window":"1680h"`), none: true},
+		{name: "negative window", body: withMode(`"restore_floor":"none","restore_window":"-1s"`), wantError: "PORCUPINE_DUCKLAKE_RESTORE_WINDOW"},
+		{name: "unknown floor", body: withMode(`"restore_floor":"private-value"`), wantError: "PORCUPINE_DUCKLAKE_RESTORE_FLOOR"},
+		{name: "conflicting options", body: withMode(`"restore_floor":"none","restore_floor_file":"/run/porcupine/restore-floor"`), wantError: "mutually exclusive"},
+		{name: "standalone", body: `{"ducklake":{"restore_floor":"none"}}`, wantError: "requires the hosted profile"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, err := readSettings(strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.none && s["PORCUPINE_DUCKLAKE_RESTORE_FLOOR"] != "none" {
+				t.Fatal("restore floor setting did not map to its environment name")
+			}
+			_, cfg, err := s.serviceConfig()
+			if err == nil {
+				err = porcupine.ValidateConfig(cfg)
+			}
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) || strings.Contains(err.Error(), "private-value") {
+					t.Fatalf("wanted %q without exposing input: got %v", tc.wantError, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.DuckLake.RestoreFloorNone != tc.none || (cfg.HostedRecoveryFloor != nil) != tc.file {
+				t.Fatal("unexpected restore floor mode or file provider")
+			}
+		})
 	}
 }

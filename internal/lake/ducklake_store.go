@@ -53,6 +53,8 @@ type DuckLakeStore struct {
 	// cacheBudget bounds the external file cache bytes that resident engines
 	// last reported together. Zero disables the check.
 	cacheBudget int64
+
+	cleanupWaitingLoggedAt atomic.Int64
 }
 
 type ProjectLake struct {

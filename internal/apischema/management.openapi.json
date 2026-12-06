@@ -675,7 +675,7 @@
             "type": "string"
           },
           "last_error": {
-            "description": "Hosted profile: stable code (restore_guard, failed or interrupted) of the most recent unsuccessful pass that no later pass of the same catalog has cleared. restore_guard means the restore policy or recovery floor did not permit deletion.",
+            "description": "Hosted profile: stable code (restore_guard, failed or interrupted) of the most recent unsuccessful pass that no later pass of the same catalog has cleared. restore_guard means a cleanup safety condition did not permit deletion.",
             "type": "string"
           },
           "last_success": {
@@ -701,6 +701,19 @@
             "description": "Hosted profile: snapshots expired by completed passes in registered catalogs.",
             "format": "int64",
             "type": "integer"
+          },
+          "waiting_catalogs": {
+            "description": "Hosted catalogs waiting for a cleanup safety condition, excluding write contention.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "waiting_reasons": {
+            "additionalProperties": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "description": "Hosted catalogs grouped by the cleanup safety condition that blocked their latest pass.",
+            "type": "object"
           }
         },
         "required": [
@@ -711,7 +724,8 @@
           "registered_catalogs",
           "completed_catalogs",
           "failed_catalogs",
-          "running_catalogs"
+          "running_catalogs",
+          "waiting_catalogs"
         ],
         "type": "object"
       },
@@ -2645,6 +2659,26 @@
         ],
         "type": "object"
       },
+      "HostedProjectCleanupStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "waiting_projects": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "waiting_reasons": {
+            "additionalProperties": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "waiting_projects"
+        ],
+        "type": "object"
+      },
       "HostedWorkerRoles": {
         "additionalProperties": false,
         "properties": {
@@ -3086,6 +3120,38 @@
         ],
         "type": "object"
       },
+      "ImportSourceCleanupStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "failed_scopes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "last_error_code": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "waiting_reasons": {
+            "additionalProperties": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "waiting_scopes": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "waiting_scopes",
+          "failed_scopes",
+          "truncated"
+        ],
+        "type": "object"
+      },
       "ImportSourceProgress": {
         "additionalProperties": false,
         "properties": {
@@ -3296,6 +3362,14 @@
           "hosted_ingestion": {
             "$ref": "#/components/schemas/HostedIngestionStatus",
             "description": "Worker-local hosted ingestion counters and shared quarantined projects. Visible only to instance administrators."
+          },
+          "hosted_project_cleanup": {
+            "$ref": "#/components/schemas/HostedProjectCleanupStatus",
+            "description": "Waiting sealed-project cleanup counts from the most recent completed worker sweep. Visible only to instance administrators."
+          },
+          "import_source_cleanup": {
+            "$ref": "#/components/schemas/ImportSourceCleanupStatus",
+            "description": "Recent import-source cleanup waiting and failure counts on this worker. Visible only to instance administrators."
           },
           "native_backup": {
             "$ref": "#/components/schemas/NativeBackupStatus",

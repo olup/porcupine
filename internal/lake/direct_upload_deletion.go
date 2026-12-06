@@ -64,7 +64,7 @@ WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 AND object_key=$4 AND reti
 // CleanupHostedRetiredDirectUploads observes interrupted PUTs after project
 // deletion. The native registry tombstone and deletion authorization survive
 // the atomic schema drop. Previously unknown objects still need a witnessed
-// restore floor and grace before an exact-version deletion. A full batch
+// restore floor (unless explicitly disabled) and grace before an exact-version deletion. A full batch
 // signals that additional work may be available at the next maintenance tick.
 func (s *DuckLakeStore) CleanupHostedRetiredDirectUploads(ctx context.Context, now, floor time.Time) (bool, error) {
 	_, fileBefore, err := HostedCleanupHorizon(s.Config, now, floor)

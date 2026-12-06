@@ -128,3 +128,99 @@ func TestSharedImportSourceAbsentCatalogEvidence(t *testing.T) {
 		t.Fatal("lost parser owner accepted", err)
 	}
 }
+
+func TestSharedImportSourceCleanupNoRestore(t *testing.T) {
+	t.Parallel()
+	skipInShort(t)
+	service := sharedDeletionFixture(t)
+	store, err := importsource.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	clock := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	service.hosted = &hostedRuntime{native: &lakeapi.DuckLakeStore{Config: lakeapi.DuckLakeConfig{
+		CleanupGrace: 5 * time.Minute, RestoreWindow: time.Minute, RestoreMaxReaderTime: time.Minute, RestoreSafetyMargin: time.Minute,
+	}}}
+	m := &importManager{db: service.control, sourceStore: store, hosted: &hostedLiveFlusher{}, service: service, rules: &eventRules{clock: func() time.Time { return clock }}}
+	a, b := seedCleanupScope(t, m, "removed"), seedCleanupScope(t, m, "kept")
+	selected, neighbor := putCleanupSource(t, m, a, "selected"), putCleanupSource(t, m, b, "neighbor")
+	// Simulate parser cleanup already complete in sealed project deletion;
+	// no analytical catalog is needed for these source-only namespaces.
+	if _, err := m.db.Exec(`INSERT INTO project_deletions(project_id,tenant_id,completed) VALUES($1,'default',0)`, a.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	run := func() error {
+		return m.cleanupProjectImportSources(t.Context(), a.ProjectID)
+	}
+	if err := run(); !errors.Is(err, errImportSourceCleanupPending) {
+		t.Fatal(err)
+	}
+	clock = clock.Add(2 * time.Minute)
+	if err := run(); lakeapi.CleanupWaitingReason(err) != "recovery floor not configured" {
+		t.Fatal(err)
+	}
+	if status := m.sourceCleanupStatus(); status.WaitingScopes != 1 || status.WaitingReasons["recovery floor not configured"] != 1 {
+		t.Fatal(status)
+	}
+	checkSelected := func() {
+		t.Helper()
+		reader, err := store.Open(t.Context(), a, selected)
+		if err != nil {
+			t.Fatal("source removed before guards passed", err)
+		}
+		reader.Close()
+	}
+	checkSelected()
+
+	// Only the explicit setting bypasses the absent floor. All other guards
+	// retain their timing and project isolation.
+	service.hosted.native.Config.RestoreFloorNone = true
+	service.hosted.native.Config.RestoreWindow = 0
+	service.hosted.recoveryFloor = func(context.Context) (time.Time, error) {
+		t.Fatal("explicit no-restore cleanup queried the floor")
+		return time.Time{}, nil
+	}
+	clock = clock.Add(time.Minute)
+	if err := run(); lakeapi.CleanupWaitingReason(err) != "cleanup grace not elapsed" {
+		t.Fatal(err)
+	}
+	checkSelected()
+	if _, err := m.db.Exec(`INSERT INTO import_source_restore_holds(tenant_id,project_id,job_id,source_generation,store_id) VALUES('tenant',$1,$2,$3,$4)`, a.ProjectID, a.JobID, a.Generation, store.ID()); err != nil {
+		t.Fatal(err)
+	}
+	clock = clock.Add(3 * time.Minute)
+	if err := run(); !errors.Is(err, errImportSourceCleanupPending) {
+		t.Fatal(err)
+	}
+	checkSelected()
+	if _, err := m.db.Exec(`DELETE FROM import_source_restore_holds WHERE project_id=$1`, a.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	clock = clock.Add(time.Minute)
+	for range 2 {
+		if err := run(); !errors.Is(err, errImportSourceCleanupPending) {
+			t.Fatal(err)
+		}
+	}
+	var state string
+	if err := m.db.QueryRow(`SELECT state FROM import_source_cleanup WHERE project_id=$1`, a.ProjectID).Scan(&state); err != nil || state != "scanning" {
+		t.Fatal(state, err)
+	}
+	clock = clock.Add(importSourceLateWriteWindow)
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	if status := m.sourceCleanupStatus(); status.WaitingScopes != 0 || status.FailedScopes != 0 {
+		t.Fatal(status)
+	}
+	reader, err := store.Open(t.Context(), b, neighbor)
+	if err != nil {
+		t.Fatal("neighbor deleted", err)
+	}
+	reader.Close()
+	var reserved int
+	if err := m.db.QueryRow(`SELECT reserved_jobs FROM import_source_capacity WHERE scope='global'`).Scan(&reserved); err != nil || reserved != 1 {
+		t.Fatal(reserved, err)
+	}
+}

@@ -110,6 +110,12 @@ Metadata reservation adds 4,096 bytes per block and 1,024 bytes per file. Encode
 
 Environment equivalents include `PORCUPINE_IMPORT_SOURCE_STORE`, `PORCUPINE_IMPORT_SOURCE_DIR`, `PORCUPINE_IMPORT_SOURCE_PROJECT_ENCODED_BYTES`, `PORCUPINE_IMPORT_SOURCE_ACTIVE_JOBS`, and `PORCUPINE_IMPORT_SOURCE_RETENTION`. S3 settings include `PORCUPINE_IMPORT_SOURCE_S3_BUCKET`, `PORCUPINE_IMPORT_SOURCE_S3_PREFIX`, and `PORCUPINE_IMPORT_SOURCE_S3_REGION`. Environment values override matching JSON values. Native batch limits are fixed in the policy stored at job creation; upload framing remains 8 MiB decoded per block.
 
+## Hosted cleanup and recovery floor
+
+Hosted file reclamation waits for `ducklake.cleanup_grace` and verified recovery evidence. Set `ducklake.restore_floor_file` (`PORCUPINE_DUCKLAKE_RESTORE_FLOOR_FILE`) to an absolute path containing the earliest supported recovery point as an RFC3339 timestamp. Or, for hosted deployments without earlier PostgreSQL recovery points, set `ducklake.restore_floor: "none"` (`PORCUPINE_DUCKLAKE_RESTORE_FLOOR=none`). These settings are mutually exclusive. If neither is set, reclamation remains pending as before.
+
+With `none`, omit `restore_window` (or leave a nonnegative value, which is ignored). Keep `restore_max_reader_time` and `restore_safety_margin` positive and `cleanup_grace` at least their sum. Existing reader and restore-hold protections still apply. A PostgreSQL restore to an earlier point may reference objects that have already been permanently deleted. Configure this only when you explicitly give up such restores. See [hosted cleanup policy](ducklake-cleanup.md#hosted-profile).
+
 ## DuckLake Parquet encryption
 
 Set `ducklake.encrypted` to `true` or `PORCUPINE_DUCKLAKE_ENCRYPTED=true` before initializing a new standalone or hosted analytical store. The default is `false`. Startup rejects a setting that differs from the initialized store's encryption mode. Existing stores created before this setting use `false`. All hosted workers for the same analytical store must use the same value.

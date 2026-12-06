@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -16,9 +18,49 @@ const (
 	hostedCleanupMaxFiles     = 256
 )
 
-// ErrHostedCleanupGuard means the restore policy or the recovery floor did not
-// permit physical deletion. The pass deletes nothing and is retried later.
+// ErrHostedCleanupGuard means a restore or grace condition blocks cleanup.
+// The guarded files remain protected and the pass is retried later.
 var ErrHostedCleanupGuard = errors.New("hosted history cleanup requires a covered restore policy and a verified recovery floor")
+
+var (
+	ErrCleanupFloorNotConfigured      = fmt.Errorf("recovery floor not configured: %w", ErrHostedCleanupGuard)
+	ErrCleanupFloorOlderThanInventory = fmt.Errorf("recovery floor older than inventory: %w", ErrHostedCleanupGuard)
+	ErrCleanupGraceNotElapsed         = fmt.Errorf("cleanup grace not elapsed: %w", ErrHostedCleanupGuard)
+	ErrCleanupFloorInvalid            = fmt.Errorf("recovery floor unavailable or invalid: %w", ErrHostedCleanupGuard)
+	ErrCleanupPolicyInvalid           = fmt.Errorf("cleanup policy invalid: %w", ErrHostedCleanupGuard)
+)
+
+// CleanupWaitingReason returns a safe stable reason for an expected wait.
+// A wait joined with a real error must not suppress that error.
+func CleanupWaitingReason(err error) string {
+	switch err {
+	case ErrCleanupFloorNotConfigured:
+		return "recovery floor not configured"
+	case ErrCleanupFloorOlderThanInventory:
+		return "recovery floor older than inventory"
+	case ErrCleanupGraceNotElapsed:
+		return "cleanup grace not elapsed"
+	case ErrCleanupFloorInvalid, ErrHostedCleanupGuard:
+		return "recovery floor unavailable or invalid"
+	case ErrCleanupPolicyInvalid:
+		return "cleanup policy invalid"
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		reason := ""
+		for _, cause := range joined.Unwrap() {
+			next := CleanupWaitingReason(cause)
+			if next == "" || (reason != "" && reason != next) {
+				return ""
+			}
+			reason = next
+		}
+		return reason
+	}
+	if cause := errors.Unwrap(err); cause != nil {
+		return CleanupWaitingReason(cause)
+	}
+	return ""
+}
 
 // HostedCleanupStats counts committed work of one bounded pass.
 type HostedCleanupStats struct {
@@ -32,15 +74,22 @@ type HostedCleanupStats struct {
 // one pass at now. DuckLake schedules a file for deletion when the last snapshot
 // that references it expires. A file can be deleted once it is observed on
 // the committed schedule before both the verified recovery floor and
-// now-cleanup_grace. The grace covers the restore window, readers and margin.
+// now-cleanup_grace, or grace alone in explicit no-restore mode. Grace always
+// covers readers and margin.
 func HostedCleanupHorizon(c DuckLakeConfig, now, floor time.Time) (snapshotBefore, fileBefore time.Time, err error) {
-	if c.DisableCleanup || now.IsZero() || floor.IsZero() || floor.After(now) ||
-		c.SnapshotRetention < time.Second || !restoreGraceCovered(c) {
-		return time.Time{}, time.Time{}, ErrHostedCleanupGuard
+	if c.DisableCleanup || now.IsZero() || c.SnapshotRetention < time.Second || !restoreGraceCovered(c) {
+		return time.Time{}, time.Time{}, ErrCleanupPolicyInvalid
+	}
+	if !c.RestoreFloorNone && (floor.IsZero() || floor.After(now)) {
+		return time.Time{}, time.Time{}, ErrCleanupFloorInvalid
 	}
 	// Catalog timestamps have microsecond precision. Round cutoffs down.
 	snapshotBefore = now.Add(-c.SnapshotRetention).Truncate(time.Microsecond)
-	fileBefore = minTime(now.Add(-c.CleanupGrace), floor).Truncate(time.Microsecond)
+	fileBefore = now.Add(-c.CleanupGrace)
+	if !c.RestoreFloorNone {
+		fileBefore = minTime(fileBefore, floor)
+	}
+	fileBefore = fileBefore.Truncate(time.Microsecond)
 	return snapshotBefore, fileBefore, nil
 }
 
@@ -105,11 +154,11 @@ func (s *DuckLakeStore) CleanupHostedProject(ctx context.Context, session *Proje
 			return err
 		}
 		if witness.observed.Valid {
-			if !witness.observed.Time.Before(floor) {
-				return ErrHostedCleanupGuard
+			if !s.Config.RestoreFloorNone && !witness.observed.Time.Before(floor) {
+				return ErrCleanupFloorOlderThanInventory
 			}
 			if !witness.observed.Time.Before(fileBefore) {
-				return nil
+				return ErrCleanupGraceNotElapsed
 			}
 			files, signature, _, err := registry.hostedFileSet(ctx, schema, witness.cutoff.Time)
 			if err != nil {
@@ -184,9 +233,10 @@ func (s *DuckLakeStore) CleanupHostedDue(ctx context.Context, now time.Time, coo
 	if stats.More {
 		next = now
 	}
+	reason := CleanupWaitingReason(err)
 	switch {
-	case errors.Is(err, ErrHostedCleanupGuard):
-		state, code, next, err = "waiting", "restore_guard", now.Add(retry), nil
+	case reason != "":
+		state, code, next, err = "waiting", reason, now.Add(retry), nil
 	case errors.Is(err, ErrProjectWriteBusy):
 		state, next, err = "waiting", now.Add(retry), nil
 	case ctx.Err() != nil:
@@ -196,7 +246,31 @@ func (s *DuckLakeStore) CleanupHostedDue(ctx context.Context, now time.Time, coo
 	}
 	record, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer stop()
-	return errors.Join(err, registry.finishHostedCleanup(record, attempt, state, code, now, next, stats))
+	recordErr := registry.finishHostedCleanup(record, attempt, state, code, now, next, stats)
+	if reason != "" && recordErr == nil {
+		recordErr = s.logHostedCleanupWaiting(record, registry)
+	}
+	return errors.Join(err, recordErr)
+}
+
+// Rate-limit aggregate reports per worker, not per catalog. The status query
+// provides exact counts between reports.
+func (s *DuckLakeStore) logHostedCleanupWaiting(ctx context.Context, registry *postgresNativeRegistry) error {
+	now := time.Now().UnixMilli()
+	previous := s.cleanupWaitingLoggedAt.Load()
+	if previous != 0 && now-previous < (5*time.Minute).Milliseconds() {
+		return nil
+	}
+	if !s.cleanupWaitingLoggedAt.CompareAndSwap(previous, now) {
+		return nil
+	}
+	summary, err := registry.cleanupSummary(ctx)
+	if err != nil {
+		s.cleanupWaitingLoggedAt.CompareAndSwap(now, previous)
+		return err
+	}
+	slog.Info("hosted history cleanup waiting", "catalogs", summary.waitingCount(), "reasons", summary.waitingReasons())
+	return nil
 }
 
 // expirableSnapshots selects at most hostedCleanupMaxSnapshots of the oldest
@@ -304,9 +378,10 @@ WHERE source_id=$4 AND project_id=$5`, w.cutoff, w.observed, w.signature, r.sour
 func (r *postgresNativeRegistry) finishHostedCleanup(ctx context.Context, a nativeCleanupAttempt, state, code string, at, next time.Time, stats HostedCleanupStats) error {
 	ctx, cancel := r.metadataContext(ctx)
 	defer cancel()
-	// A busy project keeps the previous code; contention is not a cleanup error.
+	// Busy projects and expected waits must not hide an unresolved failure.
 	_, err := r.db.ExecContext(ctx, `UPDATE pc_native_cleanup SET state=$1,
-last_error=CASE WHEN $1='waiting' AND $2='' THEN last_error ELSE $2 END,
+last_error=CASE WHEN $1='waiting' AND ($2='' OR failed=1) THEN last_error WHEN $1='waiting' THEN 'restore_guard' ELSE $2 END,
+waiting_reason=CASE WHEN $1='waiting' THEN $2 ELSE '' END,
 failed=CASE WHEN $1='ok' THEN 0 WHEN $1='failed' THEN 1 ELSE failed END,
 last_success=CASE WHEN $1='ok' THEN $3 ELSE last_success END,
 next_attempt=$4,snapshots_expired=snapshots_expired+$5,files_deleted=files_deleted+$6
