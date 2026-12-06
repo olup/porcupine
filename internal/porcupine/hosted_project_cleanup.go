@@ -158,7 +158,7 @@ WHERE d.completed=0 ORDER BY d.project_id`)
 			warn(err)
 		}
 	}
-	s.hosted.projectCleanup.record(s.clock(), status)
+	s.hosted.projectCleanup.record(time.Now(), status)
 }
 
 func (s *Service) cleanHostedProject(ctx context.Context, project string) error {

@@ -73,7 +73,7 @@ func TestInstanceStatusImportCleanupWaitingPrivacy(t *testing.T) {
 	b, _ := project(t, s)
 	_, reader := key(t, s, []string{"management:read"}, []string{a})
 	for _, project := range []string{a, b} {
-		s.imports.cleanupStatus.record(s.clock(), importCleanupKey{scope: importsource.Scope{ProjectID: project}}, lakeapi.ErrCleanupFloorNotConfigured)
+		s.imports.cleanupStatus.record(time.Now(), importCleanupKey{scope: importsource.Scope{ProjectID: project}}, lakeapi.ErrCleanupFloorNotConfigured)
 	}
 	assertWaiting := func(result map[string]any) {
 		t.Helper()

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -133,7 +134,7 @@ func TestSharedImportSourceCleanupNoRestore(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)
 	service := sharedDeletionFixture(t)
-	store, err := importsource.NewLocal(t.TempDir())
+	store, err := importsource.NewLocal(filepath.Join(t.TempDir(), "sources"))
 	if err != nil {
 		t.Fatal(err)
 	}

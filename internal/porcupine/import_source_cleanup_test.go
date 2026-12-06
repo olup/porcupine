@@ -326,34 +326,35 @@ func testImportSourceCleanupRetiredIntent(t *testing.T, noRestore bool) {
 
 func TestImportSourceCleanupWaitingStatusAndSummary(t *testing.T) {
 	t.Parallel()
-	m, clock, _ := sourceCleanupManager(t)
+	m, _, _ := sourceCleanupManager(t)
+	now := time.Now()
 	a, b := seedCleanupScope(t, m, "selected"), seedCleanupScope(t, m, "neighbor")
 	record := func(scope importsource.Scope, intent string, err error) {
-		m.cleanupStatus.record(*clock, importCleanupKey{scope: scope, intent: intent}, err)
+		m.cleanupStatus.record(now, importCleanupKey{scope: scope, intent: intent}, err)
 	}
 	wait := lakeapi.ErrCleanupFloorNotConfigured
 	record(a, "", wait)
 	record(a, "", wait) // same namespace must be counted once
 	record(b, "retired-intent", wait)
-	if status := m.sourceCleanupStatus(); status.WaitingScopes != 2 || status.WaitingReasons["recovery floor not configured"] != 2 {
+	if status := m.cleanupStatus.snapshot(now); status.WaitingScopes != 2 || status.WaitingReasons["recovery floor not configured"] != 2 {
 		t.Fatalf("unexpected waiting status: %+v", status)
 	}
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
-	m.logSourceCleanup(logger, nil, nil)
-	*clock = clock.Add(30 * time.Second) // both scopes have not yet become due again
-	m.logSourceCleanup(logger, nil, nil)
-	if status := m.sourceCleanupStatus(); status.WaitingScopes != 2 {
+	m.logSourceCleanup(logger, now, nil, nil)
+	now = now.Add(30 * time.Second) // both scopes have not yet become due again
+	m.logSourceCleanup(logger, now, nil, nil)
+	if status := m.cleanupStatus.snapshot(now); status.WaitingScopes != 2 {
 		t.Fatalf("postponed scopes lost: %+v", status)
 	}
 	if strings.Count(logs.String(), "import source cleanup waiting") != 1 || strings.Contains(logs.String(), "WARN") {
 		t.Fatalf("unexpected waiting log: %s", logs.String())
 	}
 
-	*clock = clock.Add(importCleanupSummaryInterval)
+	now = now.Add(importCleanupSummaryInterval)
 	record(a, "", wait)
 	record(b, "retired-intent", lakeapi.ErrCleanupFloorOlderThanInventory)
-	m.logSourceCleanup(logger, nil, nil)
+	m.logSourceCleanup(logger, now, nil, nil)
 	if strings.Count(logs.String(), "import source cleanup waiting") != 2 {
 		t.Fatalf("no aggregate retry summary: %s", logs.String())
 	}
@@ -363,8 +364,8 @@ func TestImportSourceCleanupWaitingStatusAndSummary(t *testing.T) {
 	dbErr := &pgconn.PgError{Code: "08006", Message: "secret-provider-url"}
 	failure := errors.Join(wait, dbErr)
 	record(a, "", failure)
-	m.logSourceCleanup(logger, nil, failure)
-	status := m.sourceCleanupStatus()
+	m.logSourceCleanup(logger, now, nil, failure)
+	status := m.cleanupStatus.snapshot(now)
 	if status.WaitingScopes != 1 || status.WaitingReasons["recovery floor older than inventory"] != 1 || status.FailedScopes != 1 || status.LastErrorCode != "postgres_08006" {
 		t.Fatalf("real failure swallowed: %+v", status)
 	}
@@ -372,7 +373,7 @@ func TestImportSourceCleanupWaitingStatusAndSummary(t *testing.T) {
 		t.Fatalf("unsafe or absent warning: %s", logs.String())
 	}
 	record(b, "retired-intent", nil)
-	if status := m.sourceCleanupStatus(); status.WaitingScopes != 0 {
+	if status := m.cleanupStatus.snapshot(now); status.WaitingScopes != 0 {
 		t.Fatalf("successful retry did not clear status: %+v", status)
 	}
 }

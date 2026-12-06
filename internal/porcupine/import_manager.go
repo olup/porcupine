@@ -112,7 +112,7 @@ func (m *importManager) start() {
 				}
 			}
 			err = m.cleanupImportSources(ctx)
-			m.logSourceCleanup(slog.Default(), ctx.Err(), err)
+			m.logSourceCleanup(slog.Default(), time.Now(), ctx.Err(), err)
 			if progressed {
 				select {
 				case <-ctx.Done():

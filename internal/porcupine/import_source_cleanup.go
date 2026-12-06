@@ -177,7 +177,7 @@ func (m *importManager) sourceRecoveryFloor(ctx context.Context, marked time.Tim
 func (m *importManager) cleanupImportSourceScope(ctx context.Context, c importSourceCleanup) (err error) {
 	key := importCleanupKey{scope: c.Scope}
 	defer func() {
-		m.cleanupStatus.record(m.rules.clock(), key, err)
+		m.cleanupStatus.record(time.Now(), key, err)
 	}()
 
 	if m.sourceStore == nil || m.sourceStore.ID() != c.StoreID {
@@ -309,7 +309,7 @@ func (m *importManager) cleanupRetiredImportWrites(ctx context.Context) error {
 	var result error
 	for _, w := range writes {
 		err := m.cleanupRetiredImportWrite(ctx, w)
-		m.cleanupStatus.record(m.rules.clock(), importCleanupKey{scope: w.Scope, intent: w.IntentID}, err)
+		m.cleanupStatus.record(time.Now(), importCleanupKey{scope: w.Scope, intent: w.IntentID}, err)
 		if err != nil && !importCleanupPendingOnly(err) {
 			result = errors.Join(result, err)
 		}

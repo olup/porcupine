@@ -48,13 +48,16 @@ type importCleanupTracker struct {
 }
 
 func (m *importManager) sourceCleanupStatus() ImportSourceCleanupStatus {
-	if m == nil || m.rules == nil || m.rules.clock == nil {
+	if m == nil {
 		return ImportSourceCleanupStatus{}
 	}
-	t := &m.cleanupStatus
+	return m.cleanupStatus.snapshot(time.Now())
+}
+
+func (t *importCleanupTracker) snapshot(now time.Time) ImportSourceCleanupStatus {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.status(m.rules.clock())
+	return t.status(now)
 }
 
 func (t *importCleanupTracker) record(now time.Time, key importCleanupKey, err error) {
@@ -115,11 +118,10 @@ func (t *importCleanupTracker) status(now time.Time) ImportSourceCleanupStatus {
 	return status
 }
 
-func (m *importManager) logSourceCleanup(logger *slog.Logger, ctxErr, err error) {
+func (m *importManager) logSourceCleanup(logger *slog.Logger, now time.Time, ctxErr, err error) {
 	if ctxErr != nil {
 		return
 	}
-	now := m.rules.clock()
 	t := &m.cleanupStatus
 	code := importCleanupErrorCode(err)
 	t.mu.Lock()
