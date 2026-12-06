@@ -148,7 +148,7 @@ func TestDuckLakeS3SharedPostgresCompactionJobWireBudget(t *testing.T) {
 	}
 
 	var activeRows, periodOutputs int64
-	if err := s.control.QueryRowContext(ctx, `SELECT coalesce(sum(record_count),0),count(*) FILTER (WHERE path LIKE '%-props-v1-cGxhbg-period-1.parquet') FROM `+schema+`.ducklake_data_file d JOIN `+schema+`.ducklake_table t USING(table_id) WHERE t.table_name='current_events' AND d.end_snapshot IS NULL`).Scan(&activeRows, &periodOutputs); err != nil || activeRows != 40 || periodOutputs != 2 {
+	if err := s.control.QueryRowContext(ctx, `SELECT coalesce(sum(record_count),0),count(*) FILTER (WHERE d.path LIKE '%-props-v1-cGxhbg-period-1.parquet') FROM `+schema+`.ducklake_data_file d JOIN `+schema+`.ducklake_table t USING(table_id) WHERE t.table_name='current_events' AND d.end_snapshot IS NULL`).Scan(&activeRows, &periodOutputs); err != nil || activeRows != 40 || periodOutputs != 2 {
 		t.Fatalf("multi-output commit changed logical rows or output layout: rows=%d typed period outputs=%d err=%v", activeRows, periodOutputs, err)
 	}
 
