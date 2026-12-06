@@ -26,7 +26,7 @@ type hostedJobRecommendation struct {
 // using the operator's residual PostgreSQL budget for jobs (after reserving
 // capacity for capture and queries). It models successful direct units; it
 // does not rate limit claims, renewals, retries, or fallback work.
-func recommendHostedJobRunners(backlog []hostedJobBacklog, slotsPerRunner, maxRunners int, pgStatementsPerSecond float64, compactDemand int) map[hostedJobKind]hostedJobRecommendation {
+func recommendHostedJobRunners(backlog []hostedJobBacklog, compactSlotsPerRunner, exportSlotsPerRunner, maxRunners int, pgStatementsPerSecond float64, compactDemand int) map[hostedJobKind]hostedJobRecommendation {
 	byKind := make(map[hostedJobKind]hostedJobBacklog, len(backlog))
 	for _, item := range backlog {
 		byKind[item.Kind] = item
@@ -34,12 +34,15 @@ func recommendHostedJobRunners(backlog []hostedJobBacklog, slotsPerRunner, maxRu
 	result := make(map[hostedJobKind]hostedJobRecommendation, len(backlog))
 	remainingRunners := maxRunners
 	remainingBudget := pgStatementsPerSecond
-	slots := float64(slotsPerRunner)
 
 	// The order reserves limited shared capacity for time-sensitive jobs
 	// before deferrable compaction, regardless of SQL's result ordering.
 	for _, kind := range []hostedJobKind{hostedJobImport, hostedJobExport, hostedJobBackfill, hostedJobCleanup, hostedJobCompact} {
 		item := byKind[kind]
+		slots := float64(compactSlotsPerRunner)
+		if kind == hostedJobExport {
+			slots = float64(exportSlotsPerRunner)
+		}
 		if item.Pending == 0 && item.Running == 0 && (kind != hostedJobCompact || compactDemand == 0) {
 			result[kind] = hostedJobRecommendation{}
 			continue
@@ -83,7 +86,7 @@ func recommendHostedJobRunners(backlog []hostedJobBacklog, slotsPerRunner, maxRu
 // direct units. Net file retirement is measured, rather than inferred from
 // queue admission or assuming every attempt performs physical work.
 type CompactionSignals struct {
-	CurrentRunners              int     `json:"current_runners" doc:"Unexpired worker incarnations with the jobs role at the recommendation sample."`
+	CurrentRunners              int     `json:"current_runners" doc:"Unexpired worker incarnations advertising compaction slots at the recommendation sample."`
 	FilesRetiredPerRunnerMinute float64 `json:"files_retired_per_runner_minute" doc:"Net files retired by committed direct units per sampled runner-minute; zero when not yet measured."`
 	DebtGrowthFilesPerMinute    float64 `json:"debt_growth_files_per_minute" doc:"Net physical file debt growth per minute over the observation window."`
 	DebtGrowthBytesPerMinute    float64 `json:"debt_growth_bytes_per_minute" doc:"Net physical byte debt growth per minute over the observation window."`
@@ -101,12 +104,12 @@ type hostedCompactionModel struct {
 	lowerSince  time.Time
 }
 
-func countHostedJobRunners(workers []HostedWorkerRoles) int {
+func countHostedCompactionRunners(workers []HostedWorkerRoles) int {
 	n := 0
 	for _, worker := range workers {
-		// The CLI strips jobs from the parent process when it starts a jobs
-		// child. In-process workers which actually execute jobs count once.
-		if slices.Contains(worker.Roles, "jobs") {
+		// Count processes that advertise compaction capacity; export-only
+		// workers and pre-capacity-advertisement workers contribute zero.
+		if slices.Contains(worker.Roles, "jobs") && worker.CompactSlots > 0 {
 			n++
 		}
 	}

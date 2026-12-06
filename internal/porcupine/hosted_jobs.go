@@ -225,8 +225,7 @@ func (q hostedJobQueue) backlog(ctx context.Context) ([]hostedJobBacklog, error)
 ), slots AS (
  SELECT coalesce(sum(compact_slots),0) AS compact,coalesce(sum(export_slots),0) AS export
  FROM hosted_worker_incarnations WHERE expires_at>statement_timestamp()
-)
-, arrivals AS (
+), arrivals AS (
  SELECT kind,count(*)::double precision/$1 AS rate FROM hosted_jobs
  WHERE created_at>=statement_timestamp()-$1*interval '1 minute'
  AND created_at<=statement_timestamp()

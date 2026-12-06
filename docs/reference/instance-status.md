@@ -85,16 +85,16 @@ The report contains:
   Retired files and delete files are excluded.
 - `compaction_debt` and `compaction_debt_total`: files and bytes below the
   current direct compaction target, by ready project and summed across projects.
-- `scaling`: slots per runner, maximum fleet size and PostgreSQL budget used
+- `scaling`: compaction and export slots per runner, maximum fleet size and PostgreSQL budget used
   to calculate recommendations. Each kind includes its PostgreSQL runner cap
   and a cap reason when constrained.
 - `recommendation_checked_at`, `recommendation_fresh`, and
   `compaction_signals`: the timestamp and freshness of the last complete
-  recommendation sample, the measured runner count, net retirement throughput,
+  recommendation sample, the measured compaction runner count, net retirement throughput,
   and physical debt trend. The recommendation is the same sampled value
   published in metrics, not recomputed on request. Ignore it when
   `recommendation_fresh` is false (including before the first sample).
-- `workers`: worker incarnation IDs, configured roles and UTC lease expiry
+- `workers`: worker incarnation IDs, configured roles, advertised compaction and export slots, and UTC lease expiry
   for unexpired incarnations. The lease does not prove process liveness.
 
 The report reads shared metadata without opening an analytical engine or

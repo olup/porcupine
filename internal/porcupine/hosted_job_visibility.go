@@ -34,11 +34,14 @@ type JobKindBacklog struct {
 type HostedWorkerRoles struct {
 	IncarnationID string   `json:"incarnation_id" doc:"Active worker process incarnation ID."`
 	Roles         []string `json:"roles" doc:"Enabled roles for this process."`
+	CompactSlots  int      `json:"compact_slots" doc:"Configured compaction slots, or zero if unselected or not advertised."`
+	ExportSlots   int      `json:"export_slots" doc:"Configured export slots, or zero if unselected or not advertised."`
 	ExpiresAt     string   `json:"expires_at" doc:"UTC lease expiry. An expired worker is omitted; the lease is not a liveness guarantee."`
 }
 
 type JobScalingConfig struct {
-	SlotsPerRunner              int `json:"slots_per_runner" doc:"Configured unit concurrency per runner; use the same setting on all reporting workers and runners."`
+	SlotsPerRunner              int `json:"slots_per_runner" doc:"Configured compaction concurrency per runner; use the same setting on reporting workers and compaction runners."`
+	ExportSlotsPerRunner        int `json:"export_slots_per_runner" doc:"Configured export concurrency per runner; use the same setting on reporting workers and export runners."`
 	MaxRunners                  int `json:"max_runners" doc:"Configured maximum recommended fleet size."`
 	PostgresStatementsPerSecond int `json:"postgres_statements_per_second" doc:"Operator-assigned residual PostgreSQL statement budget for jobs, after reserving capacity for trains and other work."`
 }
@@ -123,7 +126,7 @@ func (s *Service) getJobBacklog(ctx context.Context, _ *struct{}) (*JobBacklogOu
 }
 
 func (s *Service) hostedWorkerRoles(ctx context.Context) ([]HostedWorkerRoles, error) {
-	rows, err := s.control.QueryContext(ctx, `SELECT incarnation_id,roles,expires_at FROM hosted_worker_incarnations
+	rows, err := s.control.QueryContext(ctx, `SELECT incarnation_id,roles,expires_at,compact_slots,export_slots FROM hosted_worker_incarnations
 WHERE expires_at>statement_timestamp() ORDER BY incarnation_id`)
 	if err != nil {
 		return nil, err
@@ -134,7 +137,7 @@ WHERE expires_at>statement_timestamp() ORDER BY incarnation_id`)
 		var worker HostedWorkerRoles
 		var roles string
 		var expires time.Time
-		if err := rows.Scan(&worker.IncarnationID, &roles, &expires); err != nil {
+		if err := rows.Scan(&worker.IncarnationID, &roles, &expires, &worker.CompactSlots, &worker.ExportSlots); err != nil {
 			return nil, err
 		}
 		worker.Roles = strings.Split(roles, ",")
@@ -254,8 +257,8 @@ func (s *Service) sampleHostedJobBacklog(parent context.Context, model *hostedCo
 			compact = item
 		}
 	}
-	demand, signals := model.recommend(hostedCompactionObservation{files: files, runners: countHostedJobRunners(workers)}, retired, compact)
-	recommendations := recommendHostedJobRunners(backlog, scaling.SlotsPerRunner, scaling.MaxRunners, float64(scaling.PostgresStatementsPerSecond), demand)
+	demand, signals := model.recommend(hostedCompactionObservation{files: files, runners: countHostedCompactionRunners(workers)}, retired, compact)
+	recommendations := recommendHostedJobRunners(backlog, scaling.SlotsPerRunner, scaling.ExportSlotsPerRunner, scaling.MaxRunners, float64(scaling.PostgresStatementsPerSecond), demand)
 	sampling.recommendation.Store(&hostedJobRecommendationSample{at: files.at, kinds: recommendations, signals: signals})
 }
 
@@ -268,6 +271,7 @@ func (m *operationalMetrics) appendHostedJobGauges(gauges []observability.Gauge)
 		queueAt = float64(sample.at.Unix())
 		gauges = append(gauges,
 			observability.Gauge{Name: "porcupine_jobs_slots_per_runner", Value: float64(sample.scaling.SlotsPerRunner)},
+			observability.Gauge{Name: "porcupine_jobs_export_slots_per_runner", Value: float64(sample.scaling.ExportSlotsPerRunner)},
 			observability.Gauge{Name: "porcupine_jobs_max_recommended_runners", Value: float64(sample.scaling.MaxRunners)},
 			observability.Gauge{Name: "porcupine_jobs_postgres_statements_per_second_budget", Value: float64(sample.scaling.PostgresStatementsPerSecond)},
 		)

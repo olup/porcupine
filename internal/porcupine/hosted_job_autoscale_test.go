@@ -66,7 +66,7 @@ func TestHostedJobRecommendations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			tc.item.Kind = hostedJobImport
-			got := recommendHostedJobRunners([]hostedJobBacklog{tc.item}, tc.slots, tc.max, tc.budget, 0)
+			got := recommendHostedJobRunners([]hostedJobBacklog{tc.item}, tc.slots, tc.slots, tc.max, tc.budget, 0)
 			if got[hostedJobImport] != tc.want {
 				t.Fatalf("recommendation = %+v, want %+v", got[hostedJobImport], tc.want)
 			}
@@ -83,12 +83,12 @@ func TestHostedJobRecommendationsShareCapacity(t *testing.T) {
 	}
 	// Import needs two runners at 2/3 statements/s apiece, leaving
 	// 2/3 statements/s for export's one runner and no budget for compact.
-	recs := recommendHostedJobRunners(items, 2, 16, 2, 4)
+	recs := recommendHostedJobRunners(items, 2, 2, 16, 2, 4)
 	if recs[hostedJobImport].Runners != 2 || recs[hostedJobExport].Runners != 1 ||
 		recs[hostedJobCompact].Runners != 0 || recs[hostedJobCompact].CapReason != "postgres_budget" {
 		t.Fatalf("shared postgres capacity: %+v", recs)
 	}
-	recs = recommendHostedJobRunners(items, 2, 2, 100, 4)
+	recs = recommendHostedJobRunners(items, 2, 2, 2, 100, 4)
 	if recs[hostedJobImport].Runners != 2 || recs[hostedJobExport].Runners != 0 ||
 		recs[hostedJobExport].CapReason != "max_runners" || recs[hostedJobCompact].Runners != 0 {
 		t.Fatalf("shared runner capacity: %+v", recs)
@@ -126,15 +126,15 @@ func TestHostedCompactionDemandPhysicalDebt(t *testing.T) {
 	if demand != 2 || signals.FilesRetiredPerRunnerMinute != 100 || signals.DebtGrowthFilesPerMinute != -150 || signals.DebtGrowthBytesPerMinute != -15000 {
 		t.Fatalf("growth: %d %+v", demand, signals)
 	}
-	recs := recommendHostedJobRunners([]hostedJobBacklog{backlog}, 4, 16, 20, demand)
+	recs := recommendHostedJobRunners([]hostedJobBacklog{backlog}, 4, 4, 16, 20, demand)
 	if recs[hostedJobCompact].Runners != 2 {
 		t.Fatalf("physical debt recommendation %+v", recs)
 	}
-	recs = recommendHostedJobRunners([]hostedJobBacklog{backlog}, 4, 16, 4, demand)
+	recs = recommendHostedJobRunners([]hostedJobBacklog{backlog}, 4, 4, 16, 4, demand)
 	if got := recs[hostedJobCompact]; got.Runners != 1 || got.UncappedRunners != 2 || got.CapReason != "postgres_budget" {
 		t.Fatalf("postgres cap %+v", got)
 	}
-	recs = recommendHostedJobRunners([]hostedJobBacklog{backlog}, 4, 1, 20, demand)
+	recs = recommendHostedJobRunners([]hostedJobBacklog{backlog}, 4, 4, 1, 20, demand)
 	if got := recs[hostedJobCompact]; got.Runners != 1 || got.CapReason != "max_runners" {
 		t.Fatalf("fleet cap %+v", got)
 	}
@@ -192,5 +192,37 @@ func TestHostedCompactionDemandEmptyAndFailure(t *testing.T) {
 	now = compactionObservation(start.Add(10*time.Minute), 1, nil)
 	if got, _ := model.recommend(now, nil, hostedJobBacklog{}); got != 1 {
 		t.Fatalf("outage downscaled demand %d", got)
+	}
+}
+
+func TestHostedJobRecommendationsUseDedicatedSlots(t *testing.T) {
+	t.Parallel()
+	items := []hostedJobBacklog{
+		{Kind: hostedJobCompact, Pending: 100, MeanDurationSeconds: 2},
+		{Kind: hostedJobExport, Pending: 120, MeanDurationSeconds: 2},
+	}
+	recs := recommendHostedJobRunners(items, 4, 1, 16, 10, 2)
+	// Export needs four dedicated runners at one statement/s each.
+	// Compaction's four slots cost four statements/s, so only one
+	// compaction runner fits in the remaining budget of six.
+	if got := recs[hostedJobExport]; got.Runners != 4 || got.PostgresCap != 10 {
+		t.Fatalf("export sized using wrong slots: %+v", got)
+	}
+	if got := recs[hostedJobCompact]; got.Runners != 1 || got.UncappedRunners != 2 || got.CapReason != "postgres_budget" {
+		t.Fatalf("compact sized using wrong slots: %+v", got)
+	}
+}
+
+func TestCountHostedCompactionRunners(t *testing.T) {
+	t.Parallel()
+	workers := []HostedWorkerRoles{
+		{Roles: []string{"jobs"}, CompactSlots: 4, ExportSlots: 2},
+		{Roles: []string{"jobs"}, CompactSlots: 1},
+		{Roles: []string{"jobs"}, ExportSlots: 3},
+		{Roles: []string{"jobs"}},
+		{Roles: []string{"capture", "query"}},
+	}
+	if got := countHostedCompactionRunners(workers); got != 2 {
+		t.Fatalf("compaction runner count = %d, want 2", got)
 	}
 }

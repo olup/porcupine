@@ -288,13 +288,14 @@ an observation window of up to five minutes.
 | `porcupine_jobs_uncapped_runners{kind}` | Estimated total runner demand before limits. |
 | `porcupine_jobs_postgres_runner_cap{kind}` | Maximum runners supported by the remaining PostgreSQL budget for this kind. |
 | `porcupine_jobs_runner_cap_reason{kind,reason}` | Value 1 for the current reason: `none`, `max_runners` or `postgres_budget`. |
-| `porcupine_jobs_slots_per_runner` | Configured parallel units per runner. |
+| `porcupine_jobs_slots_per_runner` | Configured compaction slots per runner. |
+| `porcupine_jobs_export_slots_per_runner` | Configured export slots per runner. |
 | `porcupine_jobs_max_recommended_runners` | Configured fleet-wide recommendation limit. |
 | `porcupine_jobs_postgres_statements_per_second_budget` | Configured residual PostgreSQL budget for all job kinds. |
 | `porcupine_jobs_compaction_debt_files{project_id}` and `{scope="total"}` | Active files below their direct compaction target, per project and across projects. |
 | `porcupine_jobs_compaction_debt_bytes{project_id}` and `{scope="total"}` | On-disk bytes of the same files. |
 | `porcupine_jobs_active_files{project_id}` | Active data-file count for each ready project catalog in the shared analytical source. Retired files and delete files are excluded. |
-| `porcupine_jobs_current_runners` | Unexpired process incarnations with the jobs role at the recommendation sample. |
+| `porcupine_jobs_current_runners` | Unexpired process incarnations advertising compaction slots at the recommendation sample; excludes export-only and older workers without capacity advertisements. |
 | `porcupine_jobs_compaction_files_retired_per_runner_minute` | Net files retired by successful direct compaction commits per sampled runner-minute. Zero until measured. |
 | `porcupine_jobs_compaction_debt_growth_files_per_minute` | Net change in physical file debt per minute, excluding deleted catalogs. |
 | `porcupine_jobs_compaction_debt_growth_bytes_per_minute` | Net change in physical byte debt per minute, excluding deleted catalogs. |
@@ -336,18 +337,20 @@ recommendation samples restarts the downscale hold.
 For non-compaction kinds, the queue-based model estimates concurrent demand
 using Little's law:
 `ceil((arrivals_per_minute + pending) * mean_unit_duration_seconds / 60 / slots_per_runner)`.
+Use the configured export slots per runner for export units.
 All kinds preserve a floor for currently leased running units, subject to caps.
 Until a successful duration is observed, use a nominal one-second duration for
 the PostgreSQL cap (not for physical throughput).
 
-The PostgreSQL cap assumes two statements per successful direct unit:
+The PostgreSQL cap models two statements per successful unit (the measured direct-compaction path, not an export measurement):
 `floor(remaining_statements_per_second * mean_duration_seconds / (2 * slots_per_runner))`.
-It allocates both limits across kinds in priority order: import, export,
+It uses each kind’s configured slots, assumes separately sized per-kind runner pools, and allocates both limits across kinds in priority order: import, export,
 backfill, cleanup, compact. The configured budget must leave room for capture
 trains, queries, idle claims, renewals, retries and native fallback. The cap is
-not a database throttle or a guarantee of measured saturation. Only compaction
-currently executes through the hosted queue; the other kinds report zero
-until units exist.
+not a database throttle or a guarantee of measured saturation. Compaction and
+exports (including SQL-to-S3 pipeline windows) execute through the hosted queue;
+other kinds remain reserved. Runners configured for both kinds already provide
+capacity to each pool, so account for their existing slots before scaling.
 
 Compaction debt is distinct from active file count. It tracks direct-planner
 eligible event files below their current UTC period target, and eligible
