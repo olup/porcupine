@@ -140,13 +140,6 @@ func SourceBlocksSHA256(blocks []SourceBlock) (string, error) {
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
-func SourceManifestSHA256(m SourceManifest) (string, error) {
-	h := sha256.New()
-	if err := WriteSourceManifest(h, m); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
 
 // VerifySourceBlock verifies exactly one member and both representations without
 // retaining a source frame. Expansion stops at the universal decoded limit.
