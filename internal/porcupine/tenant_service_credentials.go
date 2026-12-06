@@ -134,13 +134,11 @@ AND NOT EXISTS(SELECT 1 FROM project_deletions d WHERE d.project_id=p.id)`, a.Pr
 }
 
 func validateTenantMachineAuthority(a auth.Principal) error {
-	if a.Admin() || slices.Contains(a.Permissions, "tenant:admin") || len(a.Permissions) == 0 || len(a.Projects) != 1 || a.Projects[0] == "" || a.Projects[0] == "*" {
+	if a.Admin() || slices.Contains(a.Permissions, "tenant:admin") || len(a.Permissions) == 0 || !auth.SingleExplicitProject(a.Projects) {
 		return errors.New("invalid tenant machine authority")
 	}
-	for _, permission := range a.Permissions {
-		if !slices.Contains(auth.ProjectPermissions(), permission) {
-			return errors.New("invalid tenant machine permission")
-		}
+	if !auth.OnlyProjectPermissions(a.Permissions) {
+		return errors.New("invalid tenant machine permission")
 	}
 	return nil
 }
@@ -194,12 +192,10 @@ func tenantMachineGrant(ctx context.Context, query oauthQueryer, tenant string, 
 		return spec, apierr.New(400, "name and project permissions are required")
 	}
 	spec.Permissions = sortedGrants(spec.Permissions)
-	for _, permission := range spec.Permissions {
-		if !slices.Contains(auth.ProjectPermissions(), permission) {
-			return spec, apierr.New(400, "machine accounts require project permissions without administration scopes")
-		}
+	if !auth.OnlyProjectPermissions(spec.Permissions) {
+		return spec, apierr.New(400, "machine accounts require project permissions without administration scopes")
 	}
-	if len(spec.Projects) != 1 || spec.Projects[0] == "" || spec.Projects[0] == "*" {
+	if !auth.SingleExplicitProject(spec.Projects) {
 		return spec, apierr.New(400, "tenant machines require exactly one explicit project ID")
 	}
 	var owner string
@@ -396,10 +392,8 @@ func (s *Service) createTenantServiceKey(ctx context.Context, input *TenantServi
 	if err != nil {
 		return nil, err
 	}
-	for _, permission := range spec.Permissions {
-		if !auth.Authorize(parent.Principal, permission, spec.Projects[0]) {
-			return nil, apierr.New(403, "key grants exceed its service account")
-		}
+	if !parent.AllowsProjectGrants(spec.Permissions, spec.Projects) {
+		return nil, apierr.New(403, "key grants exceed its service account")
 	}
 	secret, err := auth.RandomSecret(serviceKeyPrefix)
 	if err != nil {

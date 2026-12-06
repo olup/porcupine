@@ -8,7 +8,7 @@ import (
 )
 
 func projectCredentialScope(permissions, projects []string) bool {
-	return len(projects) > 0 && !slices.Contains(projects, "*") && subset(permissions, auth.ProjectPermissions())
+	return len(projects) > 0 && !slices.Contains(projects, "*") && auth.OnlyProjectPermissions(permissions)
 }
 
 // Call with the issuance transaction after checking that the projects are active.
