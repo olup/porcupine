@@ -112,6 +112,47 @@ Other SQL shapes and the DuckLake fallback continue to use JSON. The
 See [Parquet layout](parquet-layout.md#phase-2-compaction-work) for the physical
 format and remaining work.
 
+#### Measured phase 2 limits
+
+The product compactor rewrote all 100 M year-1 event rows in the OVH bench
+on 6 December 2026. The catalog retained the same logical counts. The
+event inventory went from 1,572 raw files to 1,610 compacted files; the
+existing bounded units did not consolidate the large monthly groups.
+Country was typed in all event files, but `plan` was present in only 117
+files covering 2.94% of rows. The decoded-output budget can drop otherwise
+frequent keys. It must not be mistaken for the configured key cap.
+
+The year job took 153 minutes and 7,909 CPU-s, including the existing
+heads compaction path, which stopped on its size bound. PostgreSQL recorded
+43,717 top-level statements and 186.6 seconds of execution. These are
+statement counts, not network round trips. The other seed projects took
+8.8 minutes; 148 original event files remained across the seed. All
+logical catalog counts matched.
+
+Reference daily page-view counts by plan, cold/warm seconds, same bench:
+
+| Window | Main `3f6ca22b` JSON | Product typed layout | Earlier typed-day diagnostic |
+| --- | ---: | ---: | ---: |
+| 7 d | 10.18 / 0.47 | 2.94 / 0.34 | 0.45 / 0.06 |
+| 30 d | 64.02 / 1.93 | 16.93 / 1.20 | 0.98 / 0.16 |
+| 365 d | failed / 27.03 | 188.69 / 14.01 | 5.02 / 1.10 |
+| All time | 488.97 / 21.49 | 190.97 / 12.39 | 5.04 / 0.93 |
+
+The diagnostic used only matching raw rows in a much smaller file set;
+it was not the product layout. The main cold annual query failed after
+468 seconds, so its warm attempt followed a partial cache fill. Successful
+result digests match. The fully materialized country trend took
+7.85/0.20 s on 30 days and 84.03/1.72 s on a year. The 30-day
+distinct-person query took 49.51/4.83 s and the funnel 29.62/3.31 s.
+Their annual queries failed in both conditions. In the matched live
+bench arms, capture-silent acknowledgment by cutoff was 99.51% on main
+and 99.81% on the candidate. At q2 it was 98.90% and 99.09%, with 621/624
+and 623/624 successful queries respectively. The candidate's successful
+query p50/p95 rose from 239/1,933 ms to 276/2,124 ms; all three dashboards
+completed under 2 s in both arms. The reference targets are not met. Larger streaming period units and better use of the typed
+key budget remain necessary before enabling this design as a performance
+improvement at year scale.
+
 ## Publication cadence
 
 Trains remain on the worker and produce L0. The departure interval adapts to load: short when the worker has spare CPU and few pending bytes (for example 5 s), stretching to the current 30 s under load, never above 60 s. The pressure departures and the 64 MiB byte cap stay. More frequent trains create more L0 files; L1 compaction absorbs them, and its trigger counts files, not time, so a fast cadence only makes L1 run sooner. Each train keeps its two PostgreSQL exchanges.

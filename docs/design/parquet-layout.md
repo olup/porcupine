@@ -231,6 +231,15 @@ encoding experiment, not a query measurement of the current writer's
 selective dictionaries or typed columns. The bounded direct compaction
 unit cannot produce a million-row group today.
 
+In the product year-1 rewrite, 100 M event rows occupied 11,384,969,123
+bytes (113.85 bytes/event, compared with 221.89 raw). All 1,610 event files
+carried typed properties and UTC day. Country was present in every file;
+the plan column covered only 2,936,394 rows in 117 files because selected
+keys competed for the bounded decoded-output budget. The median file had
+65,000 rows and one row group. The 100,000-row cap is unchanged, but this
+bounded rewrite did not reach the larger target file size. See the measured
+reference queries in [background jobs](background-jobs.md#measured-phase-2-limits).
+
 The following acceptance gates still apply to the proposed lossless replacement
 encodings. This implementation does not remove any of the original fields.
 
