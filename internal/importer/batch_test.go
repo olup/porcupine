@@ -332,3 +332,19 @@ func TestBuildBatchForSourceAheadAbortNotACut(t *testing.T) {
 		t.Fatal("memory pressure must abort, not shorten the frozen cut", got, err)
 	}
 }
+
+func TestSourceAheadHeavyNativeRowEstimate(t *testing.T) {
+	t.Parallel()
+	// The heavy-2 generator emits this shape (track rows and ten properties).
+	// The packed proof normally cuts the range around 60,963 digest UUIDs.
+	raw := []byte(`{"type":"track","message_id":"heavy-v1-2-000012345678","timestamp":"2026-11-15T09:12:00Z","actor_id":"anonymous-0123456","name":"product_viewed","properties":{"$current_url":"https://shop.example.com/products/123456?variant=4","plan":"enterprise","country":"FR","language":"fr","amount":123.45,"session_id":"heavy-2-12345678","device":"desktop","referrer":"organic_search","screen_width":1920,"browser":"Firefox"}}`)
+	row, err := ParseRow(raw, "events", "native")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cost := sourceAheadRowBytes(row)
+	t.Logf("representative heavy track retained estimate: %d bytes/row, %.2f MiB/60,963 rows", cost, float64(cost*60963)/(1<<20))
+	if cost*60963 > 96<<20 {
+		t.Fatal("representative native range cannot fit the speculative budget")
+	}
+}

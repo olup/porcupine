@@ -298,8 +298,8 @@ func (s *historicalBatchState) stageHistoricalImport(ctx context.Context, c *dir
 
 func (c *directCatalog) stageImportFileHead(ctx context.Context, input ImportChunkInput, outcome ImportChunkOutcome, sequence int64, deletes directDeletions) (directFile, error) {
 	found := false
-	err := c.readRows(ctx, "import_file_heads", []string{"job_id", "file_id"}, []string{input.Key.JobID}, func(row directReadRow) error {
-		if row.Values[0] != input.Key.JobID || row.Values[1] != input.Key.FileID {
+	err := c.readRows(ctx, "import_file_heads", []string{"file_id", "job_id"}, []string{input.Key.FileID}, func(row directReadRow) error {
+		if row.Values[0] != input.Key.FileID || row.Values[1] != input.Key.JobID {
 			return nil
 		}
 		if found || input.Previous.Generation == 0 {
