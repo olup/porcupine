@@ -127,6 +127,15 @@ func (s *Service) metricGauges() []observability.Gauge {
 	add("queue_capacity_bytes", float64(byteCapacity))
 	if s.hosted != nil {
 		gauges = s.metrics.appendHostedJobGauges(gauges)
+		objects, bytes := s.lake.HostedQueryPrefetchStats()
+		add("hosted_query_prefetched_objects", float64(objects))
+		add("hosted_query_prefetched_bytes", float64(bytes))
+		limit, used, hits, downloaded, bypassed := s.lake.HostedQueryParquetStats()
+		add("hosted_query_parquet_cache_limit_bytes", float64(limit))
+		add("hosted_query_parquet_cache_used_bytes", float64(used))
+		add("hosted_query_parquet_cache_hits", float64(hits))
+		add("hosted_query_parquet_cache_downloaded_bytes", float64(downloaded))
+		add("hosted_query_parquet_cache_bypassed_bytes", float64(bypassed))
 	}
 	return s.queries.AppendGauges(gauges)
 }

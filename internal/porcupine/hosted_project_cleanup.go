@@ -154,7 +154,17 @@ WHERE seal.project_id=$1 AND seal.source_id=$2 AND d.completed=0`, project, key.
 		if err != nil {
 			return err
 		}
-		if leftovers := append(outputs, imports...); len(leftovers) != 0 {
+		leftovers := append(outputs, imports...)
+		if hasCatalog {
+			partials, err := h.native.HostedPartialCacheArtifacts(ctx, seal.Scope)
+			if err != nil {
+				return err
+			}
+			for _, ref := range partials {
+				leftovers = append(leftovers, hostedCleanupObject{kind: "analytics", key: ref.Key, version: ref.VersionID})
+			}
+		}
+		if len(leftovers) != 0 {
 			return session.RunControlTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 				return stageHostedCleanupObjects(ctx, tx, project, leftovers)
 			})
@@ -175,6 +185,9 @@ func (s *Service) recordHostedProjectInventory(ctx context.Context, session *lak
 		native, err := h.native.InventorySealedHostedProject(ctx, seal)
 		if err != nil {
 			return err
+		}
+		for _, ref := range native.PartialCaches {
+			artifacts = append(artifacts, hostedCleanupObject{kind: "analytics", key: ref.Key, version: ref.VersionID})
 		}
 		keys := native.ParquetKeys
 		for _, refs := range [][]lakeapi.ImmutableObjectRef{native.LiveManifests, native.ImportParsers} {

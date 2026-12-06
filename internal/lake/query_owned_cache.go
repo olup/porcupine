@@ -17,6 +17,7 @@ func (c *hostedQueryParquetCache) pinQueryOwnedFile(ctx context.Context, scope H
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var waited bool
+	firstAttempt := true
 	for {
 		if c.closed || ctx.Err() != nil {
 			return nil, errQueryOwnedMetadata
@@ -27,9 +28,13 @@ func (c *hostedQueryParquetCache) pinQueryOwnedFile(ctx context.Context, scope H
 				return nil, errQueryOwnedMetadata
 			}
 			f.readers++
-			c.lru.MoveToFront(elem)
+			if firstAttempt {
+				c.hits.Add(1)
+			}
+			c.touch(elem)
 			return f, nil
 		}
+		firstAttempt = false
 		download := c.downloads[key]
 		if download != nil {
 			c.mu.Unlock()

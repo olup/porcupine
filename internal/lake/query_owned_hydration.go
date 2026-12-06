@@ -20,18 +20,19 @@ const (
 var errQueryOwnedCapacity = errors.New("query-owned metadata capacity exceeded")
 
 type queryOwnedMetadata struct {
-	mu       sync.Mutex
-	refresh  sync.Mutex
-	projects map[string]*queryOwnedEntry
-	pending  map[string]*queryOwnedHydration
-	workers  sync.WaitGroup
-	queued   int
-	prefetch chan struct{}
-	demand   chan struct{}
-	interval time.Duration
-	ctx      context.Context
-	cancel   context.CancelFunc
-	done     chan struct{}
+	mu           sync.Mutex
+	refresh      sync.Mutex
+	projects     map[string]*queryOwnedEntry
+	pending      map[string]*queryOwnedHydration
+	workers      sync.WaitGroup
+	filePrefetch atomic.Pointer[queryOwnedPrefetch]
+	queued       int
+	prefetch     chan struct{}
+	demand       chan struct{}
+	interval     time.Duration
+	ctx          context.Context
+	cancel       context.CancelFunc
+	done         chan struct{}
 }
 
 type queryOwnedEntry struct {

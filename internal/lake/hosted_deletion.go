@@ -14,6 +14,7 @@ import (
 type HostedProjectDeletionInventory struct {
 	ParquetKeys                  []string
 	LiveManifests, ImportParsers []ImmutableObjectRef
+	PartialCaches                []s3client.Artifact
 }
 
 func (s *DuckLakeStore) hostedDeletionRegistry(scope HostedProjectScope) (*postgresNativeRegistry, error) {
@@ -81,6 +82,10 @@ func (s *DuckLakeStore) InventorySealedHostedProject(ctx context.Context, seal H
 	keys = append(keys, directKeys...)
 	slices.Sort(keys)
 	result.ParquetKeys = slices.Compact(keys)
+	result.PartialCaches, err = s.HostedPartialCacheArtifacts(ctx, scope)
+	if err != nil {
+		return HostedProjectDeletionInventory{}, err
+	}
 	return result, nil
 }
 

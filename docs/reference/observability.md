@@ -240,6 +240,10 @@ The `engine` label is `warm`, `cold`, `open_wait`, or `none`. For example,
 a request refused before it reaches an engine reports `engine="none"`.
 For hosted result reuse, the `shared_sql` operation records only the detached native execution. Exclude this operation when aggregating request phase totals; the original request operation still records its wait and response. Query admissions, backend duration, and active query metrics describe native execution scopes, so cache hits and coalesced participants do not each increment them.
 
+For shared closed-month partial results, `porcupine_hosted_query_closed_partial_cache_total{outcome}` counts individual execution units. Outcomes are `hit`, `miss`, and `fill`. The last counts new objects written successfully. A query can contribute several cache decisions, or none if its shape or selected files are ineligible. The process-local whole-result cache counts separate request-level decisions.
+
+The gauges `porcupine_hosted_query_prefetched_objects` and `porcupine_hosted_query_prefetched_bytes` count successful speculative cache publications since process start. The hosted Parquet cache gauges report its limit, charged bytes, demand hits, downloaded bytes and bypassed bytes. A canceled speculative transfer need not publish an entry.
+
 The SQL endpoint accepts the optional `X-Porcupine-Query-Operation` header
 for labeling. Recognized values are `trends`, `funnel`, `retention`, and
 `visibility`. Other requests to the SQL endpoint report `operation="sql"`.

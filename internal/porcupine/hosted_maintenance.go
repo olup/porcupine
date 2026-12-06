@@ -46,7 +46,8 @@ func (s *Service) startHostedMaintenance(spacing time.Duration) *hostedMaintenan
 		idle := time.NewTimer(spacing)
 		defer idle.Stop()
 		var nextPass time.Time
-		var nextProbe, nextRetiredSweep time.Time
+		var nextProbe, nextRetiredSweep, nextPartialSweep time.Time
+		var partialCursor string
 		for {
 			reason := "idle"
 			select {
@@ -76,6 +77,14 @@ func (s *Service) startHostedMaintenance(spacing time.Duration) *hostedMaintenan
 					s.metrics.Add("porcupine_hosted_maintenance_probes_total", 1, observability.Label{Name: "reason", Value: reason})
 				}
 				nextProbe = s.runDueHostedMaintenance(ctx, now)
+			}
+			if !now.Before(nextPartialSweep) {
+				var err error
+				partialCursor, err = h.native.SweepExpiredQueryOwnedPartialsDue(ctx, partialCursor, now)
+				nextPartialSweep = now.Add(time.Minute)
+				if err != nil && ctx.Err() == nil {
+					slog.Warn("closed-month query partial cleanup deferred", "error_code", hostedMaintenanceErrorCode(err))
+				}
 			}
 			if h.recoveryFloor != nil && !h.native.Config.DisableCleanup && !now.Before(nextRetiredSweep) {
 				var more bool

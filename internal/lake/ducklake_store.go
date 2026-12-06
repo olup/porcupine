@@ -223,8 +223,8 @@ func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
 			return fail(err)
 		}
 	}
-	if config.Hosted && s.Remote != nil && config.QueryParquetCacheMB > 0 {
-		s.queryParquet, err = newHostedQueryParquetCache(root, s.Remote, int64(config.QueryParquetCacheMB)<<20)
+	if config.Hosted && s.Remote != nil && config.QueryParquetCacheMB != DisableDuckLakeQueryParquetCache {
+		s.queryParquet, err = newHostedQueryParquetCacheBudget(root, s.Remote, int64(config.QueryParquetCacheMB)<<20, config.QueryParquetCachePercent)
 		if err != nil {
 			slog.Warn("hosted query disk cache unavailable")
 		}

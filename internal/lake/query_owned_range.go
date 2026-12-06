@@ -130,6 +130,7 @@ func (c *hostedQueryParquetCache) serveOwnedRange(w http.ResponseWriter, r *http
 			return
 		}
 		if file, ok := c.openCachedSpan(elem); ok {
+			c.hits.Add(1)
 			c.mu.Unlock()
 			defer c.closeCachedRange(file)
 			http.ServeContent(w, r, "", time.Time{}, file.handle)
@@ -211,7 +212,7 @@ func (c *hostedQueryParquetCache) openCachedSpan(elem *list.Element) (*hostedCac
 		return nil, false
 	}
 	file.readers++
-	c.lru.MoveToFront(elem)
+	c.touch(elem)
 	return &hostedCachedRange{handle: f, file: file}, true
 }
 
@@ -248,7 +249,10 @@ func (c *hostedQueryParquetCache) eachOwnedBlock(span hostedQueryParquetKey, vis
 func (c *hostedQueryParquetCache) cacheOwnedBlock(ctx context.Context, key hostedQueryParquetKey, requestEnd int64) (*hostedCachedRange, int) {
 	c.mu.Lock()
 	if elem := c.blocks[key]; elem != nil {
-		file, _ := c.openCachedSpan(elem)
+		file, ok := c.openCachedSpan(elem)
+		if ok {
+			c.hits.Add(1)
+		}
 		c.mu.Unlock()
 		return file, 0
 	}

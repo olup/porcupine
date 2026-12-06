@@ -36,6 +36,9 @@ type QueryExecutionLimits struct {
 	TimeRange      *QueryTimeRange
 	// InternalParameter identifies an optional larger server-supplied parameter.
 	InternalParameter string
+	// PartialCacheScope is supplied only after authorization. An empty scope disables
+	// shared immutable partial reuse; callers must identify the effective access scope.
+	PartialCacheScope string
 	// EventSelection makes the SQL input a mutation predicate.
 	EventSelection *EventSelectionLimits
 }

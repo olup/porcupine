@@ -18,6 +18,7 @@ func (r *Runtime) BeginLiveFlush() func() {
 	c := &r.capacity
 	c.mu.Lock()
 	c.liveFlushes++
+	c.cancelPrefetch()
 	c.mu.Unlock()
 	return sync.OnceFunc(func() {
 		c.mu.Lock()
@@ -45,6 +46,7 @@ func (c *capacity) acquireHosted(ctx context.Context, maxWait time.Duration) (fu
 
 	wait, cancel := context.WithTimeout(ctx, maxWait)
 	defer cancel()
+	c.cancelPrefetch()
 	waiter := c.waiting.PushBack(nil)
 	defer func() {
 		c.waiting.Remove(waiter)

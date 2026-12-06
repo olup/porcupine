@@ -123,45 +123,60 @@ func (p analyticalProject) queryOwnedPartitions(ctx context.Context, conn *sql.C
 	if rewritten != "" {
 		partial = rewritten
 	}
-	var columns []AnalyticsResultColumn
-	var types []duckdb.TypeInfo
-	var merged *queryOwnedMerge
+	// Bind the canonical query against the manifest's typed empty relation.
+	// A hit need not open even one Parquet footer. Each miss still executes
+	// against its checked physical schema.
+	unbind, err := p.bindQueryOwnedViewsSelected(ctx, conn, limits.TimeRange, event, false, true, map[int64]bool{}, true)
+	if err != nil {
+		return AnalyticsResult{}, false, nil
+	}
+	HostedQueryPhase(ctx, "bind_result_columns", p.engineID)
+	columns, types, err := duckLakeResultColumns(ctx, conn, prefix, canonical, args)
+	unbind()
+	if err != nil {
+		return AnalyticsResult{}, true, DuckLakeQueryError(ctx, err)
+	}
+	merged := newQueryOwnedMerge(plan, columns, types)
+	if merged == nil {
+		return AnalyticsResult{}, false, nil
+	}
+	merged.cap = min(queryOwnedPartitionMergeBytes, p.sharedStore.Config.MemoryLimitMB<<17)
+	if merged.bindNameBytes(ctx, conn) != nil {
+		return AnalyticsResult{}, false, nil
+	}
+	cache := p.queryOwnedPartialFingerprint(canonical, args, limits)
 	for _, unit := range units {
+		key := cache.key(unit)
+		var captured *queryOwnedPartialRows
+		if key != "" {
+			if rows, ok := p.readQueryOwnedPartial(ctx, key, merged, limits.MaxRows); ok {
+				HostedQueryPhase(ctx, "query_owned_partial_hit", p.engineID)
+				if err := mergeQueryOwnedPartialRows(merged, rows, limits.MaxRows); err != nil {
+					if err == errQueryOwnedMergeUnsupported {
+						return AnalyticsResult{}, false, nil
+					}
+					return AnalyticsResult{}, true, err
+				}
+				continue
+			}
+			HostedQueryPhase(ctx, "query_owned_partial_miss", p.engineID)
+			captured = &queryOwnedPartialRows{}
+		}
 		HostedQueryPhase(ctx, "query_owned_partition", p.engineID)
 		unbind, err := p.bindQueryOwnedViewsSelected(ctx, conn, limits.TimeRange, event, false, true, unit, true, materialized...)
 		if err != nil {
 			return AnalyticsResult{}, true, DuckLakeQueryError(ctx, err)
 		}
-		// Bind only the first unit for the original public metadata and types.
-		// Every unit uses the same logical schema from the pinned manifest.
-		if merged == nil {
-			HostedQueryPhase(ctx, "bind_result_columns", p.engineID)
-			columns, types, err = duckLakeResultColumns(ctx, conn, prefix, canonical, args)
-			if err != nil {
-				unbind()
-				return AnalyticsResult{}, true, DuckLakeQueryError(ctx, err)
-			}
-			merged = newQueryOwnedMerge(plan, columns, types)
-			if merged != nil {
-				merged.cap = min(queryOwnedPartitionMergeBytes, p.sharedStore.Config.MemoryLimitMB<<17)
-				err = merged.bindNameBytes(ctx, conn)
-				if err != nil {
-					unbind()
-					return AnalyticsResult{}, false, nil
-				}
-			}
-			if merged == nil {
-				unbind()
-				return AnalyticsResult{}, false, nil
-			}
-		}
-		err = p.queryOwnedPartial(ctx, conn, prefix, partial, args, merged, limits.MaxRows)
+		err = p.queryOwnedPartial(ctx, conn, prefix, partial, args, merged, limits.MaxRows, captured)
 		unbind()
 		if err != nil {
 			if err == errQueryOwnedMergeUnsupported {
 				return AnalyticsResult{}, false, nil
 			}
 			return AnalyticsResult{}, true, DuckLakeQueryError(ctx, err)
+		}
+		if captured != nil {
+			p.writeQueryOwnedPartial(ctx, key, merged, captured)
 		}
 	}
 	result, err := merged.result(ctx, limits)
@@ -172,7 +187,7 @@ func (p analyticalProject) queryOwnedPartitions(ctx context.Context, conn *sql.C
 	return result, true, err
 }
 
-func (p analyticalProject) queryOwnedPartial(ctx context.Context, conn *sql.Conn, prefix, partial string, args []any, merger *queryOwnedMerge, maxRows int) error {
+func (p analyticalProject) queryOwnedPartial(ctx context.Context, conn *sql.Conn, prefix, partial string, args []any, merger *queryOwnedMerge, maxRows int, capture ...*queryOwnedPartialRows) error {
 	// Fixed positional output aliases prevent user-supplied names from
 	// colliding with the internal struct alias used by to_json.
 	names := make([]string, len(merger.columns))
@@ -209,6 +224,9 @@ func (p analyticalProject) queryOwnedPartial(ctx context.Context, conn *sql.Conn
 		}
 		if err := merger.add(values, maxRows); err != nil {
 			return err
+		}
+		if len(capture) != 0 && capture[0] != nil {
+			capture[0].append(values)
 		}
 	}
 	return rows.Err()

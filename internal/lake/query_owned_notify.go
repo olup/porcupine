@@ -52,11 +52,30 @@ func (s *DuckLakeStore) listenQueryOwnedHeads(ctx context.Context, registry *pos
 		if err != nil {
 			return
 		}
+		if notice, ok := parseQueryOwnedCompactionNotice(notification.Payload); ok {
+			if p := s.queryOwned.filePrefetch.Load(); p != nil && notice.scope.Key.SourceID == registry.source {
+				p.offer(notice)
+			}
+			continue
+		}
 		scope, snapshot, ok := parseQueryOwnedNotice(notification.Payload)
 		if ok && scope.Key.SourceID == registry.source {
 			s.noticeQueryOwnedHead(scope, snapshot)
 		}
 	}
+}
+
+func parseQueryOwnedCompactionNotice(payload string) (queryOwnedCompactionNotice, bool) {
+	var values []json.RawMessage
+	if json.Unmarshal([]byte(payload), &values) != nil || len(values) != 6 || string(values[5]) != `"compaction"` {
+		return queryOwnedCompactionNotice{}, false
+	}
+	raw, err := json.Marshal(values[:5])
+	if err != nil {
+		return queryOwnedCompactionNotice{}, false
+	}
+	scope, snapshot, ok := parseQueryOwnedNotice(string(raw))
+	return queryOwnedCompactionNotice{scope: scope, snapshot: snapshot}, ok && snapshot >= 0
 }
 
 func parseQueryOwnedNotice(payload string) (scope HostedProjectScope, snapshot int64, ok bool) {

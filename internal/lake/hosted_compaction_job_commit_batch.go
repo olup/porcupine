@@ -251,8 +251,16 @@ FROM (` + directCompactionInputsSQL + `) AS q(id,path,relative,record_count,file
 WHERE NOT has_deletes AND NOT sorted AND format='parquet' AND encryption IS NULL AND mapping IS NULL AND file_order IS NULL`
 
 const hostedCompactionSnapshotChangeSQL = `
-INSERT INTO meta.ducklake_snapshot_changes(snapshot_id,changes_made,author,commit_message,commit_extra_info)
-VALUES($1,$2,'porcupine-bookkeeping-v1','` + directCompactionCommitMessage + `',$3)`
+WITH changed AS (
+ INSERT INTO meta.ducklake_snapshot_changes(snapshot_id,changes_made,author,commit_message,commit_extra_info)
+ VALUES($1,$2,'porcupine-bookkeeping-v1','` + directCompactionCommitMessage + `',$3::text)
+ RETURNING snapshot_id
+), notice AS (
+ SELECT json_build_array(($3::text)::jsonb->>'source',($3::text)::jsonb->>'project',
+  ($3::text)::jsonb->>'catalog',($3::text)::jsonb->>'stream',snapshot_id,'compaction')::text AS payload
+ FROM changed
+)
+SELECT pg_notify('pc_native_query_head',payload) FROM notice WHERE octet_length(payload)<8000`
 
 // A volatile function keeps each internal command on the current read-committed
 // snapshot, after the project advisory and tenant/project row locks are taken.

@@ -81,7 +81,7 @@ func TestSharedPostgresHostedJobBacklogWorkerRoles(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO hosted_worker_incarnations(incarnation_id,roles,expires_at,reclaim_after)
 VALUES ('worker','capture,query',clock_timestamp()+interval '1 minute',clock_timestamp()+interval '2 minute'),
  ('runner','jobs',clock_timestamp()+interval '1 minute',clock_timestamp()+interval '2 minute'),
- ('expired','jobs',clock_timestamp()-interval '1 minute',clock_timestamp()+interval '2 minute')`); err != nil {
+ ('expired','query',clock_timestamp()-interval '1 minute',clock_timestamp()+interval '2 minute')`); err != nil {
 		t.Fatal(err)
 	}
 	s := &Service{control: db}
@@ -92,5 +92,9 @@ VALUES ('worker','capture,query',clock_timestamp()+interval '1 minute',clock_tim
 	}
 	if expiry, err := time.Parse(time.RFC3339Nano, workers[0].ExpiresAt); err != nil || !expiry.After(time.Now()) {
 		t.Fatalf("invalid worker expiry: %s %v", workers[0].ExpiresAt, err)
+	}
+	members, err := s.queryWorkerMembership(ctx)
+	if err != nil || len(members) != 1 || members[0].Incarnation != "worker" || !members[0].Expires.After(time.Now()) {
+		t.Fatalf("query-prefetch membership included an expired or jobs-only worker: %+v, %v", members, err)
 	}
 }

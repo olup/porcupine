@@ -174,6 +174,8 @@ func (r *Runtime) sharedSQL(ctx context.Context, reader Reader, project, sql str
 			if granted != limits || !pin.Current() {
 				return errResultStale
 			}
+			execution := execution
+			execution.PartialCacheScope = r.partialCacheScope(native, project)
 			result, err = pin.Query(native, sql, params, execution)
 			return err
 		})
@@ -195,6 +197,8 @@ func (r *Runtime) sharedSQL(ctx context.Context, reader Reader, project, sql str
 				if granted != limits {
 					return apierr.New(503, "query limits changed during admission")
 				}
+				execution := execution
+				execution.PartialCacheScope = r.partialCacheScope(native, project)
 				result, err = reader.Query(native, project, sql, params, execution)
 				return err
 			})
