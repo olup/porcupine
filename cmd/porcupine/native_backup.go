@@ -10,7 +10,7 @@ import (
 
 func (s settings) nativeBackupConfiguration() (*lakeapi.NativeBackupConfig, error) {
 	directory := s.get("PORCUPINE_BACKUP_DIR")
-	remote, err := s.nativeBackupS3Configuration()
+	remote, err := s.lakeS3Configuration("PORCUPINE_BACKUP_S3_", "backup")
 	if err != nil {
 		return nil, err
 	}
@@ -50,32 +50,4 @@ func (s settings) nativeBackupConfiguration() (*lakeapi.NativeBackupConfig, erro
 		config.Retain = retain
 	}
 	return config, nil
-}
-
-func (s settings) nativeBackupS3Configuration() (*lakeapi.DuckLakeS3Config, error) {
-	const prefix = "PORCUPINE_BACKUP_S3_"
-	configured := false
-	for _, suffix := range analyticalS3Environment {
-		configured = configured || s.get(prefix+suffix) != ""
-	}
-	if !configured {
-		return nil, nil
-	}
-	c := &lakeapi.DuckLakeS3Config{Bucket: s.get(prefix + "BUCKET"), Prefix: s.get(prefix + "PREFIX"), Region: s.get(prefix + "REGION"), Endpoint: s.get(prefix + "ENDPOINT"), AccessKeyID: s.get(prefix + "ACCESS_KEY_ID"), SecretAccessKey: s.get(prefix + "SECRET_ACCESS_KEY"), SessionToken: s.get(prefix + "SESSION_TOKEN"), CACertFile: s.get(prefix + "CA_CERT_FILE")}
-	if c.Bucket == "" || c.Prefix == "" || c.Region == "" {
-		return nil, errors.New("backup S3 requires PORCUPINE_BACKUP_S3_BUCKET, PREFIX and REGION")
-	}
-	if raw := s.get(prefix + "PATH_STYLE"); raw != "" {
-		v, err := strconv.ParseBool(raw)
-		if err != nil {
-			return nil, errors.New("invalid PORCUPINE_BACKUP_S3_PATH_STYLE")
-		}
-		c.UsePathStyle = v
-	}
-	timeout, err := s.analyticsInteger(prefix+"REQUEST_TIMEOUT_SECONDS", 0, 1, 30)
-	if err != nil {
-		return nil, err
-	}
-	c.RequestTimeoutSeconds = timeout
-	return c, nil
 }

@@ -35,20 +35,20 @@ func TestNativeBackupConfiguration(t *testing.T) {
 }
 
 func TestNativeBackupS3Configuration(t *testing.T) {
-	for _, suffix := range analyticalS3Environment {
+	for _, suffix := range lakeS3Environment {
 		t.Setenv("PORCUPINE_BACKUP_S3_"+suffix, "")
 	}
 	t.Setenv("PORCUPINE_BACKUP_DIR", "")
 	t.Setenv("PORCUPINE_BACKUP_S3_BUCKET", "backup-test")
-	if _, err := (settings{}).nativeBackupConfiguration(); err == nil {
-		t.Fatal("partial S3 destination accepted")
+	if _, err := (settings{}).nativeBackupConfiguration(); err == nil || err.Error() != "backup S3 requires PORCUPINE_BACKUP_S3_BUCKET, PREFIX and REGION" {
+		t.Fatal("partial S3 destination accepted", err)
 	}
 	t.Setenv("PORCUPINE_BACKUP_S3_PREFIX", "backups")
 	t.Setenv("PORCUPINE_BACKUP_S3_REGION", "us-east-1")
 	t.Setenv("PORCUPINE_BACKUP_S3_PATH_STYLE", "true")
 	t.Setenv("PORCUPINE_BACKUP_S3_SESSION_TOKEN", "private-token")
 	config, err := (settings{}).nativeBackupConfiguration()
-	if err != nil || config.S3 == nil || !config.S3.UsePathStyle || config.S3.SessionToken != "private-token" {
+	if err != nil || config == nil || config.S3 == nil || !config.S3.UsePathStyle || config.S3.SessionToken != "private-token" || config.S3.RequestTimeoutSeconds != 0 {
 		t.Fatal("S3 backup configuration not parsed", err)
 	}
 	t.Setenv("PORCUPINE_BACKUP_DIR", t.TempDir())
@@ -57,7 +57,17 @@ func TestNativeBackupS3Configuration(t *testing.T) {
 	}
 	t.Setenv("PORCUPINE_BACKUP_DIR", "")
 	t.Setenv("PORCUPINE_BACKUP_S3_PATH_STYLE", "typo")
-	if _, err := (settings{}).nativeBackupConfiguration(); err == nil {
-		t.Fatal("invalid S3 boolean accepted")
+	t.Setenv("PORCUPINE_BACKUP_S3_REQUEST_TIMEOUT_SECONDS", "31")
+	if _, err := (settings{}).nativeBackupConfiguration(); err == nil || err.Error() != "invalid PORCUPINE_BACKUP_S3_PATH_STYLE" {
+		t.Fatal("invalid S3 boolean accepted", err)
+	}
+	t.Setenv("PORCUPINE_BACKUP_S3_PATH_STYLE", "false")
+	if _, err := (settings{}).nativeBackupConfiguration(); err == nil || err.Error() != "invalid PORCUPINE_BACKUP_S3_REQUEST_TIMEOUT_SECONDS" {
+		t.Fatal("invalid S3 timeout accepted", err)
+	}
+	t.Setenv("PORCUPINE_BACKUP_S3_REQUEST_TIMEOUT_SECONDS", "1")
+	config, err = (settings{}).nativeBackupConfiguration()
+	if err != nil || config == nil || config.S3 == nil || config.S3.UsePathStyle || config.S3.RequestTimeoutSeconds != 1 {
+		t.Fatal("S3 backup lower timeout bound changed", err)
 	}
 }

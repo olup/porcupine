@@ -8,30 +8,39 @@ import (
 	lakeapi "github.com/olup/porcupine/internal/lake"
 )
 
-var analyticalS3Environment = []string{"BUCKET", "PREFIX", "REGION", "ENDPOINT", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "SESSION_TOKEN", "PATH_STYLE", "CA_CERT_FILE", "REQUEST_TIMEOUT_SECONDS"}
+var lakeS3Environment = []string{"BUCKET", "PREFIX", "REGION", "ENDPOINT", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "SESSION_TOKEN", "PATH_STYLE", "CA_CERT_FILE", "REQUEST_TIMEOUT_SECONDS"}
 
 func (s settings) duckLakeS3Configuration() (*lakeapi.DuckLakeS3Config, error) {
+	return s.lakeS3Configuration("PORCUPINE_DUCKLAKE_S3_", "analytical")
+}
+
+func (s settings) lakeS3Configuration(prefix, name string) (*lakeapi.DuckLakeS3Config, error) {
 	configured := false
-	for _, suffix := range analyticalS3Environment {
-		if s.get("PORCUPINE_DUCKLAKE_S3_"+suffix) != "" {
+	for _, suffix := range lakeS3Environment {
+		if s.get(prefix+suffix) != "" {
 			configured = true
 		}
 	}
 	if !configured {
 		return nil, nil
 	}
-	c := &lakeapi.DuckLakeS3Config{Bucket: s.get("PORCUPINE_DUCKLAKE_S3_BUCKET"), Prefix: s.get("PORCUPINE_DUCKLAKE_S3_PREFIX"), Region: s.get("PORCUPINE_DUCKLAKE_S3_REGION"), Endpoint: s.get("PORCUPINE_DUCKLAKE_S3_ENDPOINT"), AccessKeyID: s.get("PORCUPINE_DUCKLAKE_S3_ACCESS_KEY_ID"), SecretAccessKey: s.get("PORCUPINE_DUCKLAKE_S3_SECRET_ACCESS_KEY"), SessionToken: s.get("PORCUPINE_DUCKLAKE_S3_SESSION_TOKEN"), CACertFile: s.get("PORCUPINE_DUCKLAKE_S3_CA_CERT_FILE")}
-	if c.Bucket == "" || c.Prefix == "" || c.Region == "" {
-		return nil, errors.New("analytical S3 requires PORCUPINE_DUCKLAKE_S3_BUCKET, PREFIX and REGION")
+	c := &lakeapi.DuckLakeS3Config{
+		Bucket: s.get(prefix + "BUCKET"), Prefix: s.get(prefix + "PREFIX"), Region: s.get(prefix + "REGION"),
+		Endpoint: s.get(prefix + "ENDPOINT"), CACertFile: s.get(prefix + "CA_CERT_FILE"),
+		AccessKeyID: s.get(prefix + "ACCESS_KEY_ID"), SecretAccessKey: s.get(prefix + "SECRET_ACCESS_KEY"),
+		SessionToken: s.get(prefix + "SESSION_TOKEN"),
 	}
-	if raw := s.get("PORCUPINE_DUCKLAKE_S3_PATH_STYLE"); raw != "" {
+	if c.Bucket == "" || c.Prefix == "" || c.Region == "" {
+		return nil, errors.New(name + " S3 requires " + prefix + "BUCKET, PREFIX and REGION")
+	}
+	if raw := s.get(prefix + "PATH_STYLE"); raw != "" {
 		value, err := strconv.ParseBool(raw)
 		if err != nil {
-			return nil, errors.New("invalid PORCUPINE_DUCKLAKE_S3_PATH_STYLE")
+			return nil, errors.New("invalid " + prefix + "PATH_STYLE")
 		}
 		c.UsePathStyle = value
 	}
-	requestTimeout, err := s.analyticsInteger("PORCUPINE_DUCKLAKE_S3_REQUEST_TIMEOUT_SECONDS", 0, 1, 30)
+	requestTimeout, err := s.analyticsInteger(prefix+"REQUEST_TIMEOUT_SECONDS", 0, 1, 30)
 	if err != nil {
 		return nil, err
 	}
