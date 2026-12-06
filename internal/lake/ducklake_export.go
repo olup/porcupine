@@ -70,17 +70,34 @@ func (s *DuckLakeStore) Export(ctx context.Context, project, raw string, paramet
 }
 
 func (s *DuckLakeStore) export(ctx context.Context, project, raw string, parameters map[string]string, window *AnalyticalWindow, snapshot *ExportSnapshot, maxRowBytes int64, callbacks ExportStreamCallbacks) (ExportStreamResult, error) {
-	var result ExportStreamResult
-	lease := s.LeaseProject
+	lease := attachedProjectLease(s.LeaseProject)
 	if snapshot != nil && s.SharedCatalog != nil {
-		lease = s.leaseHostedProjectExisting
+		lease = func(ctx context.Context, project string) (analyticalProject, func(), error) {
+			return s.leaseRetainedExport(ctx, project, *snapshot)
+		}
 	}
+	result, err := exportWithLease(ctx, lease, project, raw, parameters, window, snapshot, maxRowBytes, callbacks)
+	if result.Columns == nil && errors.Is(err, errExportOwnedSetup) && ctx.Err() == nil {
+		// Only trusted view setup can request this fallback. The failed
+		// attempt has returned its connection and file pins, and has not
+		// invoked either output callback.
+		HostedQueryPhase(ctx, "export_ducklake_snapshot", 0)
+		return exportWithLease(ctx, attachedProjectLease(s.leaseHostedProjectExisting), project, raw, parameters, window, snapshot, maxRowBytes, callbacks)
+	}
+	return result, err
+}
+
+var errExportOwnedSetup = errors.New("worker-owned export view setup failed")
+var errQueryOwnedExportRanges = errors.New("retained selection not eligible for cached ranges")
+
+func exportWithLease(ctx context.Context, lease analyticalProjectLease, project, raw string, parameters map[string]string, window *AnalyticalWindow, snapshot *ExportSnapshot, maxRowBytes int64, callbacks ExportStreamCallbacks) (ExportStreamResult, error) {
+	var result ExportStreamResult
 	p, release, err := lease(ctx, project)
 	if err != nil {
 		return result, err
 	}
 	defer release()
-	bindings, err := duckLakeExportBindings(ctx, p, raw, parameters, window)
+	bindings, err := duckLakeExportBindings(ctx, p.ProjectLake, raw, parameters, window)
 	if err != nil {
 		return result, err
 	}
@@ -96,10 +113,34 @@ func (s *DuckLakeStore) export(ctx context.Context, project, raw string, paramet
 	if window != nil && (window.StartMS < 0 || window.EndMS <= window.StartMS) {
 		return result, ErrExportStreamInvalid
 	}
-	if snapshot != nil {
+	createdEventsView := false
+	if p.manifest != nil {
+		if statement.UsesEvents() {
+			// Receipt windows are unrelated to event occurrence time; do not
+			// prune the file set by event_time when binding a scheduled export.
+			unbind, err := p.bindQueryOwnedExportViews(ctx, conn, statement.RequiredEvent(), statement.NeedsPerson())
+			if err != nil {
+				return result, fmt.Errorf("%w: %w", errExportOwnedSetup, err)
+			}
+			defer unbind()
+			view := duckLakeCoreEventsSelect
+			if statement.NeedsPerson() {
+				view = duckLakeEventsSelect
+			}
+			view = strings.ReplaceAll(view, "lake.", "temp.main._pc_owned_")
+			if err = createExportEventsView(ctx, conn, view, window); err != nil {
+				// A failed CREATE must not leave its view on this pooled
+				// connection, even if cancellation raced the statement.
+				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+				return result, fmt.Errorf("%w: %w", errExportOwnedSetup, err)
+			}
+			createdEventsView = true
+		}
+	} else if snapshot != nil {
 		if err = createExportSnapshotView(ctx, conn, *snapshot, window, statement.NeedsPerson()); err != nil {
 			return result, err
 		}
+		createdEventsView = true
 	} else if window != nil {
 		var catalog string
 		if err = conn.QueryRowContext(ctx, "SELECT current_database()").Scan(&catalog); err != nil {
@@ -110,8 +151,9 @@ func (s *DuckLakeStore) export(ctx context.Context, project, raw string, paramet
 		if _, err = conn.ExecContext(ctx, statement); err != nil {
 			return result, err
 		}
+		createdEventsView = true
 	}
-	if snapshot != nil || window != nil {
+	if createdEventsView {
 		defer func() {
 			cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()

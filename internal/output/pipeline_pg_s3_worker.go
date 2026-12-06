@@ -196,6 +196,11 @@ func (s *PipelineJobs) publishHostedScheduled(ctx context.Context, w *hostedSche
 	publish, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	return s.pg.transaction(publish, w.pipeline.ProjectID, func(ctx context.Context, tx *sql.Tx) error {
+		if w.assertJob != nil {
+			if err := w.assertJob(ctx, tx); err != nil {
+				return err
+			}
+		}
 		b := w.binding()
 		if err := s.pg.effects.lockCapacity(ctx, tx, b, false); err != nil {
 			return err

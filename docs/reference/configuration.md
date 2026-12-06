@@ -46,16 +46,16 @@ In standalone the generated control path is the journal path plus `.control`. Se
 
 ## Hosted background job roles
 
-The hosted server supports three roles: `capture`, `query`, and `jobs`. By default all three are enabled. Set `PORCUPINE_ROLES` to a comma-separated list or pass `--roles` to `porcupine serve`. A hosted worker that leaves compaction to other processes uses `porcupine serve --roles capture,query`.
+The hosted server supports three roles: `capture`, `query`, and `jobs`. By default all three are enabled. Set `PORCUPINE_ROLES` to a comma-separated list or pass `--roles` to `porcupine serve`. A hosted worker that leaves background jobs to other processes uses `porcupine serve --roles capture,query`.
 
-A dedicated runner uses `porcupine serve --roles jobs`. It shares the worker's PostgreSQL database and analytical S3 configuration, has no HTTP listener, and does not open a live journal. The **server binary** (not the standalone API CLI) also provides `porcupine job run --kinds compact --until-idle` for a runner that exits when no unit is currently claimable; later eligible units, delayed retries, or other runners may still have work. Only `compact` is supported in this release. Imports, exports and history cleanup retain their existing execution paths.
+A dedicated runner uses `porcupine serve --roles jobs`. It shares the worker's PostgreSQL database and analytical S3 configuration, has no HTTP listener, and does not open a live journal. The **server binary** (not the standalone API CLI) also provides `porcupine job run --kinds compact --until-idle` for a runner that exits when no unit is currently claimable; later eligible units, delayed retries, or other runners may still have work. Use `--kinds export` to claim asynchronous exports and scheduled SQL-to-S3 windows, or `--kinds compact,export` for both (the default).
 
-When serving roles and jobs share a server, the server starts a separate process of the same binary for compaction. The child uses lower CPU priority and its own memory budget. It pauses new claims under capture or resource pressure. The parent restarts the child after an unexpected exit. Keep this default unless you have sized and verified a separate pool: the measured dedicated configuration matched capture but failed the file-growth gate. See [runner placement and sizing](shared-deployment.md#place-and-size-compaction-runners).
+When serving roles and jobs share a server, the server starts a separate process of the same binary for background jobs. The child uses lower CPU priority and its own memory budget. It pauses new claims under capture or resource pressure. The parent restarts the child after an unexpected exit. Keep this default unless you have sized and verified a separate pool: the measured dedicated configuration matched capture but failed the file-growth gate. See [runner placement and sizing](shared-deployment.md#place-and-size-compaction-runners).
 
 | JSON key | Environment variable | Default |
 | --- | --- | --- |
 | `roles` | `PORCUPINE_ROLES` | `capture,query,jobs` |
-| `jobs.kinds` | `PORCUPINE_JOB_KINDS` | `compact` |
+| `jobs.kinds` | `PORCUPINE_JOB_KINDS` | `compact,export` |
 | `jobs.concurrency` | `PORCUPINE_JOB_CONCURRENCY` | `1` (1–16 units per runner) |
 | `jobs.memory_mb` | `PORCUPINE_JOB_MEMORY_MB` | Derived from the worker's memory budget (192–512 MiB; accepted range 192–32768 MiB) |
 
@@ -183,7 +183,7 @@ A tenant budget can lower a deployment ceiling.
 | `query.max_rows` | `PORCUPINE_QUERY_MAX_ROWS` | 1,000 | 1–100,000 rows |
 | `query.max_result_bytes` | `PORCUPINE_QUERY_MAX_RESULT_BYTES` | 1,048,576 | 256–67,108,864 bytes |
 
-An unset value uses its default. The pool includes the slot used by [exports and scheduled S3 queries](export-api.md#consistency-retries-and-revocation). These settings do not change per-engine memory budgets or provide process isolation. Configure them within the host's measured resource capacity. Query readers discover their effective limits through `get-event-schema`. [Tenant budgets](tenants.md#interactive-query-limits)
+An unset value uses its default. In standalone mode the pool includes the slot used by [exports and scheduled S3 queries](export-api.md#consistency-retries-and-revocation). Hosted exports and scheduled SQL-to-S3 queries use jobs runners instead. These settings do not change per-engine memory budgets or provide process isolation. Configure them within the host's measured resource capacity. Query readers discover their effective limits through `get-event-schema`. [Tenant budgets](tenants.md#interactive-query-limits)
 
 Hosted workers default to three slots when startup `GOMAXPROCS` is at least two, the worker allocates at least 1 GiB to DuckDB engines, and its DuckDB settings allow one thread and at most 256 MiB per engine. An explicit `query.max_concurrent` takes precedence. The hosted worker reserves one analytical slot during live flushes.
 

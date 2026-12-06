@@ -139,7 +139,7 @@ func run(args []string, input io.Reader, output io.Writer) error {
 			"PORCUPINE_DUCKLAKE_DIR": config.DuckLake.Directory,
 		}
 		defaults["PORCUPINE_ROLES"] = roles.String()
-		defaults["PORCUPINE_JOB_KINDS"] = "compact"
+		defaults["PORCUPINE_JOB_KINDS"] = "compact,export"
 		defaults["PORCUPINE_JOB_CONCURRENCY"] = strconv.Itoa(concurrency)
 		defaults["PORCUPINE_JOB_MEMORY_MB"] = strconv.Itoa(jobMemoryMB)
 		defaults["PORCUPINE_METRICS_ENABLED"] = strconv.FormatBool(config.MetricsEnabled)

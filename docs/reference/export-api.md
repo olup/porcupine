@@ -44,7 +44,7 @@ curl --fail-with-body "$PORCUPINE_URL/api/v1/projects/$PROJECT_ID/exports/$EXPOR
 	-H "Authorization: Bearer $ACCESS_TOKEN"
 ```
 
-The examples assume `PORCUPINE_URL`, an authorized `ACCESS_TOKEN`, an existing `PROJECT_ID`, and `EXPORT_ID` from creation. A `202` confirms that the job committed to SQLite in standalone or to shared PostgreSQL in hosted. States are `queued`, `running`, `succeeded`, `failed`, `canceled`, and `expired`. Queue waiting is normal while delivery or interactive queries take priority.
+The examples assume `PORCUPINE_URL`, an authorized `ACCESS_TOKEN`, an existing `PROJECT_ID`, and `EXPORT_ID` from creation. A `202` confirms that the job committed to SQLite in standalone or to shared PostgreSQL in hosted. States are `queued`, `running`, `succeeded`, `failed`, `canceled`, and `expired`. Queue waiting is normal while delivery, interactive work or other jobs take priority.
 
 An idempotency key contains 1 through 200 bytes and cannot be blank. Its scope is project and creator credential. An exact canonical SQL, parameters, and format retry returns the same job, including after terminal completion. Reusing the key for a different request returns `409`. The job store retains the key hash.
 
@@ -117,11 +117,11 @@ The service streams native DuckDB rows without buffering the full result. A quer
 
 **Hosted.** Creation settles accepted mutations in the project's write session and records a retained DuckLake snapshot in PostgreSQL with the job. The reported consistency is `retained_analytical_snapshot`. Attempts read the same snapshot even if the job moves to another worker. Live events still in worker memory at the snapshot can be absent. If the snapshot is unavailable, the job fails with `snapshot_unavailable`. Include export reads in the [hosted retention settings](shared-deployment.md#recovery-and-retention).
 
-Exports and scheduled S3 queries share one background slot per server process. The job starts when the local analytical pool is idle and occupies one place. In standalone, delivery must also be healthy and total pending originals and mutations at or below the configured threshold. If delivery fails or the backlog rises above four times that threshold, the attempt stops so ingestion can recover.
+In hosted mode, exports and scheduled S3 queries run as leased `export` units in the [background jobs queue](configuration.md#hosted-background-job-roles). They share one output execution slot per runner without occupying interactive query slots. In standalone mode, exports and scheduled S3 queries start when the local analytical pool is idle and occupy one place. Delivery must also be healthy and total pending originals and mutations at or below the configured threshold. If delivery fails or the backlog rises above four times that threshold, the attempt stops so ingestion can recover.
 
 The worker checks creator authorization before execution, every second during execution, and again in the transaction that publishes success. Revocation or loss of project read authority stops publication.
 
-After interruption, the worker cleans up incomplete objects and retries the whole query, up to three attempts. A hosted worker can reclaim a job after its attempt lease expires. Each attempt writes its own files. The job store clears SQL and parameters after terminal completion and retains file metadata.
+After interruption, the worker cleans up incomplete objects and retries the whole query, up to three attempts. A hosted worker can reclaim a job after its attempt lease expires. Each attempt writes its own files. Hosted workers checkpoint progress about once a second while rows stream, and whenever a file finishes. Multipart and file checkpoints remain durable at each boundary. The job store clears SQL and parameters after terminal completion and retains file metadata.
 
 ## Operator configuration
 

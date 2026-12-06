@@ -69,6 +69,8 @@ func (s *Service) configureHostedExports(config *output.ExportConfig,
 		return s.currentAuthority(ctx, tx, caller)
 	}
 	d.BeginActivity = s.hosted.incarnation.beginOutputWork
+	d.Acquire = acquireHostedOutputJob
+	d.EnqueueHostedJob = s.enqueueHostedOutputJobTx
 	d.BeginAttemptTx = begin
 	d.EndAttempt = end
 	d.SnapshotCut = snapshotCut

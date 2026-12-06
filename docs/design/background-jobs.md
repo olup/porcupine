@@ -387,7 +387,7 @@ Expected bound: preparation CPU and the 30 MB/s upload link. Compacted output is
 
 ### Exports as jobs
 
-Export jobs (`export_jobs` in PostgreSQL) and scheduled SQL pipelines currently share query permits on the worker. They move to runners: pin a reconciled snapshot, stream the query with the same SQL policy and project scope, publish through the existing manifest, cursor and usage rules. Interactive queries stop competing with long exports.
+Hosted export jobs (`export_jobs` in PostgreSQL) and scheduled SQL-to-S3 windows run through the `export` queue kind. The runner uses the same retained snapshot, SQL policy, scope, cursor, manifest and usage contracts as before. The outer job lease fences claim and publication; the domain keeps its attempt checkpoints and lease. An interrupted export retries its whole query, while a scheduled pipeline can resume a persisted manifest without regenerating it. Interactive query permits are not used. Standalone retains its SQLite execution path. See [export design](export-design.md).
 
 ## Roles and placement
 

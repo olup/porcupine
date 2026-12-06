@@ -94,7 +94,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		return nil, err
 	}
 	lakeConfig.Hosted = true
-	if !c.Roles.Has(RoleQuery) {
+	if !c.Roles.Has(RoleQuery) && !c.Roles.Has(RoleJobs) {
 		owned := false
 		lakeConfig.QueryOwnedMetadata = &owned
 		lakeConfig.QueryParquetCacheMB = lakeapi.DisableDuckLakeQueryParquetCache
@@ -268,12 +268,9 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	s.startHostedRecovery(lakeConfig.MaintenanceInterval)
 	h.maintenance = s.startHostedMaintenance(max(lakeConfig.MaintenanceInterval, buffer.FlushInterval))
 	s.startUsage()
+	s.pipelines.StartWebhookOnly()
 	if c.Roles.Has(RoleQuery) {
-		s.pipelines.Start()
-		s.exports.Start()
 		s.startCatalogRefresh()
-	} else {
-		s.pipelines.StartWebhookOnly()
 	}
 	h.jobScheduler = s.startHostedJobScheduler()
 	if c.Roles.Has(RoleJobs) {

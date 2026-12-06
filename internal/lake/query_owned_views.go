@@ -26,6 +26,16 @@ func (p analyticalProject) bindQueryOwnedViews(ctx context.Context, conn *sql.Co
 }
 
 func (p analyticalProject) bindQueryOwnedViewsForEvent(ctx context.Context, conn *sql.Conn, window *QueryTimeRange, event *string, person, projectViews bool, materialized ...nativequery.MaterializedExpression) (func(), error) {
+	return p.bindQueryOwnedViewsWithStorage(ctx, conn, window, event, person, projectViews, false, materialized...)
+}
+
+// A retained export may reuse the range reader but must not eagerly stage
+// entire files for a long, potentially narrow SQL scan.
+func (p analyticalProject) bindQueryOwnedExportViews(ctx context.Context, conn *sql.Conn, event *string, person bool) (func(), error) {
+	return p.bindQueryOwnedViewsWithStorage(ctx, conn, nil, event, person, false, true)
+}
+
+func (p analyticalProject) bindQueryOwnedViewsWithStorage(ctx context.Context, conn *sql.Conn, window *QueryTimeRange, event *string, person, projectViews, rangeOnly bool, materialized ...nativequery.MaterializedExpression) (func(), error) {
 	s := p.sharedStore
 	m := p.manifest
 	if m == nil || m.head.scope != p.query.head.scope {
@@ -48,6 +58,9 @@ func (p analyticalProject) bindQueryOwnedViewsForEvent(ctx context.Context, conn
 		objects = append(objects, file.deletes...)
 	}
 	useRanges := queryOwnedUseRanges(objects, s.queryParquet.maxBytes)
+	if rangeOnly && !useRanges {
+		return nil, errQueryOwnedExportRanges
+	}
 	var paths map[string]string
 	var releaseObjects func()
 	if !useRanges {

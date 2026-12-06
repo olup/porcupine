@@ -3455,7 +3455,7 @@
         "additionalProperties": false,
         "properties": {
           "kind": {
-            "description": "Background job kind. Only compact is currently executed by the jobs role.",
+            "description": "Background job kind. The jobs role executes compact and export units.",
             "type": "string"
           },
           "oldest_pending_seconds": {

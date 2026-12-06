@@ -257,3 +257,23 @@ VALUES($1,'native_evidence_gap') ON CONFLICT(project_id) DO UPDATE SET quarantin
 		t.Fatalf("query-only status lost shared quarantine: %v", status)
 	}
 }
+
+func TestHostedExecutableKinds(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		kinds                  []string
+		compact, export, valid bool
+	}{
+		{nil, true, true, true},
+		{[]string{"export"}, false, true, true},
+		{[]string{"compact"}, true, false, true},
+		{[]string{"export", "compact"}, true, true, true},
+		{[]string{"export", "export"}, false, false, false},
+		{[]string{"import"}, false, false, false},
+	} {
+		selected, err := hostedExecutableKinds(tc.kinds)
+		if (err == nil) != tc.valid || selected[hostedJobCompact] != tc.compact || selected[hostedJobExport] != tc.export {
+			t.Fatalf("kinds %v: selected=%v err=%v", tc.kinds, selected, err)
+		}
+	}
+}

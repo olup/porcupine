@@ -35,7 +35,7 @@ func parseJobCommand(args []string) (jobCommand, error) {
 		flags.StringVar(&options.roles, "roles", "", "server roles")
 	case "job":
 		if len(args) < 2 || args[1] != "run" {
-			return options, errors.New("usage: porcupine job run [--kinds compact] [--until-idle]")
+			return options, errors.New("usage: porcupine job run [--kinds compact,export] [--until-idle]")
 		}
 		args = args[1:]
 		flags = flag.NewFlagSet("job run", flag.ContinueOnError)

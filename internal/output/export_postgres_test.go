@@ -53,6 +53,8 @@ CREATE TABLE tenant_deletions(tenant_id TEXT PRIMARY KEY);
 CREATE TABLE project_deletions(project_id TEXT PRIMARY KEY,tenant_id TEXT);
 CREATE TABLE access_keys(id TEXT PRIMARY KEY, revoked_at TEXT);
 CREATE TABLE test_export_activity(project_id TEXT,attempt_id TEXT PRIMARY KEY);
+CREATE TABLE hosted_jobs(project_id TEXT,kind TEXT,unit_key TEXT,input_ref TEXT,state TEXT DEFAULT 'pending');
+CREATE UNIQUE INDEX test_export_units ON hosted_jobs(project_id,kind,unit_key) WHERE state<>'done';
 CREATE TABLE managed_artifact_ownership(tenant_id TEXT,project_id TEXT,kind TEXT,storage_id TEXT,object_key TEXT,upload_id TEXT,PRIMARY KEY(tenant_id,project_id,kind,storage_id,object_key,upload_id));
 INSERT INTO tenants VALUES('tenant');
 INSERT INTO projects VALUES ('a','tenant'),('b','tenant');
@@ -66,8 +68,12 @@ INSERT INTO access_keys VALUES('reader',NULL);
 	t.Cleanup(server.Close)
 	config := ExportConfig{MaxExecutionSeconds: 20, S3: exportstore.Config{Region: "us-east-1", Bucket: "private-exports", Prefix: "isolated", Endpoint: server.URL, AccessKeyID: "key", SecretAccessKey: "secret", UsePathStyle: true}}
 	load := func(context.Context, string) (auth.Principal, error) { return fixtureActor(), nil }
+	enqueue := func(ctx context.Context, tx *sql.Tx, project, unit, ref string) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO hosted_jobs(project_id,kind,unit_key,input_ref) VALUES($1,'export',$2,$3) ON CONFLICT DO NOTHING`, project, unit, ref)
+		return err
+	}
 	d := ExportDependencies{
-		Control: db, Clock: time.Now, Usage: usage.NewRecorder(db, "test-hosted-export", time.Now),
+		Control: db, Clock: time.Now, EnqueueHostedJob: enqueue, Usage: usage.NewRecorder(db, "test-hosted-export", time.Now),
 		SnapshotCut: func(ctx context.Context, project string, commit func(context.Context, ExportControlTx) error) error {
 			var tickets int
 			if err := db.QueryRowContext(ctx, `SELECT count(*) FROM test_export_activity WHERE project_id=$1`, project).Scan(&tickets); err != nil {
@@ -144,6 +150,25 @@ INSERT INTO access_keys VALUES('reader',NULL);
 	if same, err := b.Submit(ctx, "a", request, fixtureActor()); err != nil || same.ID != job.ID {
 		t.Fatalf("cross-worker idempotency: %+v %v", same, err)
 	}
+	var ref string
+	if err := db.QueryRowContext(ctx, `SELECT input_ref FROM hosted_jobs WHERE project_id='a' AND kind='export' AND unit_key=$1`, exportUnitKey(job.ID)).Scan(&ref); err != nil || ref != job.ID {
+		t.Fatalf("admission did not persist the unit: %q %v", ref, err)
+	}
+	if _, err = db.ExecContext(ctx, `DELETE FROM hosted_jobs WHERE project_id='a'`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := b.ScheduleHostedJobs(ctx, enqueue); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var units int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM hosted_jobs WHERE project_id='a' AND input_ref=$1`, job.ID).Scan(&units); err != nil || units != 1 {
+		t.Fatalf("reconciliation unit count=%d: %v", units, err)
+	}
+	if done, err := b.RunHostedJob(ctx, "b", job.ID, nil); !done || err != nil {
+		t.Fatalf("another project could execute export: done=%t err=%v", done, err)
+	}
 	if _, err := b.Get(ctx, "b", job.ID); err == nil {
 		t.Fatal("another project could read the export")
 	}
@@ -151,12 +176,12 @@ INSERT INTO access_keys VALUES('reader',NULL);
 	if !ok {
 		t.Fatal("queued export missing")
 	}
-	first, err := a.claimExport(ctx, queued)
+	first, err := a.claimExport(ctx, queued, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if worked, err := b.RunOne(ctx); worked || err != nil {
-		t.Fatalf("live attempt reclaimed: worked=%t err=%v", worked, err)
+	if done, err := b.RunHostedJob(ctx, "a", job.ID, nil); done || err != nil {
+		t.Fatalf("live attempt reclaimed: done=%t err=%v", done, err)
 	}
 	sink := newExportSink(ctx, a, first)
 	if err = sink.setColumns([]lakeapi.AnalyticsResultColumn{{Name: "value"}}); err != nil {
@@ -168,18 +193,29 @@ INSERT INTO access_keys VALUES('reader',NULL);
 	if err = sink.finish(); err != nil {
 		t.Fatal(err)
 	}
+	lostQueue := errors.New("queue lease lost")
+	if err = a.publishExport(ctx, first, lakeapi.ExportStreamResult{}, sink, func(context.Context, *sql.Tx) error { return lostQueue }); !errors.Is(err, lostQueue) {
+		t.Fatalf("lost queue lease permitted publication: %v", err)
+	}
+	var state ExportState
+	if err := db.QueryRowContext(ctx, `SELECT state FROM export_jobs WHERE id=$1`, job.ID).Scan(&state); err != nil || state != ExportRunning {
+		t.Fatalf("queue fence changed domain state: %s %v", state, err)
+	}
 	if _, err = db.ExecContext(ctx, `UPDATE export_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1`, job.ID); err != nil {
 		t.Fatal(err)
 	}
-	if worked, err := b.RunOne(ctx); !worked || err != nil {
-		t.Fatalf("reclaim: worked=%t err=%v", worked, err)
+	if done, err := b.RunHostedJob(ctx, "a", job.ID, nil); !done || err != nil {
+		t.Fatalf("reclaim: done=%t err=%v", done, err)
 	}
 	current, err := b.loadExport(ctx, "a", job.ID)
 	if err != nil || current.Attempts != 2 || current.State != ExportSucceeded || current.AttemptID == first.AttemptID || current.Snapshot != admitted {
 		t.Fatalf("reclaimed job: %+v %v", current, err)
 	}
-	if err = a.publishExport(ctx, first, lakeapi.ExportStreamResult{}, sink); !errors.Is(err, errExportCanceled) {
+	if err = a.publishExport(ctx, first, lakeapi.ExportStreamResult{}, sink, nil); !errors.Is(err, errExportCanceled) {
 		t.Fatalf("stale attempt published: %v", err)
+	}
+	if done, err := b.RunHostedJob(ctx, "a", job.ID, nil); !done || err != nil {
+		t.Fatalf("completed unit replay: done=%t err=%v", done, err)
 	}
 	var published int64
 	if err = db.QueryRowContext(ctx, `SELECT sum(export_bytes) FROM usage_rollups WHERE project_id='a'`).Scan(&published); err != nil || published <= 0 || published != current.Bytes {
@@ -207,8 +243,11 @@ INSERT INTO access_keys VALUES('reader',NULL);
 	if _, err = db.ExecContext(ctx, `INSERT INTO export_external_authority(job_id,tenant_id,issuer,expires_at_ms) VALUES($1,'tenant','https://issuer.example',$2)`, expired.ID, time.Now().Add(-time.Minute).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	if worked, err := b.RunOne(ctx); worked || err != nil {
-		t.Fatalf("expired authority executed: worked=%t err=%v", worked, err)
+	if err := b.ScheduleHostedJobs(ctx, enqueue); err != nil {
+		t.Fatal(err)
+	}
+	if done, err := b.RunHostedJob(ctx, "b", expired.ID, nil); !done || err != nil {
+		t.Fatalf("expired authority not settled: done=%t err=%v", done, err)
 	}
 	expired, err = b.Get(ctx, "b", expired.ID)
 	if err != nil || expired.State != ExportExpired || expired.Error != "authorization_expired" || expired.Attempts != 0 {
@@ -257,8 +296,8 @@ INSERT INTO access_keys VALUES('reader',NULL);
 	if _, err = db.ExecContext(ctx, `UPDATE export_jobs SET retire_after=clock_timestamp()-interval '1 second' WHERE id=$1`, expired.ID); err != nil {
 		t.Fatal(err)
 	}
-	if worked, err := b.RunOne(ctx); worked || err != nil {
-		t.Fatalf("unexpected work while retiring metadata: worked=%t err=%v", worked, err)
+	if err := b.ScheduleHostedJobs(ctx, enqueue); err != nil {
+		t.Fatal(err)
 	}
 	if _, err = b.Get(ctx, "b", expired.ID); err == nil {
 		t.Fatal("settled export persisted after the idempotency horizon")

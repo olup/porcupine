@@ -12,7 +12,7 @@ import (
 const hostedJobSampleInterval = time.Minute
 
 type JobKindBacklog struct {
-	Kind                 string  `json:"kind" doc:"Background job kind. Only compact is currently executed by the jobs role."`
+	Kind                 string  `json:"kind" doc:"Background job kind. The jobs role executes compact and export units."`
 	Pending              int64   `json:"pending" doc:"Pending units, including expired running leases and units waiting for retry."`
 	Running              int64   `json:"running" doc:"Units with an unexpired running lease."`
 	OldestPendingSeconds float64 `json:"oldest_pending_seconds" doc:"Age of the oldest pending unit in seconds, or zero for an empty backlog."`

@@ -27,11 +27,16 @@ func (s *Service) startHostedJobScheduler() *hostedMaintenance {
 	scheduler := &hostedMaintenance{stop: stop, done: make(chan struct{})}
 	go func() {
 		defer close(scheduler.done)
-		ticker := time.NewTicker(hostedJobScheduleEvery)
+		ticker := time.NewTicker(hostedJobIdlePoll)
 		defer ticker.Stop()
+		var nextCompaction time.Time
 		for {
 			schedule, cancel := context.WithTimeout(ctx, 15*time.Second)
-			err := s.enqueueDueHostedCompactions(schedule, s.clock())
+			err := s.scheduleHostedOutputs(schedule)
+			if now := time.Now(); !now.Before(nextCompaction) {
+				err = errors.Join(err, s.enqueueDueHostedCompactions(schedule, s.clock()))
+				nextCompaction = now.Add(hostedJobScheduleEvery)
+			}
 			cancel()
 			if err != nil && ctx.Err() == nil {
 				slog.Warn("hosted job scheduling deferred", "error_code", hostedMaintenanceErrorCode(err))
@@ -59,31 +64,39 @@ func (s *Service) RunHostedJobs(ctx context.Context, kinds []string, concurrency
 	if concurrency < 1 || concurrency > 16 {
 		return errors.New("hosted job concurrency must be between 1 and 16")
 	}
-	if len(kinds) == 0 {
-		kinds = []string{string(hostedJobCompact)}
-	}
-	if len(kinds) != 1 || hostedJobKind(kinds[0]) != hostedJobCompact {
-		return errors.New("only the compact hosted job kind is currently executable")
+	selected, err := hostedExecutableKinds(kinds)
+	if err != nil {
+		return err
 	}
 	if untilIdle {
 		schedule, cancel := context.WithTimeout(ctx, 15*time.Second)
-		err := s.enqueueDueHostedCompactions(schedule, s.clock())
-		cancel()
-		if err != nil {
-			return err
+		defer cancel()
+		if selected[hostedJobCompact] {
+			if err := s.enqueueDueHostedCompactions(schedule, s.clock()); err != nil {
+				return err
+			}
+		}
+		if selected[hostedJobExport] {
+			if err := s.scheduleHostedOutputs(schedule); err != nil {
+				return err
+			}
 		}
 	}
 	queue := hostedJobQueue{control: s.control}
 	workers, ctx := errgroup.WithContext(ctx)
+	// Exports and scheduled pipelines share a single local output slot. The
+	// remaining slots can compact concurrently without competing for output
+	// worker state or interactive query permits.
+	outputSlot := make(chan struct{}, 1)
 	for range concurrency {
 		workers.Go(func() error {
-			return s.runHostedJobSlot(ctx, queue, untilIdle, paused)
+			return s.runHostedJobSlot(ctx, queue, selected, outputSlot, untilIdle, paused)
 		})
 	}
 	return workers.Wait()
 }
 
-func (s *Service) runHostedJobSlot(ctx context.Context, queue hostedJobQueue, untilIdle bool, paused func() bool) error {
+func (s *Service) runHostedJobSlot(ctx context.Context, queue hostedJobQueue, selected map[hostedJobKind]bool, outputSlot chan struct{}, untilIdle bool, paused func() bool) error {
 	inc := s.hosted.incarnation
 	for ctx.Err() == nil {
 		// Dedicated runners do not run the live recovery loop. Retry any
@@ -99,9 +112,35 @@ func (s *Service) runHostedJobSlot(ctx context.Context, queue hostedJobQueue, un
 		}
 
 		owner, err := inc.current()
+		if err == nil && selected[hostedJobExport] {
+			select {
+			case outputSlot <- struct{}{}:
+				claimCtx, stop := context.WithTimeout(ctx, hostedActivityControlTimeout)
+				output, claimed, claimErr := queue.claim(claimCtx, hostedJobExport, owner, hostedJobLease)
+				stop()
+				if s.metrics != nil {
+					outcome := "empty"
+					if claimErr != nil {
+						outcome = "error"
+					} else if claimed {
+						outcome = "claimed"
+					}
+					s.metrics.Add("porcupine_jobs_claims_total", 1, observability.Label{Name: "kind", Value: string(hostedJobExport)}, observability.Label{Name: "outcome", Value: outcome})
+				}
+				if claimed {
+					s.runClaimedHostedOutput(ctx, queue, output)
+				}
+				<-outputSlot
+				if claimed {
+					continue
+				}
+				err = claimErr
+			default:
+			}
+		}
 		var job lakeapi.HostedCompactionJob
 		var claimed bool
-		if err == nil {
+		if err == nil && selected[hostedJobCompact] {
 			claimCtx, cancel := context.WithTimeout(ctx, hostedActivityControlTimeout)
 			job, claimed, err = s.hosted.native.ClaimHostedCompactionJob(claimCtx, owner, hostedJobLease)
 			cancel()

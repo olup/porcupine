@@ -80,15 +80,26 @@ func (c *Config) validateRoles() error {
 	if c.JobConcurrency == 0 {
 		c.JobConcurrency = 1
 	}
-	for _, kind := range c.JobKinds {
-		if kind != "compact" {
-			return errors.New("phase 1 supports only the compact job kind")
+	_, err := hostedExecutableKinds(c.JobKinds)
+	return err
+}
+
+func hostedExecutableKinds(kinds []string) (map[hostedJobKind]bool, error) {
+	if len(kinds) == 0 {
+		kinds = []string{string(hostedJobCompact), string(hostedJobExport)}
+	}
+	selected := make(map[hostedJobKind]bool, len(kinds))
+	for _, raw := range kinds {
+		kind := hostedJobKind(raw)
+		if kind != hostedJobCompact && kind != hostedJobExport {
+			return nil, errors.New("jobs support compact and export kinds")
 		}
+		if selected[kind] {
+			return nil, errors.New("job kinds must not contain duplicates")
+		}
+		selected[kind] = true
 	}
-	if len(c.JobKinds) > 1 {
-		return errors.New("job kinds must not contain duplicates")
-	}
-	return nil
+	return selected, nil
 }
 
 type disabledCapture struct{ durability acceptance.Durability }
