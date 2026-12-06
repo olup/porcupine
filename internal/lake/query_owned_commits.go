@@ -76,7 +76,7 @@ func (s *DuckLakeStore) publishQueryOwnedDelta(delta queryOwnedDelta) {
 				s.rehydrateQueryOwnedDeltaLocked(delta, entry)
 				return
 			}
-			next.bytes -= queryOwnedObjectBytes(file.queryOwnedObject)
+			next.bytes -= file.metadataBytes()
 			for _, ref := range file.deletes {
 				next.bytes -= queryOwnedObjectBytes(ref)
 			}
@@ -108,8 +108,17 @@ func (s *DuckLakeStore) publishQueryOwnedDelta(delta queryOwnedDelta) {
 				newFile.minTime, newFile.maxTime = queryOwnedTimeBounds(*stat.min, *stat.max)
 			}
 		}
+		if newFile.table == "current_events" {
+			at = slices.IndexFunc(file.table.columns, func(col directColumn) bool { return col.name == "event" && col.kind == "varchar" })
+			if at >= 0 && at < len(file.stats) {
+				stat := file.stats[at]
+				if !stat.unknown && stat.min != nil && stat.max != nil {
+					newFile.eventBounds = exactQueryOwnedEventBounds(*stat.min, *stat.max)
+				}
+			}
+		}
 		next.files[id] = newFile
-		next.bytes += queryOwnedObjectBytes(obj)
+		next.bytes += newFile.metadataBytes()
 	}
 	if len(next.files) > queryOwnedFileLimit || next.bytes > hostedQueryMaxMetadataBytes {
 		s.rehydrateQueryOwnedDeltaLocked(delta, entry)

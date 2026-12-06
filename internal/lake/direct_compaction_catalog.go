@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // The native writer also uses merge_adjacent and the bookkeeping author.
@@ -26,8 +27,9 @@ type directCompactionInput struct {
 }
 
 type directCompactionReplacement struct {
-	inputs []directCompactionInput
-	output directFile
+	tier    int
+	inputs  []directCompactionInput
+	outputs []directFile
 }
 
 type directCompactionInstall struct {
@@ -40,7 +42,7 @@ type directCompactionInstall struct {
 
 func (c *directCatalog) loadCompactionInputs(ctx context.Context, unit hostedCompactionUnit) (_ []directCompactionInput, err error) {
 	table := c.tables[unit.table]
-	if table == nil || len(unit.fileIDs) < 2 {
+	if table == nil || len(unit.fileIDs) == 0 || (unit.table != "current_events" && len(unit.fileIDs) < 2) {
 		return nil, directUnsupported(directFallbackLayout, "unrecognized DuckLake compaction unit")
 	}
 	rows, err := c.query(ctx, c.sql(`
@@ -182,14 +184,17 @@ func (s *DuckLakeStore) validateDirectCompactionInstall(ctx context.Context, tx 
 	objectKeys := make([]string, 0, len(units))
 	tables := make(map[int64]bool)
 	retired := make(map[int64]string)
+	outputURIs := make(map[string]bool)
+	inputURIs := make(map[string]bool)
 	for _, unit := range units {
-		f := unit.output
-		if len(unit.inputs) < 2 || f.table == nil || c.tables[f.table.name] == nil ||
-			f.table.id != c.tables[f.table.name].id || f.rows <= 0 || f.size <= 0 || f.footer <= 0 || f.groups <= 0 ||
-			len(f.stats) != len(f.table.columns) || f.rowIDStart.Valid || !f.partialMax.Valid {
-			return directCompactionInstall{}, errors.New("invalid direct compaction output")
+		if len(unit.inputs) == 0 || len(unit.outputs) == 0 {
+			return directCompactionInstall{}, errors.New("empty direct compaction replacement")
 		}
-		plan := hostedCompactionUnit{table: f.table.name, fileIDs: make([]int64, 0, len(unit.inputs))}
+		table := unit.inputs[0].table
+		if table == nil || c.tables[table.name] == nil || table.id != c.tables[table.name].id {
+			return directCompactionInstall{}, errors.New("invalid direct compaction table")
+		}
+		plan := hostedCompactionUnit{table: table.name, fileIDs: make([]int64, 0, len(unit.inputs))}
 		for _, input := range unit.inputs {
 			plan.fileIDs = append(plan.fileIDs, input.id)
 		}
@@ -203,28 +208,63 @@ func (s *DuckLakeStore) validateDirectCompactionInstall(ctx context.Context, tx 
 			if !input.matches(unit.inputs[i]) {
 				return directCompactionInstall{}, errDirectSnapshotConflict
 			}
-			if _, duplicate := retired[input.id]; duplicate || input.rows > math.MaxInt64-count || input.uri == f.uri {
+			if _, duplicate := retired[input.id]; duplicate || input.rows > math.MaxInt64-count || outputURIs[input.uri] {
 				return directCompactionInstall{}, errors.New("invalid direct compaction input set")
 			}
 			retired[input.id] = strings.TrimPrefix(input.uri, c.dataPath)
+			inputURIs[input.uri] = true
 			count += input.rows
 			begin, end = min(begin, input.begin), max(end, input.schemaSnapshot)
 		}
-		if count != f.rows || begin != f.begin || end != f.partialMax.Int64 || !slices.Equal(f.partitions, current[0].partitions) {
-			return directCompactionInstall{}, errors.New("direct compaction output does not match its inputs")
+		var written int64
+		for _, f := range unit.outputs {
+			if f.table != table || f.rows <= 0 || f.size <= 0 || f.footer <= 0 || f.groups <= 0 ||
+				len(f.stats) != len(table.columns) || f.rowIDStart.Valid || !f.partialMax.Valid ||
+				f.rows > count-written || begin != f.begin || end != f.partialMax.Int64 ||
+				!slices.Equal(f.partitions, current[0].partitions) || !validDirectCompactionPeriod(f, unit.tier) {
+				return directCompactionInstall{}, errors.New("direct compaction output does not match its inputs")
+			}
+			written += f.rows
+			uri, err := c.objectURI(c.tables[table.name].path, f.path, true)
+			if err != nil || uri != f.uri || f.path == "" || inputURIs[uri] || outputURIs[uri] {
+				return directCompactionInstall{}, errors.New("invalid direct compaction output path")
+			}
+			key, err := s.directUploadKey(scope, uri)
+			if err != nil {
+				return directCompactionInstall{}, err
+			}
+			outputURIs[uri] = true
+			tables[table.id] = true
+			outputs, objectKeys = append(outputs, f), append(objectKeys, key)
 		}
-		uri, err := c.objectURI(c.tables[f.table.name].path, f.path, true)
-		if err != nil || uri != f.uri || f.path == "" {
-			return directCompactionInstall{}, errors.New("invalid direct compaction output path")
+		if written != count {
+			return directCompactionInstall{}, errors.New("direct compaction output row count does not match its inputs")
 		}
-		key, err := s.directUploadKey(scope, uri)
-		if err != nil {
-			return directCompactionInstall{}, err
-		}
-		tables[f.table.id] = true
-		outputs, objectKeys = append(outputs, f), append(objectKeys, key)
 	}
 	return directCompactionInstall{catalog: c, outputs: outputs, objectKeys: objectKeys, tables: tables, retired: retired}, nil
+}
+
+// Only the event writer assigns time periods. Check its exact time bounds
+// again before registering any output, independently of the planner.
+func validDirectCompactionPeriod(f directFile, tier int) bool {
+	if f.table.name != "current_events" {
+		return true
+	}
+	if tier < 1 || tier > 4 || directCompactionPeriodTier(f.path) != tier {
+		return false
+	}
+	index := slices.IndexFunc(f.table.columns, func(col directColumn) bool { return col.name == "event_time" })
+	if index < 0 || index >= len(f.stats) {
+		return false
+	}
+	stat := f.stats[index]
+	if stat.nulls != 0 || !stat.hasNumber || stat.minNumber > stat.maxNumber {
+		return false
+	}
+	minTime := time.UnixMicro(int64(stat.minNumber ^ directSignBit)).UTC()
+	maxTime := time.UnixMicro(int64(stat.maxNumber ^ directSignBit)).UTC()
+	return directCompactionPeriod(minTime, tier).Equal(directCompactionPeriod(maxTime, tier)) &&
+		len(f.partitions) == 2 && f.partitions[0] == strconv.Itoa(minTime.Year()) && f.partitions[1] == strconv.Itoa(int(minTime.Month()))
 }
 
 func (s *DuckLakeStore) writeDirectCompaction(ctx context.Context, install directCompactionInstall, stream hostedStreamState, fence ProjectWriteFence, attemptID string) (queryOwnedDelta, error) {

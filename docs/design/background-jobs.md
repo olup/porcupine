@@ -36,7 +36,7 @@ A runner is stateless apart from a scratch directory. Any runner can take any un
 
 ## Data layout the jobs produce
 
-Files never cross a period boundary. Period size grows with age (tiers), so short windows prune to a few small files and long windows read few large ones.
+The target layout uses period-bounded files. Period size grows with age (tiers), so short windows prune to overlapping periods and long windows read fewer files. The table below describes the design target; the implementation details follow.
 
 | Level | Period | Produced by | Trigger | Typical cadence, active project |
 | --- | --- | --- | --- | --- |
@@ -54,6 +54,104 @@ Files never cross a period boundary. Period size grows with age (tiers), so shor
 - **Typed property columns**: compaction at L1 and above writes, next to the unchanged `properties` JSON, one typed column for each of the project's frequent keys (for example present in at least 1–5 % of events, at most 50–100 keys per project). Each column holds exactly what `properties->>'key'` returns. The owned query path (#251) maps that expression to the column for files that have it and falls back to JSON for files that do not; results are identical. This is layout, not pre-aggregation: every row keeps its value and every query stays possible.
 
 The period, level, sort key and typed-column map of each file are recorded with its catalog entry, so the worker's owned metadata can prune files and route property access without reading S3.
+
+### Phase 2 implementation
+
+The hosted direct compactor now plans event files against UTC period boundaries
+and their catalog time bounds. A week starts on Monday and stops at a native
+calendar-month boundary. Legacy files may span several periods; the writer
+splits their rows before writing and sorts each output by `(event, event_time)`.
+Heads retain their size-based compaction policy. The live train format and
+native fallback are unchanged. L1 considers a group of at least two train
+files when the group reaches 16 files, hits its byte or row limit, or the
+oldest file is 15 minutes old. L2 becomes eligible two hours after the UTC
+day closes. L3 and L4 become eligible at week and month close. Closed day
+and week groups below 8 MiB wait for the next tier.
+
+Once a period has a current-tier output, a new late group waits for seven
+pending files or 8 MiB. Older backlog and lower-tier outputs can still
+advance. A group with no pending inputs is not rewritten merely because
+it contains many current-tier files.
+
+The existing worker maintenance calls the same bounded preparation step that a
+separate job runner can call. A replacement may have several output files.
+The existing fence, upload ledger and snapshot transaction validate and install
+the entire replacement together, preserving the original DuckLake row and
+snapshot IDs. This change does not implement the job queue, adaptive publication
+or window-dependent query freshness.
+
+The current Go writer retains its existing memory limits. Units contain at
+most 100,000 event rows and 32 MiB of compressed input; decoded data, Arrow
+buffers and staged output have separate limits. The writer uses ZSTD-1 and
+row groups of up to 100,000 rows. It keeps each period together within
+a 56 MiB estimated decoded event-output budget where possible. If a
+selected event unit exceeds the input memory limit before staging, the
+writer retries a smaller newest-input prefix and leaves the other inputs
+active for the next pass. This does not yet implement the proposed
+256 MiB monthly output target or streaming merge of large inputs. On the
+year-1 PostgreSQL catalog, the planner inventory aggregation executed in
+81 ms in an EXPLAIN diagnostic, down from 4.86 s when PostgreSQL repeatedly
+scanned partition metadata inside a nested loop.
+
+Each project-scoped rewrite counts property keys in its selected input rows.
+It materializes frequent keys as VARCHAR next to the unchanged JSON, with
+a default minimum share of 1% and a maximum of 50 keys per file. Resource
+and object-key limits can reduce that count. Columns may differ between files
+as the key distribution changes. The private file name records the period tier
+and ordered key list in catalog metadata. The compact writer also records UTC
+midnight per row; the owned engine can use it for UTC day truncation.
+
+The owned reader uses typed columns only for supported, unambiguous expressions
+and evaluates the original JSON expression for files without the column.
+When a compatible query truncates in UTC and both range endpoints are at
+UTC midnight, the owned reader can filter by the materialized day rather
+than the original occurrence time. A proven single-event equality can
+also exclude files with exact event-name bounds outside that value.
+Other SQL shapes and the DuckLake fallback continue to use JSON. The
+[public SQL contract](../reference/analytics.md#sql-stability) is unchanged.
+See [Parquet layout](parquet-layout.md#phase-2-compaction-work) for the physical
+format and remaining work.
+
+#### Measured phase 2 limits
+
+The product compactor rewrote all 100 M year-1 event rows in the OVH bench
+on 6 December 2026. The catalog retained the same logical counts. The
+event inventory went from 1,572 raw files to 1,610 compacted files; the
+existing bounded units did not consolidate the large monthly groups.
+Country was typed in all event files, but `plan` was present in only 117
+files covering 2.94% of rows. The decoded-output budget can drop otherwise
+frequent keys. It must not be mistaken for the configured key cap.
+
+The year job took 153 minutes and 7,909 CPU-s, including the existing
+heads compaction path, which stopped on its size bound. PostgreSQL recorded
+43,717 top-level statements and 186.6 seconds of execution. These are
+statement counts, not network round trips. The other seed projects took
+8.8 minutes; 148 original event files remained across the seed. All
+logical catalog counts matched.
+
+Reference daily page-view counts by plan, cold/warm seconds, same bench:
+
+| Window | Main `3f6ca22b` JSON | Product typed layout | Earlier typed-day diagnostic |
+| --- | ---: | ---: | ---: |
+| 7 d | 10.18 / 0.47 | 2.94 / 0.34 | 0.45 / 0.06 |
+| 30 d | 64.02 / 1.93 | 16.93 / 1.20 | 0.98 / 0.16 |
+| 365 d | failed / 27.03 | 188.69 / 14.01 | 5.02 / 1.10 |
+| All time | 488.97 / 21.49 | 190.97 / 12.39 | 5.04 / 0.93 |
+
+The diagnostic used only matching raw rows in a much smaller file set;
+it was not the product layout. The main cold annual query failed after
+468 seconds, so its warm attempt followed a partial cache fill. Successful
+result digests match. The fully materialized country trend took
+7.85/0.20 s on 30 days and 84.03/1.72 s on a year. The 30-day
+distinct-person query took 49.51/4.83 s and the funnel 29.62/3.31 s.
+Their annual queries failed in both conditions. In the matched live
+bench arms, capture-silent acknowledgment by cutoff was 99.51% on main
+and 99.81% on the candidate. At q2 it was 98.90% and 99.09%, with 621/624
+and 623/624 successful queries respectively. The candidate's successful
+query p50/p95 rose from 239/1,933 ms to 276/2,124 ms; all three dashboards
+completed under 2 s in both arms. The reference targets are not met. Larger streaming period units and better use of the typed
+key budget remain necessary before enabling this design as a performance
+improvement at year scale.
 
 ## Publication cadence
 

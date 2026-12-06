@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/olup/porcupine/internal/event"
+	"github.com/olup/porcupine/internal/nativequery"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -58,6 +59,11 @@ func TestDuckLakeS3SharedPostgresQueryOwnedRound7(t *testing.T) {
 		refresh()
 	}
 	queries := queryOwnedRound7Workload(t)
+	hintDB, err := sql.Open("duckdb", "?threads=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hintDB.Close()
 
 	run := func(r *HostedReader, project string, q queryOwnedRound7Query, window time.Duration, sample bool) (AnalyticsResult, queryOwnedRound7Trace) {
 		t.Helper()
@@ -93,9 +99,18 @@ func TestDuckLakeS3SharedPostgresQueryOwnedRound7(t *testing.T) {
 			}
 			// Empty selections have no event object to fetch. Every selected
 			// event file in this fixture exceeds the small range-test budget.
-			for _, file := range r.store.queryOwned.get(project).files {
-				if file.table == "current_events" && file.overlaps(limits.TimeRange) && !trace.has("query_owned_range") {
-					t.Fatalf("%s did not use range reads for event data: %v", q.name, trace.phases)
+			if !trace.has("query_owned_range") {
+				_, _, statement, err := nativequery.PrepareQuery(ctx, hintDB, q.statement, params)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if statement.UsesEvents() {
+					event := statement.RequiredEvent()
+					for _, file := range r.store.queryOwned.get(project).files {
+						if file.table == "current_events" && file.overlaps(limits.TimeRange) && file.matchesEvent(event) {
+							t.Fatalf("%s did not use range reads for event data: %v", q.name, trace.phases)
+						}
+					}
 				}
 			}
 		}
@@ -208,6 +223,29 @@ FROM events GROUP BY project_id`,
 			}
 		}
 	}
+	// Compact the seed into typed files, then append an ordinary file. The
+	// existing workload includes identity queries, joins, CTEs, and public
+	// schema discovery; those must retain their JSON-only semantics.
+	scope, err := writer.lookupHostedProjectScope(ctx, ProjectWriteKey{SourceID: config.SharedSourceID, ProjectID: selected}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator := directLiveTestCoordinator(t, writer.SharedCatalog)
+	plan := compactionTestPlan(t, writer, scope, "current_events", "11")
+	assertCompactionTestSuccess(t, writer.compactHostedGroup(ctx, coordinator, nil, []hostedCompactionPlan{plan})[0], 3)
+	writeQueryOwnedRound7(t, ctx, writer, selected, queryOwnedRound7RangeSeed, 3*seedBatch, seedBatch, 7, anchor, selected)
+	expected[0] += seedBatch
+	checkStage("typed and JSON-only files")
+	reference := queryOwnedRound7Query{name: "typed reference", statement: `SELECT date_trunc('day',event_time) AS day,json_extract_string(properties,'$.plan') AS plan,count(*) AS n
+FROM events WHERE event='page_viewed' GROUP BY day,plan ORDER BY day,plan`}
+	_, _, typedTrace := compare("mixed", selected, reference, week, false)
+	if !typedTrace.has("query_owned_materialized") {
+		t.Fatalf("typed reference did not use materialized columns: %v", typedTrace.phases)
+	}
+	_, _, siblingTrace := compare("mixed", projects[1], reference, week, false)
+	if siblingTrace.has("query_owned_materialized") {
+		t.Fatal("sibling unexpectedly selected another project's typed columns")
+	}
 	writeQueryOwnedRound7(t, ctx, writer, selected, `DELETE FROM lake.current_events WHERE id=2`)
 	expected[0]--
 	schema := SharedNativeSchema(SharedNativeCatalogID(config.SharedSourceID, selected))
@@ -239,7 +277,7 @@ FROM events GROUP BY project_id`,
 	if after := schemaVersion(); after <= beforeSchema {
 		t.Fatalf("schema version did not advance: %d to %d", beforeSchema, after)
 	}
-	writeQueryOwnedRound7(t, ctx, writer, selected, queryOwnedRound7RangeSeed, 3*seedBatch, seedBatch, 7, anchor, selected)
+	writeQueryOwnedRound7(t, ctx, writer, selected, queryOwnedRound7RangeSeed, 4*seedBatch, seedBatch, 7, anchor, selected)
 	writeQueryOwnedRound7(t, ctx, writer, selected, `ALTER TABLE lake.current_events DROP COLUMN bench_unused`)
 	expected[0] += seedBatch
 	checkStage("schema change and append")

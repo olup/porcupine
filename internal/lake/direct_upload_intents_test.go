@@ -275,3 +275,29 @@ func TestSharedNativeDirectUploadGroupIsolation(t *testing.T) {
 		t.Fatalf("released session authorized uploads = %v", counts)
 	}
 }
+
+func TestDirectUploadPeriodSuffix(t *testing.T) {
+	t.Parallel()
+	base := "main/current_events/year=2026/month=12/ducklake-0195e082-c000-7000-8000-000000000001"
+	for _, suffix := range []string{
+		"-period-1.parquet",
+		"-props-v1-cGxhbg.YS5i-period-4.parquet",
+		"-compact-2.parquet",
+	} {
+		if !validDirectUploadSuffix(base + suffix) {
+			t.Errorf("rejected compact file %q", suffix)
+		}
+	}
+	for _, suffix := range []string{
+		"-period-0.parquet",
+		"-period-5.parquet",
+		"-props-v2-cGxhbg-period-4.parquet",
+		"-props-v1-cGxhbg.cGxhbg-period-4.parquet",
+		"-props-v1-a/b-period-4.parquet",
+		"-props-v1-cGxhbg-period-4.parquet?x",
+	} {
+		if validDirectUploadSuffix(base + suffix) {
+			t.Errorf("accepted invalid compact file %q", suffix)
+		}
+	}
+}

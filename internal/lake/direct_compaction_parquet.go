@@ -6,8 +6,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -29,10 +31,23 @@ var directCompactionRowIDColumn = directColumn{id: 2147483540, name: "_ducklake_
 type directCompactionReadBudget struct {
 	decoded, pages atomic.Int64
 	inputBytes     int64
+	readWorkers    int
 }
 
 func (b *directCompactionReadBudget) limit() int64 {
 	return cmp.Or(b.inputBytes, maxDirectParquetFileBytes)
+}
+
+func (b *directCompactionReadBudget) arrowLimit() int {
+	return int(b.limit()) / cmp.Or(b.readWorkers, directCompactionReadWorkers)
+}
+
+// Only input failures are safe to retry against a smaller selected set.
+// Errors while staging outputs may already have reserved shared buffers.
+var errDirectCompactionInputBudget = errors.New("compaction input budget exceeded")
+
+func directCompactionInputBudget(details string) error {
+	return fmt.Errorf("%w: %w", errDirectCompactionInputBudget, directUnsupported(directFallbackFileSize, details))
 }
 
 func directCompactionParquetWriterProperties(columns []directColumn) *parquet.WriterProperties {
@@ -57,9 +72,9 @@ func directCompactionParquetWriterProperties(columns []directColumn) *parquet.Wr
 	return parquet.NewWriterProperties(options...)
 }
 
-func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directCompactionInput) (directFile, error) {
-	if len(inputs) < 2 || inputs[0].table == nil {
-		return directFile{}, directUnsupported(directFallbackLayout, "compaction requires at least two files of one table")
+func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directCompactionInput, tier int) ([]directFile, error) {
+	if len(inputs) == 0 || inputs[0].table == nil || (len(inputs) < 2 && inputs[0].table.name != "current_events") {
+		return nil, directUnsupported(directFallbackLayout, "compaction requires event files or at least two files of another table")
 	}
 	table := inputs[0].table
 	partitions := inputs[0].partitions
@@ -67,20 +82,21 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 	rowIDIndex := len(columns) - 2
 	columns[len(columns)-1].nullable = false
 	rowBytes := int64(directParquetCellBytes * len(columns))
-	budget := directCompactionReadBudget{inputBytes: c.compactionInputBytes}
+	workers := min(len(inputs), directCompactionReadWorkers)
+	budget := directCompactionReadBudget{inputBytes: c.compactionInputBytes, readWorkers: workers}
 	limit := budget.limit()
 	var rows, compressedBytes int64
 	begin, lastSnapshot := inputs[0].begin, inputs[0].begin
 	for _, input := range inputs {
 		if input.table != table || !slices.Equal(input.partitions, partitions) || len(input.deletes) != 0 {
-			return directFile{}, directUnsupported(directFallbackLayout, "compaction inputs differ in table, partition or deletion state")
+			return nil, directUnsupported(directFallbackLayout, "compaction inputs differ in table, partition or deletion state")
 		}
 		if input.begin < 0 || input.partialMax.Valid && input.partialMax.Int64 < input.begin {
-			return directFile{}, directUnsupported(directFallbackParquet, "invalid compaction input snapshot bounds")
+			return nil, directUnsupported(directFallbackParquet, "invalid compaction input snapshot bounds")
 		}
 		if input.rows <= 0 || input.rows > limit/rowBytes-rows ||
 			input.size <= 0 || input.size > limit-compressedBytes {
-			return directFile{}, directUnsupported(directFallbackFileSize, "compaction exceeds the Parquet input limit")
+			return nil, directCompactionInputBudget("compaction exceeds the Parquet input limit")
 		}
 		rows += input.rows
 		compressedBytes += input.size
@@ -94,7 +110,7 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 	budget.decoded.Store(rows * rowBytes)
 	batches := make([][][]any, len(inputs))
 	group, readCtx := errgroup.WithContext(ctx)
-	group.SetLimit(directCompactionReadWorkers)
+	group.SetLimit(workers)
 	for i, input := range inputs {
 		group.Go(func() error {
 			if err := readCtx.Err(); err != nil {
@@ -102,6 +118,9 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 			}
 			reader, err := c.fetchParquet(readCtx, input.uri, input.size)
 			if err != nil {
+				if DirectLiveFallbackReason(err) == directFallbackFileSize {
+					return fmt.Errorf("%w: %w", errDirectCompactionInputBudget, err)
+				}
 				return err
 			}
 			defer reader.Close()
@@ -113,7 +132,7 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 		})
 	}
 	if err := group.Wait(); err != nil {
-		return directFile{}, err
+		return nil, err
 	}
 	merged := make([][]any, 0, rows)
 	rowIDs := make(map[int64]struct{}, rows)
@@ -121,45 +140,191 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 		for _, row := range batch {
 			rowID := row[rowIDIndex].(int64)
 			if _, found := rowIDs[rowID]; found {
-				return directFile{}, directUnsupported(directFallbackParquet, "compaction inputs contain duplicate row IDs")
+				return nil, directUnsupported(directFallbackParquet, "compaction inputs contain duplicate row IDs")
 			}
 			rowIDs[rowID] = struct{}{}
 		}
 		merged = append(merged, batch...)
 	}
 
-	eventTime := -1
+	batches = nil
+	rowIDs = nil
+	eventTime, eventName, properties := -1, -1, -1
 	if table.name == "current_events" {
 		eventTime = slices.IndexFunc(table.columns, func(column directColumn) bool { return column.name == "event_time" })
-		if eventTime < 0 {
-			return directFile{}, directUnsupported(directFallbackLayout, "event compaction requires event_time")
+		eventName = slices.IndexFunc(table.columns, func(column directColumn) bool { return column.name == "event" })
+		properties = slices.IndexFunc(table.columns, func(column directColumn) bool { return column.name == "properties" })
+		if eventTime < 0 || eventName < 0 || tier < 1 || tier > 4 {
+			return nil, directUnsupported(directFallbackLayout, "event compaction requires event and event_time and a recognized period")
 		}
 	}
-	slices.SortFunc(merged, func(a, b []any) int {
+	var keys []string
+	if properties >= 0 {
+		keys = selectDirectTypedProperties(ctx, merged, properties, c.compactionPropertyMinShare, c.compactionPropertyMaxKeys)
+	}
+	periods := make(map[time.Time][][]any)
+	for _, row := range merged {
+		var period time.Time
 		if eventTime >= 0 {
-			left, leftValid := a[eventTime].(time.Time)
-			right, rightValid := b[eventTime].(time.Time)
-			switch {
-			case leftValid && rightValid:
-				if comparison := left.Compare(right); comparison != 0 {
+			at, ok := row[eventTime].(time.Time)
+			if !ok || len(partitions) != 2 || strconv.Itoa(at.UTC().Year()) != partitions[0] || strconv.Itoa(int(at.UTC().Month())) != partitions[1] {
+				return nil, directUnsupported(directFallbackLayout, "event time does not match the native partition")
+			}
+			period = directCompactionPeriod(at, tier)
+		}
+		periods[period] = append(periods[period], row)
+	}
+	clear(merged)
+	var orderedPeriods []time.Time
+	for period := range periods {
+		orderedPeriods = append(orderedPeriods, period)
+	}
+	slices.SortFunc(orderedPeriods, time.Time.Compare)
+	for _, period := range orderedPeriods {
+		rows := periods[period]
+		slices.SortFunc(rows, func(a, b []any) int {
+			if eventTime >= 0 {
+				if comparison := cmp.Compare(directSortEvent(a[eventName]), directSortEvent(b[eventName])); comparison != 0 {
 					return comparison
 				}
-			case leftValid:
-				return -1
-			case rightValid:
-				return 1
+				if comparison := a[eventTime].(time.Time).Compare(b[eventTime].(time.Time)); comparison != 0 {
+					return comparison
+				}
 			}
-		}
-		return cmp.Compare(a[rowIDIndex].(int64), b[rowIDIndex].(int64))
-	})
-	result, err := c.stageParquetWithProperties(ctx, table, columns, merged, partitions, false, directCompactionParquetWriterProperties(columns))
-	if err != nil {
-		return directFile{}, err
+			return cmp.Compare(a[rowIDIndex].(int64), b[rowIDIndex].(int64))
+		})
 	}
-	result.begin = begin
-	result.partialMax = sql.NullInt64{Int64: lastSnapshot, Valid: true}
-	result.stats = result.stats[:len(table.columns)]
-	return result, nil
+
+	var materializer *directPropertyMaterializer
+	if len(keys) > 0 {
+		var err error
+		materializer, err = openDirectPropertyMaterializer(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer materializer.close()
+		keys, err = materializer.validateKeys(ctx, keys)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var results []directFile
+	for _, period := range orderedPeriods {
+		periodRows := periods[period]
+		for start := 0; start < len(periodRows); {
+			end, sourceBytes := directCompactionOutputChunk(periodRows, start, limit, eventTime >= 0)
+			outputRows := periodRows[start:end]
+			outputColumns := columns
+			var suffix string
+			if eventTime >= 0 {
+				suffix = fmt.Sprintf("-period-%d.parquet", tier)
+			} else {
+				suffix = fmt.Sprintf("-compact-%d.parquet", tier)
+			}
+			if eventTime >= 0 {
+				outputColumns = append(slices.Clone(columns), directCompactionDayColumn)
+				for i, row := range outputRows {
+					outputRows[i] = append(row, directCompactionPeriod(row[eventTime].(time.Time), 2))
+				}
+			}
+			if properties >= 0 && len(keys) > 0 {
+				fitting := c.fitDirectPropertyKeys(table, partitions, suffix, keys)
+				if len(fitting) != len(keys) {
+					slog.Debug("typed property columns skipped", "reason", "object_key_budget", "count", len(keys)-len(fitting))
+				}
+				// The compact unit's decoded input and all staged output stay
+				// bounded. Typed values are optional; never lose their JSON
+				// fallback to squeeze more columns into a file.
+				extraBudget := min(int64(maxDirectParquetFileBytes)-sourceBytes, limit/4)
+				typedRows, typedKeys, err := materializer.materialize(ctx, outputRows, properties, fitting, extraBudget)
+				if err != nil {
+					return nil, err
+				}
+				if len(typedKeys) > 0 {
+					outputRows = typedRows
+					outputColumns = slices.Clone(outputColumns)
+					for i, key := range typedKeys {
+						outputColumns = append(outputColumns, directTypedPropertyColumn(i, key))
+					}
+					suffix = directTypedPropertySuffix(typedKeys) + suffix
+				}
+			}
+			result, err := c.stageParquetWithProperties(ctx, table, outputColumns, outputRows, partitions, false, directCompactionParquetWriterProperties(outputColumns))
+			if err != nil {
+				return nil, err
+			}
+			result.path = strings.TrimSuffix(result.path, ".parquet") + suffix
+			result.uri, err = c.objectURI(table.path, result.path, true)
+			if err != nil {
+				return nil, err
+			}
+			result.begin = begin
+			result.partialMax = sql.NullInt64{Int64: lastSnapshot, Valid: true}
+			result.stats = result.stats[:len(table.columns)]
+			results = append(results, result)
+			clear(periodRows[start:end])
+			start = end
+		}
+	}
+	return results, nil
+}
+
+func directSortEvent(value any) string {
+	name, _ := value.(string)
+	return name
+}
+
+// Keep a period in one file where possible: splitting at half of the
+// input budget makes small files more prevalent and can disable range reads.
+// Leave eight MiB under the 64 MiB file cap for optional typed properties.
+func directCompactionOutputChunk(rows [][]any, start int, limit int64, events bool) (end int, sourceBytes int64) {
+	target := limit
+	if events {
+		target = min(target, int64(56<<20))
+	}
+	end = start
+	for end < len(rows) {
+		next := directCompactionRowBytes(rows[end])
+		if events {
+			next += directParquetCellBytes // private UTC-day value
+		}
+		if end > start && next > target-sourceBytes {
+			break
+		}
+		sourceBytes += next
+		end++
+	}
+	return end, sourceBytes
+}
+
+func directCompactionRowBytes(row []any) int64 {
+	size := int64(len(row) * directParquetCellBytes)
+	for _, value := range row {
+		if text, ok := value.(string); ok {
+			size += int64(len(text))
+		}
+	}
+	return size
+}
+
+func directCompactionPeriod(at time.Time, tier int) time.Time {
+	at = at.UTC()
+	day := time.Date(at.Year(), at.Month(), at.Day(), 0, 0, 0, 0, time.UTC)
+	month := time.Date(at.Year(), at.Month(), 1, 0, 0, 0, 0, time.UTC)
+	switch tier {
+	case 1:
+		return day.Add(time.Duration(at.Hour()) * time.Hour)
+	case 2:
+		return day
+	case 3:
+		monday := day.AddDate(0, 0, -((int(day.Weekday()) + 6) % 7))
+		if monday.Before(month) {
+			return month
+		}
+		return monday
+	default:
+		return month
+	}
 }
 
 func readCompactionParquet(ctx context.Context, reader *file.Reader, input directCompactionInput, columns []directColumn, budget *directCompactionReadBudget) (rows [][]any, err error) {
@@ -180,7 +345,7 @@ func readCompactionParquet(ctx context.Context, reader *file.Reader, input direc
 		maxSnapshot = input.partialMax.Int64
 	}
 	rows = make([][]any, 0, input.rows)
-	err = scanDirectParquet(ctx, reader, input.directFile, columns, nil, &directCompactionAllocator{limit: int(budget.limit()) / directCompactionReadWorkers}, func(row directReadRow) error {
+	err = scanDirectParquet(ctx, reader, input.directFile, columns, nil, &directCompactionAllocator{limit: budget.arrowLimit()}, func(row directReadRow) error {
 		if row.Values[rowIDIndex] == nil {
 			if row.Position > math.MaxInt64-input.rowIDStart.Int64 {
 				return directUnsupported(directFallbackParquet, "compaction input row ID overflows")
@@ -202,7 +367,7 @@ func readCompactionParquet(ctx context.Context, reader *file.Reader, input direc
 			}
 		}
 		if budget.decoded.Add(stringsBytes) > budget.limit() {
-			return directUnsupported(directFallbackFileSize, "decoded compaction input exceeds the Parquet input limit")
+			return directCompactionInputBudget("decoded compaction input exceeds the Parquet input limit")
 		}
 		for i, value := range row.Values {
 			if s, ok := value.(string); ok {
@@ -226,7 +391,17 @@ func readCompactionParquet(ctx context.Context, reader *file.Reader, input direc
 
 func validateCompactionParquet(reader *file.Reader, input directCompactionInput, columns []directColumn, budget *directCompactionReadBudget) error {
 	expected := make(map[int32]directColumn, len(columns))
+	projected := make(map[int32]bool, len(columns))
 	for _, column := range columns {
+		expected[column.id] = column
+		projected[column.id] = true
+	}
+	name := cmp.Or(input.path, input.uri)
+	if directCompactionPeriodTier(name) > 0 {
+		expected[directCompactionDayColumn.id] = directCompactionDayColumn
+	}
+	for i, key := range directTypedProperties(name) {
+		column := directTypedPropertyColumn(i, key)
 		expected[column.id] = column
 	}
 	meta := reader.MetaData()
@@ -272,19 +447,28 @@ func validateCompactionParquet(reader *file.Reader, input directCompactionInput,
 				}
 			}
 			size := chunk.TotalUncompressedSize()
-			if size < 0 || size > budget.limit()-uncompressedBytes {
-				return directUnsupported(directFallbackFileSize, "compaction Parquet pages exceed the input limit")
+			if size < 0 {
+				return directUnsupported(directFallbackParquet, "negative compaction Parquet chunk size")
+			}
+			// Typed shadow columns and UTC-day are not decoded during
+			// compaction. Their compressed bytes have already been
+			// charged to the input object budget.
+			if !projected[meta.Schema.Column(j).SchemaNode().FieldID()] {
+				continue
+			}
+			if size > budget.limit()-uncompressedBytes {
+				return directCompactionInputBudget("compaction Parquet pages exceed the input limit")
 			}
 			uncompressedBytes += size
 		}
 	}
 	if budget.pages.Add(uncompressedBytes) > budget.limit() {
-		return directUnsupported(directFallbackFileSize, "compaction Parquet pages exceed the input limit")
+		return directCompactionInputBudget("compaction Parquet pages exceed the input limit")
 	}
 	return nil
 }
 
-var errDirectCompactionArrowBudget = directUnsupported(directFallbackFileSize, "compaction Arrow buffers exceed the input limit")
+var errDirectCompactionArrowBudget = directCompactionInputBudget("compaction Arrow buffers exceed the input limit")
 
 // Arrow's allocator interface cannot return an error. Catch the budget
 // sentinel at the reader boundary so a dictionary cannot expand unchecked.

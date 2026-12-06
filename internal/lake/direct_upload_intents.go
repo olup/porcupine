@@ -40,7 +40,7 @@ func (s *DuckLakeStore) directUploadKey(scope HostedProjectScope, uri string) (s
 }
 
 func validDirectUploadSuffix(suffix string) bool {
-	return safeHostedDeletionSuffix(suffix) && directUploadName.MatchString(path.Base(suffix))
+	return safeHostedDeletionSuffix(suffix) && (directUploadName.MatchString(path.Base(suffix)) || directCompactionPeriodTier(suffix) != 0)
 }
 
 func (s *DuckLakeStore) validateDirectUploadCleanupKey(scope HostedProjectScope, key string) error {

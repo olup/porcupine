@@ -68,20 +68,22 @@ type directSnapshot struct {
 }
 
 type directCatalog struct {
-	preparedLiveStats    []byte
-	bookkeepingChange    string
-	tx                   *sql.Tx
-	stats                *DirectLiveCycleStats
-	remote               *DuckLakeObjectStore
-	meta                 string
-	dataPath             string
-	snapshot             directSnapshot
-	tables               map[string]*directTable
-	stagedCapacity       int64
-	importScratch        *directImportScratch
-	bufferBudget         *semaphore.Weighted
-	stageLimit           int64
-	compactionInputBytes int64
+	preparedLiveStats          []byte
+	bookkeepingChange          string
+	tx                         *sql.Tx
+	stats                      *DirectLiveCycleStats
+	remote                     *DuckLakeObjectStore
+	meta                       string
+	dataPath                   string
+	snapshot                   directSnapshot
+	tables                     map[string]*directTable
+	stagedCapacity             int64
+	importScratch              *directImportScratch
+	bufferBudget               *semaphore.Weighted
+	stageLimit                 int64
+	compactionInputBytes       int64
+	compactionPropertyMinShare float64
+	compactionPropertyMaxKeys  int
 }
 
 type directTable struct {
@@ -185,7 +187,9 @@ func newDirectCatalog(store *DuckLakeStore, scope HostedProjectScope, stats *Dir
 		stats: stats, remote: store.Remote,
 		bufferBudget: store.directBuffers, stageLimit: store.memoryBudget.FlushBytes() / 2,
 		meta: SharedNativeSchema(scope.CatalogID), dataPath: store.Remote.projectPath(scope.Key.ProjectID),
-		tables: make(map[string]*directTable),
+		tables:                     make(map[string]*directTable),
+		compactionPropertyMinShare: store.Config.TypedPropertyMinShare,
+		compactionPropertyMaxKeys:  store.Config.TypedPropertyMaxColumns,
 	}, nil
 }
 
