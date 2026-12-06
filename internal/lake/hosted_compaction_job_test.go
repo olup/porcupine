@@ -220,7 +220,7 @@ func TestHostedCompactionJobFallbackLabels(t *testing.T) {
 		{"unexpected-sensitive-value", "native_requested"},
 		{"", "native_requested"},
 	} {
-		job := HostedCompactionJob{reservation: &hostedCompactionClaimReply{Status: "native", NativeReason: tc.reason}}
+		job := HostedCompactionJob{reservation: &hostedCompactionClaimReply{Status: "native", NativeReason: tc.reason}, InputRef: `{"table":"heads","tier":1}`}
 		// An unavailable runtime still reports the selected route on retry.
 		stats, err := store.CompactClaimedHostedJob(t.Context(), nil, job, nil, nil, nil)
 		if !errors.Is(err, ErrHostedProjectNotReady) || stats.JobRoute != "native" || stats.JobFallbackStage != "claim" || stats.JobFallbackReason != tc.want {
@@ -389,7 +389,7 @@ VALUES($1,$2,$3,$4,1,$5,$6,$7,'started',$5,1,true,clock_timestamp()+interval '3 
 	// schedule claim running and the catalog head unchanged.
 	exec("UPDATE job_defer_test SET attempt=2 WHERE id=$1", job.ID)
 	unit := hostedCompactionUnit{table: ref.Table, tier: ref.Tier, fileIDs: ref.FileIDs}
-	if stats, err := writer.deferClosedCompactionJob(ctx, job, claim, unit, assert, finish); !errors.Is(err, sql.ErrNoRows) || stats.Completed {
+	if stats, err := writer.deferClosedCompactionJob(ctx, job, claim, unit, "input_budget", assert, finish); !errors.Is(err, sql.ErrNoRows) || stats.Completed {
 		t.Fatalf("stolen lease completed a deferral: %+v %v", stats, err)
 	}
 	var state string
@@ -434,5 +434,29 @@ VALUES($1,$2,$3,$4,1,$5,$6,$7,'started',$5,1,true,clock_timestamp()+interval '3 
 	}
 	if rows := compactionTestQuery(t, reader, scope, "SELECT count(*)::VARCHAR FROM lake.current_events"); len(rows) != 1 || rows[0] != "2" {
 		t.Fatalf("deferred singleton changed visible rows: %v", rows)
+	}
+
+	// Simulate a low-memory claim without a fitting closed prefix. The
+	// claim did not register a new prefix or perform object I/O. Treat its
+	// runner-budget result as a deferred unit, not a native conversion.
+	job.Attempt = 2
+	exec("UPDATE job_defer_test SET attempt=2,state='running',manifest=NULL WHERE id=$1", job.ID)
+	if _, err := writer.claimHostedCompactionJob(ctx, config.SharedSourceID, job, assert); err != nil {
+		t.Fatal(err)
+	}
+	reply.Status, reply.NativeReason, reply.ObjectPrefix = "native", "runner_budget", ""
+	stats, err = writer.CompactClaimedHostedJob(ctx, coordinator, job, assert, nil, finish)
+	if err != nil || !stats.Completed || stats.RowsCompacted != 0 || stats.JobRoute != "deferred" || stats.JobTiming.Native != 0 || !job.NeedsActivityAcknowledgement(stats) {
+		t.Fatalf("low-memory claim attempted native fallback: %+v %v", stats, err)
+	}
+	if err := db.QueryRowContext(ctx, "SELECT state,manifest FROM job_defer_test WHERE id=$1", job.ID).Scan(&state, &manifest); err != nil ||
+		state != "done" || !strings.Contains(manifest, `"reason":"runner_budget"`) {
+		t.Fatalf("low-memory claim did not complete with explicit deferral: %s %s %v", state, manifest, err)
+	}
+	if err := db.QueryRowContext(ctx, "SELECT next_attempt FROM pc_native_compaction WHERE project_id=$1", job.ProjectID).Scan(&next); err != nil || next != sweep.UnixMilli() {
+		t.Fatalf("low-memory claim requeued immediately: %d %v", next, err)
+	}
+	if after := compactionTestSnapshot(t, reader, scope); after != snapshot {
+		t.Fatalf("low-memory claim changed catalog head: %d != %d", after, snapshot)
 	}
 }

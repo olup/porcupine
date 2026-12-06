@@ -172,17 +172,22 @@ func TestDirectCompactionClosedFilename(t *testing.T) {
 	const base = "year=2026/month=12/ducklake-0192d438-4775-7b8f-a5cc-113457906334"
 	for _, prefix := range []string{base, base + "-0192d438-4775-7b8f-a5cc-113457906335"} {
 		for tier := 2; tier <= 4; tier++ {
-			for _, keys := range [][]string{nil, {"plan", "country"}} {
-				name := prefix + "-closed-v1" + directTypedPropertySuffix(keys) + fmt.Sprintf("-period-%d.parquet", tier)
-				gotTier, gotKeys := directCompactionFilename(name)
-				if gotTier != tier || !slices.Equal(gotKeys, keys) {
-					t.Fatalf("closed filename %q: got %d, %v", name, gotTier, gotKeys)
+			for _, marker := range []string{directClosedCompactionSortMarker, directClosedCompactionSmallMarker} {
+				for _, keys := range [][]string{nil, {"plan", "country"}} {
+					name := prefix + marker + directTypedPropertySuffix(keys) + fmt.Sprintf("-period-%d.parquet", tier)
+					gotTier, gotKeys := directCompactionFilename(name)
+					if gotTier != tier || !slices.Equal(gotKeys, keys) {
+						t.Fatalf("closed filename %q: got %d, %v", name, gotTier, gotKeys)
+					}
 				}
 			}
 		}
 	}
 	for _, suffix := range []string{
 		"-closed-v1-period-1.parquet",
+		"-closed-small-v1-period-1.parquet",
+		"-closed-small-v2-period-2.parquet",
+		"-closed-small-v1-closed-v1-period-3.parquet",
 		"-closed-v2-period-2.parquet",
 		"-closed-v1-closed-v1-period-3.parquet",
 		"-closed-v11-period-3.parquet",

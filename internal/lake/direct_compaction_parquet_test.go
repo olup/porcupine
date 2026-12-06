@@ -256,6 +256,15 @@ func TestDirectCompactionParquetPreservesSortedRows(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(closedRows, closedWant) {
 		t.Fatalf("closed rows=%#v, want=%#v err=%v", closedRows, closedWant, err)
 	}
+	// A low-workspace output has the same physical coverage and path
+	// validity but advertises itself as eligible for a future full upgrade.
+	catalog.compactionFileTarget = 8 << 20
+	small, err := catalog.stageCompactionAttempt(ctx, sourced, 2, attempt)
+	if err != nil || len(small) != 1 || !strings.Contains(small[0].path, directClosedCompactionSmallMarker) ||
+		!validDirectUploadSuffix(small[0].path) || !slices.Equal(directTypedProperties(small[0].path), []string{"plan"}) {
+		t.Fatalf("small-workspace output has invalid layout or marker: %v %v", small, err)
+	}
+	catalog.compactionFileTarget = 0
 	// The identical selected object twice must be rejected, even if the
 	// duplicate row IDs sort into different output positions or periods.
 	duplicates := []directCompactionInput{sourced[0], sourced[0]}

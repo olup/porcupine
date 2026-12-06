@@ -82,6 +82,7 @@ type directCatalog struct {
 	bufferBudget                                        *semaphore.Weighted
 	stageLimit                                          int64
 	compactionInputBytes                                int64
+	compactionFileTarget                                int64
 	compactionRowGroupRows                              int
 	compactionSortBytes                                 int64
 	compactionCheckPressure                             func() bool

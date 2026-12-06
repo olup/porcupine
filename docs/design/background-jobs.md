@@ -186,7 +186,18 @@ L1 retains the 100,000-row and 32 MiB compressed input limits. Closed-period
 units select up to 256 MiB of compressed input, 4 million rows or 128 files.
 The writer validates and sorts local input Parquet directly in a spill-bounded
 DuckDB workspace, then releases that engine before property extraction.
-Each runner admits one closed preparation at a time. Closed preparation reserves spare native memory (up to 384 MiB for the sort,
+Each runner admits one closed preparation at a time. The dedicated 2 GiB
+runner uses the full streaming limits above. Colocated children respect the
+explicit RSS bound even without a delegated cgroup. For the default 512 MiB
+child, the runner admits a 128 MiB sorter with up to 16 MiB compressed input,
+131,072 rows and 16 files per claim; it emits smaller row groups and files.
+A child whose native share cannot fit that sorter defers closed work without
+a native fallback. Small-workspace outputs carry a distinct private
+`-closed-small-v1` marker with identical typed-column semantics. They can
+advance to higher tiers in a small runner, while same-tier layout upgrades
+are eligible only for the full-workspace runner; no-work claims defer until
+the next sweep or publication hint. Large monthly-file convergence therefore
+requires sufficiently sized runners. Closed preparation reserves spare native memory (up to 384 MiB for the sort,
 plus engine overhead) against the worker's existing engine budget. It does not
 evict foreground engines to start and releases the reservation before upload.
 It streams bounded batches into row groups (131,072 rows by default) and splits

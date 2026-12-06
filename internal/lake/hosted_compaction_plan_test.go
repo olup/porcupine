@@ -275,11 +275,11 @@ WHERE data_file_id=282 AND partition_key_index=1`)
 
 	// Claim-time budget and period anchors are independent of queue order.
 	// The same hour may grow, but an adjacent hour cannot enter the unit.
-	claim := func(table string, tier int, anchors []int64, bytes, rows int64, want ...int64) hostedCompactionUnit {
+	claimWithPlan := func(planner, table string, tier int, anchors []int64, bytes, rows int64, want ...int64) hostedCompactionUnit {
 		t.Helper()
 		args := append(hostedCompactionPlanArgs(at, table == "heads" && tier == 3), anchors, tier, bytes, rows, hostedCompactionHeadsRows, table)
 		var inv hostedCompactionInventory
-		if err := db.QueryRowContext(ctx, strings.ReplaceAll(hostedCompactionClaimPlanSQL, "meta.", schema+"."),
+		if err := db.QueryRowContext(ctx, strings.ReplaceAll(planner, "meta.", schema+"."),
 			directCatalogArgs(args)...).Scan(inv.fields()...); err != nil {
 			t.Fatal(err)
 		}
@@ -290,6 +290,9 @@ WHERE data_file_id=282 AND partition_key_index=1`)
 			t.Fatalf("claim %#v for anchors %v, want %v", inv.unit, anchors, want)
 		}
 		return inv.unit
+	}
+	claim := func(table string, tier int, anchors []int64, bytes, rows int64, want ...int64) hostedCompactionUnit {
+		return claimWithPlan(hostedCompactionClaimPlanSQL, table, tier, anchors, bytes, rows, want...)
 	}
 	seed(500, 3, 3, 60, 16000, "12", "", "2026-12-16 11:02:00+00", "2026-12-16 11:59:00+00")
 	seed(510, 2, 1, 60, 16000, "12", "", "2026-12-16 12:02:00+00", "2026-12-16 12:59:00+00")
@@ -316,6 +319,28 @@ WHERE data_file_id=282 AND partition_key_index=1`)
 	// select the older final-tier files slated for consolidation.
 	seed(640, 4, 1, 200_000, 20<<20, "11", "-period-4", "2026-11-01 00:00:00+00", "2026-11-01 01:00:00+00")
 	claim("current_events", 4, []int64{640, 641}, 1<<20, 10_000, 640, 641, 642, 643)
+	retire()
+	// A 512 MiB child chooses a smaller prefix of closed work; scheduler
+	// anchors still match the complete group. A 192 MiB child defers it.
+	small := closedCompactionLimitsFor(256<<20, true).sql()
+	tiny := closedCompactionLimitsFor(96<<20, true).sql()
+	seed(650, 4, 1, 60_000, 6<<20, "11", "-period-2", "2026-11-01 00:00:00+00", "2026-11-01 01:00:00+00")
+	claimWithPlan(small, "current_events", 4, []int64{650, 651, 652, 653}, 1<<20, 10000, 650, 651)
+	if got := claimWithPlan(tiny, "current_events", 4, []int64{650, 651}, 1<<20, 10000); got.table != "current_events" {
+		t.Fatalf("budget failure was mistaken for stale input: %+v", got)
+	}
+	retire()
+	// Small-marker files can advance to higher tiers on the child, but
+	// same-tier-only upgrades require the full-budget runner.
+	seed(660, 2, 1, 60_000, 6<<20, "11", "-closed-small-v1-period-4", "2026-11-01 00:00:00+00", "2026-11-01 01:00:00+00")
+	plan(false, 4, 660, 661)
+	claim("current_events", 4, []int64{660, 661}, 1<<20, 10000, 660, 661)
+	if got := claimWithPlan(small, "current_events", 4, []int64{660, 661}, 1<<20, 10000); got.table != "current_events" {
+		t.Fatalf("small-only upgrade was mistaken for stale input: %+v", got)
+	}
+	retire()
+	seed(670, 2, 1, 60_000, 6<<20, "11", "-closed-small-v1-period-2", "2026-11-01 00:00:00+00", "2026-11-01 01:00:00+00")
+	claimWithPlan(small, "current_events", 4, []int64{670, 671}, 1<<20, 10000, 670, 671)
 	retire()
 	// An hour-spanning flush has a NULL period_start; keep its month scope.
 	seed(610, 2, 1, 60, 16000, "12", "", "2026-12-16 10:15:00+00", "2026-12-16 12:00:00+00")

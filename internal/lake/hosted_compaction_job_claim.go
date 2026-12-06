@@ -84,7 +84,7 @@ func (s *DuckLakeStore) ClaimHostedCompactionJob(ctx context.Context, owner stri
 		hostedCompactionProjection(directCompactionCatalogOptionsSQL, 5, false),
 		hostedCompactionProjection(directCatalogLayoutSQL("$1", ""), 8, false),
 		hostedCompactionProjection(directCompactionInputsSQL, 18, true),
-		hostedCompactionClaimPlanSQL}
+		s.closedCompactionClaimLimits().sql()}
 	args = append(args, limits[:7]...)
 	args = append(args, limits[8:]...)
 	args = append(args, claimBytes, eventsRows, headsRows)
@@ -169,6 +169,13 @@ func (s *DuckLakeStore) prepareClaimedHostedCompaction(ctx context.Context, job 
 		}
 		defer release()
 		catalog.compactionSortBytes = sortBytes
+		limits := s.closedCompactionClaimLimits()
+		if limits.bytes < directClosedCompactionInputBytes {
+			// Keep the output comfortably inside the same runner's input
+			// budget for the next period tier.
+			catalog.compactionFileTarget = limits.bytes / 2
+			catalog.compactionRowGroupRows = min(directClosedCompactionRowGroupRows, int(limits.rows/4))
+		}
 		catalog.compactionCheckPressure = s.memoryBudget.UnderPressure
 		if err := catalog.enableImportScratch(s.Root); err != nil {
 			return unit, err
@@ -228,11 +235,13 @@ func (s *DuckLakeStore) CompactClaimedHostedJob(ctx context.Context, coordinator
 	}
 	budget := hostedCompactionJobTimeout
 	var ref hostedCompactionInputRef
-	if job.reservation.Status == "direct" {
+	if job.reservation.Status == "direct" || job.reservation.NativeReason == "runner_budget" {
 		if err := json.Unmarshal([]byte(job.InputRef), &ref); err != nil {
 			return stats, err
 		}
-		budget = hostedCompactionJobBudget(ref)
+		if job.reservation.Status == "direct" {
+			budget = hostedCompactionJobBudget(ref)
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
@@ -244,6 +253,20 @@ func (s *DuckLakeStore) CompactClaimedHostedJob(ctx context.Context, coordinator
 		stats.JobRoute, stats.JobFallbackReason, stats.JobFallbackStage = route, reason, stage
 		stats.JobTiming = trace.snapshot()
 	}()
+	claim := hostedGroupedCompactionClaim{nativeCleanupAttempt: nativeCleanupAttempt{ProjectID: job.ProjectID, ID: fmt.Sprintf("%s:%d", job.ID, job.Attempt)},
+		catalogID: job.reservation.Catalog, sweep: time.UnixMilli(job.reservation.Sweep), nativePending: job.reservation.NativePending, threshold: job.reservation.Threshold}
+	if job.reservation.Status == "native" && job.reservation.NativeReason == "runner_budget" {
+		unit := hostedCompactionUnit{table: ref.Table, tier: ref.Tier, fileIDs: ref.FileIDs}
+		if unit.isClosedEventCompaction() {
+			// No fitting prefix, including small-layout-only upgrades on a
+			// small runner. Do not launch an unbounded native rewrite.
+			route, reason, stage = "deferred", "runner_budget", "claim"
+			phaseStarted := time.Now()
+			stats, err = s.deferClosedCompactionJob(ctx, job, claim, unit, "runner_budget", assert, finish)
+			trace.phases.Commit = time.Since(phaseStarted)
+			return stats, err
+		}
+	}
 	if job.reservation.Status == "direct" {
 		route, reason, stage = "direct", "", ""
 		p := &preparedHostedCompaction{}
@@ -257,8 +280,6 @@ func (s *DuckLakeStore) CompactClaimedHostedJob(ctx context.Context, coordinator
 		}
 		unit, err := s.prepareClaimedHostedCompaction(withHostedCompactionTiming(ctx, trace), job, p)
 		trace.recordPrepare(time.Since(phaseStarted))
-		claim := hostedGroupedCompactionClaim{nativeCleanupAttempt: nativeCleanupAttempt{ProjectID: job.ProjectID, ID: fmt.Sprintf("%s:%d", job.ID, job.Attempt)},
-			catalogID: job.reservation.Catalog, sweep: time.UnixMilli(job.reservation.Sweep), nativePending: job.reservation.NativePending, threshold: job.reservation.Threshold}
 		if ctx.Err() == nil && unit.isClosedEventCompaction() && len(unit.fileIDs) == 1 && errors.Is(err, errDirectCompactionInputBudget) {
 			// Neither a smaller prefix nor a retry of the identical unit
 			// can help this singleton. Leave the file active and defer it
@@ -266,7 +287,7 @@ func (s *DuckLakeStore) CompactClaimedHostedJob(ctx context.Context, coordinator
 			p.catalog.releaseBuffers()
 			route, reason, stage = "deferred", "runner_budget", "prepare"
 			phaseStarted = time.Now()
-			stats, err = s.deferClosedCompactionJob(ctx, job, claim, unit, assert, finish)
+			stats, err = s.deferClosedCompactionJob(ctx, job, claim, unit, "input_budget", assert, finish)
 			trace.phases.Commit = time.Since(phaseStarted)
 			return stats, err
 		}

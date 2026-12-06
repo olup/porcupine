@@ -71,3 +71,32 @@ func TestCappedWorkerAllocationsKeepPhysicalPressureLimit(t *testing.T) {
 		t.Fatal("allocation cap expanded an existing budget")
 	}
 }
+
+func TestExplicitChildCapPreservesDetectedPressureEnvelope(t *testing.T) {
+	t.Parallel()
+	parent := detect(fstest.MapFS{
+		"proc/self/cgroup":                {Data: []byte("0::/shared\n")},
+		"sys/fs/cgroup/shared/memory.max": {Data: []byte("2147483648\n")},
+	})
+	for _, child := range []int64{192 << 20, 512 << 20} {
+		b := parent.Capped(child)
+		if b.EngineBytes() != child/2 || b.GoBytes() != child*3/10 || b.FlushBytes() != child/16 || b.QueueBytes() != child/8 {
+			t.Fatalf("explicit child budget not enforced: %+v", b)
+		}
+		if b.limit != parent.limit || b.group != parent.group || b.current != parent.current {
+			t.Fatalf("child cap changed the detected cgroup pressure envelope: %+v vs %+v", b, parent)
+		}
+		if larger := b.Capped(4 << 30); larger.bytes() != child {
+			t.Fatal("subsequent cap widened the child's budget")
+		}
+	}
+	// A delegated cgroup with a lower bound must still win.
+	delegated := detect(fstest.MapFS{
+		"proc/self/cgroup":                      {Data: []byte("0::/shared/child\n")},
+		"sys/fs/cgroup/shared/memory.max":       {Data: []byte("2147483648\n")},
+		"sys/fs/cgroup/shared/child/memory.max": {Data: []byte("536870912\n")},
+	}).Capped(768 << 20)
+	if delegated.EngineBytes() != 256<<20 || delegated.limit != 512<<20 {
+		t.Fatalf("delegated cgroup lost to explicit limit: %+v", delegated)
+	}
+}

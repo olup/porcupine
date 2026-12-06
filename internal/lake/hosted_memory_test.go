@@ -216,9 +216,9 @@ func TestClosedCompactionWorkspaceReservation(t *testing.T) {
 		opening:      map[string]*projectOpening{},
 	}
 	limit := store.memoryBudget.EngineBytes()
-	sortBytes := min(directClosedCompactionSortMaxBytes, (limit*3/8)>>20<<20)
+	sortBytes := closedCompactionSortBytes(limit)
 	charge := sortBytes + hostedEngineOverhead
-	if sortBytes < directClosedCompactionSortDefaultBytes {
+	if sortBytes == 0 {
 		if _, _, err := store.reserveClosedCompactionMemoryLocked(false); !errors.Is(err, ErrHostedEngineMemory) {
 			t.Fatalf("sub-minimum engine budget admitted compaction: %v", err)
 		}
@@ -314,5 +314,40 @@ func TestClosedCompactionSharedStoreWithoutHostedBudget(t *testing.T) {
 	store.Config.Hosted = true
 	if _, _, err := store.reserveClosedCompactionMemory(ctx); !errors.Is(err, ErrHostedEngineMemory) {
 		t.Fatalf("hosted zero budget admitted compaction: %v", err)
+	}
+}
+
+func TestClosedCompactionChildClaimLimits(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		memoryMB  int64
+		sortBytes int64
+		limits    closedCompactionClaimLimits
+	}{
+		{192, 0, closedCompactionClaimLimits{}},
+		{512, 128 << 20, closedCompactionClaimLimits{16 << 20, 131072, 16}},
+		{2048, 384 << 20, closedCompactionClaimLimits{directClosedCompactionInputBytes, directClosedCompactionMaxRows, directClosedCompactionMaxFiles}},
+	} {
+		engineBytes := tc.memoryMB << 19
+		if got := closedCompactionSortBytes(engineBytes); got != tc.sortBytes {
+			t.Fatalf("worker %d MiB sort=%d want %d", tc.memoryMB, got, tc.sortBytes)
+		}
+		if got := closedCompactionLimitsFor(engineBytes, true); got != tc.limits {
+			t.Fatalf("worker %d MiB claim=%+v want %+v", tc.memoryMB, got, tc.limits)
+		}
+	}
+	// The capped parent budget drives actual store admission, not just
+	// the planner's independently computed close-period limits.
+	store := &DuckLakeStore{Config: DuckLakeConfig{Hosted: true}, memoryBudget: workermemory.Detect().Capped(512 << 20)}
+	if store.memoryBudget.EngineBytes() == 256<<20 {
+		got, release, err := store.reserveClosedCompactionMemoryLocked(false)
+		if err != nil || got != 128<<20 {
+			t.Fatalf("512 MiB worker cannot reserve its minimum sort: %d %v", got, err)
+		}
+		release()
+	}
+	store.memoryBudget = workermemory.Detect().Capped(192 << 20)
+	if _, _, err := store.reserveClosedCompactionMemoryLocked(false); !errors.Is(err, ErrHostedEngineMemory) {
+		t.Fatalf("192 MiB worker admitted unsafe sort: %v", err)
 	}
 }

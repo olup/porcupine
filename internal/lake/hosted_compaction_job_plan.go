@@ -1,6 +1,9 @@
 package lake
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 // Queue the precise heads group (the sweep is group 3 but writes tier 2).
 // Event tiers already identify the period progression.
@@ -21,9 +24,45 @@ func hostedCompactionClaimLimits(inputBytes int64) (bytes, eventsRows, headsRows
 // prefix reports a runner budget failure.
 //
 // For L1, a smaller prefix accounts for compressed JSON expansion. Closed
-// periods use their separate scratch-backed streaming bounds and scheduler
-// ordering, including eligible legacy final-tier files.
-var hostedCompactionClaimPlanSQL = strings.NewReplacer(
+// periods use their scratch-backed streaming bounds and scheduler
+// ordering, including eligible legacy final-tier files. A runner with a
+// smaller memory workspace only upgrades such inputs when there is actual
+// pending or pre-streaming work, not when all have its small-layout marker.
+type closedCompactionClaimLimits struct {
+	bytes, rows, files int64
+}
+
+func (s *DuckLakeStore) closedCompactionClaimLimits() closedCompactionClaimLimits {
+	return closedCompactionLimitsFor(s.memoryBudget.EngineBytes(), s.Config.Hosted)
+}
+
+func closedCompactionLimitsFor(engineBytes int64, hosted bool) closedCompactionClaimLimits {
+	if !hosted || engineBytes >= 1<<30 {
+		return closedCompactionClaimLimits{directClosedCompactionInputBytes, directClosedCompactionMaxRows, directClosedCompactionMaxFiles}
+	}
+	if closedCompactionSortBytes(engineBytes) == 0 {
+		return closedCompactionClaimLimits{}
+	}
+	// The minimum sort fits, but the remaining Go and native allocations
+	// also matter. Use modest immutable-file prefixes on smaller workers.
+	bytes := engineBytes / 16
+	return closedCompactionClaimLimits{bytes, engineBytes / 2048, min(32, bytes>>20)}
+}
+
+func (l closedCompactionClaimLimits) sql() string {
+	return strings.NewReplacer(
+		"$runner_closed_bytes", strconv.FormatInt(l.bytes, 10),
+		"$runner_closed_rows", strconv.FormatInt(l.rows, 10),
+		"$runner_closed_files", strconv.FormatInt(l.files, 10),
+		"$runner_upgrade_small", strconv.FormatBool(l.bytes == directClosedCompactionInputBytes),
+	).Replace(hostedCompactionClaimPlanTemplate)
+}
+
+var hostedCompactionClaimPlanSQL = (closedCompactionClaimLimits{
+	directClosedCompactionInputBytes, directClosedCompactionMaxRows, directClosedCompactionMaxFiles,
+}).sql()
+
+var hostedCompactionClaimPlanTemplate = strings.NewReplacer(
 	"), ready AS (", "),"+hostedCompactionClaimSelectionSQL+", ready AS (",
 	"SELECT * FROM (SELECT * FROM event_ready UNION ALL SELECT * FROM heads_ready) candidates\n ORDER BY oldest,table_name LIMIT 1",
 	`SELECT * FROM claim_ready`).Replace(hostedCompactionPlanSQL)
@@ -46,8 +85,8 @@ claim_candidates AS (
  UNION ALL
  SELECT 'current_events',target,partition_id,period_start,month_start,
    begin_snapshot,data_file_id,file_size_bytes,record_count,
-   max_bytes,max_rows,max_files,0::bigint,
-   level<target OR NOT streamed,rank
+   least(max_bytes,$runner_closed_bytes::bigint),least(max_rows,$runner_closed_rows::bigint),least(max_files,$runner_closed_files::bigint),0::bigint,
+   level<target OR (NOT streamed AND (NOT small_streamed OR $runner_upgrade_small::boolean)),rank
  FROM event_ordered
  WHERE $21::text='current_events' AND target=$17 AND target>=2
 ), claim_groups AS (
