@@ -38,18 +38,20 @@ func TestJobBacklogOperatorPermission(t *testing.T) {
 func TestJobBacklogMetricSamples(t *testing.T) {
 	t.Parallel()
 	at := time.Unix(1800000000, 0)
-	s := &operationalMetrics{Registry: observability.NewRegistry("hosted")}
+	s := &operationalMetrics{Registry: observability.NewRegistry("hosted"), hostedJobs: &hostedJobSampling{}}
 	scaling := JobScalingConfig{SlotsPerRunner: 2, MaxRunners: 16, PostgresStatementsPerSecond: 20}
-	s.jobs.Store(&hostedJobBacklogSample{at: at, scaling: scaling, kinds: describeJobBacklog([]hostedJobBacklog{
+	backlog := []hostedJobBacklog{
 		{Kind: hostedJobCompact, Pending: 3, Running: 2, ConfiguredSlots: 4, OldestPendingAt: at.Add(-75 * time.Second), ArrivalsPerMinute: 120, CompletionsPerMinute: 60, MeanDurationSeconds: 2},
 		{Kind: hostedJobImport},
 		{Kind: hostedJobExport, ConfiguredSlots: 2},
-	}, at, scaling)})
+	}
+	s.hostedJobs.jobs.Store(&hostedJobBacklogSample{at: at, scaling: scaling, kinds: describeJobBacklog(backlog, at, nil)})
+	s.hostedJobs.recommendation.Store(&hostedJobRecommendationSample{at: at, kinds: recommendHostedJobRunners(backlog, 2, 16, 20, 3), signals: CompactionSignals{CurrentRunners: 2, FilesRetiredPerRunnerMinute: 100}})
 	files := describeFileInventory(map[string]lakeapi.HostedFileInventory{
 		"project-a": {ActiveFiles: 22, DebtFiles: 6, DebtBytes: 800},
 		"project-b": {ActiveFiles: 2, DebtFiles: 1, DebtBytes: 100},
 	}, at)
-	s.activeFiles.Store(&files)
+	s.hostedJobs.activeFiles.Store(&files)
 	scrape := func() string {
 		var out strings.Builder
 		s.Write(&out, s.appendHostedJobGauges(nil))
@@ -79,12 +81,15 @@ func TestJobBacklogMetricSamples(t *testing.T) {
 		`porcupine_jobs_active_files{profile="hosted",project_id="project-a"} 22`,
 		`porcupine_jobs_active_files{profile="hosted",project_id="project-b"} 2`,
 		`porcupine_jobs_sample_timestamp_seconds{profile="hosted"} 1.8e+09`,
+		`porcupine_jobs_recommendation_sample_timestamp_seconds{profile="hosted"} 1.8e+09`,
+		`porcupine_jobs_current_runners{profile="hosted"} 2`,
+		`porcupine_jobs_compaction_files_retired_per_runner_minute{profile="hosted"} 100`,
 		`porcupine_jobs_active_files_sample_timestamp_seconds{profile="hosted"} 1.8e+09`,
 	} {
 		requireMetric(t, metrics, expected)
 	}
 	files = describeFileInventory(map[string]lakeapi.HostedFileInventory{"project-a": {ActiveFiles: 10}}, at.Add(time.Minute))
-	s.activeFiles.Store(&files)
+	s.hostedJobs.activeFiles.Store(&files)
 	metrics = scrape()
 	if strings.Contains(metrics, "project-b") {
 		t.Fatal("deleted project's active-file series was retained")
@@ -112,6 +117,9 @@ VALUES ('worker','capture,query',clock_timestamp()+interval '1 minute',clock_tim
 	if err != nil || len(workers) != 2 || workers[0].IncarnationID != "runner" || !slices.Equal(workers[0].Roles, []string{"jobs"}) ||
 		workers[1].IncarnationID != "worker" || !slices.Equal(workers[1].Roles, []string{"capture", "query"}) {
 		t.Fatalf("active roles = %+v, %v", workers, err)
+	}
+	if got := countHostedJobRunners(workers); got != 1 {
+		t.Fatalf("runner count %d", got)
 	}
 	if expiry, err := time.Parse(time.RFC3339Nano, workers[0].ExpiresAt); err != nil || !expiry.After(time.Now()) {
 		t.Fatalf("invalid worker expiry: %s %v", workers[0].ExpiresAt, err)

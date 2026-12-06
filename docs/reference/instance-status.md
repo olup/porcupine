@@ -88,6 +88,12 @@ The report contains:
 - `scaling`: slots per runner, maximum fleet size and PostgreSQL budget used
   to calculate recommendations. Each kind includes its PostgreSQL runner cap
   and a cap reason when constrained.
+- `recommendation_checked_at`, `recommendation_fresh`, and
+  `compaction_signals`: the timestamp and freshness of the last complete
+  recommendation sample, the measured runner count, net retirement throughput,
+  and physical debt trend. The recommendation is the same sampled value
+  published in metrics, not recomputed on request. Ignore it when
+  `recommendation_fresh` is false (including before the first sample).
 - `workers`: worker incarnation IDs, configured roles and UTC lease expiry
   for unexpired incarnations. The lease does not prove process liveness.
 

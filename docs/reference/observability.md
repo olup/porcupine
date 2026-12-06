@@ -271,8 +271,9 @@ the number of quarantined projects on this worker.
 
 ## Hosted background jobs
 
-Hosted workers with metrics enabled sample the shared job queue and active
-catalog file counts and compaction debt every minute. Rates use a rolling five-minute window.
+Hosted HTTP workers sample the shared job queue, catalog file counts, and
+compaction debt every minute, whether or not metrics are enabled. Rates use
+an observation window of up to five minutes.
 
 | Metric | Meaning |
 | --- | --- |
@@ -293,6 +294,11 @@ catalog file counts and compaction debt every minute. Rates use a rolling five-m
 | `porcupine_jobs_compaction_debt_files{project_id}` and `{scope="total"}` | Active files below their direct compaction target, per project and across projects. |
 | `porcupine_jobs_compaction_debt_bytes{project_id}` and `{scope="total"}` | On-disk bytes of the same files. |
 | `porcupine_jobs_active_files{project_id}` | Active data-file count for each ready project catalog in the shared analytical source. Retired files and delete files are excluded. |
+| `porcupine_jobs_current_runners` | Unexpired process incarnations with the jobs role at the recommendation sample. |
+| `porcupine_jobs_compaction_files_retired_per_runner_minute` | Net files retired by successful direct compaction commits per sampled runner-minute. Zero until measured. |
+| `porcupine_jobs_compaction_debt_growth_files_per_minute` | Net change in physical file debt per minute, excluding deleted catalogs. |
+| `porcupine_jobs_compaction_debt_growth_bytes_per_minute` | Net change in physical byte debt per minute, excluding deleted catalogs. |
+| `porcupine_jobs_recommendation_sample_timestamp_seconds` | Unix timestamp of the last complete recommendation sample, or zero before the first complete sample. |
 | `porcupine_jobs_sample_timestamp_seconds` | Unix timestamp of the last successful job queue sample, or zero before the first successful sample. |
 | `porcupine_jobs_active_files_sample_timestamp_seconds` | Unix timestamp of the last successful file-count sample, or zero before the first successful sample. |
 
@@ -303,14 +309,36 @@ unchanged. When a catalog is deleted, its project series disappears on the
 next successful sample. The active-files metric includes project IDs; keep
 the metrics listener and storage accessible only to deployment operators.
 
-The recommendation estimates concurrent unit demand with Little's law:
+The compaction recommendation uses physical file debt, not queued units.
+The recent direct compaction ledger records the input files retired and output
+files created atomically with the commit. Their difference measures net file
+retirement. Dividing this by the sampled runner-minutes gives observed
+throughput per runner, including idle time. Obsolete units, native fallback
+and older ledger formats do not supply physical throughput. Bytes are a separate
+diagnostic and a downscale guard; the ledger does not measure net bytes retired.
+
+For each project, estimate its new debt-file rate from its measured net file
+retirements plus the change in its below-target file count. Clamp each estimate
+to zero before summing so excess debt reduction in a cold project cannot cancel
+new work in a loaded project. Add the current debt divided by a 60-minute drain
+target and divide by observed per-runner throughput, rounding up. This is an
+estimate, not a deadline guarantee: age thresholds and per-project admission
+can limit how much debt can be compacted concurrently.
+
+When physical work or a queued unit exists but throughput is not yet measured,
+recommend one runner or keep the current pool. Do not assume zero throughput
+means zero demand. Increase the recommendation immediately when the estimate
+rises; reduce it only after five continuous minutes of lower demand and falling
+file debt without rising byte debt, or an empty queue and debt inventory. A
+cold empty instance without running jobs needs zero runners. A gap in the
+recommendation samples restarts the downscale hold.
+
+For non-compaction kinds, the queue-based model estimates concurrent demand
+using Little's law:
 `ceil((arrivals_per_minute + pending) * mean_unit_duration_seconds / 60 / slots_per_runner)`.
-The pending term targets a one-minute drain of already queued units. The estimate
-also preserves slots for currently running units, recommends at least one
-runner for nonempty queues when the caps allow it, and returns zero for empty
-queues. Until successful durations exist, it recommends enough runners for
-active slots or one bootstrap runner, using a nominal one-second duration to
-calculate the budget cap.
+All kinds preserve a floor for currently leased running units, subject to caps.
+Until a successful duration is observed, use a nominal one-second duration for
+the PostgreSQL cap (not for physical throughput).
 
 The PostgreSQL cap assumes two statements per successful direct unit:
 `floor(remaining_statements_per_second * mean_duration_seconds / (2 * slots_per_runner))`.
@@ -330,8 +358,13 @@ The scheduler admits at most one compaction unit per project at a time, so
 unit arrival rate may understate unplanned work. Track debt trend alongside
 runner recommendations before deciding capacity.
 
-Use [the operator job backlog](instance-status.md#hosted-job-backlog)
-for fresh counts and the leased worker role inventory.
+Scale only from recommendation samples no older than two minutes. The
+recommendation timestamp is independent of queue and debt sample timestamps;
+a failed read cannot refresh it. Different reporting workers have independent
+sample histories, so use one stable reporting worker or a maximum over fresh
+samples. Use [the operator job backlog](instance-status.md#hosted-job-backlog)
+for fresh counts, the same cached recommendation and the leased worker role
+inventory.
 
 ## Collect server logs
 

@@ -264,3 +264,33 @@ LEFT JOIN completions c ON c.kind=kinds.kind ORDER BY kinds.kind`, hostedJobRate
 	}
 	return result, rows.Err()
 }
+
+// directFilesRetired returns net reduction in active files by project,
+// using only successful direct commits with a complete immutable file set.
+// Stale, native, older manifest formats and non-compaction jobs are excluded.
+func (q hostedJobQueue) directFilesRetired(ctx context.Context, since, until time.Time) (map[string]int64, error) {
+	rows, err := q.control.QueryContext(ctx, `WITH completed AS MATERIALIZED (
+	SELECT project_id,output_manifest::jsonb AS manifest FROM hosted_jobs
+	WHERE kind='compact' AND state='done' AND finished_at>$1 AND finished_at<=$2
+	AND output_manifest LIKE '%"input_file_ids":%' AND output_manifest LIKE '%"objects":%'
+)
+SELECT project_id,coalesce(sum(jsonb_array_length(manifest->'input_file_ids')-
+	jsonb_array_length(manifest->'objects')),0)::bigint
+FROM completed
+WHERE jsonb_typeof(manifest->'input_file_ids')='array' AND jsonb_typeof(manifest->'objects')='array'
+GROUP BY project_id`, since, until)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	retired := make(map[string]int64)
+	for rows.Next() {
+		var project string
+		var files int64
+		if err := rows.Scan(&project, &files); err != nil {
+			return nil, err
+		}
+		retired[project] = files
+	}
+	return retired, rows.Err()
+}

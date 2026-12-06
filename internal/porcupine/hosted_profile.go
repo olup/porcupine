@@ -22,6 +22,7 @@ import (
 
 type hostedRuntime struct {
 	jobScaling      JobScalingConfig
+	jobSampling     hostedJobSampling
 	maintenance     *hostedMaintenance
 	jobScheduler    *hostedMaintenance
 	jobWorker       *hostedMaintenance

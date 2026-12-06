@@ -3,6 +3,7 @@ package porcupine
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/olup/porcupine/internal/apierr"
@@ -48,19 +49,21 @@ type CompactionDebt struct {
 }
 
 type JobBacklog struct {
-	CheckedAt           string                    `json:"checked_at" doc:"UTC time of the backlog check."`
-	Kinds               []JobKindBacklog          `json:"kinds" doc:"Instance-wide queue counts by job kind."`
-	ActiveFiles         map[string]int64          `json:"active_files" doc:"Data-file counts by project ID, across all ready non-deleted catalogs. Excludes retired data files and delete files."`
-	CompactionDebt      map[string]CompactionDebt `json:"compaction_debt" doc:"Compaction debt by project ID."`
-	CompactionDebtTotal CompactionDebt            `json:"compaction_debt_total" doc:"Total compaction debt across ready projects."`
-	Scaling             JobScalingConfig          `json:"scaling" doc:"Settings used to calculate the runner recommendations."`
-	Workers             []HostedWorkerRoles       `json:"workers" doc:"Process incarnations with unexpired leases and their configured roles."`
+	CheckedAt               string                    `json:"checked_at" doc:"UTC time of the backlog check."`
+	Kinds                   []JobKindBacklog          `json:"kinds" doc:"Instance-wide queue counts by job kind."`
+	ActiveFiles             map[string]int64          `json:"active_files" doc:"Data-file counts by project ID, across all ready non-deleted catalogs. Excludes retired data files and delete files."`
+	CompactionDebt          map[string]CompactionDebt `json:"compaction_debt" doc:"Compaction debt by project ID."`
+	CompactionDebtTotal     CompactionDebt            `json:"compaction_debt_total" doc:"Total compaction debt across ready projects."`
+	Scaling                 JobScalingConfig          `json:"scaling" doc:"Settings used to calculate the runner recommendations."`
+	RecommendationCheckedAt string                    `json:"recommendation_checked_at" doc:"UTC timestamp of the last complete recommendation sample, or empty before the first sample."`
+	RecommendationFresh     bool                      `json:"recommendation_fresh" doc:"Whether the recommendation sample is available and no more than two minutes old; do not use stale counts to scale."`
+	CompactionSignals       CompactionSignals         `json:"compaction_signals" doc:"Measured physical compaction throughput and debt trend from the recommendation sample."`
+	Workers                 []HostedWorkerRoles       `json:"workers" doc:"Process incarnations with unexpired leases and their configured roles."`
 }
 
 type JobBacklogOutput struct{ Body JobBacklog }
 
-func describeJobBacklog(backlog []hostedJobBacklog, at time.Time, scaling JobScalingConfig) []JobKindBacklog {
-	recommendations := recommendHostedJobRunners(backlog, scaling.SlotsPerRunner, scaling.MaxRunners, float64(scaling.PostgresStatementsPerSecond))
+func describeJobBacklog(backlog []hostedJobBacklog, at time.Time, recommendations map[hostedJobKind]hostedJobRecommendation) []JobKindBacklog {
 	kinds := make([]JobKindBacklog, 0, len(backlog))
 	for _, kind := range backlog {
 		recommendation := recommendations[kind.Kind]
@@ -104,10 +107,19 @@ func (s *Service) getJobBacklog(ctx context.Context, _ *struct{}) (*JobBacklogOu
 		return nil, apierr.New(503, "active file counts unavailable")
 	}
 	files := describeFileInventory(inventory, at)
-	return &JobBacklogOutput{Body: JobBacklog{
-		CheckedAt: at.UTC().Format(time.RFC3339Nano), Kinds: describeJobBacklog(backlog, at, s.hosted.jobScaling), ActiveFiles: files.counts, Workers: workers,
+	result := JobBacklog{
+		CheckedAt: at.UTC().Format(time.RFC3339Nano), ActiveFiles: files.counts, Workers: workers,
 		CompactionDebt: files.debt, CompactionDebtTotal: files.totalDebt, Scaling: s.hosted.jobScaling,
-	}}, nil
+	}
+	var recommendations map[hostedJobKind]hostedJobRecommendation
+	if sample := s.hosted.jobSampling.recommendation.Load(); sample != nil {
+		result.RecommendationCheckedAt = sample.at.UTC().Format(time.RFC3339Nano)
+		result.RecommendationFresh = time.Since(sample.at) <= 2*hostedJobSampleInterval
+		result.CompactionSignals = sample.signals
+		recommendations = sample.kinds
+	}
+	result.Kinds = describeJobBacklog(backlog, at, recommendations)
+	return &JobBacklogOutput{Body: result}, nil
 }
 
 func (s *Service) hostedWorkerRoles(ctx context.Context) ([]HostedWorkerRoles, error) {
@@ -138,6 +150,20 @@ type hostedJobBacklogSample struct {
 	scaling JobScalingConfig
 }
 
+type hostedJobRecommendationSample struct {
+	at      time.Time
+	kinds   map[hostedJobKind]hostedJobRecommendation
+	signals CompactionSignals
+}
+
+type hostedJobSampling struct {
+	jobs           atomic.Pointer[hostedJobBacklogSample]
+	activeFiles    atomic.Pointer[hostedActiveFileSample]
+	recommendation atomic.Pointer[hostedJobRecommendationSample]
+	stop           context.CancelFunc
+	done           chan struct{}
+}
+
 type hostedActiveFileSample struct {
 	at        time.Time
 	counts    map[string]int64
@@ -157,19 +183,20 @@ func describeFileInventory(inventory map[string]lakeapi.HostedFileInventory, at 
 }
 
 func (s *Service) startHostedJobSampling(lifetime context.Context) {
-	m := s.metrics
-	if m == nil {
-		return
+	sampling := &s.hosted.jobSampling
+	if s.metrics != nil {
+		s.metrics.hostedJobs = sampling
 	}
 	ctx, stop := context.WithCancel(lifetime)
-	m.stopSampling = stop
-	m.samplingDone = make(chan struct{})
+	sampling.stop = stop
+	sampling.done = make(chan struct{})
 	go func() {
-		defer close(m.samplingDone)
+		defer close(sampling.done)
 		ticker := time.NewTicker(hostedJobSampleInterval)
 		defer ticker.Stop()
+		var model hostedCompactionModel
 		for ctx.Err() == nil {
-			s.sampleHostedJobBacklog(ctx)
+			s.sampleHostedJobBacklog(ctx, &model)
 			select {
 			case <-ctx.Done():
 				return
@@ -180,33 +207,64 @@ func (s *Service) startHostedJobSampling(lifetime context.Context) {
 }
 
 func (s *Service) stopHostedJobSampling() {
-	if m := s.metrics; m != nil && m.stopSampling != nil {
-		m.stopSampling()
-		<-m.samplingDone
+	if sampling := &s.hosted.jobSampling; sampling.stop != nil {
+		sampling.stop()
+		<-sampling.done
 	}
 }
 
-func (s *Service) sampleHostedJobBacklog(parent context.Context) {
+func (s *Service) sampleHostedJobBacklog(parent context.Context, model *hostedCompactionModel) {
+	sampling := &s.hosted.jobSampling
+	scaling := s.hosted.jobScaling
 	ctx, cancel := context.WithTimeout(parent, instanceProbeTimeout)
 	queue := hostedJobQueue{control: s.control}
-	backlog, err := queue.backlog(ctx)
+	backlog, queueErr := queue.backlog(ctx)
 	cancel()
-	if err == nil {
+	if queueErr == nil {
 		at := time.Now()
-		s.metrics.jobs.Store(&hostedJobBacklogSample{at: at, kinds: describeJobBacklog(backlog, at, s.hosted.jobScaling), scaling: s.hosted.jobScaling})
+		sampling.jobs.Store(&hostedJobBacklogSample{at: at, kinds: describeJobBacklog(backlog, at, nil), scaling: scaling})
 	}
 	ctx, cancel = context.WithTimeout(parent, hostedFileSampleTimeout)
-	inventory, err := s.lake.HostedFileInventory(ctx)
+	inventory, fileErr := s.lake.HostedFileInventory(ctx)
 	cancel()
-	if err == nil {
-		sample := describeFileInventory(inventory, time.Now())
-		s.metrics.activeFiles.Store(&sample)
+	if fileErr != nil {
+		return
 	}
+	files := describeFileInventory(inventory, time.Now())
+	sampling.activeFiles.Store(&files)
+	if queueErr != nil {
+		return
+	}
+	ctx, cancel = context.WithTimeout(parent, instanceProbeTimeout)
+	defer cancel()
+	workers, err := s.hostedWorkerRoles(ctx)
+	if err != nil {
+		return
+	}
+	var retired map[string]int64
+	if history := model.window(files.at); len(history) > 0 {
+		retired, err = queue.directFilesRetired(ctx, history[0].files.at, files.at)
+		if err != nil {
+			return
+		}
+	}
+	var compact hostedJobBacklog
+	for _, item := range backlog {
+		if item.Kind == hostedJobCompact {
+			compact = item
+		}
+	}
+	demand, signals := model.recommend(hostedCompactionObservation{files: files, runners: countHostedJobRunners(workers)}, retired, compact)
+	recommendations := recommendHostedJobRunners(backlog, scaling.SlotsPerRunner, scaling.MaxRunners, float64(scaling.PostgresStatementsPerSecond), demand)
+	sampling.recommendation.Store(&hostedJobRecommendationSample{at: files.at, kinds: recommendations, signals: signals})
 }
 
 func (m *operationalMetrics) appendHostedJobGauges(gauges []observability.Gauge) []observability.Gauge {
-	var queueAt, filesAt float64
-	if sample := m.jobs.Load(); sample != nil {
+	var queueAt, filesAt, recommendationAt float64
+	if m.hostedJobs == nil {
+		return gauges
+	}
+	if sample := m.hostedJobs.jobs.Load(); sample != nil {
 		queueAt = float64(sample.at.Unix())
 		gauges = append(gauges,
 			observability.Gauge{Name: "porcupine_jobs_slots_per_runner", Value: float64(sample.scaling.SlotsPerRunner)},
@@ -223,19 +281,33 @@ func (m *operationalMetrics) appendHostedJobGauges(gauges []observability.Gauge)
 				observability.Gauge{Name: "porcupine_jobs_arrivals_per_minute", Value: kind.ArrivalsPerMinute, Labels: label},
 				observability.Gauge{Name: "porcupine_jobs_completions_per_minute", Value: kind.CompletionsPerMinute, Labels: label},
 				observability.Gauge{Name: "porcupine_jobs_mean_unit_duration_seconds", Value: kind.MeanUnitDurationSeconds, Labels: label},
-				observability.Gauge{Name: "porcupine_jobs_recommended_runners", Value: float64(kind.RecommendedRunners), Labels: label},
-				observability.Gauge{Name: "porcupine_jobs_uncapped_runners", Value: float64(kind.UncappedRunners), Labels: label},
-				observability.Gauge{Name: "porcupine_jobs_postgres_runner_cap", Value: float64(kind.PostgresRunnerCap), Labels: label},
 			)
-			reason := kind.CapReason
+		}
+	}
+	if sample := m.hostedJobs.recommendation.Load(); sample != nil {
+		recommendationAt = float64(sample.at.Unix())
+		gauges = append(gauges,
+			observability.Gauge{Name: "porcupine_jobs_current_runners", Value: float64(sample.signals.CurrentRunners)},
+			observability.Gauge{Name: "porcupine_jobs_compaction_files_retired_per_runner_minute", Value: sample.signals.FilesRetiredPerRunnerMinute},
+			observability.Gauge{Name: "porcupine_jobs_compaction_debt_growth_files_per_minute", Value: sample.signals.DebtGrowthFilesPerMinute},
+			observability.Gauge{Name: "porcupine_jobs_compaction_debt_growth_bytes_per_minute", Value: sample.signals.DebtGrowthBytesPerMinute},
+		)
+		for kind, recommendation := range sample.kinds {
+			label := []observability.Label{{Name: "kind", Value: string(kind)}}
+			gauges = append(gauges,
+				observability.Gauge{Name: "porcupine_jobs_recommended_runners", Value: float64(recommendation.Runners), Labels: label},
+				observability.Gauge{Name: "porcupine_jobs_uncapped_runners", Value: float64(recommendation.UncappedRunners), Labels: label},
+				observability.Gauge{Name: "porcupine_jobs_postgres_runner_cap", Value: float64(recommendation.PostgresCap), Labels: label},
+			)
+			reason := recommendation.CapReason
 			if reason == "" {
 				reason = "none"
 			}
 			gauges = append(gauges, observability.Gauge{Name: "porcupine_jobs_runner_cap_reason", Value: 1,
-				Labels: []observability.Label{{Name: "kind", Value: kind.Kind}, {Name: "reason", Value: reason}}})
+				Labels: []observability.Label{{Name: "kind", Value: string(kind)}, {Name: "reason", Value: reason}}})
 		}
 	}
-	if sample := m.activeFiles.Load(); sample != nil {
+	if sample := m.hostedJobs.activeFiles.Load(); sample != nil {
 		filesAt = float64(sample.at.Unix())
 		total := []observability.Label{{Name: "scope", Value: "total"}}
 		gauges = append(gauges,
@@ -256,5 +328,6 @@ func (m *operationalMetrics) appendHostedJobGauges(gauges []observability.Gauge)
 	}
 	return append(gauges,
 		observability.Gauge{Name: "porcupine_jobs_sample_timestamp_seconds", Value: queueAt},
-		observability.Gauge{Name: "porcupine_jobs_active_files_sample_timestamp_seconds", Value: filesAt})
+		observability.Gauge{Name: "porcupine_jobs_active_files_sample_timestamp_seconds", Value: filesAt},
+		observability.Gauge{Name: "porcupine_jobs_recommendation_sample_timestamp_seconds", Value: recommendationAt})
 }
