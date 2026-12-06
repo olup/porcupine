@@ -45,7 +45,7 @@ func TestHostedProjectCleanupRecoveryFloor(t *testing.T) {
 				h.recoveryFloor = func(context.Context) (time.Time, error) { return test.floor, test.floorErr }
 			}
 			err := h.checkCleanupRecoveryFloor(t.Context(), test.observed, cut)
-			if test.permitted && err != nil || !test.permitted && !errors.Is(err, errHostedRecoveryFloor) {
+			if test.permitted && err != nil || !test.permitted && !errors.Is(err, lakeapi.ErrHostedCleanupGuard) {
 				t.Fatalf("permitted = %v, got %v", test.permitted, err)
 			}
 			if reason := lakeapi.CleanupWaitingReason(err); reason != test.want {

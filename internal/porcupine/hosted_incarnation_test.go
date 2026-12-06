@@ -199,7 +199,7 @@ func TestSharedHostedDeletionCompletesAfterWorkerCrash(t *testing.T) {
 		if err == nil {
 			err = b.cleanHostedProject(ctx, project)
 		}
-		if err != nil && !errors.Is(err, errHostedProjectBusy) && !errors.Is(err, errHostedRecoveryFloor) {
+		if err != nil && !errors.Is(err, errHostedProjectBusy) && !errors.Is(err, lakeapi.ErrHostedCleanupGuard) {
 			t.Fatal(err)
 		}
 		var complete int

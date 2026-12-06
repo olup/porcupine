@@ -165,12 +165,12 @@ func TestHostedImportSourceRecoveryFloor(t *testing.T) {
 	marked := *clock
 	m.hosted = &hostedLiveFlusher{}
 	m.service.hosted = &hostedRuntime{native: &lakeapi.DuckLakeStore{Config: lakeapi.DuckLakeConfig{CleanupGrace: time.Hour, RestoreWindow: time.Hour, RestoreMaxReaderTime: time.Minute, RestoreSafetyMargin: time.Minute}}}
-	if err := m.sourceRecoveryFloor(t.Context(), marked); !errors.Is(err, errHostedRecoveryFloor) {
+	if err := m.sourceRecoveryFloor(t.Context(), marked); !errors.Is(err, lakeapi.ErrHostedCleanupGuard) {
 		t.Fatal(err)
 	}
 	*clock = clock.Add(2 * time.Hour)
 	m.service.hosted.recoveryFloor = func(context.Context) (time.Time, error) { return marked.Add(-time.Second), nil }
-	if err := m.sourceRecoveryFloor(t.Context(), marked); !errors.Is(err, errHostedRecoveryFloor) {
+	if err := m.sourceRecoveryFloor(t.Context(), marked); !errors.Is(err, lakeapi.ErrHostedCleanupGuard) {
 		t.Fatal(err)
 	}
 	m.service.hosted.recoveryFloor = func(context.Context) (time.Time, error) { return marked, nil }

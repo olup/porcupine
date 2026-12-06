@@ -65,7 +65,7 @@ func TestDuckLakeS3SharedPostgresHostedProjectCleanup(t *testing.T) {
 	if err := a.cleanHostedProject(ctx, project); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.cleanHostedProject(ctx, project); !errors.Is(err, errHostedRecoveryFloor) {
+	if err := a.cleanHostedProject(ctx, project); !errors.Is(err, lakeapi.ErrHostedCleanupGuard) {
 		t.Fatalf("cleanup without a verified floor: %v", err)
 	}
 	held := fixture.keys(t, prefixA)
@@ -90,7 +90,7 @@ func TestDuckLakeS3SharedPostgresHostedProjectCleanup(t *testing.T) {
 	deadline := time.Now().Add(15 * time.Second)
 	for {
 		err := b.cleanHostedProject(ctx, project)
-		if err != nil && !errors.Is(err, errHostedRecoveryFloor) {
+		if err != nil && !errors.Is(err, lakeapi.ErrHostedCleanupGuard) {
 			t.Fatal(err)
 		}
 		var complete int

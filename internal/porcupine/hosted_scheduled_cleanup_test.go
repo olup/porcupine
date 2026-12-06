@@ -160,7 +160,7 @@ WHERE (scope_kind='tenant' AND scope_id=$1) OR (scope_kind='project' AND scope_i
 	if err := s.control.QueryRowContext(ctx, `SELECT count(*) FROM hosted_project_cleanup_objects WHERE project_id=$1 AND kind=$2`, project, output.HostedDeletionScheduled).Scan(&artifacts); err != nil || artifacts != 2 {
 		t.Fatalf("provider version and upload inventory count=%d err=%v", artifacts, err)
 	}
-	if err := s.cleanHostedProject(ctx, project); !errors.Is(err, errHostedRecoveryFloor) {
+	if err := s.cleanHostedProject(ctx, project); !errors.Is(err, lakeapi.ErrHostedCleanupGuard) {
 		t.Fatalf("cleanup crossed the recovery floor: %v", err)
 	}
 	if _, err := s.control.ExecContext(ctx, `UPDATE hosted_project_cleanup SET inventory_at=clock_timestamp()-interval '1 minute' WHERE project_id=$1`, project); err != nil {

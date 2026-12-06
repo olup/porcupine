@@ -32,8 +32,6 @@ func applyParsedIdentityControl(ctx context.Context, tx *sql.Tx, event *eventapi
 
 type identityControl = identityapi.Command
 
-const identityControlIgnored = identityapi.Ignored
-
 func applyParsedIdentityState(ctx context.Context, tx *sql.Tx, event eventapi.Event, control identityControl, snapshot *lakeapi.IdentitySnapshot) (bool, error) {
 	decision, err := identityapi.Evaluate(ctx, control, sqliteIdentityReader{tx: tx, project: event.ProjectID})
 	if err != nil {

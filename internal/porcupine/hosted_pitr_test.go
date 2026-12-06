@@ -273,7 +273,7 @@ WHERE project_id IN ($1,$2,$3,$4)`, projectA, projectB, projectC, hostedProject)
 	if err := hosted.cleanHostedProject(t.Context(), hostedProject); err != nil {
 		t.Fatal(err)
 	}
-	if err := hosted.cleanHostedProject(t.Context(), hostedProject); !errors.Is(err, errHostedRecoveryFloor) {
+	if err := hosted.cleanHostedProject(t.Context(), hostedProject); !errors.Is(err, lakeapi.ErrHostedCleanupGuard) {
 		t.Fatalf("hosted cleanup crossed the current restore target: %v", err)
 	}
 	closeHosted()
