@@ -103,7 +103,7 @@ func TestDuckLakeS3SharedPostgresCompactionJobWireBudget(t *testing.T) {
 	job := hostedJob{ID: claimed.ID, ProjectID: claimed.ProjectID, Kind: hostedJobCompact, Attempt: claimed.Attempt,
 		LeaseOwner: claimed.LeaseOwner, LeaseExpiresAt: claimed.LeaseExpiresAt, UnitKey: claimed.UnitKey, PeriodKey: claimed.PeriodKey, InputRef: claimed.InputRef}
 	stats, err := s.compactClaimedHostedJob(ctx, queue, claimed, job)
-	if err != nil || stats.FilesCreated != 2 || stats.FilesProcessed != 16 || stats.JobRoute != "direct" || stats.JobFallbackReason != "" || stats.JobFallbackStage != "" {
+	if err != nil || stats.FilesCreated != 2 || stats.FilesProcessed != 16 || stats.RowsCompacted != 32 || stats.JobRoute != "direct" || stats.JobFallbackReason != "" || stats.JobFallbackStage != "" {
 		t.Fatalf("unexpected direct job result: %+v %v", stats, err)
 	}
 	timing := stats.JobTiming
@@ -175,6 +175,57 @@ func TestDuckLakeS3SharedPostgresCompactionJobWireBudget(t *testing.T) {
 	}
 	if state != "done" || manifest != "{\"stale_input\":true}" || ledger != 0 || activity != 0 {
 		t.Fatalf("stale claim left state=%s manifest=%s ledger=%d activity=%d", state, manifest, ledger, activity)
+	}
+
+	// The same scheduler and lease protocol must also execute a closed
+	// streaming job. Backdate the input timestamps, not their publication
+	// snapshots, so this is an old period independent of wall-clock date.
+	if _, err := s.control.ExecContext(ctx, `UPDATE pc_native_compaction
+ SET next_attempt=$1,pending_files=0,pending_weight=0,state='ok',native_pending=false WHERE project_id=$2`, time.Now().Add(time.Hour).UnixMilli(), project); err != nil {
+		t.Fatal(err)
+	}
+	project, _ = sharedJourneyProject(t, host.URL, defaultTenantID, "closed job wire")
+	at = time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	for range 3 {
+		write("closed compaction")
+	}
+	now = time.Now()
+	if _, err := s.control.ExecContext(ctx, `UPDATE pc_native_job_scheduler SET next_run=$1 WHERE source_id=$2`, now, source); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.control.ExecContext(ctx, `UPDATE pc_native_compaction SET next_attempt=$1,native_pending=false WHERE project_id=$2`, now.UnixMilli(), project); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.enqueueDueHostedCompactions(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	closed, ok, err := s.hosted.native.ClaimHostedCompactionJob(ctx, owner, hostedJobLease)
+	if err != nil || !ok || closed.ClaimOutcome() != "direct" {
+		t.Fatalf("closed claim: %s %v %v", closed.ClaimOutcome(), ok, err)
+	}
+	var closedRef struct {
+		Tier  int     `json:"tier"`
+		Files []int64 `json:"file_ids"`
+	}
+	if err := json.Unmarshal([]byte(closed.InputRef), &closedRef); err != nil || closedRef.Tier != 4 || len(closedRef.Files) != 3 {
+		t.Fatalf("expected closed monthly unit, got %s (%v)", closed.InputRef, err)
+	}
+	job = hostedJob{ID: closed.ID, ProjectID: closed.ProjectID, Kind: hostedJobCompact, Attempt: closed.Attempt,
+		LeaseOwner: closed.LeaseOwner, LeaseExpiresAt: closed.LeaseExpiresAt, UnitKey: closed.UnitKey, InputRef: closed.InputRef}
+	stats, err = s.compactClaimedHostedJob(ctx, queue, closed, job)
+	if err != nil || !stats.CompletedByJobCommit || stats.FilesProcessed != 3 || stats.FilesCreated != 1 || stats.RowsCompacted != 6 ||
+		stats.JobRoute != "direct" || stats.JobTiming.Download <= 0 || stats.JobTiming.Merge <= 0 ||
+		stats.JobTiming.Upload <= 0 || stats.JobTiming.Commit <= 0 {
+		t.Fatalf("closed streaming job: %+v (%v)", stats, err)
+	}
+	if err := s.control.QueryRowContext(ctx, `SELECT state,output_manifest,
+ (SELECT count(*) FROM pc_native_direct_uploads WHERE job_id=$1),
+ (SELECT count(*) FROM hosted_project_activity WHERE project_id=$2 AND activity_id=$3)
+ FROM hosted_jobs WHERE id=$1`, closed.ID, project, closed.ActivityID).Scan(&state, &manifest, &ledger, &activity); err != nil {
+		t.Fatal(err)
+	}
+	if state != "done" || !strings.Contains(manifest, "ducklake-"+closed.UploadAttempt+"-") || !strings.Contains(manifest, "-closed-v1-props-v1-cGxhbg-period-4.parquet") || ledger != 0 || activity != 0 {
+		t.Fatalf("closed commit and prefix ledger disagreed: state=%s manifest=%s ledger=%d activity=%d", state, manifest, ledger, activity)
 	}
 
 	// A due native compatibility job reports its bounded scheduler reason.

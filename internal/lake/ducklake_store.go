@@ -50,6 +50,9 @@ type DuckLakeStore struct {
 	queryOwned       *queryOwnedMetadata
 	engineMetrics    atomic.Pointer[hostedEngineMetrics]
 	importReceipts   importReceiptCache
+
+	privateCompactionBytes int64 // native closed-period preparation, guarded by Mu
+
 	// cacheBudget bounds the external file cache bytes that resident engines
 	// last reported together. Zero disables the check.
 	cacheBudget int64
@@ -892,7 +895,11 @@ type DuckLakeMaintenanceStats struct {
 	LockHeldMS     float64 `json:"lock_held_ms"`
 	FlushMS        float64 `json:"flush_ms"`
 	CompactMS      float64 `json:"compact_ms"`
+	PrepareMS      float64 `json:"prepare_ms,omitempty"`
+	UploadMS       float64 `json:"upload_ms,omitempty"`
+	CatalogMS      float64 `json:"catalog_ms,omitempty"`
 	RowsFlushed    int64   `json:"rows_flushed"`
+	RowsCompacted  int64   `json:"rows_compacted,omitempty"`
 	FilesProcessed int64   `json:"files_processed"`
 	FilesCreated   int64   `json:"files_created"`
 	Completed      bool    `json:"completed"`
@@ -1133,7 +1140,7 @@ func (s *DuckLakeStore) Close() error {
 	if s.closed {
 		return nil
 	}
-	if len(s.opening) != 0 || s.deletionActive || s.checkpointActive != 0 || s.maintaining != "" {
+	if len(s.opening) != 0 || s.deletionActive || s.checkpointActive != 0 || s.maintaining != "" || s.privateCompactionBytes != 0 {
 		return errors.New("DuckLake is in use")
 	}
 	for _, p := range s.Projects {

@@ -219,6 +219,9 @@ FROM pc_native_commit_compaction_job($1::bigint,$2::jsonb,$3::text,$4::text,$5::
 	}
 	s.publishQueryOwnedDelta(queryOwnedDelta{scope: p.scope, before: before, after: after, writes: p.replacements[0].outputs, retired: retired})
 	stats.FilesProcessed, stats.FilesCreated, stats.Completed, stats.More = int64(len(b.Inputs)), int64(len(b.Keys)), true, true
+	for _, input := range b.Inputs {
+		stats.RowsCompacted += input.Rows
+	}
 	stats.CompletedByJobCommit = true
 	return stats, nil
 }

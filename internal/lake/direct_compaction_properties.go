@@ -71,6 +71,15 @@ func directCompactionFilename(name string) (int, []string) {
 		if !ok {
 			continue
 		}
+		for _, closedMarker := range []string{directClosedCompactionSortMarker, directClosedCompactionSmallMarker} {
+			if rest, closed := strings.CutPrefix(marker, closedMarker); closed {
+				if tier == 1 {
+					return 0, nil
+				}
+				marker = rest
+				break
+			}
+		}
 		if marker == "" {
 			return tier, nil
 		}
@@ -142,67 +151,204 @@ func (c *directCatalog) fitDirectPropertyKeys(table *directTable, partitions []s
 	return fitting
 }
 
-func selectDirectTypedProperties(ctx context.Context, rows [][]any, propertyIndex int, share float64, maxKeys int) []string {
-	if maxKeys < 0 {
-		return nil
-	}
+// Counting presence does not require converting or copying JSON values.
+type directPropertyPresent struct{}
+
+func (*directPropertyPresent) UnmarshalJSON([]byte) error { return nil }
+
+type directPropertyFrequency struct {
+	count, lastRow int
+}
+
+type directPropertyCounter struct {
+	counts   map[string]directPropertyFrequency
+	object   map[string]directPropertyPresent
+	rows     int
+	keyBytes int
+	share    float64
+	maxKeys  int
+}
+
+func newDirectPropertyCounter(share float64, maxKeys int) *directPropertyCounter {
 	if maxKeys == 0 {
 		maxKeys = 50
 	}
 	if share <= 0 {
 		share = .01
 	}
-	threshold := int(math.Ceil(float64(len(rows)) * share))
-	counts := make(map[string]int)
-	keyBytes := 0
+	counter := &directPropertyCounter{share: share, maxKeys: maxKeys}
+	if maxKeys > 0 {
+		counter.counts = make(map[string]directPropertyFrequency)
+		counter.object = make(map[string]directPropertyPresent)
+	}
+	return counter
+}
+
+func (c *directPropertyCounter) add(ctx context.Context, rows [][]any, propertyIndex int) error {
 	for _, row := range rows {
-		if ctx.Err() != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if c.counts == nil {
 			return nil
 		}
+		c.rows++
 		raw, ok := row[propertyIndex].(string)
 		if !ok {
 			continue
 		}
-		var object map[string]json.RawMessage
-		if json.Unmarshal([]byte(raw), &object) != nil {
+		// A reused object map is faster for ordinary event payloads. Huge
+		// objects stream individual keys so even the temporary presence map
+		// cannot grow past the frequency counter's bound.
+		if len(raw) > 64<<10 {
+			c.addWideObject(raw)
 			continue
 		}
-		for key := range object {
-			if !validDirectTypedPropertyKey(key) {
-				continue
-			}
-			if _, seen := counts[key]; !seen {
-				keyBytes += len(key)
-				// Arbitrarily wide JSON must not create an unbounded
-				// statistics map. Raw JSON is always retained.
-				if keyBytes > 2<<20 || len(counts) >= 32_768 {
-					return nil
+		if json.Unmarshal([]byte(raw), &c.object) == nil {
+			for key := range c.object {
+				if !c.count(key) {
+					break
 				}
 			}
-			counts[key]++
+		}
+		// Unmarshal may partially fill a reused map on a type error.
+		clear(c.object)
+	}
+	return ctx.Err()
+}
+
+func (c *directPropertyCounter) count(key string) bool {
+	if !validDirectTypedPropertyKey(key) {
+		return true
+	}
+	frequency, seen := c.counts[key]
+	if seen && frequency.lastRow == c.rows {
+		return true // Duplicate members count as one row.
+	}
+	if !seen {
+		c.keyBytes += len(key)
+		if c.keyBytes > 2<<20 || len(c.counts) >= 32_768 {
+			c.counts = nil
+			return false
 		}
 	}
+	frequency.count++
+	frequency.lastRow = c.rows
+	c.counts[key] = frequency
+	return true
+}
+
+func (c *directPropertyCounter) addWideObject(raw string) {
+	// Validate the whole value before modifying the statistics, as for
+	// json.Unmarshal on the small-object path. This also ensures every
+	// following decoder token and value is well-formed.
+	if !strings.HasPrefix(strings.TrimSpace(raw), "{") || !json.Valid([]byte(raw)) {
+		return
+	}
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	_, _ = decoder.Token() // Opening brace.
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			return
+		}
+		if !c.count(key.(string)) {
+			return
+		}
+		var value directPropertyPresent
+		if err := decoder.Decode(&value); err != nil {
+			return
+		}
+	}
+}
+
+func (c *directPropertyCounter) keys() []string {
+	if c.counts == nil {
+		return nil
+	}
+	threshold := int(math.Ceil(float64(c.rows) * c.share))
 	var keys []string
-	for key, count := range counts {
-		if count >= threshold {
+	for key, frequency := range c.counts {
+		if frequency.count >= threshold {
 			keys = append(keys, key)
 		}
 	}
 	slices.SortFunc(keys, func(a, b string) int {
-		if counts[a] != counts[b] {
-			return counts[b] - counts[a]
+		if c.counts[a].count != c.counts[b].count {
+			return c.counts[b].count - c.counts[a].count
 		}
 		return strings.Compare(a, b)
 	})
-	return keys[:min(len(keys), maxKeys, directTypedPropertyLimit)]
+	return keys[:min(len(keys), c.maxKeys, directTypedPropertyLimit)]
+}
+
+func selectDirectTypedProperties(ctx context.Context, rows [][]any, propertyIndex int, share float64, maxKeys int) []string {
+	counter := newDirectPropertyCounter(share, maxKeys)
+	if counter.add(ctx, rows, propertyIndex) != nil {
+		return nil
+	}
+	return counter.keys()
 }
 
 // DuckDB evaluates the exact operator we will replace, including its JSON
 // pointer/path grammar, nulls, number spelling, whitespace and duplicates.
 // Copy only the bounded batch of properties into its temporary table.
 type directPropertyMaterializer struct {
-	db   *sql.DB
-	conn *sql.Conn
+	db                              *sql.DB
+	conn                            *sql.Conn
+	extractStmt, validationStmt     *sql.Stmt
+	extractKeys                     []string
+	extractionAttempts              int64
+	memoryLimit                     string
+	rawRecycleLimit, nativeRawBytes int64
+	nativeBatches, generation       int
+}
+
+// Keep the originating operation while allowing classification of the native
+// error. Error() intentionally never renders the cause's potentially private
+// JSON/path contents; maintenance only sees our fixed stage and category.
+type directPropertyStageError struct {
+	stage string
+	err   error
+}
+
+func (e *directPropertyStageError) Error() string { return e.stage }
+func (e *directPropertyStageError) Unwrap() error { return e.err }
+
+func directPropertyAt(stage string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &directPropertyStageError{stage: stage, err: err}
+}
+
+// The pinned driver classifies several appender/query errors by parsing
+// their native prefix. Unknown prefixes and empty messages become type 0.
+// These fixed labels are diagnostics only: never expose a message fragment
+// or use a substring match to turn a system failure into a data fallback.
+func directPropertyUnknownErrorCategory(msg string) string {
+	if msg == "" {
+		return "empty"
+	}
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lower, "out of memory"), strings.Contains(lower, "failed to pin block"), strings.Contains(lower, "could not allocate block"), strings.Contains(lower, "bad_alloc"):
+		return "memory"
+	case strings.Contains(lower, "interrupt"), strings.Contains(lower, "cancelled"), strings.Contains(lower, "canceled"):
+		return "interrupt"
+	case strings.Contains(lower, "malformed json"):
+		return "malformed_json"
+	case strings.Contains(lower, "internal error"), strings.Contains(lower, "internal exception"):
+		return "internal"
+	case strings.Contains(lower, "fatal error"), strings.Contains(lower, "fatal exception"):
+		return "fatal"
+	case strings.Contains(lower, "transaction"):
+		return "transaction"
+	case strings.Contains(lower, "appender"):
+		return "appender"
+	default:
+		return "unknown"
+	}
 }
 
 func directPropertyEngineError(ctx context.Context, stage string, err error) error {
@@ -211,11 +357,19 @@ func directPropertyEngineError(ctx context.Context, stage string, err error) err
 	}
 	// DuckDB may include property text or path fragments in errors. Never
 	// forward its raw message to maintenance or logs.
+	detail := ""
+	var operation *directPropertyStageError
+	if errors.As(err, &operation) {
+		detail = " at " + operation.stage
+	}
 	var engine *duckdb.Error
 	if errors.As(err, &engine) {
-		return fmt.Errorf("typed property %s failed (DuckDB error type %d)", stage, engine.Type)
+		if engine.Type == duckdb.ErrorTypeInvalid {
+			return fmt.Errorf("typed property %s failed%s (DuckDB error type %d, category %s)", stage, detail, engine.Type, directPropertyUnknownErrorCategory(engine.Msg))
+		}
+		return fmt.Errorf("typed property %s failed%s (DuckDB error type %d)", stage, detail, engine.Type)
 	}
-	return fmt.Errorf("typed property %s failed", stage)
+	return fmt.Errorf("typed property %s failed%s", stage, detail)
 }
 
 func directPropertyErrorType(err error, kind duckdb.ErrorType, marker string) bool {
@@ -225,7 +379,18 @@ func directPropertyErrorType(err error, kind duckdb.ErrorType, marker string) bo
 }
 
 func openDirectPropertyMaterializer(ctx context.Context) (*directPropertyMaterializer, error) {
-	db, err := sql.Open("duckdb", "?threads=1&async_threads=0&memory_limit=32MiB&"+noExtensionAutoload)
+	return openDirectPropertyMaterializerWithLimit(ctx, "32MiB", 8<<20)
+}
+
+// Closed compaction releases its external sort engine before extraction.
+// Its separate, bounded engine has room for wide property lists without
+// increasing the memory budget of concurrent small/hourly compactions.
+func openDirectClosedPropertyMaterializer(ctx context.Context) (*directPropertyMaterializer, error) {
+	return openDirectPropertyMaterializerWithLimit(ctx, "128MiB", 32<<20)
+}
+
+func openDirectPropertyMaterializerWithLimit(ctx context.Context, memoryLimit string, rawRecycleLimit int64) (*directPropertyMaterializer, error) {
+	db, err := sql.Open("duckdb", "?threads=1&async_threads=0&memory_limit="+memoryLimit+"&"+noExtensionAutoload)
 	if err != nil {
 		return nil, directPropertyEngineError(ctx, "open", err)
 	}
@@ -234,7 +399,7 @@ func openDirectPropertyMaterializer(ctx context.Context) (*directPropertyMateria
 		_ = db.Close()
 		return nil, directPropertyEngineError(ctx, "connect", err)
 	}
-	m := &directPropertyMaterializer{db: db, conn: conn}
+	m := &directPropertyMaterializer{db: db, conn: conn, memoryLimit: memoryLimit, rawRecycleLimit: rawRecycleLimit, generation: 1}
 	if _, err := conn.ExecContext(ctx, "SET temp_directory=''; SET enable_external_access=false; CREATE TEMP TABLE _pc_shred (pos BIGINT, properties VARCHAR)"); err != nil {
 		m.close()
 		return nil, directPropertyEngineError(ctx, "initialize", err)
@@ -301,155 +466,353 @@ func (m *directPropertyMaterializer) validateKeyGroup(ctx context.Context, keys 
 
 func (m *directPropertyMaterializer) close() {
 	if m != nil {
-		_ = m.conn.Close()
-		_ = m.db.Close()
+		if m.extractStmt != nil {
+			_ = m.extractStmt.Close()
+			m.extractStmt = nil
+		}
+		if m.validationStmt != nil {
+			_ = m.validationStmt.Close()
+			m.validationStmt = nil
+		}
+		if m.conn != nil {
+			_ = m.conn.Close()
+			m.conn = nil
+		}
+		if m.db != nil {
+			_ = m.db.Close()
+			m.db = nil
+		}
 	}
 }
 
-func (m *directPropertyMaterializer) materialize(ctx context.Context, rows [][]any, propertyIndex int, keys []string, extraBudget int64) ([][]any, []string, error) {
+func (m *directPropertyMaterializer) reopen(ctx context.Context) error {
+	m.close()
+	fresh, err := openDirectPropertyMaterializerWithLimit(ctx, m.memoryLimit, m.rawRecycleLimit)
+	if err != nil {
+		return err
+	}
+	fresh.extractionAttempts = m.extractionAttempts
+	fresh.generation = m.generation + 1
+	*m = *fresh
+	return nil
+}
+
+// DuckDB 2.0's in-memory table retains approximately the bytes appended
+// even after TRUNCATE. Keep a bounded engine lifetime by raw payload and
+// number of batches (which also bounds per-batch allocation overhead).
+// Close before reopening so two engine budgets never overlap.
+const directPropertyRecycleBatches = 128
+
+func (m *directPropertyMaterializer) beginNativeBatch(ctx context.Context, rows [][]any, propertyIndex int) error {
+	var rawBytes int64
+	for _, row := range rows {
+		raw, _ := row[propertyIndex].(string)
+		rawBytes += int64(len(raw))
+	}
+	if m.nativeBatches >= directPropertyRecycleBatches || (m.nativeBatches > 0 && rawBytes > m.rawRecycleLimit-m.nativeRawBytes) {
+		if err := m.reopen(ctx); err != nil {
+			return err
+		}
+	}
+	m.nativeBatches++
+	m.nativeRawBytes += rawBytes
+	return nil
+}
+
+func directPropertyMemoryError(err error) bool {
+	var engine *duckdb.Error
+	return errors.As(err, &engine) && (engine.Type == duckdb.ErrorTypeOutOfMemory ||
+		engine.Type == duckdb.ErrorTypeInvalid && directPropertyUnknownErrorCategory(engine.Msg) == "memory")
+}
+
+// A file with malformed legacy JSON must retain the raw JSON query branch.
+// Callers must discard any staged output from materializeBatches before
+// retrying those rows without shadows.
+var errDirectPropertyMalformedJSON = errors.New("malformed JSON in typed property source")
+var errDirectPropertyBatchLimit = errors.New("typed property extraction exceeds batch limit")
+
+// materialize is the whole-slice convenience wrapper used by contract tests.
+// Production consumes the batches directly instead of retaining all shadows.
+func (m *directPropertyMaterializer) materialize(ctx context.Context, rows [][]any, propertyIndex int, keys []string, budget int64) ([][]any, []string, error) {
 	if len(rows) == 0 || len(keys) == 0 {
 		return rows, nil, nil
 	}
-	if extraBudget <= 0 {
-		slog.Debug("typed property columns skipped", "reason", "output_budget", "count", len(keys))
+	typed := make([][]any, 0, len(rows))
+	err := m.materializeBatches(ctx, rows, propertyIndex, keys, budget, func(batch [][]any) error {
+		typed = append(typed, batch...)
+		return nil
+	})
+	if errors.Is(err, errDirectPropertyMalformedJSON) {
 		return rows, nil, nil
 	}
-	requested := len(keys)
-	keys = keys[:min(len(keys), int(extraBudget/int64(len(rows)*directParquetCellBytes)))]
-	reason := "output_budget"
-	for len(keys) > 0 {
-		typedRows, overflow, err := materializeDirectPropertiesWithKeys(ctx, m.conn, rows, propertyIndex, keys, extraBudget)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, nil, ctx.Err()
-			}
-			invalidJSON := directPropertyErrorType(err, duckdb.ErrorTypeInvalidInput, "Malformed JSON")
-			oom := directPropertyErrorType(err, duckdb.ErrorTypeOutOfMemory, "")
-			if !invalidJSON && !oom {
-				return nil, nil, directPropertyEngineError(ctx, "extract batch", err)
-			}
-			// Preserve malformed old JSON and its original query-time
-			// behavior. For the bounded extraction engine's memory limit,
-			// retry with fewer columns before falling back.
-			if _, err := m.conn.ExecContext(ctx, "TRUNCATE _pc_shred"); err != nil {
-				return nil, nil, directPropertyEngineError(ctx, "reset batch", err)
-			}
-			if invalidJSON {
-				slog.Debug("typed property columns skipped", "reason", "invalid_json", "count", requested)
-				return rows, nil, nil
-			}
-			reason = "memory_limit"
-			overflow = true
-		}
-		if !overflow {
-			for i := range rows {
-				row := make([]any, len(rows[i])+len(keys))
-				copy(row, rows[i])
-				copy(row[len(rows[i]):], typedRows[i])
-				rows[i] = row
-				typedRows[i] = nil
-			}
-			if len(keys) != requested {
-				slog.Debug("typed property columns skipped", "reason", reason, "count", requested-len(keys))
-			}
-			return rows, keys, nil
-		}
-		keys = keys[:len(keys)/2]
+	if err != nil {
+		return nil, nil, err
 	}
-	slog.Debug("typed property columns skipped", "reason", reason, "count", requested)
-	return rows, nil, nil
+	return typed, keys, nil
 }
 
-func materializeDirectPropertiesWithKeys(ctx context.Context, conn *sql.Conn, rows [][]any, propertyIndex int, keys []string, extraBudget int64) ([][]any, bool, error) {
-	// DuckDB's list-of-paths extraction parses JSON once and returns the
-	// same values as independent ->> calls. Materialize the intermediate
-	// list so projecting N columns cannot duplicate its evaluation.
-	paths, projections := make([]string, len(keys)), make([]string, len(keys))
-	for i, key := range keys {
-		paths[i] = LakeLiteral(key)
-		projections[i] = fmt.Sprintf("vals[%d]", i+1)
+func directPropertyExtractionEnd(rows [][]any, start, propertyIndex, keyCount int) int {
+	// The estimated shadow payload allows for overlapping JSON paths.
+	// Actual output is checked after extraction, and DuckDB's separate
+	// memory limit bounds the native evaluation. OOM splits the source.
+	const (
+		rawLimit      = 2 << 20
+		combinedLimit = 12 << 20
+		rowLimit      = 8192
+	)
+	end, rawBytes, estimated := start, int64(0), int64(0)
+	for end < len(rows) && end-start < rowLimit {
+		row := rows[end]
+		raw, _ := row[propertyIndex].(string)
+		nextRaw := int64(len(raw))
+		next := directParquetRowBytes(row) + int64(keyCount)*(nextRaw+directParquetCellBytes)
+		if end > start && (nextRaw > rawLimit-rawBytes || next > combinedLimit-estimated) {
+			break
+		}
+		rawBytes += nextRaw
+		estimated += next
+		end++
 	}
-	query := "WITH extracted AS MATERIALIZED (SELECT json_extract_string(properties, [" + strings.Join(paths, ",") + "]) AS vals, pos FROM _pc_shred) SELECT " +
-		strings.Join(projections, ",") + " FROM extracted ORDER BY pos"
-	extraBudget -= int64(len(rows) * len(keys) * directParquetCellBytes)
-	if extraBudget < 0 {
-		return nil, true, nil
+	return end
+}
+
+// materializeBatches emits every selected column for every row, in source
+// order. The budget controls batch size, not schema selection. One indivisible
+// row may exceed the batch target, but never the direct Parquet file limit.
+// The consumer must not publish a file until the entire stream succeeds.
+func (m *directPropertyMaterializer) materializeBatches(ctx context.Context, rows [][]any, propertyIndex int, keys []string, budget int64, emit func([][]any) error) error {
+	budget = min(budget, maxDirectParquetFileBytes)
+	if budget <= 0 {
+		return directUnsupported(directFallbackFileSize, "invalid typed property batch budget")
 	}
-	typed := make([][]any, len(rows))
+	if len(keys) == 0 {
+		return emitDirectPropertyBatches(ctx, rows, budget, emit)
+	}
 	for start := 0; start < len(rows); {
-		end, size := start, 0
-		for end < len(rows) && end-start < 512 {
-			raw, _ := rows[end][propertyIndex].(string)
-			if end > start && len(raw) > (1<<20)-size {
-				break
-			}
-			size += len(raw)
-			end++
-		}
-		err := conn.Raw(func(raw any) error {
-			appender, err := duckdb.NewAppender(raw.(*duckdb.Conn), "temp", "main", "_pc_shred")
-			if err != nil {
-				return err
-			}
-			for i := start; i < end; i++ {
-				if err := appender.AppendRow(int64(i), rows[i][propertyIndex]); err != nil {
-					_ = appender.Clear()
-					_ = appender.CloseWithCancel(ctx)
-					return err
-				}
-			}
-			return appender.CloseWithCancel(ctx)
-		})
-		if err != nil {
-			return nil, false, err
-		}
-		batch, err := conn.QueryContext(ctx, query)
-		if err != nil {
-			return nil, false, err
-		}
-		values := make([]sql.NullString, len(keys))
-		args := make([]any, len(keys))
-		for i := range args {
-			args[i] = &values[i]
-		}
-		i := start
-		for batch.Next() {
-			if err := batch.Scan(args...); err != nil {
-				_ = batch.Close()
-				return nil, false, err
-			}
-			if i >= end {
-				_ = batch.Close()
-				return nil, false, fmt.Errorf("typed property batch exceeds source")
-			}
-			typed[i] = make([]any, len(keys))
-			for j, value := range values {
-				if value.Valid {
-					extraBudget -= int64(len(value.String))
-					if extraBudget < 0 {
-						_ = batch.Close()
-						if _, err := conn.ExecContext(ctx, "TRUNCATE _pc_shred"); err != nil {
-							return nil, false, err
-						}
-						return nil, true, nil
-					}
-					typed[i][j] = value.String
-				}
-			}
-			i++
-		}
-		if err := batch.Err(); err != nil {
-			_ = batch.Close()
-			return nil, false, err
-		}
-		_ = batch.Close()
-		if i != end {
-			return nil, false, fmt.Errorf("typed property batch has wrong row count")
-		}
-		if _, err := conn.ExecContext(ctx, "TRUNCATE _pc_shred"); err != nil {
-			return nil, false, err
+		end := directPropertyExtractionEnd(rows, start, propertyIndex, len(keys))
+		if err := m.extractAndEmit(ctx, rows[start:end], propertyIndex, keys, budget, emit); err != nil {
+			return err
 		}
 		start = end
 	}
-	return typed, false, nil
+	return nil
+}
+
+func (m *directPropertyMaterializer) prepareExtraction(ctx context.Context, keys []string) (*sql.Stmt, error) {
+	if m.extractStmt != nil && slices.Equal(m.extractKeys, keys) {
+		return m.extractStmt, nil
+	}
+	if m.extractStmt != nil {
+		_ = m.extractStmt.Close()
+		m.extractStmt = nil
+	}
+	// Extract the list in one parse, and return it directly. A wide
+	// projected result plus ORDER BY pins a DuckDB buffer per column,
+	// even for a tiny batch. The position lets Go recover source order
+	// without sorting or materializing an intermediate SQL relation.
+	paths := make([]string, len(keys))
+	for i, key := range keys {
+		paths[i] = LakeLiteral(key)
+	}
+	query := "SELECT pos, json_extract_string(properties, [" + strings.Join(paths, ",") + "]) FROM _pc_shred"
+	stmt, err := m.conn.PrepareContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	m.extractStmt = stmt
+	m.extractKeys = slices.Clone(keys)
+	return stmt, nil
+}
+
+func emitDirectPropertyBatches(ctx context.Context, rows [][]any, budget int64, emit func([][]any) error) error {
+	for start := 0; start < len(rows); {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		end, size := start, int64(0)
+		for end < len(rows) {
+			next := directParquetRowBytes(rows[end])
+			if next > maxDirectParquetFileBytes {
+				return directUnsupported(directFallbackFileSize, "typed property row exceeds the direct file input limit")
+			}
+			if end > start && next > budget-size {
+				break
+			}
+			size += next
+			end++
+		}
+		if err := emit(rows[start:end]); err != nil {
+			return err
+		}
+		start = end
+	}
+	return nil
+}
+
+func (m *directPropertyMaterializer) extractAndEmit(ctx context.Context, rows [][]any, propertyIndex int, keys []string, budget int64, emit func([][]any) error) error {
+	var typed [][]any
+	var err error
+	for attempt := 0; ; attempt++ {
+		if err := m.beginNativeBatch(ctx, rows, propertyIndex); err != nil {
+			return err
+		}
+		stmt, prepareErr := m.prepareExtraction(ctx, keys)
+		if prepareErr != nil {
+			return directPropertyEngineError(ctx, "extract batch", directPropertyAt("prepare query", prepareErr))
+		}
+		m.extractionAttempts++
+		typed, err = m.extract(ctx, stmt, rows, propertyIndex, len(keys))
+		if attempt == 0 && ctx.Err() == nil && directPropertyMemoryError(err) {
+			// This batch has not emitted anything. Discard the engine's
+			// table and retry the exact same source and schema once.
+			if err := m.reopen(ctx); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, resetErr := m.conn.ExecContext(ctx, "TRUNCATE _pc_shred"); resetErr != nil {
+			if err != nil {
+				return errors.Join(directPropertyEngineError(ctx, "extract batch", err), directPropertyEngineError(ctx, "reset batch", resetErr))
+			}
+			return directPropertyEngineError(ctx, "reset batch", resetErr)
+		}
+		break
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if directPropertyErrorType(err, duckdb.ErrorTypeInvalidInput, "Malformed JSON") {
+			return errDirectPropertyMalformedJSON
+		}
+		if (directPropertyMemoryError(err) || errors.Is(err, errDirectPropertyBatchLimit)) && len(rows) > 1 {
+			middle := len(rows) / 2
+			if err := m.extractAndEmit(ctx, rows[:middle], propertyIndex, keys, budget, emit); err != nil {
+				return err
+			}
+			return m.extractAndEmit(ctx, rows[middle:], propertyIndex, keys, budget, emit)
+		}
+		if errors.Is(err, errDirectPropertyBatchLimit) {
+			return directUnsupported(directFallbackFileSize, "typed property row exceeds the direct file input limit")
+		}
+		return fmt.Errorf("%w (attempt=%d, generation=%d, native_batches=%d, rows=%d, keys=%d)", directPropertyEngineError(ctx, "extract batch", err), m.extractionAttempts, m.generation, m.nativeBatches, len(rows), len(keys))
+	}
+	return emitDirectPropertyBatches(ctx, typed, budget, emit)
+}
+
+func (m *directPropertyMaterializer) appendProperties(ctx context.Context, rows [][]any, propertyIndex int) error {
+	return m.conn.Raw(func(raw any) error {
+		appender, err := duckdb.NewAppender(raw.(*duckdb.Conn), "temp", "main", "_pc_shred")
+		if err != nil {
+			return directPropertyAt("create appender", err)
+		}
+		for i, row := range rows {
+			if err := appender.AppendRow(int64(i), row[propertyIndex]); err != nil {
+				_ = appender.Clear()
+				_ = appender.CloseWithCancel(ctx)
+				return directPropertyAt("append row", err)
+			}
+		}
+		return directPropertyAt("close appender", appender.CloseWithCancel(ctx))
+	})
+}
+
+func (m *directPropertyMaterializer) extract(ctx context.Context, stmt *sql.Stmt, rows [][]any, propertyIndex, keyCount int) ([][]any, error) {
+	if err := m.appendProperties(ctx, rows, propertyIndex); err != nil {
+		return nil, err
+	}
+	batch, err := stmt.QueryContext(ctx)
+	if err != nil {
+		return nil, directPropertyAt("query", err)
+	}
+	defer batch.Close()
+	typed := make([][]any, len(rows))
+	columnCount := len(rows[0]) + keyCount
+	cells := make([]any, len(rows)*columnCount)
+	var size int64
+	var count int
+	for batch.Next() {
+		var pos int64
+		var list any
+		if err := batch.Scan(&pos, &list); err != nil {
+			return nil, directPropertyAt("scan result", err)
+		}
+		if pos < 0 || pos >= int64(len(rows)) || typed[pos] != nil {
+			return nil, fmt.Errorf("typed property batch has invalid or duplicate position")
+		}
+		// VARCHAR[] is returned as owned []any with strings and nils by
+		// the DuckDB Go driver. SQL NULL properties produce a NULL list;
+		// the corresponding shadow slots remain nil.
+		row := cells[int(pos)*columnCount : (int(pos)+1)*columnCount : (int(pos)+1)*columnCount]
+		copy(row, rows[pos])
+		if list != nil {
+			values, ok := list.([]any)
+			if !ok || len(values) != keyCount {
+				return nil, fmt.Errorf("typed property batch has wrong list shape")
+			}
+			copy(row[len(rows[pos]):], values)
+		} else if rows[pos][propertyIndex] != nil {
+			return nil, fmt.Errorf("typed property batch returned an unexpected NULL list")
+		}
+		size += directParquetRowBytes(row)
+		if size > maxDirectParquetFileBytes {
+			return nil, errDirectPropertyBatchLimit
+		}
+		typed[pos] = row
+		count++
+	}
+	if err := batch.Err(); err != nil {
+		return nil, directPropertyAt("iterate result", err)
+	}
+	if err := batch.Close(); err != nil {
+		return nil, directPropertyAt("close result", err)
+	}
+	if count != len(rows) {
+		return nil, fmt.Errorf("typed property batch has wrong row count")
+	}
+	return typed, nil
+}
+
+func (m *directPropertyMaterializer) validJSON(ctx context.Context, rows [][]any, propertyIndex int) (bool, error) {
+	for start := 0; start < len(rows); {
+		end := directPropertyExtractionEnd(rows, start, propertyIndex, 1)
+		for attempt := 0; ; attempt++ {
+			if err := m.beginNativeBatch(ctx, rows[start:end], propertyIndex); err != nil {
+				return false, err
+			}
+			if m.validationStmt == nil {
+				stmt, err := m.conn.PrepareContext(ctx, "SELECT bool_and(coalesce(json_valid(properties), true)) FROM _pc_shred")
+				if err != nil {
+					return false, directPropertyEngineError(ctx, "validate JSON", directPropertyAt("prepare query", err))
+				}
+				m.validationStmt = stmt
+			}
+			var valid bool
+			err := m.appendProperties(ctx, rows[start:end], propertyIndex)
+			if err == nil {
+				err = directPropertyAt("validation query", m.validationStmt.QueryRowContext(ctx).Scan(&valid))
+			}
+			if attempt == 0 && ctx.Err() == nil && directPropertyMemoryError(err) {
+				if err := m.reopen(ctx); err != nil {
+					return false, err
+				}
+				continue
+			}
+			if _, resetErr := m.conn.ExecContext(ctx, "TRUNCATE _pc_shred"); resetErr != nil {
+				if err != nil {
+					return false, errors.Join(directPropertyEngineError(ctx, "validate JSON", err), directPropertyEngineError(ctx, "reset batch", resetErr))
+				}
+				return false, directPropertyEngineError(ctx, "reset batch", resetErr)
+			}
+			if err != nil {
+				return false, directPropertyEngineError(ctx, "validate JSON", err)
+			}
+			if !valid {
+				return false, nil
+			}
+			break
+		}
+		start = end
+	}
+	return true, nil
 }

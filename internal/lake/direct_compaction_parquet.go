@@ -18,6 +18,7 @@ import (
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/apache/arrow-go/v18/parquet/file"
+	"github.com/golang/snappy"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -42,8 +43,8 @@ func (b *directCompactionReadBudget) arrowLimit() int {
 	return int(b.limit()) / cmp.Or(b.readWorkers, directCompactionReadWorkers)
 }
 
-// Only input failures are safe to retry against a smaller selected set.
-// Errors while staging outputs may already have reserved shared buffers.
+// A budget error may retry against a smaller selected set. Both staging paths
+// discard the failed attempt (including its new reservations) before return.
 var errDirectCompactionInputBudget = errors.New("compaction input budget exceeded")
 
 func directCompactionInputBudget(details string) error {
@@ -51,10 +52,14 @@ func directCompactionInputBudget(details string) error {
 }
 
 func directCompactionParquetWriterProperties(columns []directColumn) *parquet.WriterProperties {
+	return directCompactionParquetWriterPropertiesWithRows(columns, 100_000)
+}
+
+func directCompactionParquetWriterPropertiesWithRows(columns []directColumn, rowGroupRows int64, extra ...parquet.WriterProperty) *parquet.WriterProperties {
 	options := []parquet.WriterProperty{
 		parquet.WithCompression(compress.Codecs.Zstd),
 		parquet.WithCompressionLevel(1),
-		parquet.WithMaxRowGroupLength(100_000),
+		parquet.WithMaxRowGroupLength(rowGroupRows),
 		parquet.WithStats(true),
 	}
 	for _, col := range columns {
@@ -69,7 +74,7 @@ func directCompactionParquetWriterProperties(columns []directColumn) *parquet.Wr
 			}
 		}
 	}
-	return parquet.NewWriterProperties(options...)
+	return parquet.NewWriterProperties(append(options, extra...)...)
 }
 
 func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directCompactionInput, tier int) ([]directFile, error) {
@@ -78,11 +83,28 @@ func (c *directCatalog) stageCompaction(ctx context.Context, inputs []directComp
 
 // A claimed job reserves a namespace before decoding any input. Keep each
 // output's distinct UUID and layout suffix inside that namespace.
-func (c *directCatalog) stageCompactionAttempt(ctx context.Context, inputs []directCompactionInput, tier int, attempt string) ([]directFile, error) {
+func (c *directCatalog) stageCompactionAttempt(ctx context.Context, inputs []directCompactionInput, tier int, attempt string) (results []directFile, err error) {
 	if len(inputs) == 0 || inputs[0].table == nil || (len(inputs) < 2 && inputs[0].table.name != "current_events") {
 		return nil, directUnsupported(directFallbackLayout, "compaction requires event files or at least two files of another table")
 	}
 	table := inputs[0].table
+	if table.name == "current_events" && tier >= 2 && tier <= 4 {
+		return c.stageClosedCompaction(ctx, inputs, tier, attempt)
+	}
+	// Stage outputs transactionally. A failed small attempt has no published
+	// files, so release only its reservations before reducing the input set.
+	stagedBefore := c.stagedCapacity
+	defer func() {
+		if err != nil {
+			if acquired := c.stagedCapacity - stagedBefore; acquired > 0 && c.bufferBudget != nil {
+				c.bufferBudget.Release(acquired)
+			}
+			c.stagedCapacity = stagedBefore
+			if table.name == "current_events" && DirectLiveFallbackReason(err) == directFallbackFileSize && !errors.Is(err, errDirectCompactionInputBudget) {
+				err = fmt.Errorf("%w: %w", errDirectCompactionInputBudget, err)
+			}
+		}
+	}()
 	partitions := inputs[0].partitions
 	columns := append(slices.Clone(table.columns), directCompactionRowIDColumn, directDeleteSnapshotColumn)
 	rowIDIndex := len(columns) - 2
@@ -232,11 +254,10 @@ func (c *directCatalog) stageCompactionAttempt(ctx context.Context, inputs []dir
 			return nil, err
 		}
 	}
-	var results []directFile
 	for _, period := range orderedPeriods {
 		periodRows := periods[period]
 		for start := 0; start < len(periodRows); {
-			end, sourceBytes := directCompactionOutputChunk(periodRows, start, limit, eventTime >= 0)
+			end, _ := directCompactionOutputChunk(periodRows, start, limit, eventTime >= 0)
 			outputRows := periodRows[start:end]
 			outputColumns := columns
 			var suffix string
@@ -251,27 +272,22 @@ func (c *directCatalog) stageCompactionAttempt(ctx context.Context, inputs []dir
 					outputRows[i] = append(row, directCompactionPeriod(row[eventTime].(time.Time), 2))
 				}
 			}
-			if properties >= 0 && len(keys) > 0 {
+			if eventTime >= 0 {
 				fitting := c.fitDirectPropertyKeys(table, partitions, suffix, keys, attempt)
 				if len(fitting) != len(keys) {
 					slog.Debug("typed property columns skipped", "reason", "object_key_budget", "count", len(keys)-len(fitting))
 				}
-				// The compact unit's decoded input and all staged output stay
-				// bounded. Typed values are optional; never lose their JSON
-				// fallback to squeeze more columns into a file.
-				extraBudget := min(int64(maxDirectParquetFileBytes)-sourceBytes, limit/4)
-				typedRows, typedKeys, err := materializer.materialize(ctx, outputRows, properties, fitting, extraBudget)
+				result, err := c.stageSmallEventCompaction(ctx, table, outputColumns, outputRows, partitions, materializer, fitting, properties, tier, begin, lastSnapshot, attempt)
+				if errors.Is(err, errDirectPropertyMalformedJSON) && len(fitting) > 0 {
+					result, err = c.stageSmallEventCompaction(ctx, table, outputColumns, outputRows, partitions, nil, nil, properties, tier, begin, lastSnapshot, attempt)
+				}
 				if err != nil {
 					return nil, err
 				}
-				if len(typedKeys) > 0 {
-					outputRows = typedRows
-					outputColumns = slices.Clone(outputColumns)
-					for i, key := range typedKeys {
-						outputColumns = append(outputColumns, directTypedPropertyColumn(i, key))
-					}
-					suffix = directTypedPropertySuffix(typedKeys) + suffix
-				}
+				results = append(results, result)
+				clear(periodRows[start:end])
+				start = end
+				continue
 			}
 			result, err := c.stageParquetWithProperties(ctx, table, outputColumns, outputRows, partitions, false, directCompactionParquetWriterProperties(outputColumns))
 			if err != nil {
@@ -356,40 +372,10 @@ func directCompactionPeriod(at time.Time, tier int) time.Time {
 }
 
 func readCompactionParquet(ctx context.Context, reader *file.Reader, input directCompactionInput, columns []directColumn, budget *directCompactionReadBudget) (rows [][]any, err error) {
-	if err := validateCompactionParquet(reader, input, columns, budget); err != nil {
-		return nil, err
-	}
-	defer func() {
-		if cause := recover(); cause != nil {
-			if cause != errDirectCompactionArrowBudget {
-				panic(cause)
-			}
-			rows, err = nil, errDirectCompactionArrowBudget
-		}
-	}()
-	rowIDIndex, snapshotIndex := len(columns)-2, len(columns)-1
-	maxSnapshot := input.begin
-	if input.partialMax.Valid {
-		maxSnapshot = input.partialMax.Int64
-	}
 	rows = make([][]any, 0, input.rows)
-	err = scanDirectParquet(ctx, reader, input.directFile, columns, nil, &directCompactionAllocator{limit: budget.arrowLimit()}, func(row directReadRow) error {
-		if row.Values[rowIDIndex] == nil {
-			if row.Position > math.MaxInt64-input.rowIDStart.Int64 {
-				return directUnsupported(directFallbackParquet, "compaction input row ID overflows")
-			}
-			row.Values[rowIDIndex] = input.rowIDStart.Int64 + row.Position
-		}
-		if row.Values[snapshotIndex] == nil {
-			row.Values[snapshotIndex] = input.begin
-		}
-		rowID := row.Values[rowIDIndex].(int64)
-		snapshot := row.Values[snapshotIndex].(int64)
-		if rowID < 0 || snapshot < input.begin || snapshot > maxSnapshot {
-			return directUnsupported(directFallbackParquet, "compaction input has an invalid row ID or snapshot ID")
-		}
+	err = visitCompactionParquet(ctx, reader, input, columns, budget, budget.arrowLimit(), func(row []any) error {
 		var stringsBytes int64
-		for _, value := range row.Values {
+		for _, value := range row {
 			if s, ok := value.(string); ok {
 				stringsBytes += int64(len(s))
 			}
@@ -397,24 +383,69 @@ func readCompactionParquet(ctx context.Context, reader *file.Reader, input direc
 		if budget.decoded.Add(stringsBytes) > budget.limit() {
 			return directCompactionInputBudget("decoded compaction input exceeds the Parquet input limit")
 		}
-		for i, value := range row.Values {
+		for i, value := range row {
 			if s, ok := value.(string); ok {
-				row.Values[i] = strings.Clone(s)
+				row[i] = strings.Clone(s)
 			}
 		}
-		rows = append(rows, row.Values)
+		rows = append(rows, row)
 		return nil
 	})
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if errors.Is(err, ErrDirectLiveUnsupported) {
-			return nil, err
-		}
-		return nil, directUnsupported(directFallbackParquet, err.Error())
+		return nil, err
 	}
 	return rows, nil
+}
+
+func visitCompactionParquet(ctx context.Context, reader *file.Reader, input directCompactionInput, columns []directColumn, budget *directCompactionReadBudget, arrowLimit int, visit func([]any) error) (err error) {
+	if err := validateCompactionParquet(reader, input, columns, budget); err != nil {
+		return err
+	}
+	defer func() {
+		if cause := recover(); cause != nil {
+			err = recoverDirectCompactionRead(cause)
+		}
+	}()
+	rowIDIndex, snapshotIndex := len(columns)-2, len(columns)-1
+	maxSnapshot := input.begin
+	if input.partialMax.Valid {
+		maxSnapshot = input.partialMax.Int64
+	}
+	var visitErr error
+	err = scanDirectParquet(ctx, reader, input.directFile, columns, nil, &directCompactionAllocator{limit: arrowLimit}, func(row directReadRow) error {
+		if row.Values[rowIDIndex] == nil {
+			if !input.rowIDStart.Valid || input.rowIDStart.Int64 < 0 || row.Position > math.MaxInt64-input.rowIDStart.Int64 {
+				return directUnsupported(directFallbackParquet, "compaction input row ID missing or overflows")
+			}
+			row.Values[rowIDIndex] = input.rowIDStart.Int64 + row.Position
+		}
+		if row.Values[snapshotIndex] == nil {
+			if input.partialMax.Valid {
+				return directUnsupported(directFallbackParquet, "compaction input snapshot missing")
+			}
+			row.Values[snapshotIndex] = input.begin
+		}
+		rowID := row.Values[rowIDIndex].(int64)
+		snapshot := row.Values[snapshotIndex].(int64)
+		if rowID < 0 || snapshot < input.begin || snapshot > maxSnapshot {
+			return directUnsupported(directFallbackParquet, "compaction input has an invalid row ID or snapshot ID")
+		}
+		visitErr = visit(row.Values)
+		return visitErr
+	})
+	if visitErr != nil {
+		return visitErr
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, ErrDirectLiveUnsupported) {
+			return err
+		}
+		return directUnsupported(directFallbackParquet, err.Error())
+	}
+	return nil
 }
 
 func validateCompactionParquet(reader *file.Reader, input directCompactionInput, columns []directColumn, budget *directCompactionReadBudget) error {
@@ -496,6 +527,22 @@ func validateCompactionParquet(reader *file.Reader, input directCompactionInput,
 	return nil
 }
 
+var errDirectCompactionSnappyDecode = directUnsupported(directFallbackParquet, "compaction Snappy page decode failed")
+
+// Arrow v18's Snappy codec panics on errors returned by snappy.Decode.
+// Preserve the selected inputs on these exact decoder sentinels; unrelated
+// panics remain programmer errors, not an unsupported-data classification.
+func recoverDirectCompactionRead(cause any) error {
+	switch cause {
+	case errDirectCompactionArrowBudget:
+		return errDirectCompactionArrowBudget
+	case snappy.ErrCorrupt, snappy.ErrTooLarge:
+		return errDirectCompactionSnappyDecode
+	default:
+		panic(cause)
+	}
+}
+
 var errDirectCompactionArrowBudget = directCompactionInputBudget("compaction Arrow buffers exceed the input limit")
 
 // Arrow's allocator interface cannot return an error. Catch the budget
@@ -503,18 +550,20 @@ var errDirectCompactionArrowBudget = directCompactionInputBudget("compaction Arr
 type directCompactionAllocator struct {
 	memory.GoAllocator
 	allocated, limit int
+	padding          int
 }
 
 func (a *directCompactionAllocator) Allocate(size int) []byte {
-	if size > a.limit-a.allocated {
+	if size < 0 || size > a.limit-a.allocated-a.padding {
 		panic(errDirectCompactionArrowBudget)
 	}
-	a.allocated += size
-	return a.GoAllocator.Allocate(size)
+	allocated := size + a.padding
+	a.allocated += allocated
+	return a.GoAllocator.Allocate(allocated)[:size]
 }
 
 func (a *directCompactionAllocator) Reallocate(size int, data []byte) []byte {
-	if size <= cap(data) {
+	if size >= 0 && size <= cap(data)-a.padding {
 		return data[:size]
 	}
 	resized := a.Allocate(size)

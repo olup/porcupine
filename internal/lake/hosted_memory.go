@@ -3,6 +3,7 @@ package lake
 import (
 	"context"
 	"database/sql"
+	"sync"
 	"time"
 
 	"github.com/olup/porcupine/internal/apierr"
@@ -18,13 +19,64 @@ var ErrHostedEngineMemory = apierr.Detailed(429, "worker_limited", "analytics qu
 // budget. Idle engines retain their last reported memory plus native overhead.
 func (s *DuckLakeStore) hostedEngineReservationLocked(existing *ProjectLake) (used, active int64) {
 	active = (int64(s.Config.MemoryLimitMB) << 20) + hostedEngineOverhead
-	used = (int64(len(s.opening)+s.privateEngines) + 1) * active
+	used = (int64(len(s.opening)+s.privateEngines)+1)*active + s.privateCompactionBytes
 	for _, p := range s.Projects {
 		if p != existing {
 			used += hostedEngineCharge(p, active)
 		}
 	}
 	return used, active
+}
+
+// Closed compaction is background work: it can reserve spare native memory
+// but never evicts an engine. The reservation covers both the sort and the
+// subsequent property extractor, which are not open simultaneously.
+func (s *DuckLakeStore) reserveClosedCompactionMemory(ctx context.Context) (sortBytes int64, release func(), err error) {
+	if err := s.Mu.Lock(ctx); err != nil {
+		return 0, nil, err
+	}
+	defer s.Mu.Unlock()
+	return s.reserveClosedCompactionMemoryLocked(s.memoryBudget.UnderPressure())
+}
+
+func (s *DuckLakeStore) reserveClosedCompactionMemoryLocked(pressure bool) (sortBytes int64, release func(), err error) {
+	if pressure || s.closed || s.privateCompactionBytes != 0 {
+		return 0, nil, ErrHostedEngineMemory
+	}
+	limit := s.memoryBudget.EngineBytes()
+	if !s.Config.Hosted && limit == 0 {
+		// Shared native stores outside the hosted profile never allocate a
+		// worker memory budget. Keep their sort bounded and isolated, but
+		// do not apply hosted foreground-engine admission to a zero budget.
+		sortBytes = directClosedCompactionSortDefaultBytes
+	} else {
+		sortBytes = closedCompactionSortBytes(limit)
+		if sortBytes == 0 {
+			return 0, nil, ErrHostedEngineMemory
+		}
+		// Subtract the prospective foreground engine charge from the shared
+		// admission calculation; reserve this smaller, private engine instead.
+		used, active := s.hostedEngineReservationLocked(nil)
+		if used-active > limit-sortBytes-hostedEngineOverhead {
+			return 0, nil, ErrHostedEngineMemory
+		}
+	}
+	charge := sortBytes + hostedEngineOverhead
+	s.privateCompactionBytes += charge
+	return sortBytes, sync.OnceFunc(func() {
+		_ = s.Mu.Lock(context.Background())
+		s.privateCompactionBytes -= charge
+		s.Mu.Unlock()
+	}), nil
+}
+
+// A smaller job process can use the minimum sorter only when both its
+// native engine and overhead fit the actual native allocation share.
+func closedCompactionSortBytes(engineBytes int64) int64 {
+	if engineBytes < directClosedCompactionSortDefaultBytes+hostedEngineOverhead {
+		return 0
+	}
+	return max(directClosedCompactionSortDefaultBytes, min(directClosedCompactionSortMaxBytes, (engineBytes*3/8)>>20<<20))
 }
 
 func (s *DuckLakeStore) reserveHostedEngineLocked(existing *ProjectLake, preferRecentQueries bool) error {

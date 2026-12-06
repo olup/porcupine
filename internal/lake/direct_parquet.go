@@ -194,7 +194,7 @@ func (c *directCatalog) nameStagedParquet(f directFile, table *directTable, part
 	return f, nil
 }
 
-func (c *directCatalog) upload(ctx context.Context, f directFile, key string) error {
+func (c *directCatalog) upload(ctx context.Context, f directFile, key string, opts ...func(*s3.Options)) error {
 	var body io.ReadSeeker = bytes.NewReader(f.data)
 	if f.scratchPath != "" {
 		staged, err := os.Open(f.scratchPath)
@@ -211,7 +211,7 @@ func (c *directCatalog) upload(ctx context.Context, f directFile, key string) er
 	_, err := c.remote.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: aws.String(c.remote.Config.Bucket), Key: aws.String(key), Body: body,
 		ContentLength: aws.Int64(f.size), IfNoneMatch: aws.String("*"),
-	}, directSingleS3Attempt)
+	}, append([]func(*s3.Options){directSingleS3Attempt}, opts...)...)
 	return err
 }
 
@@ -219,6 +219,8 @@ func directArrowType(kind string) (arrow.DataType, error) {
 	switch kind {
 	case "varchar":
 		return arrow.BinaryTypes.String, nil
+	case "blob": // Private scratch sort projection.
+		return arrow.BinaryTypes.Binary, nil
 	case "boolean":
 		return arrow.FixedWidthTypes.Boolean, nil
 	case "int32":
@@ -572,6 +574,8 @@ func directParquetValue(column arrow.Array, row int) (any, error) {
 	switch c := column.(type) {
 	case *array.String:
 		return c.Value(row), nil
+	case *array.Binary:
+		return string(c.Value(row)), nil
 	case *array.Boolean:
 		return c.Value(row), nil
 	case *array.Int32:

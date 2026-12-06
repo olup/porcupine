@@ -22,6 +22,7 @@ import (
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/apache/arrow-go/v18/parquet/file"
+	"golang.org/x/sync/semaphore"
 )
 
 func TestDirectCompactionParquetPreservesSortedRows(t *testing.T) {
@@ -188,6 +189,95 @@ func TestDirectCompactionParquetPreservesSortedRows(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("compacted rows=%v, error=%v, want %v", got, err, want)
 	}
+	// A failed small attempt that staged its first period must release
+	// only that attempt's reservation and allow the caller to shrink.
+	const prior = 1024
+	mem := semaphore.NewWeighted(maxDirectStagedBytes)
+	if !mem.TryAcquire(prior) {
+		t.Fatal("cannot allocate prior unit reservation")
+	}
+	retryCatalog := &directCatalog{
+		dataPath: catalog.dataPath, remote: catalog.remote,
+		compactionPropertyMinShare: .5, bufferBudget: mem,
+		stagedCapacity: prior, stageLimit: prior + int64(cap(results[0].data)) + 1,
+	}
+	_, err = retryCatalog.stageCompaction(ctx, sourced, 1)
+	if !errors.Is(err, errDirectCompactionInputBudget) || retryCatalog.stagedCapacity != prior {
+		t.Fatalf("failed staging attempt not rolled back: capacity=%d err=%v", retryCatalog.stagedCapacity, err)
+	}
+	if !mem.TryAcquire(maxDirectStagedBytes - prior) {
+		t.Fatal("staging attempt leaked shared buffer reservation")
+	}
+	mem.Release(maxDirectStagedBytes)
+
+	// A closed period uses the scratch-backed external sorter rather than
+	// the small path; it combines the two hours, preserves IDs/snapshots,
+	// and appends all typed keys to every row across multiple row groups.
+	if err := catalog.enableImportScratch(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	defer catalog.releaseBuffers()
+	catalog.compactionRowGroupRows = 2
+	closed, err := catalog.stageCompactionAttempt(ctx, sourced, 2, attempt)
+	if err != nil || len(closed) != 1 {
+		t.Fatalf("closed compaction results=%d err=%v", len(closed), err)
+	}
+	output := closed[0]
+	if output.scratchPath == "" || len(output.data) != 0 || output.rows != 6 || output.groups != 3 ||
+		output.begin != 7 || output.partialMax != (sql.NullInt64{Int64: 15, Valid: true}) ||
+		directCompactionPeriodTier(output.path) != 2 || !strings.Contains(output.path, "-closed-v1") {
+		t.Fatalf("unexpected closed file metadata: %+v", output)
+	}
+	if err := output.validateStagedObject(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(output.uri, prefix) || !validDirectUploadSuffix(output.path) ||
+		!directUploadPrefixOwns(strings.TrimPrefix(prefix, "s3://fixture/"), strings.TrimPrefix(output.uri, "s3://fixture/")) ||
+		!slices.Equal(directTypedProperties(output.path), []string{"plan"}) {
+		t.Fatalf("closed marker: %q", output.path)
+	}
+	staged, err := os.Open(output.scratchPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedReader, err := file.NewParquetReader(staged)
+	if err != nil {
+		staged.Close()
+		t.Fatal(err)
+	}
+	defer closedReader.Close()
+	var closedRows [][]any
+	err = scanDirectParquet(ctx, closedReader, output, outputColumns, nil, memory.DefaultAllocator, func(row directReadRow) error {
+		closedRows = append(closedRows, row.Values)
+		return nil
+	})
+	closedWant := slices.Clone(want)
+	closedWant = slices.Insert(closedWant, 2, []any{nextHour, `{"other":"late"}`, "a", int64(103), int64(15), day, nil})
+	if err != nil || !reflect.DeepEqual(closedRows, closedWant) {
+		t.Fatalf("closed rows=%#v, want=%#v err=%v", closedRows, closedWant, err)
+	}
+	// A low-workspace output has the same physical coverage and path
+	// validity but advertises itself as eligible for a future full upgrade.
+	catalog.compactionFileTarget = 8 << 20
+	small, err := catalog.stageCompactionAttempt(ctx, sourced, 2, attempt)
+	if err != nil || len(small) != 1 || !strings.Contains(small[0].path, directClosedCompactionSmallMarker) ||
+		!validDirectUploadSuffix(small[0].path) || !slices.Equal(directTypedProperties(small[0].path), []string{"plan"}) {
+		t.Fatalf("small-workspace output has invalid layout or marker: %v %v", small, err)
+	}
+	catalog.compactionFileTarget = 0
+	// The identical selected object twice must be rejected, even if the
+	// duplicate row IDs sort into different output positions or periods.
+	duplicates := []directCompactionInput{sourced[0], sourced[0]}
+	_, err = catalog.stageCompaction(ctx, duplicates, 2)
+	if err == nil || !strings.Contains(err.Error(), "duplicate row IDs") {
+		t.Fatalf("duplicate IDs: %v", err)
+	}
+	catalog.compactionCheckPressure = func() bool { return true }
+	_, err = catalog.stageCompaction(ctx, sourced, 2)
+	if !errors.Is(err, ErrHostedEngineMemory) {
+		t.Fatalf("pressure=%v", err)
+	}
+
 }
 
 func TestDirectCompactionParquetUnsupportedInput(t *testing.T) {
@@ -525,10 +615,19 @@ func TestDirectCompactionNativeDuckLakeIgnoresExtraColumns(t *testing.T) {
 	p.Close()
 	exec("DETACH lake")
 	exec("ATTACH " + LakeLiteral(metadataPath) + " AS meta")
-	var begin, rowID int64
-	if err := db.QueryRowContext(ctx, "SELECT begin_snapshot,row_id_start FROM meta.main.ducklake_data_file").Scan(&begin, &rowID); err != nil {
+	var begin, rowID, committedFooter int64
+	if err := db.QueryRowContext(ctx, "SELECT begin_snapshot,row_id_start,footer_size FROM meta.main.ducklake_data_file").Scan(&begin, &rowID, &committedFooter); err != nil {
 		t.Fatal(err)
 	}
+	native, err := os.Open(nativePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateClosedCompactionFooter(native, committedFooter); err != nil {
+		native.Close()
+		t.Fatal(err)
+	}
+	native.Close()
 	at := time.Date(2026, 12, 1, 12, 0, 0, 123456000, time.UTC)
 	columns = append(columns, directCompactionRowIDColumn, directDeleteSnapshotColumn, directCompactionDayColumn, directTypedPropertyColumn(0, "plan"))
 	buf := directParquetBuffer{limit: maxDirectStagedBytes}

@@ -124,14 +124,14 @@ VALUES($1,$2,$3,$4,1,$5,$6,$7,'started',$5,1,true)`, scope.Key.SourceID, scope.K
 	if releaseErr := owner.Release(); releaseErr != nil {
 		t.Fatal(releaseErr)
 	}
-	if !errors.Is(err, ErrProjectWriteBusy) || stats.Completed {
+	if !errors.Is(err, ErrProjectWriteBusy) || stats.Completed || stats.RowsCompacted != 0 {
 		t.Fatal(stats, err)
 	}
 	unchanged()
 
 	// A later job attempt may never commit this attempt's output.
 	exec("UPDATE hosted_jobs SET attempt=2 WHERE id=$1", job.ID)
-	if stats, err := writer.commitHostedCompactionJobBatch(ctx, job, claim, p); !errors.Is(err, ErrHostedCompactionLeaseLost) || stats.Completed {
+	if stats, err := writer.commitHostedCompactionJobBatch(ctx, job, claim, p); !errors.Is(err, ErrHostedCompactionLeaseLost) || stats.Completed || stats.RowsCompacted != 0 {
 		t.Fatal(stats, err)
 	}
 	unchanged()
@@ -142,7 +142,7 @@ VALUES($1,$2,$3,$4,1,$5,$6,$7,'started',$5,1,true)`, scope.Key.SourceID, scope.K
 	input := p.replacements[0].inputs[0]
 	edit := compactionTestSQL(scope, `UPDATE meta.ducklake_data_file SET file_size_bytes=$2 WHERE data_file_id=$1`)
 	exec(edit, input.id, input.size+1)
-	if stats, err := writer.commitHostedCompactionJobBatch(ctx, job, claim, p); !errors.Is(err, ErrHostedCompactionConflict) || stats.Completed {
+	if stats, err := writer.commitHostedCompactionJobBatch(ctx, job, claim, p); !errors.Is(err, ErrHostedCompactionConflict) || stats.Completed || stats.RowsCompacted != 0 {
 		t.Fatal(stats, err)
 	}
 	unchanged()
@@ -152,7 +152,7 @@ VALUES($1,$2,$3,$4,1,$5,$6,$7,'started',$5,1,true)`, scope.Key.SourceID, scope.K
 	// uploaded unit. Native metadata and lease completion must roll back.
 	replacementPrefix := strings.Replace(prefix, job.UploadAttempt, uuid.Must(uuid.NewV7()).String(), 1)
 	exec("UPDATE pc_native_direct_uploads SET object_key=$2 WHERE job_id=$1", job.ID, replacementPrefix)
-	if stats, err := writer.commitHostedCompactionJobBatch(ctx, job, claim, p); !errors.Is(err, ErrProjectWriteFenceStale) || stats.Completed {
+	if stats, err := writer.commitHostedCompactionJobBatch(ctx, job, claim, p); !errors.Is(err, ErrProjectWriteFenceStale) || stats.Completed || stats.RowsCompacted != 0 {
 		t.Fatal(stats, err)
 	}
 	unchanged()
@@ -161,7 +161,7 @@ VALUES($1,$2,$3,$4,1,$5,$6,$7,'started',$5,1,true)`, scope.Key.SourceID, scope.K
 	// Inject a failure at the final activity deletion, after every native
 	// mutation and the queue completion. The whole implicit transaction
 	// must roll back, retaining the immutable output in the cleanup ledger.
-	if stats, err := writer.commitHostedCompactionJobBatch(ctx, job, claim, p); !errors.Is(err, ErrHostedCompactionLeaseLost) || stats.Completed {
+	if stats, err := writer.commitHostedCompactionJobBatch(ctx, job, claim, p); !errors.Is(err, ErrHostedCompactionLeaseLost) || stats.Completed || stats.RowsCompacted != 0 {
 		t.Fatal(stats, err)
 	}
 	unchanged()
@@ -172,7 +172,7 @@ VALUES($1,$2,$3,$4,1,$5,$6,$7,'started',$5,1,true)`, scope.Key.SourceID, scope.K
 		t.Fatal(err)
 	}
 	stats, err = writer.commitHostedCompactionJobBatch(ctx, job, claim, p)
-	if err != nil || !stats.Completed || stats.FilesProcessed != 3 || stats.FilesCreated != 6 {
+	if err != nil || !stats.Completed || stats.FilesProcessed != 3 || stats.FilesCreated != 6 || stats.RowsCompacted != 6 {
 		t.Fatalf("multi-output commit failed: %+v, %v", stats, err)
 	}
 	after, err := readHostedStream(ctx, db, scope.Key)

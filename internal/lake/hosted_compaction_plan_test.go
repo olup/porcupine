@@ -55,7 +55,7 @@ INSERT INTO ` + schema + `.ducklake_partition_info VALUES(1,1,NULL);`)
 	seed := func(start, count, begin, rows, size int, month, suffix, minimum, maximum string) {
 		t.Helper()
 		exec(`INSERT INTO `+schema+`.ducklake_data_file
- SELECT 1,g,$3,NULL,$4,$5,1,g::text||$6,NULL,'parquet',NULL,NULL
+ SELECT 1,g,$3,NULL,$4,$5,1,'ducklake-00000000-0000-7000-8000-'||lpad(g::text,12,'0')||$6,NULL,'parquet',NULL,NULL
  FROM generate_series($1::bigint,$2::bigint) g`, start, start+count-1, begin, size, rows, suffix+".parquet")
 		exec(`INSERT INTO `+schema+`.ducklake_file_partition_value
  SELECT 1,g,k,CASE WHEN k=0 THEN '2026' ELSE $3 END
@@ -161,8 +161,8 @@ INSERT INTO ` + schema + `.ducklake_partition_info VALUES(1,1,NULL);`)
 	// Legacy files that span days can be promoted as a bounded singleton.
 	// Inputs in the same closed month are selected newest first, allowing
 	// later units to distinguish old backlog from genuinely new late arrivals.
-	seed(104, 1, 1, 65000, 4<<20, "11", "", "2026-11-02 00:00:00+00", "2026-11-28 01:00:00+00")
-	seed(105, 1, 2, 65000, 14<<20, "11", "", "2026-11-03 00:00:00+00", "2026-11-27 01:00:00+00")
+	seed(104, 1, 1, 65000, 160<<20, "11", "", "2026-11-02 00:00:00+00", "2026-11-28 01:00:00+00")
+	seed(105, 1, 2, 65000, 160<<20, "11", "", "2026-11-03 00:00:00+00", "2026-11-27 01:00:00+00")
 	plan(false, 4, 105)
 	exec(`UPDATE ` + schema + `.ducklake_data_file SET path='105-period-4.parquet',partial_max=2 WHERE data_file_id=105`)
 	plan(false, 4, 104)
@@ -170,9 +170,64 @@ INSERT INTO ` + schema + `.ducklake_partition_info VALUES(1,1,NULL);`)
 	plan(false, 0)
 	retire()
 
+	// Closed day and week inputs no longer have the live 100,000-row limit.
+	// A large lower-tier file can advance without rewriting a full final file.
+	seed(130, 2, 1, 1_000_000, 100<<20, "12", "-period-1", "2026-12-15 08:00:00+00", "2026-12-15 08:59:00+00")
+	plan(false, 2, 130, 131)
+	retire()
+	seed(132, 2, 1, 2_000_000, 80<<20, "12", "-period-2", "2026-12-07 08:00:00+00", "2026-12-07 09:00:00+00")
+	seed(134, 1, 1, 10, 1000, "12", "-period-2", "2026-12-07 10:00:00+00", "2026-12-07 11:00:00+00")
+	seed(135, 1, 1, 1_000_000, 200<<20, "12", "-period-3", "2026-12-07 08:00:00+00", "2026-12-07 09:00:00+00")
+	plan(false, 3, 132, 133)
+	exec(`UPDATE ` + schema + `.ducklake_data_file SET end_snapshot=3 WHERE data_file_id IN(132,133)`)
+	plan(false, 3, 134)
+	retire()
+	// Even when the day contains only an already large final output, it must
+	// wake when its week closes.
+	seed(136, 1, 1, 1_000_000, 160<<20, "12", "-period-2", "2026-12-15 08:00:00+00", "2026-12-15 08:59:00+00")
+	raw = plan(false, 0)
+	if want := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC); !raw.pair.Equal(want) {
+		t.Fatal("large day lost its promotion wake", raw, want)
+	}
+	retire()
+
+	// Consolidate the old phase-2 outputs already marked as closed periods.
+	// At most 128 files fit a unit even if both the byte and row budgets permit
+	// more. Simulate the replacement's catalog commit and drain the remaining
+	// pair. Neither large finals nor a final singleton should be rewritten.
+	seed(1000, directClosedCompactionMaxFiles+2, 1, 10000, 1<<20, "11", "-period-4", "2026-11-02 00:00:00+00", "2026-11-28 01:00:00+00")
+	ids = nil
+	for i := 1000; i < 1000+directClosedCompactionMaxFiles; i++ {
+		ids = append(ids, int64(i))
+	}
+	plan(false, 4, ids...)
+	exec(`UPDATE ` + schema + `.ducklake_data_file SET end_snapshot=3 WHERE data_file_id BETWEEN 1000 AND 1127`)
+	seed(1200, 1, 3, 1_280_000, 160<<20, "11", "-closed-v1-period-4", "2026-11-02 00:00:00+00", "2026-11-28 01:00:00+00")
+	plan(false, 4, 1128, 1129)
+	exec(`UPDATE ` + schema + `.ducklake_data_file SET end_snapshot=3 WHERE data_file_id IN(1128,1129)`)
+	// A rewrite may expand and split into multiple undersized outputs. It
+	// must still finish the upgrade rather than selecting them forever.
+	seed(1201, 1, 3, 10000, 2<<20, "11", "-closed-v1-period-4", "2026-11-02 00:00:00+00", "2026-11-28 01:00:00+00")
+	seed(1202, 1, 3, 10000, 2<<20, "11", "-closed-v1-props-v1-cGxhbg-period-4", "2026-11-02 00:00:00+00", "2026-11-28 01:00:00+00")
+	exec(`UPDATE ` + schema + `.ducklake_data_file SET path=replace(path,'ducklake-','ducklake-0192d438-4775-7b8f-a5cc-113457906334-') WHERE data_file_id=1202`)
+	plan(false, 0)
+	// The last small legacy file can join an already upgraded small file.
+	seed(1203, 1, 1, 10000, 2<<20, "11", "-period-4", "2026-11-02 00:00:00+00", "2026-11-28 01:00:00+00")
+	plan(false, 4, 1203, 1201, 1202)
+	exec(`UPDATE ` + schema + `.ducklake_data_file SET end_snapshot=3 WHERE data_file_id IN(1201,1202,1203)`)
+	seed(1204, 1, 3, 30000, 6<<20, "11", "-closed-v1-period-4", "2026-11-02 00:00:00+00", "2026-11-28 01:00:00+00")
+	plan(false, 0)
+	retire()
+
 	// A final month is not rewritten on every late arrival.
 	seed(200, 1, 1, 100, 1000, "11", "-period-4", "2026-11-01 00:00:00+00", "2026-11-28 01:00:00+00")
 	seed(201, hostedCompactionTierTwoFiles-1, 3, 100, 1000, "11", "", "2026-11-04 00:00:00+00", "2026-11-04 01:00:00+00")
+	plan(true, 0)
+	// Same-tier upgrades do not pull in fresh late events below the threshold.
+	seed(199, 1, 1, 100, 1000, "11", "-period-4", "2026-11-01 00:00:00+00", "2026-11-28 01:00:00+00")
+	plan(true, 4, 199, 200)
+	exec(`UPDATE ` + schema + `.ducklake_data_file SET end_snapshot=3 WHERE data_file_id=199`)
+	exec(`UPDATE ` + schema + `.ducklake_data_file SET record_count=200,file_size_bytes=2000 WHERE data_file_id=200`)
 	plan(true, 0)
 	seed(200+hostedCompactionTierTwoFiles, 1, 3, 100, 1000, "11", "", "2026-11-04 00:00:00+00", "2026-11-04 01:00:00+00")
 	ids = nil
@@ -181,8 +236,16 @@ INSERT INTO ` + schema + `.ducklake_partition_info VALUES(1,1,NULL);`)
 	}
 	ids = append(ids, 200)
 	plan(true, 4, ids...)
-	exec(`UPDATE ` + schema + `.ducklake_data_file SET path=data_file_id::text||'-period-4.parquet' WHERE end_snapshot IS NULL`)
+	exec(`UPDATE ` + schema + `.ducklake_data_file SET end_snapshot=3 WHERE data_file_id BETWEEN 201 AND 207`)
+	exec(`UPDATE ` + schema + `.ducklake_data_file SET partial_max=3,record_count=900,file_size_bytes=9000 WHERE data_file_id=200`)
 	plan(true, 0)
+	retire()
+	// One large late input crosses the byte threshold, but does not rewrite
+	// a full modern output or another final that has already hit its row cap.
+	seed(220, 1, 1, 1_000_000, 160<<20, "11", "-closed-v1-period-4", "2026-11-01 00:00:00+00", "2026-11-28 01:00:00+00")
+	seed(221, 1, 1, 3_000_000, 8<<20, "11", "-closed-v1-period-4", "2026-11-01 00:00:00+00", "2026-11-28 01:00:00+00")
+	seed(222, 1, 3, 10000, hostedCompactionSmallBytes, "11", "", "2026-11-04 00:00:00+00", "2026-11-04 01:00:00+00")
+	plan(false, 4, 222)
 	retire()
 
 	// A metadata fold must not multiply active file IDs when statistics are
@@ -212,11 +275,11 @@ WHERE data_file_id=282 AND partition_key_index=1`)
 
 	// Claim-time budget and period anchors are independent of queue order.
 	// The same hour may grow, but an adjacent hour cannot enter the unit.
-	claim := func(table string, tier int, anchors []int64, bytes, rows int64, want ...int64) hostedCompactionUnit {
+	claimWithPlan := func(planner, table string, tier int, anchors []int64, bytes, rows int64, want ...int64) hostedCompactionUnit {
 		t.Helper()
 		args := append(hostedCompactionPlanArgs(at, table == "heads" && tier == 3), anchors, tier, bytes, rows, hostedCompactionHeadsRows, table)
 		var inv hostedCompactionInventory
-		if err := db.QueryRowContext(ctx, strings.ReplaceAll(hostedCompactionClaimPlanSQL, "meta.", schema+"."),
+		if err := db.QueryRowContext(ctx, strings.ReplaceAll(planner, "meta.", schema+"."),
 			directCatalogArgs(args)...).Scan(inv.fields()...); err != nil {
 			t.Fatal(err)
 		}
@@ -227,6 +290,9 @@ WHERE data_file_id=282 AND partition_key_index=1`)
 			t.Fatalf("claim %#v for anchors %v, want %v", inv.unit, anchors, want)
 		}
 		return inv.unit
+	}
+	claim := func(table string, tier int, anchors []int64, bytes, rows int64, want ...int64) hostedCompactionUnit {
+		return claimWithPlan(hostedCompactionClaimPlanSQL, table, tier, anchors, bytes, rows, want...)
 	}
 	seed(500, 3, 3, 60, 16000, "12", "", "2026-12-16 11:02:00+00", "2026-12-16 11:59:00+00")
 	seed(510, 2, 1, 60, 16000, "12", "", "2026-12-16 12:02:00+00", "2026-12-16 12:59:00+00")
@@ -248,6 +314,33 @@ WHERE data_file_id=282 AND partition_key_index=1`)
 	retire()
 	seed(600, 1, 1, 1000, hostedCompactionSmallBytes, "12", "-period-1", "2026-12-15 08:00:00+00", "2026-12-15 08:59:00+00")
 	claim("current_events", 2, []int64{600}, hostedCompactionUnitBytes, 10000, 600)
+	retire()
+	// Closed streaming claims bypass the small decoded-workspace limits and
+	// select the older final-tier files slated for consolidation.
+	seed(640, 4, 1, 200_000, 20<<20, "11", "-period-4", "2026-11-01 00:00:00+00", "2026-11-01 01:00:00+00")
+	claim("current_events", 4, []int64{640, 641}, 1<<20, 10_000, 640, 641, 642, 643)
+	retire()
+	// A 512 MiB child chooses a smaller prefix of closed work; scheduler
+	// anchors still match the complete group. A 192 MiB child defers it.
+	small := closedCompactionLimitsFor(256<<20, true).sql()
+	tiny := closedCompactionLimitsFor(96<<20, true).sql()
+	seed(650, 4, 1, 60_000, 6<<20, "11", "-period-2", "2026-11-01 00:00:00+00", "2026-11-01 01:00:00+00")
+	claimWithPlan(small, "current_events", 4, []int64{650, 651, 652, 653}, 1<<20, 10000, 650, 651)
+	if got := claimWithPlan(tiny, "current_events", 4, []int64{650, 651}, 1<<20, 10000); got.table != "current_events" {
+		t.Fatalf("budget failure was mistaken for stale input: %+v", got)
+	}
+	retire()
+	// Small-marker files can advance to higher tiers on the child, but
+	// same-tier-only upgrades require the full-budget runner.
+	seed(660, 2, 1, 60_000, 6<<20, "11", "-closed-small-v1-period-4", "2026-11-01 00:00:00+00", "2026-11-01 01:00:00+00")
+	plan(false, 4, 660, 661)
+	claim("current_events", 4, []int64{660, 661}, 1<<20, 10000, 660, 661)
+	if got := claimWithPlan(small, "current_events", 4, []int64{660, 661}, 1<<20, 10000); got.table != "current_events" {
+		t.Fatalf("small-only upgrade was mistaken for stale input: %+v", got)
+	}
+	retire()
+	seed(670, 2, 1, 60_000, 6<<20, "11", "-closed-small-v1-period-2", "2026-11-01 00:00:00+00", "2026-11-01 01:00:00+00")
+	claimWithPlan(small, "current_events", 4, []int64{670, 671}, 1<<20, 10000, 670, 671)
 	retire()
 	// An hour-spanning flush has a NULL period_start; keep its month scope.
 	seed(610, 2, 1, 60, 16000, "12", "", "2026-12-16 10:15:00+00", "2026-12-16 12:00:00+00")
@@ -280,8 +373,11 @@ WHERE data_file_id=282 AND partition_key_index=1`)
 	exec(`CREATE SCHEMA ` + otherSchema)
 	t.Cleanup(func() { _, _ = db.ExecContext(context.Background(), `DROP SCHEMA IF EXISTS `+otherSchema+` CASCADE`) })
 	for _, table := range []string{"ducklake_table", "ducklake_snapshot", "ducklake_data_file", "ducklake_file_partition_value", "ducklake_partition_info", "ducklake_delete_file", "ducklake_metadata", "ducklake_column", "ducklake_file_column_stats"} {
-		exec(`CREATE VIEW ` + otherSchema + `.` + table + ` AS SELECT * FROM ` + schema + `.` + table)
+		exec(`CREATE TABLE ` + otherSchema + `.` + table + ` AS SELECT * FROM ` + schema + `.` + table)
 	}
+	// Only the second project has pending event files. The first project's
+	// attached-delete fallback and empty plan must stay project-scoped.
+	exec(`UPDATE `+otherSchema+`.ducklake_data_file SET end_snapshot=NULL,file_size_bytes=$1 WHERE data_file_id=112`, hostedCompactionSmallBytes)
 	claims := []hostedGroupedCompactionClaim{
 		{nativeCleanupAttempt: nativeCleanupAttempt{ProjectID: key.ProjectID}, catalogID: catalog.CatalogID, sweep: at},
 		{nativeCleanupAttempt: nativeCleanupAttempt{ProjectID: "other"}, catalogID: other, sweep: at.Add(time.Hour)},
@@ -299,6 +395,9 @@ WHERE data_file_id=282 AND partition_key_index=1`)
 	}
 	if !inventories[0].native.Valid || !inventories[0].native.Bool || inventories[1].native.Valid {
 		t.Fatalf("native gating: %+v", inventories)
+	}
+	if len(inventories[0].unit.fileIDs) != 0 || inventories[1].unit.tier != 3 || !slices.Equal(inventories[1].unit.fileIDs, []int64{112}) {
+		t.Fatalf("project scopes crossed: %+v", inventories)
 	}
 	exec(`DROP SCHEMA ` + otherSchema + ` CASCADE`)
 	if got := registry.prefetchHostedCompaction(ctx, claims, at); got != nil {
