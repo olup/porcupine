@@ -14,7 +14,8 @@ The generated file groups settings by purpose. Keep existing generated secrets w
 
 | Section | Common keys and purpose |
 | --- | --- |
-| Top level | `profile`, `listen`, `bootstrap_token`, `allowed_origins`, `trusted_proxies`, `geoip_database` |
+| Top level | `profile`, `roles` ([hosted roles](#hosted-background-job-roles)), `listen`, `bootstrap_token`, `allowed_origins`, `trusted_proxies`, `geoip_database` |
+| `jobs` | `kinds`, `concurrency`, `memory_mb`: hosted compaction runner settings. [Hosted roles](#hosted-background-job-roles) |
 | `metrics` | `enabled`, `listen`: private Prometheus listener. Requires a checkout with [operator monitoring](observability.md). |
 | `acceptance` | `mode` confirms the acknowledgment policy. Standalone defaults to `"durable"`. Hosted requires explicit `"durable"` or `"buffered"` and supports `flush_interval` (30s durable or 2s buffered) and `flush_concurrency` (8 per worker). Hosted durable with the direct writer can opt in to `adaptive_flush` (default false), which shortens the timer when the worker has spare capacity. [Hosted flush settings](shared-deployment.md#tune-the-hosted-flush-timer). Hosted can also set [`live_writer` and `live_dedup_window`](shared-deployment.md#choose-the-hosted-live-writer). |
 | `storage` | `journal`, `control`, `ducklake`: standalone paths. Hosted durable admission requires a private persistent `journal` path per worker. Hosted also accepts a disposable `ducklake` path. |
@@ -47,9 +48,9 @@ In standalone the generated control path is the journal path plus `.control`. Se
 
 The hosted server supports three roles: `capture`, `query`, and `jobs`. By default all three are enabled. Set `PORCUPINE_ROLES` to a comma-separated list or pass `--roles` to `porcupine serve`. A hosted worker that leaves compaction to other processes uses `porcupine serve --roles capture,query`.
 
-A dedicated runner uses `porcupine serve --roles jobs`. It shares the worker's PostgreSQL database and analytical S3 configuration, but does not receive capture or query traffic. The server binary also provides `porcupine job run --kinds compact --until-idle` for a runner that exits when no unit is claimable. Only `compact` is supported in this phase.
+A dedicated runner uses `porcupine serve --roles jobs`. It shares the worker's PostgreSQL database and analytical S3 configuration, has no HTTP listener, and does not open a live journal. The **server binary** (not the standalone API CLI) also provides `porcupine job run --kinds compact --until-idle` for a runner that exits when no unit is currently claimable; later eligible units, delayed retries, or other runners may still have work. Only `compact` is supported in this release. Imports, exports and history cleanup retain their existing execution paths.
 
-When capture and jobs share a server, the server starts a separate process of the same binary for compaction. The child uses lower CPU priority and its own memory budget. It stops claiming jobs when capture reports pressure. The parent restarts the child after an unexpected exit. Use dedicated runners if the compaction backlog grows.
+When serving roles and jobs share a server, the server starts a separate process of the same binary for compaction. The child uses lower CPU priority and its own memory budget. It pauses new claims under capture or resource pressure. The parent restarts the child after an unexpected exit. Keep this default unless you have sized and verified a separate pool: the measured dedicated configuration matched capture but failed the file-growth gate. See [runner placement and sizing](shared-deployment.md#place-and-size-compaction-runners).
 
 | JSON key | Environment variable | Default |
 | --- | --- | --- |
@@ -58,9 +59,9 @@ When capture and jobs share a server, the server starts a separate process of th
 | `jobs.concurrency` | `PORCUPINE_JOB_CONCURRENCY` | `1` (1–16 units per runner) |
 | `jobs.memory_mb` | `PORCUPINE_JOB_MEMORY_MB` | Derived from the worker's memory budget (192–512 MiB; accepted range 192–32768 MiB) |
 
-The JSON `roles` and `jobs.kinds` fields are arrays of strings. Environment variables use comma-separated lists. The memory setting bounds the colocated child, not the dedicated runner.
+The JSON `roles` and `jobs.kinds` fields are arrays of strings. Environment variables use comma-separated lists. The memory setting bounds the colocated child, not the dedicated runner. Set the dedicated process's container or cgroup memory limit separately. Concurrency is per runner, not per fleet; increasing it adds parallel work, not a guaranteed increase in completed units.
 
-Standalone mode continues to run its existing in-process maintenance. Split roles and the job runner require the hosted profile.
+Standalone mode continues to run its existing in-process maintenance. Split roles and the job runner require the hosted profile. A hosted process without the capture role does not need a live journal. Keep the original durable journal attached to each capture worker on restart. Changing role placement does not change the acknowledgment mode.
 
 An instance administrator can inspect the queue with `porcupine get-job-backlog` (the `GET /api/v1/jobs/backlog` operator operation). The response includes pending and running units by kind, the age of the oldest pending unit, and the active file count per project. The response also lists live worker incarnations and their roles. [Private metrics](observability.md#hosted-background-jobs) expose queue and file counts sampled once per minute. Their sample timestamps indicate staleness.
 

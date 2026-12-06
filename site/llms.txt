@@ -7,7 +7,7 @@ The running instance's contracts are authoritative. Send credentials and events 
 ## Connect
 
 - Person using an agent: connect the MCP client to `INSTANCE_ORIGIN/mcp` and complete OAuth with S256 PKCE. An administrator invites the email once; the person requests an email verification code when connecting a tool. Configured OIDC is another sign-in option.
-- Person using the CLI: install the version matching the server ([current release](https://github.com/olup/porcupine/releases/tag/v0.37.0)), set `PORCUPINE_URL` to the instance origin, then run `porcupine login`.
+- Person using the CLI: install the version matching the server ([current release](https://github.com/olup/porcupine/releases/tag/v0.38.0)), set `PORCUPINE_URL` to the instance origin, then run `porcupine login`.
 - Backend or shared agent: use a scoped service credential from private configuration. API and MCP credentials have separate audiences. Never put keys, codes, or token responses in prompts, logs, or URLs.
 
 [Connect tools](https://olup.github.io/porcupine/docs/connect-tools.md) · [Access](https://olup.github.io/porcupine/docs/access.md)
@@ -57,6 +57,6 @@ Use `list-error-groups` to find a fingerprint, `get-error-group` for its time di
 
 ## Deploy
 
-Use the [quickstart](https://github.com/olup/porcupine#quickstart) for a local instance or [hosting](https://olup.github.io/porcupine/docs/hosting.md) for HTTPS and persistent storage. For replaceable workers, follow the [hosted setup and recovery runbook](https://olup.github.io/porcupine/docs/reference/shared-deployment.md). Read the running instance's input contract for its acknowledgment mode. See [storage and acknowledgment by profile](https://olup.github.io/porcupine/docs/storage.md#deployment-profiles).
+Use the [quickstart](https://github.com/olup/porcupine#quickstart) for a local instance or [hosting](https://olup.github.io/porcupine/docs/hosting.md) for HTTPS and persistent storage. For replaceable workers, follow the [hosted setup and recovery runbook](https://olup.github.io/porcupine/docs/reference/shared-deployment.md). Hosted compaction runs in a supervised child by default. An instance administrator can use `porcupine get-job-backlog` to inspect leased units, file counts, and worker roles. See [runner placement and sizing](https://olup.github.io/porcupine/docs/reference/shared-deployment.md#place-and-size-compaction-runners) before separating jobs from the serving workers. Read the running instance's input contract for its acknowledgment mode. See [storage and acknowledgment by profile](https://olup.github.io/porcupine/docs/storage.md#deployment-profiles).
 
 Fetch `/openapi.json` for HTTP contracts. On 401, check expiry and audience. On 403, check project grants and permissions. On 429 or 503, check limits or storage availability. Honor Retry-After and use bounded retries with stable IDs.

@@ -30,6 +30,27 @@ The hosted profile runs replaceable Porcupine workers behind an ingress. Postgre
 3. Configure the listener, public HTTPS ingress, and authentication. Apply gateway rate limits using verified tenant or credential identity. [Server settings](configuration.md) · [Access setup](../access.md)
 4. Run `porcupine config check --config porcupine.json`, then start each worker with `porcupine --config porcupine.json`. Exercise [PostgreSQL and S3 recovery](#recovery-and-retention) and [verify readiness and delivery](instance-status.md#verify-delivery-before-routing-traffic) before routing traffic.
 
+## Place and size compaction runners
+
+The default server configuration enables all three roles (`capture,query,jobs`). The serving process accepts events and handles interactive requests; a supervised lower-priority child runs compaction with a separate memory budget and stops claiming new units under pressure. This placement needs no extra deployment service. Standalone mode keeps its in-process maintenance.
+
+For a separately supervised hosted pool, use the same server binary and private hosted configuration, pointing to the same PostgreSQL control and catalog metadata and analytical S3 storage:
+
+```sh
+porcupine --config worker.json serve --roles capture,query
+porcupine --config runner.json serve --roles jobs
+```
+
+Run these as separate supervised processes. Only serving processes belong in the ingress origin pool. A jobs-only runner has no HTTP or metrics listener; monitor process health at the supervisor and shared backlog and file counts from a metrics-enabled serving worker. It uses disposable scratch space, not a durable capture journal. Preserve the private journal volume of every durable capture worker. Do not copy live journal files into the job pool. You can also run `porcupine --config runner.json job run --kinds compact --until-idle` for a bounded batch of currently claimable work; this is not a promise the queue will stay empty.
+
+Only compaction uses this queue. Imports, exports, history cleanup and other server tasks retain their existing execution paths. The scheduler runs independently of train publication. Keep at least one jobs runner available, or arrange an external supervisor to launch runners as work becomes eligible. No built-in autoscaler is required or provided.
+
+Set `jobs.concurrency` (`PORCUPINE_JOB_CONCURRENCY`) per runner. It defaults to one unit slot and accepts 1–16. Set `jobs.memory_mb` for colocated children; dedicated runners use their own process resource limits. [Role settings](configuration.md#hosted-background-job-roles)
+
+**Keep colocated jobs as the default.** A single Bench C placement comparison measured three machines capped at 2 vCPU and 2 GiB each, four unit slots per runner, 100 loaded projects and 2,000 offered events/s for twenty minutes. Three colocated workers passed the final-ten-minute file slope gate (−85.25 loaded active event files/min); two capture/query workers plus one jobs-only runner failed it (+61.62/min). Both reached 99.995375% acknowledgment by cutoff. Dedicated lowered total PostgreSQL traffic (25.648 vs 38.179 statements/s), but file growth continued. The test replaced one colocated worker with a dedicated runner; it did not measure adding a runner or a dedicated sizing curve. Both arms grew active file inventories over the full twenty minutes. These results do not establish steady-state compaction capacity.
+
+Before using a dedicated pool, measure the oldest pending age, loaded-project active file trend, capture acknowledgment, query latency and PostgreSQL load over representative sustained traffic, including period boundaries and quiet backlogs. Scale the pool and its resources against those observations; a single runner sized like a capture worker is not a proven replacement for three colocated runners. Verify that capture still meets your service objective. Use [operator backlog](instance-status.md#hosted-job-backlog) and [private metrics](observability.md#hosted-background-jobs), and see the [benchmark](../design/background-jobs.md#integrated-phase-1-and-2-bench-c) for the observed limits.
+
 ## Route several workers
 
 Use project affinity in your ingress when it can resolve the canonical project ID. Porcupine does not include a project-aware router. [Routing design](../design/hosted-architecture.md#routing-several-workers)
@@ -50,7 +71,7 @@ If you decode capture bodies to find routing credentials, support the original t
 
 To avoid decoding bodies, expose project-specific hostnames at the ingress, or project-specific path prefixes for clients that support them. Map each to a canonical project ID for routing and strip any added path prefix before forwarding to Porcupine. SDKs can keep their existing credential fields, body formats, and capture routes. Treat the hostname or prefix only as a routing hint. The receiving worker must still authorize the project from the credentials.
 
-Rank workers by rendezvous hashing over the project ID and a stable worker identity. Use that ranking for both capture and queries. Skip workers that fail `/readyz` or reach your ingress in-flight limit, and choose the next-ranked eligible worker before forwarding the request. The ingress can also use recent, bounded admission pressure signals to skip a worker for new requests. Set separate capture and query concurrency limits at the ingress to protect capture capacity. If you cannot resolve affinity, use ordinary load balancing across eligible workers and let the receiving worker validate the request.
+Exclude jobs-only runners and route capture and query requests only to workers with the respective serving roles. Rank eligible workers by rendezvous hashing over the project ID and a stable worker identity. Use that ranking for both capture and queries. Skip workers that fail `/readyz` or reach your ingress in-flight limit, and choose the next-ranked eligible worker before forwarding the request. The ingress can also use recent, bounded admission pressure signals to skip a worker for new requests. Set separate capture and query concurrency limits at the ingress to protect capture capacity. If you cannot resolve affinity, use ordinary load balancing across eligible workers and let the receiving worker validate the request.
 
 For forwarded capture, permit a bounded failover attempt only for a verified rejection before admission. Current implementation examples are HTTP 503 with `Retry-After: 1` and an exact JSON `error` value of `temporarily_unavailable`, `buffer is full`, `buffer is unavailable or draining`, or `project buffer is retrying a flush`. The first comes from the pre-handler concurrency guard. The others are buffer checks before accepting the request. These message strings are not a stable API contract. Verify the rejection behavior against the deployed server version before depending on it. If no eligible worker remains, return the refusal and its retry delay. Do not loop across a saturated fleet. Disable generic automatic POST retries for timeouts, connection resets, journal errors, and other 503 responses. An interrupted response does not prove that admission failed. Producers should preserve native `message_id`, PostHog `uuid`, or Segment `messageId` on retries. [Live admission and stable IDs](native-and-segment-ingestion.md#receipts-and-logical-sources)
 
@@ -193,7 +214,7 @@ With the Parquet cache enabled, hosted interactive engines use one asynchronous 
 
 Remove the worker from the ingress before planned shutdown. Allow ten seconds for HTTP shutdown, 30 seconds for the buffer drain, and time for cleanup. The worker waits up to five more seconds for canceled analytics and maintenance after draining. In-flight flushes and other jobs can extend shutdown. Inspect the worker's shutdown result. If the drain fails in durable mode, restart with the same journal. In buffered mode, use stable producer IDs to retry interrupted writes and verify which acknowledged events reached DuckLake.
 
-For a fleet-wide upgrade, pause producers, wait for expected events to become queryable, then drain every worker. [Upgrade procedure](../hosting.md#upgrade)
+For a fleet-wide upgrade, pause producers, wait for expected events to become queryable, then drain every serving worker. Stop their colocated children and all dedicated job runners before taking a recovery point. Interrupted compaction units recover through their leases; there is no requirement to wait for the entire compaction backlog to reach zero. [Upgrade procedure](../hosting.md#upgrade)
 
 ## Hosted budgets {#shared-budgets}
 

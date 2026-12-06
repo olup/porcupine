@@ -1,6 +1,6 @@
 # Host Porcupine
 
-Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.37.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
+Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.38.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
 
 <a id="choose-a-storage-mode"></a>
 
@@ -8,7 +8,7 @@ Start a new instance with the [quickstart](../README.md#quickstart) and install 
 
 - For a laptop, start with the [local quickstart](../README.md#local-setup).
 - For a standalone VM, configure [HTTPS and persistent storage](#one-vm). To store analytical files in S3, start with the [S3 profile](#one-vm-with-analytical-s3).
-- For replaceable workers behind an ingress, follow the [hosted setup and recovery runbook](reference/shared-deployment.md#configuration).
+- For replaceable workers behind an ingress, follow the [hosted setup and recovery runbook](reference/shared-deployment.md#configuration) and [compaction runner sizing](reference/shared-deployment.md#place-and-size-compaction-runners).
 
 See [storage and acknowledgment by profile](storage.md#deployment-profiles) and [offline image loading](reference/hosting-options.md#load-an-image-without-registry-access).
 
@@ -63,6 +63,38 @@ Review [persistent storage and memory settings](reference/hosting-options.md#per
 ## Upgrade
 
 Follow the steps for your installed version.
+
+### Upgrade from v0.37.0
+
+Hosted compaction now runs as leased background jobs. The default hosted deployment keeps capture and queries in the serving process and starts a supervised compaction child. Imports, exports and history cleanup retain their existing execution paths. Review the [role settings](reference/configuration.md#hosted-background-job-roles) and [runner placement and sizing](reference/shared-deployment.md#place-and-size-compaction-runners) before splitting the fleet. No role changes are required for an existing deployment.
+
+Hosted startup advances the PostgreSQL control schema from 40 to 45 and the PostgreSQL native registry from 16 to 23:
+
+| Schema | Migration | Change |
+| --- | --- | --- |
+| Control | 41 | Durable job units, leases, deletion fence and worker role registration |
+| Control | 42 | Atomic compaction claim and upload reservation |
+| Control | 43 | Refresh the queued group at the claim snapshot |
+| Control | 44 | Record bounded native fallback reasons |
+| Control | 45 | Claim period-bounded compaction groups |
+| Native registry | 17 | Job scheduler and initial enqueue functions |
+| Native registry | 18 | Attempt-specific upload ledger ownership and prefixes |
+| Native registry | 19 | Atomic direct multi-file commit and job completion |
+| Native registry | 20 | Independent scheduler, replacing publication-triggered enqueueing |
+| Native registry | 21 | Faster scheduling of eligible idle projects |
+| Native registry | 22 | Restore the sixteen-file threshold and prioritize eligible direct groups over native continuations |
+| Native registry | 23 | Period-aware scheduler and absolute promotion deadlines |
+
+Standalone SQLite control, journal and native registry schemas, hosted worker journals, and the public SQL contract are unchanged. Standalone instances retain in-process maintenance and can restart on the new image.
+
+Use a fleet-wide stop and restart. Do not mix versions: v0.37.0 refuses the newer PostgreSQL schemas and must not run its old compaction loop alongside the new jobs queue.
+
+1. Pause producers and other mutations, including new import and export submissions. Wait for expected events to become queryable, remove all workers from ingress, and drain them. Verify delivery and resolve any drain or recovery errors. Record unfinished import and export progress. [Drain a worker](reference/shared-deployment.md#drain-a-worker)
+2. Stop every v0.37.0 process. Take a complete pre-upgrade recovery point covering PostgreSQL control and DuckLake metadata, the referenced S3 objects (including job sources and results), and the persistent journals of all durable capture workers. Keep the v0.37.0 image and private configuration, including credentials and keys. [Hosted recovery](reference/shared-deployment.md#recovery-and-retention)
+3. Run `porcupine config check` with the new image and start one v0.38.0 worker using the existing storage and its original durable journal volume. Wait for readiness. In the hosted database, confirm that `SELECT value FROM metadata WHERE key='schema_version';` returns 45 and `SELECT version FROM pc_native_registry_version WHERE id=1;` returns 23. Start the remaining workers on v0.38.0 with their original journals. Include the default colocated jobs role unless a dedicated pool has been sized and verified for the workload.
+4. Update the CLI. Verify ingestion, SQL visibility on every capture/query worker, progress of unfinished imports and exports, and compaction queue and file trends with `porcupine get-job-backlog`. Resume traffic only after the delivery and recovery checks pass. [Verify delivery](reference/instance-status.md#verify-delivery-before-routing-traffic) · [Job backlog](reference/instance-status.md#hosted-job-backlog)
+
+To return to v0.37.0 in hosted mode, pause producers and mutations, drain the capture workers, stop the entire v0.38.0 fleet including dedicated runners and colocated children, and preserve the newer recovery state for reconciliation. Restore the complete pre-upgrade recovery point, including PostgreSQL, the referenced S3 object versions and matching copies of all durable worker journals. Restart using the retained v0.37.0 image and configuration; do not downgrade either schema in place. Reconcile writes, imports, exports, credential revocations, deletions and other mutations after the recovery point before restoring traffic. A database restore alone does not restore journals or object versions, and committed work after the recovery point is not automatically recovered. [Restore PostgreSQL and S3 together](reference/shared-deployment.md#restore-postgresql-and-s3-together)
 
 ### Upgrade from v0.36.0
 

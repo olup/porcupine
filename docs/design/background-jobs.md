@@ -1,6 +1,6 @@
 # Background work as jobs: compaction by period, imports and exports
 
-Status: proposed design, not a released API. Written on 5 December 2026 against `31ff396` (v0.32.0 plus #251). Measurements come from the OVH load-test bench and apply to the revisions tested.
+Status: the hosted compaction queue and optional roles are implemented in v0.38.0; the other phases below describe proposals or separately implemented features, not the released job API. Written on 5 December 2026 against `31ff396` (v0.32.0 plus #251). Measurements come from the OVH load-test bench and apply to the revisions tested. See the [configuration reference](../reference/configuration.md#hosted-background-job-roles) and [runner placement guide](../reference/shared-deployment.md#place-and-size-compaction-runners) for the released behavior.
 
 ## Phase 1 implementation status
 
@@ -81,7 +81,7 @@ Dedicated matched capture and reduced PostgreSQL load but missed the file
 gate. Both runs grew their file inventories over the full 20 minutes, so even
 the colocated result is not proof of indefinitely stable file counts. The last
 ten minutes are also sensitive to batch eligibility and period closures.
-The PR remains draft because the dedicated file gate failed.
+The dedicated file gate failed. Colocated remains the recommended default; dedicated runners are supported but require workload-specific sizing and validation.
 
 A single five-minute q2 run on colocated, after another verified reset and
 with 2,000 offered events/s, acknowledged 599,920 of 600,000 by cutoff
@@ -94,6 +94,8 @@ The shorter run is not a ten-minute file-growth gate.
 See the [configuration reference](../reference/configuration.md#hosted-background-job-roles) for the implemented operator settings.
 
 ## Decision in one paragraph
+
+The following sections describe the target design beyond the implemented scope above.
 
 The hosted worker keeps three duties: capture, publication trains and interactive queries. Everything else that reads or rewrites large amounts of data runs as **jobs**: compaction, imports, asynchronous exports, layout backfills and object cleanup. A job is the same `porcupine` binary started with a job subcommand. It claims one small, resumable unit from PostgreSQL, prepares its output without holding any project lock, and installs it with an optimistic commit: the existing project write fence is taken only once the data is ready, for a short validation of what changed and the catalog commit. Compaction works per **project and time period**, so data on S3 ends up in time-bounded, sorted, typed files, in the spirit of ClickHouse's MergeTree, Druid segments and Cassandra's time-window compaction, written in Go around DuckDB. Roles are optional: by default one process runs everything, which suits a small node; jobs can also run on separate runners started by any orchestrator.
 
