@@ -52,8 +52,8 @@ func TestLinuxExportChildResumesBeforeShutdown(t *testing.T) {
 		}
 		return err
 	})
-	if result == nil || !stopped || !resumed || !pipe.closed {
-		t.Fatalf("expected shutdown of resumed process: err=%v stopped=%v resumed=%v closed=%v", result, stopped, resumed, pipe.closed)
+	if result == nil || !stopped || !resumed || !pipe.Closed() {
+		t.Fatalf("expected shutdown of resumed process: err=%v stopped=%v resumed=%v closed=%v", result, stopped, resumed, pipe.Closed())
 	}
 	exit, ok := result.(*exec.ExitError)
 	if !ok {

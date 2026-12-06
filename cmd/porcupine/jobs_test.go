@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -217,13 +219,34 @@ func TestColocatedExportDutyCycle(t *testing.T) {
 }
 
 type childControlPipe struct {
-	bytes.Buffer
+	mu     sync.Mutex
+	buffer bytes.Buffer
 	closed bool
 }
 
+func (p *childControlPipe) Write(data []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.buffer.Write(data)
+}
+
+func (p *childControlPipe) Bytes() []byte {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return bytes.Clone(p.buffer.Bytes())
+}
+
 func (p *childControlPipe) Close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.closed = true
 	return nil
+}
+
+func (p *childControlPipe) Closed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.closed
 }
 
 func TestColocatedChildControlPressureAndShutdown(t *testing.T) {
@@ -235,11 +258,20 @@ func TestColocatedChildControlPressureAndShutdown(t *testing.T) {
 			done := make(chan error, 1)
 			result := make(chan error, 1)
 			pipe := &childControlPipe{}
+			var stateMu sync.Mutex
 			var paused bool
 			var stoppedAt time.Time
 			var stops, continues int
-			var pressured = true
+			var pressured atomic.Bool
+			pressured.Store(true)
+			snapshot := func() (bool, int, int) {
+				stateMu.Lock()
+				defer stateMu.Unlock()
+				return paused, stops, continues
+			}
 			signal := func(sig os.Signal) error {
+				stateMu.Lock()
+				defer stateMu.Unlock()
 				switch sig {
 				case syscall.SIGSTOP:
 					if paused || !throttle {
@@ -255,7 +287,7 @@ func TestColocatedChildControlPressureAndShutdown(t *testing.T) {
 					paused = false
 					continues++
 				case os.Interrupt:
-					if paused || !pipe.closed {
+					if paused || !pipe.Closed() {
 						t.Error("shutdown did not resume child and close pipe before interrupt")
 					}
 					done <- nil
@@ -267,10 +299,10 @@ func TestColocatedChildControlPressureAndShutdown(t *testing.T) {
 			}
 			go func() {
 				result <- controlJobChild(ctx, pipe, done, func() bool {
-					if paused {
+					if suspended, _, _ := snapshot(); suspended {
 						t.Error("child remained suspended across pressure read")
 					}
-					return pressured
+					return pressured.Load()
 				}, throttle, signal)
 			}()
 			time.Sleep(2500*time.Millisecond + time.Millisecond)
@@ -278,10 +310,10 @@ func TestColocatedChildControlPressureAndShutdown(t *testing.T) {
 			if !bytes.Equal(pipe.Bytes(), []byte{1}) {
 				t.Fatalf("pressure gate: %v", pipe.Bytes())
 			}
-			if throttle && stops == 0 {
+			if _, stops, _ := snapshot(); throttle && stops == 0 {
 				t.Fatal("sustained pressure never paced export")
 			}
-			pressured = false
+			pressured.Store(false)
 			time.Sleep(251 * time.Millisecond)
 			synctest.Wait()
 			if !bytes.Equal(pipe.Bytes(), []byte{1, 0}) {
@@ -289,26 +321,26 @@ func TestColocatedChildControlPressureAndShutdown(t *testing.T) {
 			}
 			time.Sleep(4 * time.Second)
 			synctest.Wait()
-			if paused || stops != continues {
+			quietPaused, quietStops, quietContinues := snapshot()
+			if quietPaused || quietStops != quietContinues {
 				t.Fatal("quiet child remained suspended")
 			}
-			quietStops := stops
 			time.Sleep(time.Second)
 			synctest.Wait()
-			if stops != quietStops {
+			if _, stops, _ := snapshot(); stops != quietStops {
 				t.Fatal("clear pressure did not restore full speed")
 			}
-			pressured = true
+			pressured.Store(true)
 			time.Sleep(202 * time.Millisecond)
 			synctest.Wait()
-			if throttle && !paused {
+			if suspended, _, _ := snapshot(); throttle && !suspended {
 				t.Fatal("test must cancel a suspended export")
 			}
 			cancel()
 			if err := <-result; err != nil {
 				t.Fatal(err)
 			}
-			if paused || stops != continues {
+			if suspended, stops, continues := snapshot(); suspended || stops != continues {
 				t.Fatal("shutdown left a suspended child")
 			}
 		})
