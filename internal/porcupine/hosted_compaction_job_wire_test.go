@@ -64,6 +64,11 @@ func TestDuckLakeS3SharedPostgresCompactionJobWireBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
+	// The automatically started scheduler may already have reserved its next
+	// source-wide tick. Make the stopped fixture's explicit pass due.
+	if _, err := s.control.ExecContext(ctx, `UPDATE pc_native_job_scheduler SET next_run=$1 WHERE source_id=$2`, now, source); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.control.ExecContext(ctx, `UPDATE pc_native_compaction SET next_attempt=$1,sweep_after=$2,native_pending=true WHERE project_id=$3`, now.UnixMilli(), now.Add(time.Hour).UnixMilli(), project); err != nil {
 		t.Fatal(err)
 	}
