@@ -89,6 +89,7 @@ ALTER TABLE pc_native_hosted_proofs ADD CONSTRAINT pc_native_hosted_proofs_evide
 	hostedCompactionSchedulerPeriodRegistryStep,
 	`ALTER TABLE pc_native_cleanup ADD COLUMN waiting_reason text NOT NULL DEFAULT ''
 CHECK(waiting_reason IN ('','recovery floor not configured','recovery floor older than inventory','cleanup grace not elapsed','recovery floor unavailable or invalid','cleanup policy invalid'));`,
+	nativeRegistryDirectLiveUUIDKey,
 }
 
 // Prepared import attempts do not own a project writer fence. Only the
@@ -204,6 +205,36 @@ DROP TABLE pc_native_direct_live_uuids_old;
 ALTER TABLE pc_native_direct_live_uuids ADD PRIMARY KEY(scope_id,uuid);
 CREATE INDEX pc_native_direct_live_uuids_age ON pc_native_direct_live_uuids(scope_id,admitted_at);`
 
+// Keep the SQL and Go encoders in sync. Inline the expression into the
+// migration rather than invoking a SQL function for every existing row.
+const nativeRegistryLiveUUIDKeyExpression = `CASE
+  WHEN octet_length(raw)=36 AND encode(raw,'escape') COLLATE "C" ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+   THEN decode('01'||replace(encode(raw,'escape'),'-',''),'hex')
+  WHEN octet_length(raw)=148 AND encode(raw,'escape') COLLATE "C" ~ '^porcupine-ingest-v1:[0-9a-f]{128}$'
+   THEN decode('02'||substr(encode(raw,'escape'),21),'hex')
+  WHEN octet_length(raw)=155 AND encode(raw,'escape') COLLATE "C" ~ '^porcupine-import-person-v1:[0-9a-f]{128}$'
+   THEN decode('03'||substr(encode(raw,'escape'),28),'hex')
+  ELSE decode('00','hex')||raw END`
+
+// Rebuild the table and both indexes once, preserving every UUID and arrival.
+// The codec is lossless: only exact lowercase canonical values are packed and
+// everything else, including arbitrary byte strings, carries a raw tag.
+const nativeRegistryDirectLiveUUIDKey = `
+CREATE FUNCTION pc_native_live_uuid_key(raw bytea) RETURNS bytea
+LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
+ SELECT ` + nativeRegistryLiveUUIDKeyExpression + `
+$$;
+ALTER TABLE pc_native_direct_live_uuids RENAME TO pc_native_direct_live_uuids_old;
+CREATE TABLE pc_native_direct_live_uuids (
+ scope_id bigint NOT NULL, uuid_key bytea NOT NULL, admitted_at timestamptz NOT NULL);
+INSERT INTO pc_native_direct_live_uuids(scope_id,uuid_key,admitted_at)
+SELECT scope_id,` + nativeRegistryLiveUUIDKeyExpression + `,admitted_at
+FROM pc_native_direct_live_uuids_old AS old(scope_id,raw,admitted_at);
+DROP TABLE pc_native_direct_live_uuids_old;
+ALTER TABLE pc_native_direct_live_uuids ADD PRIMARY KEY(scope_id,uuid_key);
+CREATE INDEX pc_native_direct_live_uuids_age ON pc_native_direct_live_uuids(scope_id,admitted_at);
+ANALYZE pc_native_direct_live_uuids;`
+
 // Caller holds the domain initialization advisory lock. Catalog metadata can
 // use a different database from application control, so lake owns this runner.
 func migrateNativeRegistry(ctx context.Context, db *sql.DB) error {
@@ -212,6 +243,9 @@ func migrateNativeRegistry(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "SET LOCAL lock_timeout = '15s'"); err != nil {
+		return err
+	}
 	var versioned bool
 	if err := tx.QueryRowContext(ctx, `SELECT to_regclass('pc_native_registry_version') IS NOT NULL`).Scan(&versioned); err != nil {
 		return err

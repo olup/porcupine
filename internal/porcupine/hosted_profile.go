@@ -127,9 +127,14 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	if err := s.imports.validateImportSourceBindings(ctx); err != nil {
 		return nil, err
 	}
+	// A native registry migration can rewrite the full live UUID window.
+	// Give the control initialization after that migration a fresh deadline.
+	stop()
 	if err := s.initializeDuckLake(lakeConfig); err != nil {
 		return nil, err
 	}
+	ctx, stop = context.WithTimeout(context.Background(), 30*time.Second)
+	defer stop()
 	h.native = s.lake
 	s.queries.Bind(control, s.shared.workerID, time.Duration(max(0, s.lakeS3RequestTimeoutSeconds)+max(0, s.lakeMetadataTimeoutSeconds))*time.Second)
 	if err := s.initializeOAuthClients(ctx); err != nil {

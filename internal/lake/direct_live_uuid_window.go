@@ -15,8 +15,8 @@ const directLiveUUIDPruneLimit = 1024
 // Read expired matches too. Selection compares each input's arrival against
 // the window, and an expired match may need an upsert if pruning has not reached it.
 const directLiveUUIDWindowSQL = `SELECT i.snapshot_id,
- (SELECT json_object_agg(encode(u.uuid,'hex'),u.admitted_at) FROM pc_native_direct_live_uuids u
-  WHERE u.scope_id=i.scope_id AND u.uuid=ANY($4::bytea[])) AS matches
+ (SELECT json_object_agg(encode(u.uuid_key,'hex'),u.admitted_at) FROM pc_native_direct_live_uuids u
+  WHERE u.scope_id=i.scope_id AND u.uuid_key=ANY($4::bytea[])) AS matches
 FROM pc_native_direct_live_positions i WHERE i.source_id=$1 AND i.project_id=$2 AND i.stream_id=$3`
 
 type directLiveUUIDWindow struct {
@@ -27,7 +27,7 @@ type directLiveUUIDWindow struct {
 func directLiveInputUUIDs(inputs []LiveCommitInput) [][]byte {
 	uuids := make([][]byte, len(inputs))
 	for i, input := range inputs {
-		uuids[i] = []byte(input.Event.UUID)
+		uuids[i] = directLiveUUIDKey(input.Event.UUID)
 	}
 	return uuids
 }
@@ -48,7 +48,11 @@ func decodeDirectLiveUUIDWindow(snapshot sql.NullInt64, raw []byte) (directLiveU
 			if err != nil {
 				return window, err
 			}
-			window.known[string(uuid)] = admitted
+			value, err := directLiveUUIDFromKey(uuid)
+			if err != nil {
+				return window, err
+			}
+			window.known[value] = admitted
 		}
 	}
 	return window, nil
@@ -131,7 +135,7 @@ func directLiveMutationSQL(p *directPreparedLive, snapshot int64, mutation *dire
 			at = p.now
 		}
 		if !at.Before(cutoff) {
-			uuids = append(uuids, []byte(input.Event.UUID))
+			uuids = append(uuids, directLiveUUIDKey(input.Event.UUID))
 			admitted = append(admitted, at)
 		}
 	}
@@ -139,7 +143,7 @@ func directLiveMutationSQL(p *directPreparedLive, snapshot int64, mutation *dire
 	if !p.uuidInsertOnly {
 		incoming = `SELECT scope_id,uuid,max(admitted_at) FROM position
  CROSS JOIN unnest($6::bytea[],$7::timestamptz[]) AS incoming(uuid,admitted_at) GROUP BY scope_id,uuid
- ON CONFLICT(scope_id,uuid) DO UPDATE SET admitted_at=excluded.admitted_at
+ ON CONFLICT(scope_id,uuid_key) DO UPDATE SET admitted_at=excluded.admitted_at
  WHERE pc_native_direct_live_uuids.admitted_at<excluded.admitted_at`
 	}
 	limit := 0
@@ -184,10 +188,10 @@ func directLiveIndexCTEs(incoming, guard string) string {
  DELETE FROM pc_native_direct_live_uuids u
  WHERE u.ctid=ANY(ARRAY(
   SELECT ctid FROM pc_native_direct_live_uuids
-  WHERE scope_id=(SELECT scope_id FROM position) AND admitted_at<$8 AND uuid<>ALL($6::bytea[]) ORDER BY admitted_at LIMIT $9
+  WHERE scope_id=(SELECT scope_id FROM position) AND admitted_at<$8 AND uuid_key<>ALL($6::bytea[]) ORDER BY admitted_at LIMIT $9
  )) AND u.scope_id=(SELECT scope_id FROM position) AND u.admitted_at<$8
 ), indexed AS (
- INSERT INTO pc_native_direct_live_uuids(scope_id,uuid,admitted_at)
+ INSERT INTO pc_native_direct_live_uuids(scope_id,uuid_key,admitted_at)
  ` + incoming + `
 ), receipt AS (
  INSERT INTO pc_native_direct_live_duplicates(source_id,project_id,stream_id,batch_id,fingerprint)

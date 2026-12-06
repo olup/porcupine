@@ -1,6 +1,7 @@
 package lake
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -30,8 +31,8 @@ VALUES('source','one','stream',17,172800000000000),('source','two','stream',17,1
 	}
 	// Neither a large same-scope live window nor expired rows in peer scopes
 	// should cause the outer DELETE or the candidate lookup to scan the catalog.
-	if _, err := db.ExecContext(ctx, `INSERT INTO pc_native_direct_live_uuids(scope_id,uuid,admitted_at)
-SELECT scope_id,convert_to(g::text,'UTF8'),
+	if _, err := db.ExecContext(ctx, `INSERT INTO pc_native_direct_live_uuids(scope_id,uuid_key,admitted_at)
+SELECT scope_id,pc_native_live_uuid_key(convert_to(g::text,'UTF8')),
  CASE WHEN project_id='one' THEN $1::timestamptz ELSE $2::timestamptz END
 FROM pc_native_direct_live_positions CROSS JOIN generate_series(1,20000) g`, now, cutoff.Add(-time.Hour)); err != nil {
 		t.Fatal(err)
@@ -54,7 +55,7 @@ FROM pc_native_direct_live_positions CROSS JOIN generate_series(1,20000) g`, now
  (SELECT count(*) FROM pc_native_direct_live_uuids u JOIN pc_native_direct_live_positions p USING(scope_id)
   WHERE project_id='one' AND admitted_at<$1),
  (SELECT count(*) FROM pc_native_direct_live_uuids u JOIN pc_native_direct_live_positions p USING(scope_id)
-  WHERE project_id='one' AND uuid=convert_to('refresh','UTF8') AND admitted_at=$2),
+  WHERE project_id='one' AND uuid_key=pc_native_live_uuid_key(convert_to('refresh','UTF8')) AND admitted_at=$2),
  (SELECT count(*) FROM pc_native_direct_live_uuids u JOIN pc_native_direct_live_positions p USING(scope_id)
   WHERE project_id='two' AND admitted_at<$1)`, cutoff, now).Scan(&expired, &recent, &peer); err != nil {
 			t.Fatal(err)
@@ -81,10 +82,10 @@ FROM pc_native_direct_live_positions CROSS JOIN generate_series(1,20000) g`, now
 	// When the selected scope also has a substantial expiry backlog, work
 	// must stay bounded and the live statement must not delete its refreshed UUID.
 	const expired = 4097
-	if _, err := db.ExecContext(ctx, `INSERT INTO pc_native_direct_live_uuids(scope_id,uuid,admitted_at)
-SELECT scope_id,convert_to('expired-'||g,'UTF8'),$1::timestamptz
+	if _, err := db.ExecContext(ctx, `INSERT INTO pc_native_direct_live_uuids(scope_id,uuid_key,admitted_at)
+SELECT scope_id,pc_native_live_uuid_key(convert_to('expired-'||g,'UTF8')),$1::timestamptz
 FROM pc_native_direct_live_positions CROSS JOIN generate_series(1,4096) g WHERE project_id='one'
-UNION ALL SELECT scope_id,convert_to('refresh','UTF8'),$2::timestamptz
+UNION ALL SELECT scope_id,pc_native_live_uuid_key(convert_to('refresh','UTF8')),$2::timestamptz
 FROM pc_native_direct_live_positions WHERE project_id='one'`, cutoff.Add(-time.Hour), cutoff.Add(-2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
@@ -315,6 +316,74 @@ INSERT INTO pc_native_direct_live_duplicates VALUES('source','one','stream','bat
 		if err != nil || found != (i == 0) || found && fingerprint != "fingerprint" {
 			t.Fatalf("migrated project %s receipt: fingerprint=%q, found=%v, err=%v", project, fingerprint, found, err)
 		}
+	}
+}
+
+func TestSharedNativeDirectLiveUUIDKeyUpgrade(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db, _ := registryTestDB(t)
+	// Apply the immediate predecessor of the compact-key migration.
+	version := len(nativeRegistrySteps) - 1
+	for _, step := range nativeRegistrySteps[:version] {
+		if _, err := db.ExecContext(ctx, step); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO pc_native_registry_version VALUES(1,$1)`, version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO pc_native_sources(source_id,fingerprint) VALUES('source','binding');
+INSERT INTO pc_native_projects(source_id,project_id,catalog_id) VALUES('source','one','catalog-one'),('source','two','catalog-two');
+INSERT INTO pc_native_direct_live_positions(source_id,project_id,stream_id,snapshot_id,retention_ns)
+VALUES('source','one','stream',17,172800000000000),('source','two','stream',18,172800000000000)`); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 2, 14, 0, 0, 0, time.UTC)
+	values := directLiveUUIDKeyCases()
+	inputs := make([]LiveCommitInput, len(values))
+	for i, value := range values {
+		inputs[i].Event.UUID = value
+		if _, err := db.ExecContext(ctx, `INSERT INTO pc_native_direct_live_uuids(scope_id,uuid,admitted_at)
+SELECT scope_id,$1,$2::timestamptz + CASE project_id WHEN 'one' THEN interval '0' ELSE interval '1 hour' END
+FROM pc_native_direct_live_positions`, []byte(value), at.Add(time.Duration(i)*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := migrateNativeRegistry(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range values {
+		var key []byte
+		if err := db.QueryRowContext(ctx, `SELECT pc_native_live_uuid_key($1)`, []byte(value)).Scan(&key); err != nil || !bytes.Equal(key, directLiveUUIDKey(value)) {
+			t.Fatalf("SQL and Go UUID key differ for %q: %x, %v", value, key, err)
+		}
+	}
+	for i, project := range []string{"one", "two"} {
+		scope := HostedProjectScope{Key: ProjectWriteKey{SourceID: "source", ProjectID: project}, StreamID: "stream"}
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot, known, err := loadDirectLiveUUIDsForTest(ctx, tx, scope, inputs)
+		tx.Rollback()
+		if err != nil || snapshot != 17+int64(i) || len(known) != len(values) {
+			t.Fatalf("migrated %s: snapshot=%d, UUID count=%d, error=%v", project, snapshot, len(known), err)
+		}
+		for j, value := range values {
+			want := at.Add(time.Duration(i)*time.Hour + time.Duration(j)*time.Second)
+			if !known[value].Equal(want) {
+				t.Fatalf("migrated %s UUID %q at %s, want %s", project, value, known[value], want)
+			}
+		}
+	}
+	// Re-initialization must not encode rows a second time.
+	if err := migrateNativeRegistry(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	var rows int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pc_native_direct_live_uuids`).Scan(&rows); err != nil || rows != 2*len(values) {
+		t.Fatalf("re-initialized UUID count %d, error=%v", rows, err)
 	}
 }
 

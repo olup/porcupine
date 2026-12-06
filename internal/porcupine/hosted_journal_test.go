@@ -276,7 +276,7 @@ coalesce(sum(live_events) FILTER (WHERE project_id=$2),0) FROM usage_rollups`, p
 		var indexed int
 		err := control.QueryRow(`SELECT count(*)
 FROM pc_native_direct_live_uuids u JOIN pc_native_direct_live_positions p USING (scope_id)
-WHERE p.project_id=$1 AND u.uuid=ANY($2::bytea[])`, project, uuids).Scan(&indexed)
+WHERE p.project_id=$1 AND u.uuid_key=ANY(ARRAY(SELECT pc_native_live_uuid_key(raw) FROM unnest($2::bytea[]) AS raw))`, project, uuids).Scan(&indexed)
 		if err != nil || indexed != len(uuids) {
 			t.Fatalf("direct writer indexed %d of %d replay UUIDs for %s: %v", indexed, len(uuids), project, err)
 		}

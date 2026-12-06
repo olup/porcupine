@@ -86,16 +86,20 @@ func (s *DuckLakeStore) initializeSharedNative(ctx context.Context) error {
 	}
 	s.SharedCatalog = db
 	db.SetMaxOpenConns(s.Config.MaxOpenProjects + 16)
-	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	finish, err := s.sharedNativeInitialization(bounded, "__registry__")
+	lockCtx, cancelLock := context.WithTimeout(ctx, 15*time.Second)
+	finish, err := s.sharedNativeInitialization(lockCtx, "__registry__")
+	cancelLock()
 	if err != nil {
 		return err
 	}
 	defer finish()
-	if err := migrateNativeRegistry(bounded, db); err != nil {
+	// Schema migrations can rewrite a large live UUID index. The registry lock
+	// wait is bounded separately from the migration itself.
+	if err := migrateNativeRegistry(ctx, db); err != nil {
 		return fmt.Errorf("shared analytical registry migration: %w", err)
 	}
+	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	c := s.Config.S3
 	digest := sha256.Sum256([]byte(c.Bucket + "\x00" + c.Prefix + "\x00" + c.Endpoint + "\x00" + c.Region))
 	fingerprint := hex.EncodeToString(digest[:])
