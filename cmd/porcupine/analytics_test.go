@@ -39,6 +39,23 @@ func TestAnalyticsConfiguration(t *testing.T) {
 			}
 		})
 	}
+	t.Run("restore floor environment override", func(t *testing.T) {
+		t.Setenv("PORCUPINE_PROFILE", "hosted")
+		t.Setenv("PORCUPINE_DUCKLAKE_RESTORE_FLOOR", "none")
+		t.Setenv("PORCUPINE_DUCKLAKE_RESTORE_FLOOR_FILE", "")
+		s := settings{"PORCUPINE_DUCKLAKE_RESTORE_FLOOR": "invalid"}
+		if err := validateEnvironment(); err != nil {
+			t.Fatal(err)
+		}
+		lake, err := s.analyticsConfiguration()
+		if err != nil || !lake.RestoreFloorNone {
+			t.Fatalf("environment override did not enable restore floor none: %v", err)
+		}
+		t.Setenv("PORCUPINE_DUCKLAKE_RESTORE_FLOOR_FILE", "/run/porcupine/restore-floor")
+		if _, err := s.analyticsConfiguration(); err == nil {
+			t.Fatal("conflicting environment restore floor settings accepted")
+		}
+	})
 }
 
 func TestAnalyticsCleanupConfiguration(t *testing.T) {

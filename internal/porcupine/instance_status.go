@@ -49,15 +49,17 @@ type HostedIngestionStatus struct {
 }
 
 type InstanceStatus struct {
-	HostedIngestion *HostedIngestionStatus         `json:"hosted_ingestion,omitempty" doc:"Worker-local hosted ingestion counters and shared quarantined projects. Visible only to instance administrators."`
-	QueryExecution  *query.QueryExecutionStatus    `json:"query_execution,omitempty" doc:"Shared execution scope counts, uncertain permits, and worker-local project quarantine. Visible only to instance administrators; expiry does not guarantee that a partitioned native call stopped."`
-	NativeBackup    *NativeBackupStatus            `json:"native_backup,omitempty" doc:"Configured native backup schedule and progress. Visible only to instance administrators."`
-	DuckLakeCleanup *lakeapi.DuckLakeCleanupStatus `json:"ducklake_cleanup,omitempty" doc:"Snapshot and obsolete-file cleanup policy and progress. Visible only to instance administrators."`
-	Status          string                         `json:"status" enum:"ok,degraded" doc:"Degraded when a live dependency check fails, shared analytical execution is unhealthy or draining, or administrator-visible hosted ingestion quarantine or DuckLake cleanup reports a failure. Unconfigured optional services do not degrade the instance."`
-	Version         string                         `json:"version" doc:"Server build version, or dev for an unversioned build."`
-	CheckedAt       string                         `json:"checked_at" doc:"UTC RFC3339 time when these checks started. This response is not cached."`
-	Checks          InstanceChecks                 `json:"checks"`
-	Configuration   InstanceConfiguration          `json:"configuration" doc:"Configured services, not health claims or authorization grants."`
+	HostedProjectCleanup *HostedProjectCleanupStatus    `json:"hosted_project_cleanup,omitempty" doc:"Waiting sealed-project cleanup counts from the most recent completed worker sweep. Visible only to instance administrators."`
+	ImportSourceCleanup  *ImportSourceCleanupStatus     `json:"import_source_cleanup,omitempty" doc:"Recent import-source cleanup waiting and failure counts on this worker. Visible only to instance administrators."`
+	HostedIngestion      *HostedIngestionStatus         `json:"hosted_ingestion,omitempty" doc:"Worker-local hosted ingestion counters and shared quarantined projects. Visible only to instance administrators."`
+	QueryExecution       *query.QueryExecutionStatus    `json:"query_execution,omitempty" doc:"Shared execution scope counts, uncertain permits, and worker-local project quarantine. Visible only to instance administrators; expiry does not guarantee that a partitioned native call stopped."`
+	NativeBackup         *NativeBackupStatus            `json:"native_backup,omitempty" doc:"Configured native backup schedule and progress. Visible only to instance administrators."`
+	DuckLakeCleanup      *lakeapi.DuckLakeCleanupStatus `json:"ducklake_cleanup,omitempty" doc:"Snapshot and obsolete-file cleanup policy and progress. Visible only to instance administrators."`
+	Status               string                         `json:"status" enum:"ok,degraded" doc:"Degraded when a live dependency check fails, shared analytical execution is unhealthy or draining, or administrator-visible hosted ingestion quarantine or DuckLake cleanup reports a failure. Unconfigured optional services do not degrade the instance."`
+	Version              string                         `json:"version" doc:"Server build version, or dev for an unversioned build."`
+	CheckedAt            string                         `json:"checked_at" doc:"UTC RFC3339 time when these checks started. This response is not cached."`
+	Checks               InstanceChecks                 `json:"checks"`
+	Configuration        InstanceConfiguration          `json:"configuration" doc:"Configured services, not health claims or authorization grants."`
 }
 
 type InstanceStatusOutput struct{ Body InstanceStatus }
@@ -102,6 +104,8 @@ func (s *Service) getInstanceStatus(ctx context.Context, _ *struct{}) (*Instance
 		}
 	}
 	if s.hosted != nil && principal(ctx).Admin() {
+		projectCleanup := s.hosted.projectCleanup.snapshot()
+		result.HostedProjectCleanup = &projectCleanup
 		result.HostedIngestion = &HostedIngestionStatus{}
 		if s.hosted.buffer != nil {
 			ingestion := s.hosted.buffer.Snapshot()
@@ -189,6 +193,10 @@ FROM hosted_recovery_pending WHERE quarantine_code IS NOT NULL`).Scan(&raw)
 		} else {
 			result.Status = "degraded"
 		}
+	}
+	if s.imports != nil && principal(ctx).Admin() {
+		status := s.imports.sourceCleanupStatus()
+		result.ImportSourceCleanup = &status
 	}
 	if s.backups != nil && principal(ctx).Admin() {
 		result.NativeBackup = s.nativeBackupStatus()

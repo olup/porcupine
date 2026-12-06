@@ -15,6 +15,7 @@ import (
 	"github.com/olup/porcupine/internal/auth"
 	"github.com/olup/porcupine/internal/buildinfo"
 	"github.com/olup/porcupine/internal/exportstore"
+	"github.com/olup/porcupine/internal/importsource"
 	lakeapi "github.com/olup/porcupine/internal/lake"
 	"github.com/olup/porcupine/internal/output"
 	"github.com/olup/porcupine/internal/query"
@@ -63,6 +64,43 @@ func TestInstanceStatusHTTPPermissionsAndPrivacy(t *testing.T) {
 	}
 	request(t, s, "DELETE", "/api/v1/access-keys/"+id, adminToken, "", 204)
 	request(t, s, "GET", "/api/v1/status", reader, "", 401)
+}
+
+func TestInstanceStatusImportCleanupWaitingPrivacy(t *testing.T) {
+	t.Parallel()
+	s := service(t, 20)
+	a, _ := project(t, s)
+	b, _ := project(t, s)
+	_, reader := key(t, s, []string{"management:read"}, []string{a})
+	for _, project := range []string{a, b} {
+		s.imports.cleanupStatus.record(time.Now(), importCleanupKey{scope: importsource.Scope{ProjectID: project}}, lakeapi.ErrCleanupFloorNotConfigured)
+	}
+	assertWaiting := func(result map[string]any) {
+		t.Helper()
+		status, ok := result["import_source_cleanup"].(map[string]any)
+		if result["status"] != "ok" || !ok || status["waiting_scopes"] != float64(2) {
+			t.Fatal("expected healthy status with two waiting scopes", result)
+		}
+		if status["waiting_reasons"].(map[string]any)["recovery floor not configured"] != float64(2) {
+			t.Fatal("missing aggregate waiting reason", status)
+		}
+		encoded, _ := json.Marshal(status)
+		if strings.Contains(string(encoded), a) || strings.Contains(string(encoded), b) {
+			t.Fatal("cleanup status leaked scope identifiers")
+		}
+	}
+	assertWaiting(request(t, s, "GET", "/api/v1/status", adminToken, "", 200))
+	if result := request(t, s, "GET", "/api/v1/status", reader, "", 200); result["import_source_cleanup"] != nil {
+		t.Fatal("scoped reader saw instance cleanup status", result)
+	}
+	host := httptest.NewServer(s.Handler())
+	defer host.Close()
+	ctx, session := mcpTestSession(t, host.URL, adminToken, "2025-11-25")
+	assertWaiting(mcpTestCall(t, ctx, session, mcpCallInput{OperationID: "get-instance-status"}, 200))
+	ctx, session = mcpTestSession(t, host.URL, reader, "2025-11-25")
+	if result := mcpTestCall(t, ctx, session, mcpCallInput{OperationID: "get-instance-status"}, 200); result["import_source_cleanup"] != nil {
+		t.Fatal("MCP scoped reader saw instance cleanup status", result)
+	}
 }
 
 func TestInstanceStatusHostedIngestionPrivacy(t *testing.T) {

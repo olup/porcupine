@@ -5,9 +5,13 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/olup/porcupine/internal/importsource"
 	lakeapi "github.com/olup/porcupine/internal/lake"
@@ -173,6 +177,18 @@ func TestHostedImportSourceRecoveryFloor(t *testing.T) {
 	if err := m.sourceRecoveryFloor(t.Context(), marked); err != nil {
 		t.Fatal(err)
 	}
+	m.service.hosted.native.Config.RestoreFloorNone = true
+	m.service.hosted.native.Config.RestoreWindow = 0
+	m.service.hosted.recoveryFloor = func(context.Context) (time.Time, error) {
+		t.Fatal("explicit no-restore cleanup queried recovery floor")
+		return time.Time{}, nil
+	}
+	if err := m.sourceRecoveryFloor(t.Context(), *clock); !errors.Is(err, lakeapi.ErrCleanupGraceNotElapsed) {
+		t.Fatal(err)
+	}
+	if err := m.sourceRecoveryFloor(t.Context(), marked); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestImportSourceCleanupWaitsForJournalDelivery(t *testing.T) {
@@ -212,6 +228,20 @@ func TestImportSourceCleanupWaitsForJournalDelivery(t *testing.T) {
 
 func TestImportSourceCleanupRetiredIntentKeepsRegisteredRetry(t *testing.T) {
 	t.Parallel()
+	for _, noRestore := range []bool{false, true} {
+		name := "standalone"
+		if noRestore {
+			name = "no_restore"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			testImportSourceCleanupRetiredIntent(t, noRestore)
+		})
+	}
+}
+
+func testImportSourceCleanupRetiredIntent(t *testing.T, noRestore bool) {
+	t.Helper()
 	m, actor, clock := importMetadataFixture(t, false)
 	m.service.control = m.control.(*sql.DB)
 	data := []byte("{}\n")
@@ -245,6 +275,28 @@ func TestImportSourceCleanupRetiredIntentKeepsRegisteredRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	clock.Add((importSourceWriteTimeout + 2*importSourceLateWriteWindow).Milliseconds())
+	if noRestore {
+		// Real SQLite source metadata with hosted cleanup policy. A missing
+		// floor retains even failed-upload artifacts, not just terminal jobs.
+		m.hosted = &hostedLiveFlusher{}
+		m.service.hosted = &hostedRuntime{native: &lakeapi.DuckLakeStore{Config: lakeapi.DuckLakeConfig{
+			CleanupGrace: time.Minute, RestoreWindow: time.Second, RestoreMaxReaderTime: time.Second, RestoreSafetyMargin: time.Second,
+		}}}
+		if err := m.cleanupRetiredImportWrites(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if status := m.sourceCleanupStatus(); status.WaitingScopes != 1 || status.WaitingReasons["recovery floor not configured"] != 1 {
+			t.Fatal(status)
+		}
+		reader, err := m.sourceStore.Open(t.Context(), first.Scope, lost)
+		if err != nil {
+			t.Fatal("retired write deleted without floor", err)
+		}
+		reader.Close()
+		m.service.hosted.native.Config.RestoreFloorNone = true
+		m.service.hosted.native.Config.RestoreWindow = 0
+		clock.Add(importSourceLateWriteWindow.Milliseconds())
+	}
 	for range 2 {
 		if err := m.cleanupRetiredImportWrites(t.Context()); err != nil {
 			t.Fatal(err)
@@ -270,4 +322,69 @@ func TestImportSourceCleanupRetiredIntentKeepsRegisteredRetry(t *testing.T) {
 		t.Fatal("registered retry removed", err)
 	}
 	reader.Close()
+}
+
+func TestImportSourceCleanupWaitingStatusAndSummary(t *testing.T) {
+	t.Parallel()
+	m, _, _ := sourceCleanupManager(t)
+	now := time.Now()
+	a, b := seedCleanupScope(t, m, "selected"), seedCleanupScope(t, m, "neighbor")
+	record := func(scope importsource.Scope, intent string, err error) {
+		m.cleanupStatus.record(now, importCleanupKey{scope: scope, intent: intent}, err)
+	}
+	wait := lakeapi.ErrCleanupFloorNotConfigured
+	record(a, "", wait)
+	record(a, "", wait) // same namespace must be counted once
+	record(b, "retired-intent", wait)
+	if status := m.cleanupStatus.snapshot(now); status.WaitingScopes != 2 || status.WaitingReasons["recovery floor not configured"] != 2 {
+		t.Fatalf("unexpected waiting status: %+v", status)
+	}
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	m.logSourceCleanup(logger, now, nil, nil)
+	now = now.Add(30 * time.Second) // both scopes have not yet become due again
+	m.logSourceCleanup(logger, now, nil, nil)
+	if status := m.cleanupStatus.snapshot(now); status.WaitingScopes != 2 {
+		t.Fatalf("postponed scopes lost: %+v", status)
+	}
+	if strings.Count(logs.String(), "import source cleanup waiting") != 1 || strings.Contains(logs.String(), "WARN") {
+		t.Fatalf("unexpected waiting log: %s", logs.String())
+	}
+
+	now = now.Add(importCleanupSummaryInterval)
+	record(a, "", wait)
+	record(b, "retired-intent", lakeapi.ErrCleanupFloorOlderThanInventory)
+	m.logSourceCleanup(logger, now, nil, nil)
+	if strings.Count(logs.String(), "import source cleanup waiting") != 2 {
+		t.Fatalf("no aggregate retry summary: %s", logs.String())
+	}
+
+	// A real metadata or provider failure joined to a guard is still a real
+	// failure. Never log the database/provider message or a scope identifier.
+	dbErr := &pgconn.PgError{Code: "08006", Message: "secret-provider-url"}
+	failure := errors.Join(wait, dbErr)
+	record(a, "", failure)
+	m.logSourceCleanup(logger, now, nil, failure)
+	status := m.cleanupStatus.snapshot(now)
+	if status.WaitingScopes != 1 || status.WaitingReasons["recovery floor older than inventory"] != 1 || status.FailedScopes != 1 || status.LastErrorCode != "postgres_08006" {
+		t.Fatalf("real failure swallowed: %+v", status)
+	}
+	if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "error_code=postgres_08006") || strings.Contains(logs.String(), dbErr.Message) || strings.Contains(logs.String(), a.ProjectID) {
+		t.Fatalf("unsafe or absent warning: %s", logs.String())
+	}
+	record(b, "retired-intent", nil)
+	if status := m.cleanupStatus.snapshot(now); status.WaitingScopes != 0 {
+		t.Fatalf("successful retry did not clear status: %+v", status)
+	}
+}
+
+func TestImportSourceCleanupPostponeFailureIsNotAWait(t *testing.T) {
+	t.Parallel()
+	m, _, _ := sourceCleanupManager(t)
+	a := seedCleanupScope(t, m, "selected")
+	// A stale revision can occur when another worker claims the same scope.
+	err := m.postponeSourceRecoveryWait(t.Context(), importSourceCleanup{Scope: a, Revision: -1}, lakeapi.ErrCleanupFloorNotConfigured)
+	if err == nil || importCleanupPendingOnly(err) || importCleanupErrorCode(err) != "source_cleanup_conflict" {
+		t.Fatalf("metadata failure swallowed by restore wait: %v", err)
+	}
 }

@@ -39,6 +39,7 @@ type hostedRuntime struct {
 	recoveryDone    chan struct{}
 	scratch         string
 	recoveryFloor   HostedRecoveryFloor
+	projectCleanup  hostedProjectCleanupProgress
 	nativeGrace     time.Duration
 }
 

@@ -233,14 +233,31 @@ func TestDuckLakeS3SharedPostgresHostedDeletionInventoryAndDrop(t *testing.T) {
 		t.Fatal(err)
 	}
 	later := now.Add(time.Hour)
-	for _, floor := range []time.Time{now, now, later} {
-		if _, err := b.CleanupHostedRetiredDirectUploads(ctx, later, floor); err != nil {
+	for range 2 {
+		if _, err := b.CleanupHostedRetiredDirectUploads(ctx, later, now); err != nil {
 			t.Fatal("reconcile deleted project", err)
 		}
 		appeared, err := b.Remote.directUploadAppeared(ctx, late)
-		if err != nil || appeared != floor.Equal(now) {
-			t.Fatal("interrupted object was removed before its witness passed the floor, or survived afterwards", appeared, err)
+		if err != nil || !appeared {
+			t.Fatal("interrupted object was removed before its witness passed the floor", appeared, err)
 		}
+	}
+	b.Config.RestoreFloorNone, b.Config.RestoreWindow = true, 0
+	var witnessed time.Time
+	if err := b.SharedCatalog.QueryRowContext(ctx, `SELECT witnessed_at FROM pc_native_direct_uploads WHERE source_id=$1 AND project_id=$2 AND object_key=$3`, key.SourceID, key.ProjectID, late).Scan(&witnessed); err != nil {
+		t.Fatal("read late upload witness", err)
+	}
+	if _, err := b.CleanupHostedRetiredDirectUploads(ctx, witnessed.Add(b.Config.CleanupGrace-time.Second), time.Time{}); err != nil {
+		t.Fatal("no-restore cleanup before grace", err)
+	}
+	if appeared, err := b.Remote.directUploadAppeared(ctx, late); err != nil || !appeared {
+		t.Fatal("no-restore mode deleted a late upload before its grace", appeared, err)
+	}
+	if _, err := b.CleanupHostedRetiredDirectUploads(ctx, later, time.Time{}); err != nil {
+		t.Fatal("no-restore cleanup after grace", err)
+	}
+	if appeared, err := b.Remote.directUploadAppeared(ctx, late); err != nil || appeared {
+		t.Fatal("no-restore mode retained an eligible late upload", appeared, err)
 	}
 	if err := a.DeleteProject(ctx, key.ProjectID); !errors.Is(err, ErrHostedNativeGuardRequired) {
 		t.Fatal("legacy retry could sweep project prefix", err)

@@ -60,7 +60,10 @@ type DuckLakeConfig struct {
 	RestoreWindow        time.Duration
 	RestoreMaxReaderTime time.Duration
 	RestoreSafetyMargin  time.Duration
-	DisableCleanup       bool
+	// RestoreFloorNone explicitly opts hosted cleanup out of point-in-time
+	// restore protection. Reader time and safety margin are still required.
+	RestoreFloorNone bool
+	DisableCleanup   bool
 	// Encrypted requires DuckLake Parquet encryption for this analytical source.
 	Encrypted bool
 	// Hosted selects the fenced history cleanup in CleanupHostedDue. The
@@ -134,19 +137,21 @@ type AnalyticalWindow struct {
 
 // DuckLakeCleanupStatus describes scheduled history/file reclamation, not event retention.
 type DuckLakeCleanupStatus struct {
-	Enabled                  bool   `json:"enabled"`
-	SnapshotRetentionSeconds int64  `json:"snapshot_retention_seconds"`
-	ObsoleteFileGraceSeconds int64  `json:"obsolete_file_grace_seconds"`
-	IntervalSeconds          int64  `json:"interval_seconds"`
-	RegisteredCatalogs       int    `json:"registered_catalogs"`
-	CompletedCatalogs        int    `json:"completed_catalogs" doc:"Catalogs with at least one completed cleanup cycle; not proof that all obsolete files have been removed."`
-	FailedCatalogs           int    `json:"failed_catalogs"`
-	RunningCatalogs          int    `json:"running_catalogs"`
-	LastAttempt              string `json:"last_attempt,omitempty"`
-	LastSuccess              string `json:"last_success,omitempty"`
-	SnapshotsExpired         int64  `json:"snapshots_expired,omitempty" doc:"Hosted profile: snapshots expired by completed passes in registered catalogs."`
-	FilesDeleted             int64  `json:"files_deleted,omitempty" doc:"Hosted profile: obsolete DuckLake files deleted by completed passes in registered catalogs."`
-	LastError                string `json:"last_error,omitempty" doc:"Hosted profile: stable code (restore_guard, failed or interrupted) of the most recent unsuccessful pass that no later pass of the same catalog has cleared. restore_guard means the restore policy or recovery floor did not permit deletion."`
+	Enabled                  bool           `json:"enabled"`
+	SnapshotRetentionSeconds int64          `json:"snapshot_retention_seconds"`
+	ObsoleteFileGraceSeconds int64          `json:"obsolete_file_grace_seconds"`
+	IntervalSeconds          int64          `json:"interval_seconds"`
+	RegisteredCatalogs       int            `json:"registered_catalogs"`
+	CompletedCatalogs        int            `json:"completed_catalogs" doc:"Catalogs with at least one completed cleanup cycle; not proof that all obsolete files have been removed."`
+	FailedCatalogs           int            `json:"failed_catalogs"`
+	RunningCatalogs          int            `json:"running_catalogs"`
+	WaitingCatalogs          int            `json:"waiting_catalogs" doc:"Hosted catalogs waiting for a cleanup safety condition, excluding write contention."`
+	WaitingReasons           map[string]int `json:"waiting_reasons,omitempty" doc:"Hosted catalogs grouped by the cleanup safety condition that blocked their latest pass."`
+	LastAttempt              string         `json:"last_attempt,omitempty"`
+	LastSuccess              string         `json:"last_success,omitempty"`
+	SnapshotsExpired         int64          `json:"snapshots_expired,omitempty" doc:"Hosted profile: snapshots expired by completed passes in registered catalogs."`
+	FilesDeleted             int64          `json:"files_deleted,omitempty" doc:"Hosted profile: obsolete DuckLake files deleted by completed passes in registered catalogs."`
+	LastError                string         `json:"last_error,omitempty" doc:"Hosted profile: stable code (restore_guard, failed or interrupted) of the most recent unsuccessful pass that no later pass of the same catalog has cleared. restore_guard means a cleanup safety condition did not permit deletion."`
 }
 
 func NormalizeDuckLakeCleanup(c *DuckLakeConfig) error {
@@ -164,27 +169,42 @@ func NormalizeDuckLakeCleanup(c *DuckLakeConfig) error {
 	}
 	// An explicit policy checks the local deletion grace. Provider PITR and
 	// object lifecycle settings are independent and require a provider drill.
-	if c.RestoreWindow != 0 || c.RestoreMaxReaderTime != 0 || c.RestoreSafetyMargin != 0 {
+	if c.RestoreFloorNone || c.RestoreWindow != 0 || c.RestoreMaxReaderTime != 0 || c.RestoreSafetyMargin != 0 {
 		if c.PostgresURL == "" || c.S3 == nil {
 			return errors.New("DuckLake restore policy requires PostgreSQL metadata and S3")
 		}
-		if c.RestoreWindow < time.Second || c.RestoreMaxReaderTime < time.Second || c.RestoreSafetyMargin < time.Second {
+		if c.RestoreFloorNone && !c.Hosted {
+			return errors.New("DuckLake restore floor none requires hosted mode")
+		}
+		if c.RestoreFloorNone && (c.RestoreWindow < 0 || c.RestoreMaxReaderTime < time.Second || c.RestoreSafetyMargin < time.Second) {
+			return errors.New("DuckLake restore floor none requires a nonnegative restore window and maximum reader time and safety margin of at least one second each")
+		}
+		if !c.RestoreFloorNone && (c.RestoreWindow < time.Second || c.RestoreMaxReaderTime < time.Second || c.RestoreSafetyMargin < time.Second) {
 			return errors.New("DuckLake restore window, maximum reader time and safety margin must each be at least one second")
 		}
 		if !restoreGraceCovered(*c) {
+			if c.RestoreFloorNone {
+				return errors.New("DuckLake cleanup grace must cover the maximum reader time and safety margin")
+			}
 			return errors.New("DuckLake cleanup grace must cover the restore window, maximum reader time and safety margin")
 		}
 	}
 	return nil
 }
 
-// restoreGraceCovered reports cleanup_grace >= restore_window +
-// restore_max_reader_time + restore_safety_margin with each term set.
+// restoreGraceCovered requires grace to cover reader time and safety margin,
+// plus the restore window unless the floor is explicitly disabled.
 func restoreGraceCovered(c DuckLakeConfig) bool {
-	if c.CleanupGrace < c.RestoreWindow || c.RestoreWindow < time.Second || c.RestoreMaxReaderTime < time.Second || c.RestoreSafetyMargin < time.Second {
+	window := c.RestoreWindow
+	if c.RestoreFloorNone && window >= 0 {
+		window = 0
+	} else if window < time.Second {
+		return false
+	}
+	if c.CleanupGrace < window || c.RestoreMaxReaderTime < time.Second || c.RestoreSafetyMargin < time.Second {
 		return false
 	}
 	// Subtract from the grace so large durations cannot wrap the sum.
-	remaining := c.CleanupGrace - c.RestoreWindow
+	remaining := c.CleanupGrace - window
 	return remaining >= c.RestoreMaxReaderTime && remaining-c.RestoreMaxReaderTime >= c.RestoreSafetyMargin
 }

@@ -23,6 +23,32 @@ type nativeCleanupSummary struct {
 	LastAttempt, LastSuccess               int64
 	SnapshotsExpired, FilesDeleted         int64
 	LastError                              string
+	Waiting                                [5]int
+}
+
+var cleanupWaitingReasons = [5]string{
+	CleanupWaitingReason(ErrCleanupFloorNotConfigured),
+	CleanupWaitingReason(ErrCleanupFloorOlderThanInventory),
+	CleanupWaitingReason(ErrCleanupGraceNotElapsed),
+	CleanupWaitingReason(ErrCleanupFloorInvalid),
+	CleanupWaitingReason(ErrCleanupPolicyInvalid),
+}
+
+func (s nativeCleanupSummary) waitingCount() (n int) {
+	for _, count := range s.Waiting {
+		n += count
+	}
+	return n
+}
+
+func (s nativeCleanupSummary) waitingReasons() map[string]int {
+	reasons := make(map[string]int)
+	for i, reason := range cleanupWaitingReasons {
+		if s.Waiting[i] != 0 {
+			reasons[reason] = s.Waiting[i]
+		}
+	}
+	return reasons
 }
 
 // lookup never creates a catalog: proof recovery must not turn an unknown
@@ -260,9 +286,16 @@ func (r *postgresNativeRegistry) cleanupSummary(ctx context.Context) (nativeClea
 	err := r.db.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER(WHERE p.last_success>0),
 coalesce(sum(p.failed),0),count(*) FILTER(WHERE p.state='running'),coalesce(max(p.last_attempt),0),coalesce(max(p.last_success),0),
 coalesce(sum(p.snapshots_expired),0),coalesce(sum(p.files_deleted),0),
-coalesce((array_agg(p.last_error ORDER BY p.last_attempt DESC) FILTER(WHERE p.last_error<>''))[1],'')
+coalesce((array_agg(p.last_error ORDER BY p.last_attempt DESC) FILTER(WHERE p.last_error<>''))[1],''),
+count(*) FILTER(WHERE p.state='waiting' AND p.waiting_reason=$2),
+count(*) FILTER(WHERE p.state='waiting' AND p.waiting_reason=$3),
+count(*) FILTER(WHERE p.state='waiting' AND p.waiting_reason=$4),
+count(*) FILTER(WHERE p.state='waiting' AND p.waiting_reason=$5),
+count(*) FILTER(WHERE p.state='waiting' AND p.waiting_reason=$6)
 FROM pc_native_projects c LEFT JOIN pc_native_cleanup p ON p.source_id=c.source_id AND p.project_id=c.project_id
-WHERE c.source_id=$1 AND c.ready=1 AND c.deleted=0`, r.source).Scan(&s.Registered, &s.Completed, &s.Failed, &s.Running, &s.LastAttempt, &s.LastSuccess,
-		&s.SnapshotsExpired, &s.FilesDeleted, &s.LastError)
+WHERE c.source_id=$1 AND c.ready=1 AND c.deleted=0`, r.source,
+		cleanupWaitingReasons[0], cleanupWaitingReasons[1], cleanupWaitingReasons[2], cleanupWaitingReasons[3], cleanupWaitingReasons[4]).
+		Scan(&s.Registered, &s.Completed, &s.Failed, &s.Running, &s.LastAttempt, &s.LastSuccess,
+			&s.SnapshotsExpired, &s.FilesDeleted, &s.LastError, &s.Waiting[0], &s.Waiting[1], &s.Waiting[2], &s.Waiting[3], &s.Waiting[4])
 	return s, err
 }

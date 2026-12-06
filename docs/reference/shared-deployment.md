@@ -252,7 +252,9 @@ Keep control state and DuckLake metadata in one PostgreSQL recovery domain. Reta
 
 Set `cleanup_grace` to at least `restore_window + restore_max_reader_time + restore_safety_margin`. Include exports in the maximum reader duration. Keep referenced S3 objects readable for the entire restore window. Check the bucket lifecycle and delete markers. Restoring metadata to an earlier point can require restoring an object version before it is readable at its ordinary key.
 
-Set `ducklake.restore_floor_file` to an absolute path containing one operator-verified RFC3339 timestamp for the earliest supported recovery point. Include secondary backups when choosing the floor. Replace the file atomically on each worker as recovery points expire. Keep the same floor across workers and restore at or after the last floor they used. Missing, invalid, or stale evidence leaves reclamation pending. [Cleanup behavior and status](ducklake-cleanup.md#hosted-profile)
+Set `ducklake.restore_floor_file` to an absolute path containing one operator-verified RFC3339 timestamp for the earliest supported recovery point. Include secondary backups when choosing the floor. Replace the file atomically on each worker as recovery points expire. Keep the same floor across workers and restore at or after the last floor they used. Missing, invalid, or stale evidence leaves reclamation pending.
+
+If the deployment does not retain any earlier PostgreSQL recovery point, set `ducklake.restore_floor: "none"` (`PORCUPINE_DUCKLAKE_RESTORE_FLOOR=none`) instead of a floor file. This explicitly gives up restoring PostgreSQL to an earlier point: the restored catalog or import metadata may reference permanently deleted S3 objects. In this mode `restore_window` can be omitted; keep the reader duration and safety margin positive and ensure `cleanup_grace` covers their sum. All workers must use the same policy. Neither setting configured means cleanup still waits for evidence. [Cleanup behavior and status](ducklake-cleanup.md#hosted-profile)
 
 ### Restore PostgreSQL and S3 together
 
@@ -268,4 +270,4 @@ See the [recovery protocol](../design/hosted-architecture.md#recovery-and-retent
 
 ### Reclamation after deletion
 
-Project and tenant deletion fence new work before reclamation. Managed project reclamation waits for both the verified restore floor and the grace since object inventory. Provider requests can outlive a worker. Reclamation relies on those calls settling within the grace. [Hosted deletion protocol](../design/hosted-architecture.md#deletion)
+Project and tenant deletion fence new work before reclamation. Managed project reclamation waits for the grace since object inventory and, unless the operator selected `restore_floor: "none"`, the verified restore floor. Provider requests can outlive a worker. Reclamation relies on those calls settling within the grace. [Hosted deletion protocol](../design/hosted-architecture.md#deletion)

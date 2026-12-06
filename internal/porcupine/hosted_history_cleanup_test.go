@@ -30,11 +30,10 @@ func TestDuckLakeS3SharedPostgresHostedHistoryPurge(t *testing.T) {
 	dsn := sharedPostgresDSN(t)
 	lake := lakeapi.DuckLakeConfig{PostgresURL: dsn, S3: &fixture.storage, Threads: 1, MemoryLimitMB: 128, MaxOpenProjects: 2,
 		MaintenanceInterval: time.Second, SnapshotRetention: time.Second, CleanupInterval: time.Second, CleanupGrace: 3 * time.Second,
-		RestoreWindow: time.Second, RestoreMaxReaderTime: time.Second, RestoreSafetyMargin: time.Second}
-	// The fixture attests that no restore target before the present is supported.
+		RestoreFloorNone: true, RestoreMaxReaderTime: time.Second, RestoreSafetyMargin: time.Second}
+	// This deployment explicitly keeps no earlier PostgreSQL recovery point.
 	config := Config{Profile: ProfileHosted, AcceptanceMode: AcceptanceModeBuffered, BootstrapToken: adminToken,
-		Shared: &SharedConfig{DatabaseURL: dsn}, DuckLake: &lake,
-		HostedRecoveryFloor: func(context.Context) (time.Time, error) { return time.Now().Add(-time.Second), nil }}
+		Shared: &SharedConfig{DatabaseURL: dsn}, DuckLake: &lake}
 	s, host, _ := hostedCleanupWorker(t, config)
 	project, _ := sharedJourneyProject(t, host.URL, defaultTenantID, "purge deleted event")
 	neighbor, _ := sharedJourneyProject(t, host.URL, defaultTenantID, "purge neighbor")

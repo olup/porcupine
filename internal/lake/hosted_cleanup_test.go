@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/olup/porcupine/internal/event"
 )
 
 func TestHostedCleanupHorizonGuard(t *testing.T) {
@@ -40,6 +42,9 @@ func TestHostedCleanupHorizonGuard(t *testing.T) {
 		{name: "cleanup disabled", change: func(c *DuckLakeConfig) { c.DisableCleanup = true }, floor: recent},
 		{name: "unverified floor"},
 		{name: "future floor", floor: now.Add(time.Second)},
+		{name: "explicit none with zero floor", change: func(c *DuckLakeConfig) { c.RestoreFloorNone = true; c.RestoreWindow = 0 }, file: now.Add(-240 * time.Hour)},
+		{name: "explicit none ignores old floor", change: func(c *DuckLakeConfig) { c.RestoreFloorNone = true }, floor: old, file: now.Add(-240 * time.Hour)},
+		{name: "explicit none keeps reader protection", change: func(c *DuckLakeConfig) { c.RestoreFloorNone = true; c.CleanupGrace = 24 * time.Hour }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -58,6 +63,81 @@ func TestHostedCleanupHorizonGuard(t *testing.T) {
 				t.Fatalf("horizon snapshots=%v files=%v err=%v, want files %v", snapshots, files, err, test.file)
 			}
 		})
+	}
+}
+
+func TestCleanupWaitingReason(t *testing.T) {
+	t.Parallel()
+	for _, wait := range []error{ErrCleanupFloorNotConfigured, ErrCleanupFloorOlderThanInventory, ErrCleanupGraceNotElapsed, ErrCleanupFloorInvalid, ErrCleanupPolicyInvalid} {
+		if reason := CleanupWaitingReason(wait); reason == "" || !errors.Is(wait, ErrHostedCleanupGuard) {
+			t.Fatalf("not a classified cleanup guard: %v", wait)
+		}
+		if reason := CleanupWaitingReason(errors.Join(wait, nil)); reason != CleanupWaitingReason(wait) {
+			t.Fatalf("single joined wait not classified: %v", wait)
+		}
+		if reason := CleanupWaitingReason(errors.Join(wait, errors.New("actual failure"))); reason != "" {
+			t.Fatalf("actual failure suppressed by cleanup guard: %s", reason)
+		}
+	}
+}
+
+func TestSharedHostedCleanupWaitingStatus(t *testing.T) {
+	t.Parallel()
+	db, _ := registryTestDB(t)
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(migrateNativeRegistry(ctx, db))
+	source := event.NewID()
+	_, err := db.ExecContext(ctx, `INSERT INTO pc_native_sources(source_id,fingerprint) VALUES($1,'binding')`, source)
+	check(err)
+	r := &postgresNativeRegistry{db: db, source: source, fingerprint: "binding"}
+	s := &DuckLakeStore{SharedCatalog: db, Config: DuckLakeConfig{Hosted: true, CleanupInterval: time.Minute}, registry: r}
+	for _, project := range []string{"a", "b"} {
+		_, err := r.ensure(ctx, project)
+		check(err)
+		check(r.markReady(ctx, project))
+	}
+	coordinator := directLiveTestCoordinator(t, db)
+	at := time.Now()
+	wait := func(_ context.Context, session *ProjectWriteSession, _ time.Time) (HostedCleanupStats, error) {
+		if session.key.ProjectID == "a" {
+			return HostedCleanupStats{}, ErrCleanupFloorNotConfigured
+		}
+		return HostedCleanupStats{}, ErrCleanupGraceNotElapsed
+	}
+	check(s.CleanupHostedDue(ctx, at, coordinator, wait))
+	logged := s.cleanupWaitingLoggedAt.Load()
+	check(s.CleanupHostedDue(ctx, at, coordinator, wait))
+	status, err := s.CleanupStatus(ctx)
+	check(err)
+	if status.WaitingCatalogs != 2 || status.FailedCatalogs != 0 || status.LastError != "restore_guard" ||
+		status.WaitingReasons[CleanupWaitingReason(ErrCleanupFloorNotConfigured)] != 1 ||
+		status.WaitingReasons[CleanupWaitingReason(ErrCleanupGraceNotElapsed)] != 1 {
+		t.Fatalf("unexpected waiting status: %+v", status)
+	}
+	if logged == 0 || s.cleanupWaitingLoggedAt.Load() != logged {
+		t.Fatal("aggregate waiting log was not rate limited")
+	}
+	busy := acquireFenceSession(t, coordinator, ProjectWriteKey{SourceID: source, ProjectID: "a"})
+	defer busy.Release()
+	at = at.Add(time.Minute)
+	check(s.CleanupHostedDue(ctx, at, coordinator, wait))
+	failure := errors.New("storage failure")
+	err = s.CleanupHostedDue(ctx, at, coordinator, func(context.Context, *ProjectWriteSession, time.Time) (HostedCleanupStats, error) {
+		return HostedCleanupStats{}, errors.Join(ErrCleanupGraceNotElapsed, failure)
+	})
+	if !errors.Is(err, failure) {
+		t.Fatalf("expected actual failure, got %v", err)
+	}
+	status, err = s.CleanupStatus(ctx)
+	check(err)
+	if status.WaitingCatalogs != 0 || len(status.WaitingReasons) != 0 || status.FailedCatalogs != 1 {
+		t.Fatalf("busy or failed project counted as waiting for recovery: %+v", status)
 	}
 }
 
@@ -354,7 +434,7 @@ func TestDuckLakeS3SharedPostgresHostedCleanupBatches(t *testing.T) {
 	t.Cleanup(proxy.Close)
 	proxied := fixture
 	proxied.storage.Endpoint, proxied.storage.CACertFile = proxy.URL, ""
-	store, _, config := openSharedNativeStores(t, dsn, proxied)
+	store, reader, config := openSharedNativeStores(t, dsn, proxied)
 	ctx := t.Context()
 	key := ProjectWriteKey{SourceID: config.SharedSourceID, ProjectID: "cleanup-batches"}
 	scope, err := store.InitializeHostedProject(ctx, key)
@@ -367,6 +447,23 @@ func TestDuckLakeS3SharedPostgresHostedCleanupBatches(t *testing.T) {
 	for _, marker := range []string{"one", "two", "three"} {
 		s3FixtureError(t, fixture, "write compactable file", fenceWitnessTx(ctx, store.Projects[key.ProjectID], fence, marker, nil, nil, nil))
 	}
+	// A remote reader already holding the old snapshot must retain access
+	// to its original files after physical cleanup is scheduled.
+	readProject, releaseReader, err := reader.LeaseProject(ctx, key.ProjectID)
+	s3FixtureError(t, fixture, "lease remote reader", err)
+	defer releaseReader()
+	readTx, err := readProject.DB.BeginTx(ctx, nil)
+	s3FixtureError(t, fixture, "begin remote snapshot", err)
+	defer readTx.Rollback()
+	checkReader := func() {
+		t.Helper()
+		var rows string
+		s3FixtureError(t, fixture, "read pinned snapshot", readTx.QueryRowContext(ctx, "SELECT string_agg(uuid,',' ORDER BY uuid) FROM lake.heads").Scan(&rows))
+		if rows != "one,three,two" {
+			t.Fatalf("reader lost snapshot rows: %q", rows)
+		}
+	}
+	checkReader()
 	prefix := store.Remote.ProjectPrefix(key.ProjectID)
 	headsPrefix := prefix + "main/heads/"
 	inputs := fixture.keys(t, headsPrefix)
@@ -417,6 +514,21 @@ SELECT last_id+i, 'absent-' || i || '.parquet', true, started FROM batch, genera
 	if !errors.Is(err, ErrHostedCleanupGuard) || stats.FilesDeleted != 0 || len(batches) != 0 || singleDeletes.Load() != 0 {
 		t.Fatalf("restore guard: got %d bulk and %d single deletes, stats %+v, error %v", len(batches), singleDeletes.Load(), stats, err)
 	}
+	// In no-restore mode a missing floor no longer blocks the batch, but
+	// the committed observation must still age through the reader grace.
+	store.Config.RestoreFloorNone = true
+	store.Config.RestoreWindow = 0
+	witness, err := store.registry.(*postgresNativeRegistry).hostedFileWitness(ctx, key.ProjectID)
+	s3FixtureError(t, fixture, "read cleanup observation", err)
+	if !witness.observed.Valid {
+		t.Fatal("missing cleanup observation")
+	}
+	stats, err = store.CleanupHostedProject(ctx, session, witness.observed.Time.Add(store.Config.CleanupGrace-time.Second), time.Time{})
+	if !errors.Is(err, ErrCleanupGraceNotElapsed) || stats.FilesDeleted != 0 || len(batches) != 0 || singleDeletes.Load() != 0 {
+		t.Fatalf("grace guard: stats %+v, error %v", stats, err)
+	}
+	checkReader()
+	s3FixtureError(t, fixture, "close remote snapshot", readTx.Rollback())
 	restoreEngine()
 	checkRequests := func() {
 		t.Helper()
@@ -440,12 +552,12 @@ SELECT last_id+i, 'absent-' || i || '.parquet', true, started FROM batch, genera
 		}
 	}
 	failLast.Store(true)
-	stats, err = store.CleanupHostedProject(ctx, session, now, now)
+	stats, err = store.CleanupHostedProject(ctx, session, now, time.Time{})
 	if scheduled := countScheduled(); err == nil || !strings.Contains(err.Error(), "AccessDenied") || stats.FilesDeleted != 0 || scheduled != total {
 		t.Fatalf("after per-object failure, got %d scheduled files, stats %+v, error %v", scheduled, stats, err)
 	}
 	checkRequests()
-	stats, err = store.CleanupHostedProject(ctx, session, now, now)
+	stats, err = store.CleanupHostedProject(ctx, session, now, time.Time{})
 	if err != nil || stats.FilesDeleted != total || countScheduled() != 0 {
 		t.Fatalf("cleanup retry did not drain the schedule: %+v, %v", stats, err)
 	}
