@@ -25,6 +25,9 @@ func (s *DuckLakeStore) refreshQueryOwnedAfterCommit(scope HostedProjectScope) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	previous := cache.projects[project]
+	if previous == nil && cache.pending[project] == nil {
+		return
+	}
 	cache.invalidateLocked(project)
 	if job, err := s.queueQueryOwnedHydrationLocked(project, hostedQueryHead{}, previous, time.Time{}); err == nil {
 		job.scope = scope
@@ -40,6 +43,9 @@ func (s *DuckLakeStore) publishQueryOwnedDelta(delta queryOwnedDelta) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	entry := cache.projects[project]
+	if entry == nil && cache.pending[project] == nil {
+		return
+	}
 	if entry != nil && entry.head.scope != delta.scope {
 		cache.invalidateLocked(project)
 		entry = nil
@@ -54,6 +60,7 @@ func (s *DuckLakeStore) publishQueryOwnedDelta(delta queryOwnedDelta) {
 	}
 	current := entry.manifest
 	if current == nil {
+		s.rehydrateQueryOwnedDeltaLocked(delta, entry)
 		return
 	}
 	if !sameQueryOwnedSnapshot(current.head.witness, delta.before) || delta.before.schemaVersion != delta.after.schemaVersion {
@@ -108,7 +115,7 @@ func (s *DuckLakeStore) publishQueryOwnedDelta(delta queryOwnedDelta) {
 		s.rehydrateQueryOwnedDeltaLocked(delta, entry)
 		return
 	}
-	updated := &queryOwnedEntry{head: next.head, manifest: &next, checked: entry.checked}
+	updated := &queryOwnedEntry{head: next.head, manifest: &next, checked: entry.checked, requiredSnapshot: entry.requiredSnapshot}
 	_ = cache.publishLocked(project, updated)
 }
 
