@@ -26,7 +26,7 @@ func hostedIncarnationWorker(t *testing.T, dsn string, timing hostedIncarnationT
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	worker, err := startHostedIncarnation(t.Context(), db, timing, AllRoles)
+	worker, err := startHostedIncarnation(t.Context(), db, timing, AllRoles, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

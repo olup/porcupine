@@ -335,7 +335,7 @@ func (s *Service) registerManagement(m *http.ServeMux) huma.API {
 			Metadata: map[string]any{"access": access}, Responses: responses}
 	}
 	huma.Register(api, op("get-instance-status", "GET", "/api/v1/status", "Read instance version, bounded storage checks, and optional service configuration without secrets or project data", auth.OperationAccess{Permission: "management:read"}, 200), s.getInstanceStatus)
-	huma.Register(api, op("get-job-backlog", "GET", "/api/v1/jobs/backlog", "Read hosted background job backlog and active data files across project catalogs; deployment operator only", auth.OperationAccess{Permission: "instance:admin"}, 200), s.getJobBacklog)
+	huma.Register(api, op("get-job-backlog", "GET", "/api/v1/jobs/backlog", "Read hosted job backlog, compaction debt, rates and runner recommendations across project catalogs; deployment operator only", auth.OperationAccess{Permission: "instance:admin"}, 200), s.getJobBacklog)
 	huma.Register(api, op("get-event-input-contract", "GET", "/api/v1/projects/{id}/input-contract", "Discover native live and historical schemas, trusted server fields and import semantics", auth.OperationAccess{Permission: "events:read", ProjectParameter: "id"}, 200), s.getEventInputContract)
 	huma.Register(api, op("list-projects", "GET", "/api/v1/projects", "List projects accessible to this key", auth.OperationAccess{Permission: "management:read"}, 200), s.managementListProjects)
 	huma.Register(api, op("create-project", "POST", "/api/v1/projects", "Create a project in a tenant administered by this caller; mixed projects return a public client ingestion key", auth.OperationAccess{Permission: tenantAdminScope, TenantAdmin: true}, 201), s.managementCreateProject)

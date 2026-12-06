@@ -44,7 +44,7 @@ An example response is:
 
 ## Interpret the response
 
-`checks.sqlite` tests the local journal and control database connections in standalone and the worker journal connection in hosted durable mode. It reports `not_configured` in hosted buffered mode. `checks.ducklake` verifies the native archive registry identity. Each probe has a one-second deadline. An unconfigured analytical store reports `not_configured`. These dependency checks do not verify every project catalog or a drained delivery queue. For instance administrators, the separate `ducklake_cleanup` field reports the [native cleanup policy and progress](ducklake-cleanup.md). It is omitted for project-scoped callers.
+`checks.sqlite` tests the local journal and control database connections in standalone and the worker journal connection in hosted durable mode. It reports `not_configured` in hosted buffered mode. `checks.ducklake` verifies the native archive registry identity. Each probe has a one-second deadline. An unconfigured analytical store reports `not_configured`. These dependency checks do not verify every project catalog or a drained delivery queue. For instance administrators, the separate `ducklake_cleanup` field reports the [native cleanup policy and progress](ducklake-cleanup.md). Administrators also receive `import_source_cleanup` with recent waiting scope counts and reasons from that worker. Waiting for recovery evidence or cleanup grace is not a failure. Both cleanup reports are omitted for project-scoped callers.
 
 The overall `status` is `degraded` when a live check fails. An administrator also sees `degraded` when a DuckLake cleanup attempt has failed or was interrupted, until that catalog succeeds or is deleted. When native backups are configured, administrators also receive `native_backup` with schedule, checkpoint time and progress. A failed or interrupted backup degrades their status. See [native backups](native-backups.md). The report still returns HTTP `200`, so clients must inspect the JSON status. Optional services that are not configured do not degrade the instance. Checks run afresh, and responses use `Cache-Control: no-store`. Only one report can run at a time; a concurrent request returns `429`.
 
@@ -74,14 +74,27 @@ porcupine get-job-backlog
 
 The report contains:
 
-- `kinds`: instance-wide pending and running counts for each job kind, and
-  the age of the oldest pending unit. Pending includes expired running leases
-  and delayed retries. Only compaction (`compact`) currently runs on the
-  hosted jobs queue; other kinds are reserved for later phases.
+- `kinds`: instance-wide pending and running counts for each job kind, the
+  age of the oldest pending unit, five-minute arrival/completion rates, mean successful unit duration, capped and uncapped runner recommendations, and `configured_slots` summed across
+  unexpired worker incarnations. Configured slots may be paused or occupied.
+  Older workers that do not advertise per-kind slots contribute zero. Pending includes expired running leases
+  and delayed retries. Compaction (`compact`) and asynchronous exports and scheduled SQL-to-S3
+  windows (`export`) run on the hosted jobs queue. Other kinds are reserved.
 - `active_files`: active data-file counts by project ID across all ready,
   non-deleted catalogs, including catalogs not opened by the reporting worker.
   Retired files and delete files are excluded.
-- `workers`: worker incarnation IDs, configured roles and UTC lease expiry
+- `compaction_debt` and `compaction_debt_total`: files and bytes below the
+  current direct compaction target, by ready project and summed across projects.
+- `scaling`: compaction and export slots per runner, maximum fleet size and PostgreSQL budget used
+  to calculate recommendations. Each kind includes its PostgreSQL runner cap
+  and a cap reason when constrained.
+- `recommendation_checked_at`, `recommendation_fresh`, and
+  `compaction_signals`: the timestamp and freshness of the last complete
+  recommendation sample, the measured compaction runner count, net retirement throughput,
+  and physical debt trend. The recommendation is the same sampled value
+  published in metrics, not recomputed on request. Ignore it when
+  `recommendation_fresh` is false (including before the first sample).
+- `workers`: worker incarnation IDs, configured roles, advertised compaction and export slots, and UTC lease expiry
   for unexpired incarnations. The lease does not prove process liveness.
 
 The report reads shared metadata without opening an analytical engine or

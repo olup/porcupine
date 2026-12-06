@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -106,6 +107,7 @@ func (s *Service) updateFeatureFlag(ctx context.Context, project, key string, fl
 	if err := tx.Commit(); err != nil {
 		return featureFlagError(err)
 	}
+	s.invalidateHostedCapture()
 	return nil
 }
 
@@ -156,6 +158,77 @@ AND NOT EXISTS(SELECT 1 FROM tenant_deletions d WHERE d.tenant_id=p.tenant_id)`,
 	return id, revision, err
 }
 
+func (s *Service) hostedFlagProject(ctx context.Context, bearer, token string) (string, hostedCaptureLease, error) {
+	cache := s.hosted.capture
+	if cache == nil {
+		return "", hostedCaptureLease{}, auth.ErrUnavailable
+	}
+	if bearer == "" && (token == "" || len(token) > 128) {
+		return "", hostedCaptureLease{}, sql.ErrNoRows
+	}
+	value, lease, err := cache.resolve(ctx, bearer, token, func(ctx context.Context) (hostedCaptureAuthority, error) {
+		return s.loadHostedCaptureAuthority(ctx, bearer, token)
+	})
+	if err != nil {
+		if authenticationUnavailable(err) {
+			return "", lease, err
+		}
+		return "", lease, sql.ErrNoRows
+	}
+	a := value.actor
+	if a.External != nil {
+		// As for capture, a cached principal does not bypass the signing-key
+		// refresh or verification of an external signed token.
+		verifier := s.resources.external
+		if _, err := verifier.Verify(ctx, bearer, verifier.Config().APIAudience, s.clock()); err != nil {
+			if authenticationUnavailable(err) {
+				return "", lease, err
+			}
+			return "", lease, sql.ErrNoRows
+		}
+	}
+	if !captureProjectScoped(a) || a.Projects[0] == "" ||
+		!slices.Contains(a.Permissions, "events:write") || !auth.Authorize(a, "events:write", a.Projects[0]) {
+		return "", lease, sql.ErrNoRows
+	}
+	if authenticationUnavailable(value.projectErr) {
+		return "", lease, value.projectErr
+	}
+	if value.projectErr != nil || value.project.tenant == "" {
+		return "", lease, sql.ErrNoRows
+	}
+	switch value.project.mode {
+	case ingestionMixed:
+	case ingestionServerOnly:
+		if a.ClientIngestionKey || !value.api {
+			return "", lease, sql.ErrNoRows
+		}
+	default:
+		return "", lease, sql.ErrNoRows
+	}
+	return a.Projects[0], lease, nil
+}
+
+func (s *Service) hostedActiveFlags(ctx context.Context, project string) ([]featureflags.Flag, hostedCaptureLease, error) {
+	value, lease, err := s.hosted.capture.resolveAuthority(ctx, hostedAuthorityKey(hostedFlagProjectKind, project, ""), func(ctx context.Context) (hostedCaptureAuthority, error) {
+		flags, err := s.featureFlags.List(ctx, s.control, project)
+		if err != nil {
+			return hostedCaptureAuthority{}, err
+		}
+		return hostedCaptureAuthority{flags: slices.DeleteFunc(flags, func(flag featureflags.Flag) bool {
+			return !flag.Active
+		})}, nil
+	})
+	return value.flags, lease, err
+}
+
+func (c *hostedCaptureCache) flagCurrent(ctx context.Context, credential, definitions hostedCaptureLease) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return ctx.Err() == nil && credential.generation == c.generation && definitions.generation == c.generation &&
+		time.Now().Before(earlierCaptureDeadline(credential.deadline, definitions.deadline))
+}
+
 func (s *Service) evaluateFeatureFlags(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if v := r.URL.Query().Get("v"); v != "" && v != "2" {
@@ -187,7 +260,28 @@ func (s *Service) evaluateFeatureFlags(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	project, revision, err := s.flagProject(ctx, token)
+	var project string
+	var revision int64
+	var credential, definitions hostedCaptureLease
+	var err error
+	if s.hosted != nil {
+		bearer := ""
+		if len(r.Header.Values("Authorization")) != 0 {
+			bearer, err = auth.BearerCredential(r)
+			if err != nil {
+				problem(w, 401, "invalid feature flag project credential")
+				return
+			}
+			if token != "" && token != bearer {
+				problem(w, 400, "feature flag evaluation credentials must match")
+				return
+			}
+			token = ""
+		}
+		project, credential, err = s.hostedFlagProject(ctx, bearer, token)
+	} else {
+		project, revision, err = s.flagProject(ctx, token)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		problem(w, 401, "invalid feature flag project credential")
 		return
@@ -196,7 +290,12 @@ func (s *Service) evaluateFeatureFlags(w http.ResponseWriter, r *http.Request) {
 		problem(w, 503, "feature flag project authority unavailable")
 		return
 	}
-	flags, err := s.featureFlags.Active(ctx, s.control, project, revision)
+	var flags []featureflags.Flag
+	if s.hosted != nil {
+		flags, definitions, err = s.hostedActiveFlags(ctx, project)
+	} else {
+		flags, err = s.featureFlags.Active(ctx, s.control, project, revision)
+	}
 	if err != nil {
 		problem(w, 503, "feature flag definitions unavailable")
 		return
@@ -220,6 +319,10 @@ func (s *Service) evaluateFeatureFlags(w http.ResponseWriter, r *http.Request) {
 			entry.Metadata = &flagEvaluationMetadata{Payload: string(value.Payload)}
 		}
 		result.Flags[flag.Key] = entry
+	}
+	if s.hosted != nil && !s.hosted.capture.flagCurrent(ctx, credential, definitions) {
+		problem(w, 503, "feature flag project authority unavailable")
+		return
 	}
 	write(w, 200, result)
 }

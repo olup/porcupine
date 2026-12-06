@@ -53,6 +53,8 @@ type DuckLakeStore struct {
 	// cacheBudget bounds the external file cache bytes that resident engines
 	// last reported together. Zero disables the check.
 	cacheBudget int64
+
+	cleanupWaitingLoggedAt atomic.Int64
 }
 
 type ProjectLake struct {
@@ -102,12 +104,23 @@ func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
 	}
 	var budget workermemory.Budget
 	if config.Hosted {
-		budget = workermemory.Detect()
+		budget = workermemory.Detect().Capped(int64(config.HostedJobMemoryMB) << 20)
 		maxEngineMB := int((budget.EngineBytes() - hostedEngineOverhead) >> 20)
 		if maxEngineMB < 64 {
 			return nil, errors.New("hosted worker memory limit cannot accommodate a DuckDB engine")
 		}
 		config.MemoryLimitMB = min(config.MemoryLimitMB, maxEngineMB)
+		if config.HostedJobMemoryMB > 0 && config.QueryParquetCacheMB != DisableDuckLakeQueryParquetCache {
+			// File cache pages can be charged to the parent cgroup even though
+			// the child has its own RSS watchdog. Leave headroom for Go and
+			// native allocations instead of counting only DuckDB's memory.
+			cacheLimitMB := min(config.MemoryLimitMB, int(budget.EngineBytes()/4>>20))
+			if config.QueryParquetCacheMB == 0 {
+				config.QueryParquetCacheMB = cacheLimitMB
+			} else {
+				config.QueryParquetCacheMB = min(config.QueryParquetCacheMB, cacheLimitMB)
+			}
+		}
 	}
 	root, err := filepath.Abs(config.Directory)
 	if err != nil {

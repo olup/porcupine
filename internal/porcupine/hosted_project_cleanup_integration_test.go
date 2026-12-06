@@ -47,7 +47,16 @@ func TestDuckLakeS3SharedPostgresHostedProjectCleanup(t *testing.T) {
 		t.Fatalf("expected exact managed objects in both catalogs: %v / %v", beforeA, beforeB)
 	}
 
+	if err := a.hosted.incarnation.beginActivity(ctx, a.control, project, "active-reader"); err != nil {
+		t.Fatal(err)
+	}
 	if err := a.beginTenantDeletion(ctx, defaultTenantID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.hosted.flusher.sealProject(ctx, project); !errors.Is(err, errHostedProjectBusy) {
+		t.Fatalf("seal crossed active reader: %v", err)
+	}
+	if err := endHostedProjectActivity(ctx, a.control, project, "active-reader"); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.hosted.flusher.sealProject(ctx, project); err != nil {
@@ -65,15 +74,18 @@ func TestDuckLakeS3SharedPostgresHostedProjectCleanup(t *testing.T) {
 			t.Fatalf("retention gate dropped managed object %q", key)
 		}
 	}
-	var inventoryAt time.Time
-	if err := a.control.QueryRowContext(ctx, `SELECT inventory_at FROM hosted_project_cleanup WHERE project_id=$1`, project).Scan(&inventoryAt); err != nil {
-		t.Fatal(err)
+	a.resumeHostedProjectCleanup(ctx)
+	status := sharedJourneyHTTP(t, host.URL, http.MethodGet, "/api/v1/status", adminToken, nil, nil, 200)
+	waiting := status["hosted_project_cleanup"].(map[string]any)
+	if waiting["waiting_projects"] != float64(1) || waiting["waiting_reasons"].(map[string]any)["recovery floor not configured"] != float64(1) {
+		t.Fatal("missing project cleanup wait", waiting)
 	}
 	closeA()
 
-	// The cold worker has no prior catalog handles or local inventory. The
-	// fixture attests that no restore target before the completed inventory is supported.
-	base.HostedRecoveryFloor = func(context.Context) (time.Time, error) { return inventoryAt, nil }
+	// The cold worker has no prior catalog handles or local inventory. It
+	// explicitly opts out of restoring to an earlier PostgreSQL point.
+	lake.RestoreFloorNone = true
+	lake.RestoreWindow = 0
 	b, coldHost, _ := hostedCleanupWorker(t, base)
 	deadline := time.Now().Add(15 * time.Second)
 	for {

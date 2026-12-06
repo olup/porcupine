@@ -554,3 +554,30 @@ func TestConfigHostedQueryResults(t *testing.T) {
 		})
 	}
 }
+
+func TestJobKindCapacitySettings(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		body            string
+		compact, export int
+	}{
+		{`{}`, 1, 1},
+		{`{"jobs":{"concurrency":3,"export_concurrency":2}}`, 3, 2},
+		{`{"jobs":{"concurrency":1,"export_concurrency":16}}`, 1, 16},
+		{`{"jobs":{"export_concurrency":0}}`, 0, 0},
+		{`{"jobs":{"export_concurrency":17}}`, 0, 0},
+	} {
+		s, err := readSettings(strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, compact, export, _, err := s.jobConfig()
+		if tc.compact == 0 {
+			if err == nil || !strings.Contains(err.Error(), "PORCUPINE_JOB_EXPORT_CONCURRENCY") {
+				t.Fatalf("invalid output slot setting accepted: %s %v", tc.body, err)
+			}
+		} else if err != nil || compact != tc.compact || export != tc.export {
+			t.Fatalf("settings %s: compact=%d export=%d err=%v", tc.body, compact, export, err)
+		}
+	}
+}

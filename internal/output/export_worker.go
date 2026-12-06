@@ -21,7 +21,7 @@ var (
 )
 
 func (s *ExportJobs) Start() {
-	if s == nil || s.store == nil {
+	if s == nil || s.store == nil || s.retained != nil {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -101,7 +101,7 @@ func (s *ExportJobs) nextQueuedExport(ctx context.Context) (storedExport, bool) 
 	return job, err == nil
 }
 
-func (s *ExportJobs) claimExport(ctx context.Context, job storedExport) (storedExport, error) {
+func (s *ExportJobs) claimExport(ctx context.Context, job storedExport, assert exportClaimFence) (storedExport, error) {
 	attempt := eventapi.NewID()
 	started := job.StartedAt
 	if started == "" {
@@ -122,6 +122,14 @@ rows=0,bytes=0,decoded_bytes=0,file_count=0,error=''`
 		}
 		// A registered attempt ends on every failed path, even after rollback.
 		project := job.ProjectID
+		if assert != nil {
+			err = assert(ctx, tx)
+			if err != nil {
+				tx.Rollback()
+				s.finishExportActivity(project, attempt)
+				return storedExport{}, err
+			}
+		}
 		err = verifyExportMutation(tx.ExecContext(ctx, claim+`,lease_until=`+exportLeaseExtension+eligible, args...))
 		if err == nil {
 			job, err = s.scanExport(tx.QueryRowContext(ctx, `SELECT `+s.exportColumns()+` FROM export_jobs WHERE id=$1`, job.ID))
@@ -130,6 +138,7 @@ rows=0,bytes=0,decoded_bytes=0,file_count=0,error=''`
 			err = tx.Commit()
 		}
 		if err != nil {
+			tx.Rollback()
 			s.finishExportActivity(project, attempt)
 			return storedExport{}, err
 		}
@@ -166,10 +175,10 @@ func (s *ExportJobs) exportPressure(ctx context.Context) (bool, error) {
 	return count > s.config.QueueThreshold*4 || failed > 0, err
 }
 
-func (s *ExportJobs) runExport(parent context.Context, job storedExport) {
+func (s *ExportJobs) runExport(parent context.Context, job storedExport, assert exportClaimFence) {
 	started, err := time.Parse(time.RFC3339Nano, job.StartedAt)
 	if err != nil {
-		s.failExport(parent, job, errors.New("invalid export start"))
+		s.failExport(parent, job, errors.New("invalid export start"), assert)
 		return
 	}
 	deadline := started.Add(time.Duration(s.config.MaxExecutionSeconds) * time.Second)
@@ -181,19 +190,17 @@ func (s *ExportJobs) runExport(parent context.Context, job storedExport) {
 	ctx, cancel := context.WithDeadlineCause(parent, deadline, deadlineCause)
 	ctx, cancelCause := context.WithCancelCause(ctx)
 	s.activeMu.Lock()
-	s.activeJob = job.ID
-	s.activeCancel = func() { cancelCause(errExportCanceled) }
+	s.active[job.AttemptID] = activeExportAttempt{jobID: job.ID, cancel: func() { cancelCause(errExportCanceled) }}
 	s.activeMu.Unlock()
 	monitorDone := make(chan struct{})
 	go func() { defer close(monitorDone); s.monitorExport(ctx, job, cancelCause) }()
-	err = s.executeExport(ctx, job)
+	err = s.executeExport(ctx, job, assert)
 	cause := context.Cause(ctx)
 	cancelCause(context.Canceled)
 	cancel()
 	<-monitorDone
 	s.activeMu.Lock()
-	s.activeJob = ""
-	s.activeCancel = nil
+	delete(s.active, job.AttemptID)
 	s.activeMu.Unlock()
 	if err != nil {
 		if parent.Err() != nil {
@@ -201,7 +208,7 @@ func (s *ExportJobs) runExport(parent context.Context, job storedExport) {
 		} else if cause != nil {
 			err = cause
 		}
-		s.failExport(parent, job, err)
+		s.failExport(parent, job, err, assert)
 	}
 }
 
@@ -255,7 +262,7 @@ func (s *ExportJobs) exportCanContinue(ctx context.Context, job storedExport) er
 	return nil
 }
 
-func (s *ExportJobs) executeExport(ctx context.Context, job storedExport) error {
+func (s *ExportJobs) executeExport(ctx context.Context, job storedExport, assert exportClaimFence) error {
 	if s.lake == nil && s.retained == nil {
 		return errExportSink
 	}
@@ -280,10 +287,10 @@ func (s *ExportJobs) executeExport(ctx context.Context, job storedExport) error 
 	if err = sink.finish(); err != nil {
 		return err
 	}
-	return s.publishExport(ctx, job, result, sink)
+	return s.publishExport(ctx, job, result, sink, assert)
 }
 
-func (s *ExportJobs) publishExport(ctx context.Context, job storedExport, result lakeapi.ExportStreamResult, sink *exportSink) error {
+func (s *ExportJobs) publishExport(ctx context.Context, job storedExport, result lakeapi.ExportStreamResult, sink *exportSink, assert exportClaimFence) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -306,6 +313,11 @@ func (s *ExportJobs) publishExport(ctx context.Context, job storedExport, result
 	} else {
 		if _, err = lockActiveExportProject(ctx, tx, job.ProjectID); err != nil {
 			return err
+		}
+		if assert != nil {
+			if err = assert(ctx, tx); err != nil {
+				return err
+			}
 		}
 		if err = s.lockRunningExport(ctx, tx, job); err != nil {
 			return err
@@ -354,7 +366,7 @@ func (s *ExportJobs) publishExport(ctx context.Context, job storedExport, result
 	return nil
 }
 
-func (s *ExportJobs) failExport(parent context.Context, job storedExport, failure error) {
+func (s *ExportJobs) failExport(parent context.Context, job storedExport, failure error, assert exportClaimFence) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	state, code := ExportFailed, "export_failed"
@@ -403,8 +415,9 @@ func (s *ExportJobs) failExport(parent context.Context, job storedExport, failur
 		sqlKeep = ""
 		parameters = []byte("{}")
 	}
-	updated, updateErr := s.db.ExecContext(ctx, `UPDATE export_jobs SET state=$1,error=$2,cleanup_pending=1,completed_at=$3,sql=$4,parameters=$5 WHERE id=$6 AND attempt_id=$7 AND state='running'`+s.leaseGuard(), state, code, completed, sqlKeep, string(parameters), job.ID, job.AttemptID)
-	if verifyExportMutation(updated, updateErr) != nil {
+	if err := s.withClaimFence(ctx, assert, func(exec exportExecer) error {
+		return verifyExportMutation(exec.ExecContext(ctx, `UPDATE export_jobs SET state=$1,error=$2,cleanup_pending=1,completed_at=$3,sql=$4,parameters=$5 WHERE id=$6 AND attempt_id=$7 AND state='running'`+s.leaseGuard(), state, code, completed, sqlKeep, string(parameters), job.ID, job.AttemptID))
+	}); err != nil {
 		return
 	}
 	cleanup, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -414,15 +427,20 @@ func (s *ExportJobs) failExport(parent context.Context, job storedExport, failur
 	}
 }
 
-func (s *ExportJobs) terminalExport(job storedExport, state ExportState, code string) {
+func (s *ExportJobs) terminalExport(job storedExport, state ExportState, code string, assert exportClaimFence) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	s.db.ExecContext(ctx, `UPDATE export_jobs SET state=$1,error=$2,cleanup_pending=1,completed_at=$3,sql='',parameters='{}' WHERE id=$4 AND state='queued' AND attempt_id=$5 AND attempts=$6`, state, code, s.clock().UTC().Format(time.RFC3339Nano), job.ID, job.AttemptID, job.Attempts)
+	return s.withClaimFence(ctx, assert, func(exec exportExecer) error {
+		return verifyExportMutation(exec.ExecContext(ctx, `UPDATE export_jobs SET state=$1,error=$2,cleanup_pending=1,completed_at=$3,sql='',parameters='{}' WHERE id=$4 AND state='queued' AND attempt_id=$5 AND attempts=$6`, state, code, s.clock().UTC().Format(time.RFC3339Nano), job.ID, job.AttemptID, job.Attempts))
+	})
 }
 
-func (s *ExportJobs) expireExports(ctx context.Context) {
-	s.db.ExecContext(ctx, `UPDATE export_jobs SET state='expired',error='authorization_expired',cleanup_pending=1,sql='',parameters='{}' WHERE state='queued' AND id IN (SELECT job_id FROM export_external_authority WHERE expires_at_ms<=$1)`, s.clock().UnixMilli())
-	s.db.ExecContext(ctx, `UPDATE export_jobs SET state='expired',cleanup_pending=1,sql='',parameters='{}' WHERE state='succeeded' AND expires_at_ms>0 AND expires_at_ms<=$1`, s.clock().UnixMilli())
+func (s *ExportJobs) expireExports(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, `UPDATE export_jobs SET state='expired',error='authorization_expired',cleanup_pending=1,sql='',parameters='{}' WHERE state='queued' AND id IN (SELECT job_id FROM export_external_authority WHERE expires_at_ms<=$1)`, s.clock().UnixMilli()); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE export_jobs SET state='expired',cleanup_pending=1,sql='',parameters='{}' WHERE state='succeeded' AND expires_at_ms>0 AND expires_at_ms<=$1`, s.clock().UnixMilli())
+	return err
 }
 
 func (s *ExportJobs) nextCleanupExport(ctx context.Context) (storedExport, bool) {
@@ -513,25 +531,26 @@ func (s *ExportJobs) RunOne(ctx context.Context) (bool, error) {
 	if !ok {
 		return false, cleanupErr
 	}
+	worked, _ := s.runQueuedExport(ctx, job, nil)
+	return worked, nil
+}
+
+func (s *ExportJobs) runQueuedExport(ctx context.Context, job storedExport, assert exportClaimFence) (bool, error) {
 	if job.CancelRequested {
-		s.terminalExport(job, ExportCanceled, "canceled")
-		return true, nil
+		return true, s.terminalExport(job, ExportCanceled, "canceled", assert)
 	}
 	actor, err := s.exportJobActor(ctx, job)
 	if errors.Is(err, errExportAuthorizationExpired) {
-		s.terminalExport(job, ExportExpired, "authorization_expired")
-		return true, nil
+		return true, s.terminalExport(job, ExportExpired, "authorization_expired", assert)
 	}
 	if authenticationUnavailable(err) {
 		return false, nil
 	}
 	if err != nil || !auth.Authorize(actor, "events:read", job.ProjectID) {
-		s.terminalExport(job, ExportCanceled, "creator_revoked")
-		return true, nil
+		return true, s.terminalExport(job, ExportCanceled, "creator_revoked", assert)
 	}
 	if job.Attempts >= 3 {
-		s.terminalExport(job, ExportFailed, "attempt_limit")
-		return true, nil
+		return true, s.terminalExport(job, ExportFailed, "attempt_limit", assert)
 	}
 	ready, err := s.exportAdmission(ctx, job)
 	if err != nil || !ready {
@@ -547,13 +566,13 @@ func (s *ExportJobs) RunOne(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	defer finish()
-	claimed, err := s.claimExport(ctx, job)
+	claimed, err := s.claimExport(ctx, job, assert)
 	if err == nil {
-		s.runExport(ctx, claimed)
+		s.runExport(ctx, claimed, assert)
 	}
 	release()
 	if err == nil && s.retained != nil {
 		s.finishExportActivity(claimed.ProjectID, claimed.AttemptID)
 	}
-	return true, nil
+	return true, err
 }

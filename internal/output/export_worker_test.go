@@ -16,7 +16,7 @@ func TestExportWorkerPublishesOnlyCompleteValidatedResult(t *testing.T) {
 	t.Parallel()
 	fake := &exportTestS3{}
 	s, job := nativeExportWorkerFixture(t, fake)
-	s.runExport(context.Background(), job)
+	s.runExport(context.Background(), job, nil)
 	current, err := s.loadExport(context.Background(), job.ProjectID, job.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -50,7 +50,7 @@ func TestExportWorkerCancellationAndRevocationWinPublication(t *testing.T) {
 				t.Error(err)
 			}
 		}
-		s.runExport(context.Background(), job)
+		s.runExport(context.Background(), job, nil)
 		current, err := s.loadExport(context.Background(), job.ProjectID, job.ID)
 		if err != nil {
 			t.Fatal(err)
@@ -74,7 +74,7 @@ func TestExportCleanupDeletesObjectAfterUnknownCompletionAndRetriesFailures(t *t
 	t.Parallel()
 	fake := &exportTestS3{failComplete: true, failDelete: true}
 	s, job := nativeExportWorkerFixture(t, fake)
-	s.runExport(context.Background(), job)
+	s.runExport(context.Background(), job, nil)
 	current, err := s.loadExport(context.Background(), job.ProjectID, job.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -247,7 +247,7 @@ func TestExportWorkerRevalidatesPersistedSQL(t *testing.T) {
 	if _, err := s.db.Exec(`UPDATE export_jobs SET sql=? WHERE id=?`, job.SQL, job.ID); err != nil {
 		t.Fatal(err)
 	}
-	s.runExport(context.Background(), job)
+	s.runExport(context.Background(), job, nil)
 	current, err := s.loadExport(context.Background(), job.ProjectID, job.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -269,7 +269,7 @@ func TestExportWorkerNativeRowFailureCleansCompletedChunks(t *testing.T) {
 	s.config.MaxRowBytes = 128
 	job.SQL = "SELECT uuid,properties FROM events ORDER BY uuid"
 	job.Parameters = nil
-	s.runExport(context.Background(), job)
+	s.runExport(context.Background(), job, nil)
 	current, err := s.loadExport(context.Background(), job.ProjectID, job.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -295,7 +295,7 @@ func TestExportWorkerShutdownRequeuesWithoutPublishing(t *testing.T) {
 	var once sync.Once
 	fake.onComplete = func() { once.Do(func() { close(started) }); <-ctx.Done() }
 	done := make(chan struct{})
-	go func() { defer close(done); s.runExport(ctx, job) }()
+	go func() { defer close(done); s.runExport(ctx, job, nil) }()
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
@@ -324,7 +324,7 @@ func TestExportJobsIsolatedSuccessTransactionRollbackAndReplay(t *testing.T) {
 	if _, err := s.db.Exec(`CREATE TRIGGER reject_usage BEFORE INSERT ON usage_rollups BEGIN SELECT RAISE(ABORT,'usage unavailable'); END`); err != nil {
 		t.Fatal(err)
 	}
-	s.runExport(ctx, job)
+	s.runExport(ctx, job, nil)
 	current, err := s.loadExport(ctx, job.ProjectID, job.ID)
 	if err != nil || current.State != ExportQueued || current.Bytes == 0 {
 		t.Fatal("failed usage transaction published success or lost attempt", current, err)
@@ -349,7 +349,7 @@ func TestExportJobsIsolatedSuccessTransactionRollbackAndReplay(t *testing.T) {
 	}
 	// A repeated publication must lose the same state predicate before AddTx.
 	sink := &exportSink{outputSink: &outputSink{compressed: current.Bytes}}
-	if err := s.publishExport(ctx, current, lakeapi.ExportStreamResult{}, sink); !errors.Is(err, errExportCanceled) {
+	if err := s.publishExport(ctx, current, lakeapi.ExportStreamResult{}, sink, nil); !errors.Is(err, errExportCanceled) {
 		t.Fatal("terminal publication replay won", err)
 	}
 	var replayed int64
@@ -362,14 +362,13 @@ func TestExportJobsCancelCommitsBeforeSignalingActiveAttempt(t *testing.T) {
 	t.Parallel()
 	s, job := exportWorkerFixture(t, &exportTestS3{})
 	called := false
-	s.activeJob = job.ID
-	s.activeCancel = func() {
+	s.active[job.AttemptID] = activeExportAttempt{jobID: job.ID, cancel: func() {
 		called = true
 		var requested, cleanup bool
 		if err := s.db.QueryRow(`SELECT cancel_requested,cleanup_pending FROM export_jobs WHERE id=?`, job.ID).Scan(&requested, &cleanup); err != nil || !requested || !cleanup {
 			t.Error("active attempt signaled before durable cancellation", err)
 		}
-	}
+	}}
 	if _, err := s.Cancel(t.Context(), job.ProjectID, job.ID, fixtureActor()); err != nil || !called {
 		t.Fatal("creator cancellation did not signal", called, err)
 	}
@@ -396,7 +395,7 @@ func TestExportJobsFiniteExecutionOutageRetainsOriginalExpiry(t *testing.T) {
 	if !authenticationUnavailable(err) {
 		t.Fatal("control outage became revoked authority", err)
 	}
-	s.failExport(t.Context(), job, err)
+	s.failExport(t.Context(), job, err, nil)
 	current, err := s.loadExport(t.Context(), job.ProjectID, job.ID)
 	if err != nil || current.State != ExportQueued || current.Error != "authorization_unavailable" || current.SQL == "" {
 		t.Fatal("outage destroyed running execution intent", current, err)
@@ -404,5 +403,15 @@ func TestExportJobsFiniteExecutionOutageRetainsOriginalExpiry(t *testing.T) {
 	s.clock = func() time.Time { return at.Add(6 * time.Minute) }
 	if _, err := s.exportJobActor(t.Context(), job); !errors.Is(err, errExportAuthorizationExpired) {
 		t.Fatal("outage extended finite execution authority", err)
+	}
+}
+
+func TestExportJobsStartDoesNotPollHostedDomain(t *testing.T) {
+	t.Parallel()
+	s, _ := exportWorkerFixture(t, &exportTestS3{})
+	s.retained = exportSnapshotFixture{}
+	s.Start()
+	if s.done != nil || s.cancel != nil {
+		t.Fatal("hosted export domain started its old polling loop")
 	}
 }

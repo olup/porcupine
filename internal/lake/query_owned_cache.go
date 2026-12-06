@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"time"
 )
 
 func (c *hostedQueryParquetCache) pinQueryOwnedFile(ctx context.Context, scope HostedProjectScope, obj queryOwnedObject) (*hostedQueryParquetFile, error) {
@@ -19,7 +18,10 @@ func (c *hostedQueryParquetCache) pinQueryOwnedFile(ctx context.Context, scope H
 	var waited bool
 	firstAttempt := true
 	for {
-		if c.closed || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if c.closed {
 			return nil, errQueryOwnedMetadata
 		}
 		if elem := c.files[key]; elem != nil {
@@ -36,40 +38,21 @@ func (c *hostedQueryParquetCache) pinQueryOwnedFile(ctx context.Context, scope H
 		}
 		firstAttempt = false
 		download := c.downloads[key]
-		if download != nil {
-			c.mu.Unlock()
-			select {
-			case <-download.done:
-			case <-ctx.Done():
-				c.mu.Lock()
-				return nil, ctx.Err()
+		if download == nil {
+			if waited {
+				return nil, errQueryOwnedMetadata
 			}
-			c.mu.Lock()
-			// A loopback reader may bypass the cache for a large file.
-			// A local view still needs its whole contents on disk.
-			waited = download.wholeFile || download.status != 0
-			continue
+			download = c.startDownload(key, obj.size, true)
 		}
-		if waited {
-			return nil, errQueryOwnedMetadata
+		if err := c.waitForDownload(ctx, download); err != nil {
+			return nil, err
 		}
-		download = &hostedQueryParquetDownload{done: make(chan struct{}), wholeFile: true}
-		c.downloads[key] = download
-		c.mu.Unlock()
-		timeout := c.requestTimeout
-		if deadline, ok := ctx.Deadline(); ok {
-			timeout = min(timeout, time.Until(deadline))
-		}
-		bounded, cancel := context.WithTimeout(c.ctx, timeout)
-		download.status = c.download(bounded, key, obj.size, true)
-		cancel()
-		c.mu.Lock()
-		delete(c.downloads, key)
-		close(download.done)
 		if download.status != 0 {
 			return nil, fmt.Errorf("%w: Parquet object download returned %s", errQueryOwnedMetadata, http.StatusText(download.status))
 		}
-		waited = true
+		// A loopback reader may bypass the cache for a large file.
+		// A local view still needs its whole contents on disk.
+		waited = download.wholeFile
 	}
 }
 

@@ -19,7 +19,7 @@ import (
 
 // Keep a distinct immutable allowlist per bound connection. Aliases avoid
 // exposing metadata-supplied object names to httpfs URL and glob parsing.
-func (c *hostedQueryParquetCache) bindOwnedRanges(dataPath string, scope HostedProjectScope, objects []queryOwnedObject) (map[string]string, func(), error) {
+func (c *hostedQueryParquetCache) bindOwnedRanges(ctx context.Context, dataPath string, scope HostedProjectScope, objects []queryOwnedObject) (map[string]string, func(), error) {
 	prefix := "http://" + c.address + "/"
 	id, ok := strings.CutPrefix(dataPath, prefix)
 	if !ok || !strings.HasSuffix(id, "/") {
@@ -49,8 +49,10 @@ func (c *hostedQueryParquetCache) bindOwnedRanges(dataPath string, scope HostedP
 		scope.Key.SourceID != c.remote.sourceID || route.prefix != c.remote.ProjectPrefix(scope.Key.ProjectID) {
 		return nil, nil, ErrProjectWriteFenceStale
 	}
-	route.leases[lease] = sizes
+	leaseCtx, cancel := context.WithCancel(ctx)
+	route.leases[lease] = hostedQueryRangeLease{ctx: leaseCtx, objects: sizes}
 	return paths, func() {
+		cancel()
 		c.mu.Lock()
 		delete(route.leases, lease)
 		c.mu.Unlock()
@@ -248,6 +250,10 @@ func (c *hostedQueryParquetCache) eachOwnedBlock(span hostedQueryParquetKey, vis
 
 func (c *hostedQueryParquetCache) cacheOwnedBlock(ctx context.Context, key hostedQueryParquetKey, requestEnd int64) (*hostedCachedRange, int) {
 	c.mu.Lock()
+	if c.closed || ctx.Err() != nil {
+		c.mu.Unlock()
+		return nil, hostedQueryObjectStatus(ctx.Err())
+	}
 	if elem := c.blocks[key]; elem != nil {
 		file, ok := c.openCachedSpan(elem)
 		if ok {
@@ -260,40 +266,21 @@ func (c *hostedQueryParquetCache) cacheOwnedBlock(ctx context.Context, key hoste
 	if download == nil {
 		// Claim only contiguous absent blocks. A covering span or an
 		// overlapping in-flight download terminates this span.
-		download = &hostedQueryParquetDownload{done: make(chan struct{})}
 		span := key
-		c.downloads[key] = download
 		maxSpan := min(int64(queryOwnedRangeSpanBytes), c.maxBytes)
 		for pos := span.rangeStart + span.rangeSize; pos < requestEnd; {
 			block := c.ownedBlock(key, pos)
 			if c.blocks[block] != nil || c.downloads[block] != nil || block.rangeSize > maxSpan-span.rangeSize {
 				break
 			}
-			c.downloads[block] = download
 			span.rangeSize += block.rangeSize
 			pos += block.rangeSize
 		}
+		download = c.startDownload(span, span.rangeSize, true)
+	}
+	if err := c.waitForDownload(ctx, download); err != nil {
 		c.mu.Unlock()
-		timeout := c.requestTimeout
-		if deadline, ok := ctx.Deadline(); ok {
-			timeout = min(timeout, time.Until(deadline))
-		}
-		bounded, cancel := context.WithTimeout(c.ctx, timeout)
-		download.status = c.download(bounded, span, span.rangeSize, true)
-		cancel()
-		c.mu.Lock()
-		c.eachOwnedBlock(span, func(block hostedQueryParquetKey) {
-			delete(c.downloads, block)
-		})
-		close(download.done)
-	} else {
-		c.mu.Unlock()
-		select {
-		case <-download.done:
-		case <-ctx.Done():
-			return nil, hostedQueryObjectStatus(ctx.Err())
-		}
-		c.mu.Lock()
+		return nil, hostedQueryObjectStatus(err)
 	}
 	defer c.mu.Unlock()
 	if download.status != 0 {
@@ -319,7 +306,7 @@ func (c *hostedQueryParquetCache) fetchOwnedRange(ctx context.Context, key hoste
 	if partial {
 		input.Range = aws.String(queryOwnedRangeHeader(key.rangeStart, length))
 	}
-	obj, err := c.remote.client.GetObject(ctx, input)
+	obj, err := c.remote.client.GetObject(ctx, input, c.readProgressOption())
 	if err != nil {
 		return nil, hostedQueryObjectStatus(err)
 	}

@@ -50,7 +50,7 @@ func TestStandaloneSplitRoleValidation(t *testing.T) {
 		}
 	}
 	config := Config{}
-	if err := config.validateRoles(); err != nil || config.Roles != AllRoles || config.JobConcurrency != 1 {
+	if err := config.validateRoles(); err != nil || config.Roles != AllRoles || config.JobConcurrency != 1 || config.JobExportConcurrency != 1 {
 		t.Fatalf("default config: %+v, %v", config, err)
 	}
 }
@@ -157,7 +157,7 @@ SET pending_files=16,next_attempt=$3,sweep_after=$4 WHERE source_id=$1 AND proje
 	if capture.hosted.jobWorker != nil {
 		t.Fatal("capture-only started a runner")
 	}
-	if err := capture.RunHostedJobs(t.Context(), nil, 1, true, nil); err == nil {
+	if err := capture.RunHostedJobs(t.Context(), nil, 1, 1, true, nil); err == nil {
 		t.Fatal("capture role permitted job execution")
 	}
 	select {
@@ -175,6 +175,7 @@ SET pending_files=16,next_attempt=$3,sweep_after=$4 WHERE source_id=$1 AND proje
 	// configuration. It must share PostgreSQL and S3, not touch that journal
 	// or the worker's scratch directory.
 	config.Roles = RoleJobs
+	config.JobKinds = []string{"compact"}
 	jobs, err := Open(config)
 	if err != nil {
 		t.Fatal(err)
@@ -186,6 +187,9 @@ SET pending_files=16,next_attempt=$3,sweep_after=$4 WHERE source_id=$1 AND proje
 	}()
 	if jobs.hosted.buffer != nil || jobs.hosted.capture != nil || jobs.hosted.scratch == "" || jobs.hosted.scratch == config.DuckLake.Directory {
 		t.Fatal("jobs-only runner opened the capture or shared local runtime")
+	}
+	if limit, _, _, _, _ := jobs.lake.HostedQueryParquetStats(); limit <= 0 || limit > int64(config.DuckLake.MemoryLimitMB)<<20 {
+		t.Fatalf("jobs-only runner's automatic cache limit %d exceeds or disables its memory budget", limit)
 	}
 	response := httptest.NewRecorder()
 	jobs.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/capture/", nil))
@@ -199,15 +203,33 @@ SET pending_files=16,next_attempt=$3,sweep_after=$4 WHERE source_id=$1 AND proje
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		var roles string
-		err = service.control.QueryRowContext(ctx, "SELECT roles FROM hosted_worker_incarnations WHERE incarnation_id=$1", id).Scan(&roles)
+		var compactSlots, exportSlots int
+		err = service.control.QueryRowContext(ctx, "SELECT roles,compact_slots,export_slots FROM hosted_worker_incarnations WHERE incarnation_id=$1", id).Scan(&roles, &compactSlots, &exportSlots)
 		cancel()
-		if err != nil || roles != service.roles.String() {
-			t.Fatalf("registered %s want %s: %v", roles, service.roles, err)
+		wantCompact := 0
+		if service == jobs {
+			wantCompact = 1
+		}
+		if err != nil || roles != service.roles.String() || compactSlots != wantCompact || exportSlots != 0 {
+			t.Fatalf("registered %s compact=%d export=%d want %s compact=%d export=0: %v", roles, compactSlots, exportSlots, service.roles, wantCompact, err)
 		}
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	if err := jobs.RunHostedJobs(ctx, []string{"compact"}, 1, true, nil); err != nil {
+	backlog, err := (hostedJobQueue{control: capture.control}).backlog(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range backlog {
+		want := int64(0)
+		if item.Kind == hostedJobCompact {
+			want = 1
+		}
+		if item.ConfiguredSlots != want {
+			t.Fatalf("advertised fleet capacity disagrees with jobs-only runner: %+v", backlog)
+		}
+	}
+	if err := jobs.RunHostedJobs(ctx, []string{"compact"}, 1, 1, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	after, err := jobs.lake.HostedActiveFileCounts(ctx)
@@ -255,5 +277,51 @@ VALUES($1,'native_evidence_gap') ON CONFLICT(project_id) DO UPDATE SET quarantin
 	quarantines, ok := ingestion["quarantined_projects"].(map[string]any)
 	if !ok || quarantines[other] != "native_evidence_gap" || status["status"] != "degraded" {
 		t.Fatalf("query-only status lost shared quarantine: %v", status)
+	}
+}
+
+func TestHostedExecutableKinds(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		kinds                  []string
+		compact, export, valid bool
+	}{
+		{nil, true, true, true},
+		{[]string{"export"}, false, true, true},
+		{[]string{"compact"}, true, false, true},
+		{[]string{"export", "compact"}, true, true, true},
+		{[]string{"export", "export"}, false, false, false},
+		{[]string{"import"}, false, false, false},
+	} {
+		selected, err := hostedExecutableKinds(tc.kinds)
+		if (err == nil) != tc.valid || selected[hostedJobCompact] != tc.compact || selected[hostedJobExport] != tc.export {
+			t.Fatalf("kinds %v: selected=%v err=%v", tc.kinds, selected, err)
+		}
+	}
+}
+
+func TestPlanHostedJobSlots(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		kinds                   []string
+		compact, export         int
+		wantCompact, wantExport int
+		valid                   bool
+	}{
+		{nil, 1, 1, 1, 1, true},
+		{nil, 4, 2, 4, 2, true},
+		{[]string{"export"}, 4, 2, 0, 2, true},
+		{[]string{"compact"}, 4, 2, 4, 0, true},
+		{nil, 16, 16, 16, 16, true},
+		{nil, 0, 1, 0, 0, false},
+		{nil, 17, 1, 0, 0, false},
+		{nil, 1, 0, 0, 0, false},
+		{nil, 1, 17, 0, 0, false},
+		{[]string{"compact", "import"}, 4, 1, 0, 0, false},
+	} {
+		plan, err := planHostedJobSlots(tc.kinds, tc.compact, tc.export)
+		if (err == nil) != tc.valid || plan[hostedJobCompact] != tc.wantCompact || plan[hostedJobExport] != tc.wantExport || plan[hostedJobImport] != 0 {
+			t.Fatalf("plan kinds=%v compact=%d export=%d: %v %v", tc.kinds, tc.compact, tc.export, plan, err)
+		}
 	}
 }

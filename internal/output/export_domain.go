@@ -22,6 +22,7 @@ type ExportDependencies struct {
 	Reader           ExportReader
 	ValidateSQL      func(context.Context, string, string, map[string]string) (string, error)
 	SnapshotCut      ExportSnapshotCut
+	EnqueueHostedJob func(context.Context, *sql.Tx, string, string, string) error
 	Usage            *usage.Recorder
 	Issuer           string
 	LoadActor        func(context.Context, string) (auth.Principal, error)
@@ -36,31 +37,36 @@ type ExportDependencies struct {
 }
 
 type ExportJobs struct {
-	db, control    *sql.DB
-	clock          func() time.Time
-	lake           ExportReader
-	retained       RetainedExportReader
-	validateSQL    func(context.Context, string, string, map[string]string) (string, error)
-	snapshotCut    ExportSnapshotCut
-	usage          *usage.Recorder
-	issuer         string
-	loadActor      func(context.Context, string) (auth.Principal, error)
-	loadActorTx    func(context.Context, *sql.Tx, string) (auth.Principal, error)
-	beginAttemptTx func(context.Context, *sql.Tx, string, string) error
-	endAttempt     func(context.Context, string, string) error
-	currentActor   func(context.Context, auth.Principal) (auth.Principal, error)
-	currentActorTx func(context.Context, *sql.Tx, auth.Principal) (auth.Principal, error)
-	requireActive  func(context.Context, string) error
-	beginActivity  func(context.Context, string) (context.Context, func(), bool)
-	acquire        func(context.Context) (func(), bool)
-	config         ExportConfig
-	store          *exportstore.Store
-	cancel         context.CancelFunc
-	done           chan struct{}
-	wake           chan struct{}
-	activeMu       sync.Mutex
-	activeJob      string
-	activeCancel   context.CancelFunc
+	db, control      *sql.DB
+	clock            func() time.Time
+	lake             ExportReader
+	retained         RetainedExportReader
+	validateSQL      func(context.Context, string, string, map[string]string) (string, error)
+	snapshotCut      ExportSnapshotCut
+	enqueueHostedJob func(context.Context, *sql.Tx, string, string, string) error
+	usage            *usage.Recorder
+	issuer           string
+	loadActor        func(context.Context, string) (auth.Principal, error)
+	loadActorTx      func(context.Context, *sql.Tx, string) (auth.Principal, error)
+	beginAttemptTx   func(context.Context, *sql.Tx, string, string) error
+	endAttempt       func(context.Context, string, string) error
+	currentActor     func(context.Context, auth.Principal) (auth.Principal, error)
+	currentActorTx   func(context.Context, *sql.Tx, auth.Principal) (auth.Principal, error)
+	requireActive    func(context.Context, string) error
+	beginActivity    func(context.Context, string) (context.Context, func(), bool)
+	acquire          func(context.Context) (func(), bool)
+	config           ExportConfig
+	store            *exportstore.Store
+	cancel           context.CancelFunc
+	done             chan struct{}
+	wake             chan struct{}
+	activeMu         sync.Mutex
+	active           map[string]activeExportAttempt
+}
+
+type activeExportAttempt struct {
+	jobID  string
+	cancel context.CancelFunc
 }
 
 // NewSQLiteExports also constructs a read/cleanup domain when exports are disabled.
@@ -70,7 +76,7 @@ func NewSQLiteExports(d ExportDependencies, config *ExportConfig) (*ExportJobs, 
 }
 
 func newExports(d ExportDependencies, db *sql.DB, retained RetainedExportReader, config *ExportConfig) (*ExportJobs, error) {
-	e := &ExportJobs{db: db, retained: retained, validateSQL: d.ValidateSQL, snapshotCut: d.SnapshotCut, control: d.Control, clock: d.Clock, lake: d.Reader, usage: d.Usage, issuer: d.Issuer, loadActor: d.LoadActor, loadActorTx: d.LoadActorTx, beginAttemptTx: d.BeginAttemptTx, endAttempt: d.EndAttempt, currentActor: d.CurrentActor, currentActorTx: d.CurrentActorTx, requireActive: d.RequireActive, beginActivity: d.BeginActivity, acquire: d.Acquire, wake: make(chan struct{}, 1)}
+	e := &ExportJobs{db: db, retained: retained, validateSQL: d.ValidateSQL, snapshotCut: d.SnapshotCut, enqueueHostedJob: d.EnqueueHostedJob, control: d.Control, clock: d.Clock, lake: d.Reader, usage: d.Usage, issuer: d.Issuer, loadActor: d.LoadActor, loadActorTx: d.LoadActorTx, beginAttemptTx: d.BeginAttemptTx, endAttempt: d.EndAttempt, currentActor: d.CurrentActor, currentActorTx: d.CurrentActorTx, requireActive: d.RequireActive, beginActivity: d.BeginActivity, acquire: d.Acquire, wake: make(chan struct{}, 1), active: make(map[string]activeExportAttempt)}
 	if e.clock == nil {
 		e.clock = time.Now
 	}

@@ -108,7 +108,7 @@ func run(args []string, input io.Reader, output io.Writer) error {
 	if err != nil {
 		return err
 	}
-	roles, kinds, concurrency, jobMemoryMB, err := s.jobConfig()
+	roles, kinds, concurrency, exportConcurrency, jobMemoryMB, err := s.jobConfig()
 	if err != nil {
 		return err
 	}
@@ -121,7 +121,7 @@ func run(args []string, input io.Reader, output io.Writer) error {
 	if jobs.kinds != "" {
 		kinds = parseJobKinds(jobs.kinds)
 	}
-	config.Roles, config.JobKinds, config.JobConcurrency = roles, kinds, concurrency
+	config.Roles, config.JobKinds, config.JobConcurrency, config.JobExportConcurrency = roles, kinds, concurrency, exportConcurrency
 	if err := validateServerConfig(addr, config); err != nil {
 		return err
 	}
@@ -139,9 +139,12 @@ func run(args []string, input io.Reader, output io.Writer) error {
 			"PORCUPINE_DUCKLAKE_DIR": config.DuckLake.Directory,
 		}
 		defaults["PORCUPINE_ROLES"] = roles.String()
-		defaults["PORCUPINE_JOB_KINDS"] = "compact"
+		defaults["PORCUPINE_JOB_KINDS"] = "compact,export"
 		defaults["PORCUPINE_JOB_CONCURRENCY"] = strconv.Itoa(concurrency)
+		defaults["PORCUPINE_JOB_EXPORT_CONCURRENCY"] = strconv.Itoa(exportConcurrency)
 		defaults["PORCUPINE_JOB_MEMORY_MB"] = strconv.Itoa(jobMemoryMB)
+		defaults["PORCUPINE_JOB_MAX_RECOMMENDED_RUNNERS"] = strconv.Itoa(config.JobMaxRecommendedRunners)
+		defaults["PORCUPINE_JOB_POSTGRES_STATEMENTS_PER_SECOND"] = strconv.Itoa(config.JobPostgresStatementsPerSecond)
 		defaults["PORCUPINE_METRICS_ENABLED"] = strconv.FormatBool(config.MetricsEnabled)
 		if config.MetricsEnabled {
 			defaults["PORCUPINE_METRICS_LISTEN"] = metricsAddr

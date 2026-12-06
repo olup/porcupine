@@ -41,7 +41,7 @@ func TestQueryOwnedRangeLeasesAndBoundedCache(t *testing.T) {
 
 	bind := func(url string, scope HostedProjectScope, object string) (string, func()) {
 		t.Helper()
-		paths, release, err := cache.bindOwnedRanges(url, scope, []queryOwnedObject{{path: object, size: 8}})
+		paths, release, err := cache.bindOwnedRanges(t.Context(), url, scope, []queryOwnedObject{{path: object, size: 8}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -51,10 +51,10 @@ func TestQueryOwnedRangeLeasesAndBoundedCache(t *testing.T) {
 	a1, releaseA1 := bind(urlA, a, first)
 	a2, _ := bind(urlA, a, second)
 	b1, _ := bind(urlB, b, first)
-	if _, _, err := cache.bindOwnedRanges(urlA, b, []queryOwnedObject{{path: first, size: 8}}); err == nil {
+	if _, _, err := cache.bindOwnedRanges(t.Context(), urlA, b, []queryOwnedObject{{path: first, size: 8}}); err == nil {
 		t.Fatal("foreign project bound its objects to another route")
 	}
-	if _, _, err := cache.bindOwnedRanges(urlA, scope("a", "stale"), []queryOwnedObject{{path: first, size: 8}}); err == nil {
+	if _, _, err := cache.bindOwnedRanges(t.Context(), urlA, scope("a", "stale"), []queryOwnedObject{{path: first, size: 8}}); err == nil {
 		t.Fatal("foreign stream bound its objects to another route")
 	}
 	for _, objects := range [][]queryOwnedObject{
@@ -63,7 +63,7 @@ func TestQueryOwnedRangeLeasesAndBoundedCache(t *testing.T) {
 		{{path: first, size: 0}},
 		{{path: first, size: 8}, {path: first, size: 9}},
 	} {
-		if _, _, err := cache.bindOwnedRanges(urlA, a, objects); err == nil {
+		if _, _, err := cache.bindOwnedRanges(t.Context(), urlA, a, objects); err == nil {
 			t.Fatal("invalid manifest object was authorized")
 		}
 	}
@@ -153,7 +153,7 @@ func TestQueryOwnedRangeWrongObjectSize(t *testing.T) {
 	fixture.mu.Lock()
 	fixture.objects[cache.remote.ProjectPrefix(project)+object] = "12345678"
 	fixture.mu.Unlock()
-	paths, release, err := cache.bindOwnedRanges(url, scope, []queryOwnedObject{{path: object, size: 10}})
+	paths, release, err := cache.bindOwnedRanges(t.Context(), url, scope, []queryOwnedObject{{path: object, size: 10}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestQueryOwnedRangeOverlappingCoverage(t *testing.T) {
 	fixture.mu.Lock()
 	fixture.objects[key] = content
 	fixture.mu.Unlock()
-	paths, release, err := cache.bindOwnedRanges(url, scope, []queryOwnedObject{{path: object, size: int64(len(content))}})
+	paths, release, err := cache.bindOwnedRanges(t.Context(), url, scope, []queryOwnedObject{{path: object, size: int64(len(content))}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +268,7 @@ func TestQueryOwnedRangeCoalescesInflightAndBypassesPressure(t *testing.T) {
 	}
 	defer revoke()
 	const a, b = "a.parquet", "b.parquet"
-	paths, release, err := cache.bindOwnedRanges(url, scope, []queryOwnedObject{{path: a, size: 8}, {path: b, size: 8}})
+	paths, release, err := cache.bindOwnedRanges(t.Context(), url, scope, []queryOwnedObject{{path: a, size: 8}, {path: b, size: 8}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +326,7 @@ func TestQueryOwnedRangeSpanCap(t *testing.T) {
 	fixture.mu.Lock()
 	fixture.objects[key] = content
 	fixture.mu.Unlock()
-	paths, release, err := cache.bindOwnedRanges(url, scope, []queryOwnedObject{{path: object, size: size}})
+	paths, release, err := cache.bindOwnedRanges(t.Context(), url, scope, []queryOwnedObject{{path: object, size: size}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +354,7 @@ func TestQueryOwnedRangeRejectsIncompleteOrWrongCoverage(t *testing.T) {
 	}
 	defer revoke()
 	const object = "invalid.parquet"
-	paths, release, err := cache.bindOwnedRanges(url, scope, []queryOwnedObject{{path: object, size: 8}})
+	paths, release, err := cache.bindOwnedRanges(t.Context(), url, scope, []queryOwnedObject{{path: object, size: 8}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -408,14 +408,14 @@ func TestQueryOwnedRangeReusesWholeFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cache.unpinQueryOwnedFiles([]*hostedQueryParquetFile{file})
-	paths, release, err := cache.bindOwnedRanges(url, scope, []queryOwnedObject{{path: object, size: 8}})
+	paths, release, err := cache.bindOwnedRanges(t.Context(), url, scope, []queryOwnedObject{{path: object, size: 8}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer release()
 	checkHostedParquetResponse(t, hostedParquetRequest(http.MethodGet, paths[object], bearer, "bytes=2-4"), http.StatusPartialContent, "cde")
 	checkHostedParquetResponse(t, hostedParquetRequest(http.MethodGet, paths[object], bearer, ""), http.StatusOK, "abcdefgh")
-	wrongPaths, wrongRelease, err := cache.bindOwnedRanges(url, scope, []queryOwnedObject{{path: object, size: 9}})
+	wrongPaths, wrongRelease, err := cache.bindOwnedRanges(t.Context(), url, scope, []queryOwnedObject{{path: object, size: 9}})
 	if err != nil {
 		t.Fatal(err)
 	}

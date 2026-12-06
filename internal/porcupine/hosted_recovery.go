@@ -146,9 +146,8 @@ func (s *Service) startHostedRecovery(interval time.Duration) {
 			}
 			work, cancel = h.incarnation.writeContext(ctx)
 			if s.imports != nil {
-				if err := s.imports.cleanupImportSources(work); err != nil && work.Err() == nil {
-					slog.Warn("import source cleanup pending", "store_changed", errors.Is(err, errImportSourceStoreChanged))
-				}
+				err := s.imports.cleanupImportSources(work)
+				s.imports.logSourceCleanup(slog.Default(), time.Now(), work.Err(), err)
 			}
 			cancel()
 			select {

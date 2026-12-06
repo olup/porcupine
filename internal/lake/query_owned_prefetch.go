@@ -229,9 +229,7 @@ func (s *DuckLakeStore) prefetchCompactionFiles(ctx context.Context, notice quer
 		if size > queryPrefetchBytes-warmed {
 			return
 		}
-		bounded, cancel := context.WithTimeout(ctx, cache.requestTimeout)
-		cache.downloadPrefetch(bounded, key, size)
-		cancel()
+		cache.downloadPrefetch(ctx, key, size)
 		warmed += size
 	}
 }

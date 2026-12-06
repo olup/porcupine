@@ -252,7 +252,7 @@
             "type": "integer"
           },
           "object_storage_request_timeout_seconds": {
-            "description": "Native object-storage I/O timeout. Cancellation cannot immediately interrupt an in-flight HTTP request; it may extend the SQL execution deadline by this interval. Automatic HTTP retries are disabled.",
+            "description": "Configured object-storage I/O timeout. Go Parquet reads use it to bound waits for headers and body progress, not total transfer duration. Native HTTP retries are disabled; native I/O can outlast SQL cancellation.",
             "format": "int64",
             "type": "integer"
           },
@@ -605,6 +605,58 @@
         ],
         "type": "object"
       },
+      "CompactionDebt": {
+        "additionalProperties": false,
+        "properties": {
+          "bytes": {
+            "description": "Total on-disk bytes of those files.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "files": {
+            "description": "Active compaction input files below their current target level.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "files",
+          "bytes"
+        ],
+        "type": "object"
+      },
+      "CompactionSignals": {
+        "additionalProperties": false,
+        "properties": {
+          "current_runners": {
+            "description": "Unexpired worker incarnations advertising compaction slots at the recommendation sample.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "debt_growth_bytes_per_minute": {
+            "description": "Net physical byte debt growth per minute over the observation window.",
+            "format": "double",
+            "type": "number"
+          },
+          "debt_growth_files_per_minute": {
+            "description": "Net physical file debt growth per minute over the observation window.",
+            "format": "double",
+            "type": "number"
+          },
+          "files_retired_per_runner_minute": {
+            "description": "Net files retired by committed direct units per sampled runner-minute; zero when not yet measured.",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "current_runners",
+          "files_retired_per_runner_minute",
+          "debt_growth_files_per_minute",
+          "debt_growth_bytes_per_minute"
+        ],
+        "type": "object"
+      },
       "DeliveryStatus": {
         "additionalProperties": false,
         "properties": {
@@ -675,7 +727,7 @@
             "type": "string"
           },
           "last_error": {
-            "description": "Hosted profile: stable code (restore_guard, failed or interrupted) of the most recent unsuccessful pass that no later pass of the same catalog has cleared. restore_guard means the restore policy or recovery floor did not permit deletion.",
+            "description": "Hosted profile: stable code (restore_guard, failed or interrupted) of the most recent unsuccessful pass that no later pass of the same catalog has cleared. restore_guard means a cleanup safety condition did not permit deletion.",
             "type": "string"
           },
           "last_success": {
@@ -701,6 +753,19 @@
             "description": "Hosted profile: snapshots expired by completed passes in registered catalogs.",
             "format": "int64",
             "type": "integer"
+          },
+          "waiting_catalogs": {
+            "description": "Hosted catalogs waiting for a cleanup safety condition, excluding write contention.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "waiting_reasons": {
+            "additionalProperties": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "description": "Hosted catalogs grouped by the cleanup safety condition that blocked their latest pass.",
+            "type": "object"
           }
         },
         "required": [
@@ -711,7 +776,8 @@
           "registered_catalogs",
           "completed_catalogs",
           "failed_catalogs",
-          "running_catalogs"
+          "running_catalogs",
+          "waiting_catalogs"
         ],
         "type": "object"
       },
@@ -2645,12 +2711,42 @@
         ],
         "type": "object"
       },
+      "HostedProjectCleanupStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "waiting_projects": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "waiting_reasons": {
+            "additionalProperties": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "waiting_projects"
+        ],
+        "type": "object"
+      },
       "HostedWorkerRoles": {
         "additionalProperties": false,
         "properties": {
+          "compact_slots": {
+            "description": "Configured compaction slots, or zero if unselected or not advertised.",
+            "format": "int64",
+            "type": "integer"
+          },
           "expires_at": {
             "description": "UTC lease expiry. An expired worker is omitted; the lease is not a liveness guarantee.",
             "type": "string"
+          },
+          "export_slots": {
+            "description": "Configured export slots, or zero if unselected or not advertised.",
+            "format": "int64",
+            "type": "integer"
           },
           "incarnation_id": {
             "description": "Active worker process incarnation ID.",
@@ -2670,6 +2766,8 @@
         "required": [
           "incarnation_id",
           "roles",
+          "compact_slots",
+          "export_slots",
           "expires_at"
         ],
         "type": "object"
@@ -3086,6 +3184,38 @@
         ],
         "type": "object"
       },
+      "ImportSourceCleanupStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "failed_scopes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "last_error_code": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "waiting_reasons": {
+            "additionalProperties": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "waiting_scopes": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "waiting_scopes",
+          "failed_scopes",
+          "truncated"
+        ],
+        "type": "object"
+      },
       "ImportSourceProgress": {
         "additionalProperties": false,
         "properties": {
@@ -3297,6 +3427,14 @@
             "$ref": "#/components/schemas/HostedIngestionStatus",
             "description": "Worker-local hosted ingestion counters and shared quarantined projects. Visible only to instance administrators."
           },
+          "hosted_project_cleanup": {
+            "$ref": "#/components/schemas/HostedProjectCleanupStatus",
+            "description": "Waiting sealed-project cleanup counts from the most recent completed worker sweep. Visible only to instance administrators."
+          },
+          "import_source_cleanup": {
+            "$ref": "#/components/schemas/ImportSourceCleanupStatus",
+            "description": "Recent import-source cleanup waiting and failure counts on this worker. Visible only to instance administrators."
+          },
           "native_backup": {
             "$ref": "#/components/schemas/NativeBackupStatus",
             "description": "Configured native backup schedule and progress. Visible only to instance administrators."
@@ -3422,6 +3560,21 @@
             "description": "UTC time of the backlog check.",
             "type": "string"
           },
+          "compaction_debt": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CompactionDebt"
+            },
+            "description": "Compaction debt by project ID.",
+            "type": "object"
+          },
+          "compaction_debt_total": {
+            "$ref": "#/components/schemas/CompactionDebt",
+            "description": "Total compaction debt across ready projects."
+          },
+          "compaction_signals": {
+            "$ref": "#/components/schemas/CompactionSignals",
+            "description": "Measured physical compaction throughput and debt trend from the recommendation sample."
+          },
           "kinds": {
             "description": "Instance-wide queue counts by job kind.",
             "items": {
@@ -3431,6 +3584,18 @@
               "array",
               "null"
             ]
+          },
+          "recommendation_checked_at": {
+            "description": "UTC timestamp of the last complete recommendation sample, or empty before the first sample.",
+            "type": "string"
+          },
+          "recommendation_fresh": {
+            "description": "Whether the recommendation sample is available and no more than two minutes old; do not use stale counts to scale.",
+            "type": "boolean"
+          },
+          "scaling": {
+            "$ref": "#/components/schemas/JobScalingConfig",
+            "description": "Settings used to calculate the runner recommendations."
           },
           "workers": {
             "description": "Process incarnations with unexpired leases and their configured roles.",
@@ -3447,6 +3612,12 @@
           "checked_at",
           "kinds",
           "active_files",
+          "compaction_debt",
+          "compaction_debt_total",
+          "scaling",
+          "recommendation_checked_at",
+          "recommendation_fresh",
+          "compaction_signals",
           "workers"
         ],
         "type": "object"
@@ -3454,9 +3625,33 @@
       "JobKindBacklog": {
         "additionalProperties": false,
         "properties": {
-          "kind": {
-            "description": "Background job kind. Only compact is currently executed by the jobs role.",
+          "arrivals_per_minute": {
+            "description": "Newly enqueued units per minute in the last five minutes.",
+            "format": "double",
+            "type": "number"
+          },
+          "cap_reason": {
+            "description": "Reason for a lower recommendation: postgres_budget, max_runners, or empty when not capped.",
             "type": "string"
+          },
+          "completions_per_minute": {
+            "description": "Units retired per minute in the last five minutes.",
+            "format": "double",
+            "type": "number"
+          },
+          "configured_slots": {
+            "description": "Configured dedicated slots advertised by unexpired worker incarnations. Excludes older workers that did not advertise per-kind capacity; may be paused or busy.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "kind": {
+            "description": "Background job kind. The jobs role executes compact and export units.",
+            "type": "string"
+          },
+          "mean_unit_duration_seconds": {
+            "description": "Mean duration of successfully completed attempts in the last five minutes; zero if unavailable.",
+            "format": "double",
+            "type": "number"
           },
           "oldest_pending_seconds": {
             "description": "Age of the oldest pending unit in seconds, or zero for an empty backlog.",
@@ -3468,17 +3663,72 @@
             "format": "int64",
             "type": "integer"
           },
+          "postgres_runner_cap": {
+            "description": "Runner capacity at the residual PostgreSQL budget for this kind, assuming two statements per unit.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "recommended_runners": {
+            "description": "Recommended total runner count for this kind, constrained by the configured fleet maximum and PostgreSQL budget.",
+            "format": "int64",
+            "type": "integer"
+          },
           "running": {
             "description": "Units with an unexpired running lease.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "uncapped_runners": {
+            "description": "Estimated runner demand before caps.",
             "format": "int64",
             "type": "integer"
           }
         },
         "required": [
           "kind",
+          "configured_slots",
           "pending",
           "running",
-          "oldest_pending_seconds"
+          "oldest_pending_seconds",
+          "arrivals_per_minute",
+          "completions_per_minute",
+          "mean_unit_duration_seconds",
+          "recommended_runners",
+          "uncapped_runners",
+          "postgres_runner_cap",
+          "cap_reason"
+        ],
+        "type": "object"
+      },
+      "JobScalingConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "export_slots_per_runner": {
+            "description": "Configured export concurrency per runner; use the same setting on reporting workers and export runners.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "max_runners": {
+            "description": "Configured maximum recommended fleet size.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "postgres_statements_per_second": {
+            "description": "Operator-assigned residual PostgreSQL statement budget for jobs, after reserving capacity for trains and other work.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "slots_per_runner": {
+            "description": "Configured compaction concurrency per runner; use the same setting on reporting workers and compaction runners.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "slots_per_runner",
+          "export_slots_per_runner",
+          "max_runners",
+          "postgres_statements_per_second"
         ],
         "type": "object"
       },
@@ -13007,7 +13257,7 @@
             "serviceKey": []
           }
         ],
-        "summary": "Read hosted background job backlog and active data files across project catalogs; deployment operator only"
+        "summary": "Read hosted job backlog, compaction debt, rates and runner recommendations across project catalogs; deployment operator only"
       }
     },
     "/api/v1/oauth-clients": {

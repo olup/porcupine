@@ -133,6 +133,7 @@ func (s *DuckLakeStore) CleanupStatus(ctx context.Context) (DuckLakeCleanupStatu
 	summary, err := s.registry.cleanupSummary(ctx)
 	status.RegisteredCatalogs, status.CompletedCatalogs = summary.Registered, summary.Completed
 	status.FailedCatalogs, status.RunningCatalogs = summary.Failed, summary.Running
+	status.WaitingCatalogs, status.WaitingReasons = summary.waitingCount(), summary.waitingReasons()
 	status.SnapshotsExpired, status.FilesDeleted, status.LastError = summary.SnapshotsExpired, summary.FilesDeleted, summary.LastError
 	attempted, succeeded := summary.LastAttempt, summary.LastSuccess
 	if attempted > 0 {

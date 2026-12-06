@@ -35,7 +35,7 @@ func parseJobCommand(args []string) (jobCommand, error) {
 		flags.StringVar(&options.roles, "roles", "", "server roles")
 	case "job":
 		if len(args) < 2 || args[1] != "run" {
-			return options, errors.New("usage: porcupine job run [--kinds compact] [--until-idle]")
+			return options, errors.New("usage: porcupine job run [--kinds compact,export] [--until-idle]")
 		}
 		args = args[1:]
 		flags = flag.NewFlagSet("job run", flag.ContinueOnError)
@@ -63,17 +63,24 @@ func parseJobCommand(args []string) (jobCommand, error) {
 	return options, nil
 }
 
-func (s settings) jobConfig() (porcupine.RoleSet, []string, int, int, error) {
+func (s settings) jobConfig() (porcupine.RoleSet, []string, int, int, int, error) {
 	roles, err := porcupine.ParseRoles(s.get("PORCUPINE_ROLES"))
 	if err != nil {
-		return 0, nil, 0, 0, err
+		return 0, nil, 0, 0, 0, err
 	}
 	kinds := parseJobKinds(s.get("PORCUPINE_JOB_KINDS"))
 	concurrency := 1
 	if raw := s.get("PORCUPINE_JOB_CONCURRENCY"); raw != "" {
 		concurrency, err = strconv.Atoi(raw)
 		if err != nil || concurrency < 1 || concurrency > 16 {
-			return 0, nil, 0, 0, errors.New("PORCUPINE_JOB_CONCURRENCY must be between 1 and 16")
+			return 0, nil, 0, 0, 0, errors.New("PORCUPINE_JOB_CONCURRENCY must be between 1 and 16")
+		}
+	}
+	exportConcurrency := 1
+	if raw := s.get("PORCUPINE_JOB_EXPORT_CONCURRENCY"); raw != "" {
+		exportConcurrency, err = strconv.Atoi(raw)
+		if err != nil || exportConcurrency < 1 || exportConcurrency > 16 {
+			return 0, nil, 0, 0, 0, errors.New("PORCUPINE_JOB_EXPORT_CONCURRENCY must be between 1 and 16")
 		}
 	}
 	memoryMB := int(workermemory.Detect().EngineBytes() / 2 / (1 << 20))
@@ -81,10 +88,31 @@ func (s settings) jobConfig() (porcupine.RoleSet, []string, int, int, error) {
 	if raw := s.get("PORCUPINE_JOB_MEMORY_MB"); raw != "" {
 		memoryMB, err = strconv.Atoi(raw)
 		if err != nil || memoryMB < 192 || memoryMB > 32768 {
-			return 0, nil, 0, 0, errors.New("PORCUPINE_JOB_MEMORY_MB must be between 192 and 32768")
+			return 0, nil, 0, 0, 0, errors.New("PORCUPINE_JOB_MEMORY_MB must be between 192 and 32768")
 		}
 	}
-	return roles, kinds, concurrency, memoryMB, nil
+	return roles, kinds, concurrency, exportConcurrency, memoryMB, nil
+}
+
+func (s settings) jobAutoscalingConfig() (maximum, budget int, err error) {
+	maximum, budget = porcupine.DefaultJobMaxRecommendedRunners, porcupine.DefaultJobPostgresStatementsPerSecond
+	for _, setting := range []struct {
+		name   string
+		target *int
+		limit  int
+	}{
+		{"PORCUPINE_JOB_MAX_RECOMMENDED_RUNNERS", &maximum, 10000},
+		{"PORCUPINE_JOB_POSTGRES_STATEMENTS_PER_SECOND", &budget, 1000000},
+	} {
+		if raw := s.get(setting.name); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 1 || n > setting.limit {
+				return 0, 0, errors.New(setting.name + " must be between 1 and " + strconv.Itoa(setting.limit))
+			}
+			*setting.target = n
+		}
+	}
+	return maximum, budget, nil
 }
 
 func parseJobKinds(raw string) []string {
@@ -137,7 +165,7 @@ func runJobService(ctx context.Context, config porcupine.Config, untilIdle bool,
 			result = errors.Join(result, &serverFailure{stage: "close_jobs", err: err})
 		}
 	}()
-	if err := s.RunHostedJobs(ctx, config.JobKinds, config.JobConcurrency, untilIdle, paused); err != nil && ctx.Err() == nil {
+	if err := s.RunHostedJobs(ctx, config.JobKinds, config.JobConcurrency, config.JobExportConcurrency, untilIdle, paused); err != nil && ctx.Err() == nil {
 		return &serverFailure{stage: "run_jobs", err: err}
 	}
 	return nil
@@ -170,6 +198,9 @@ func childJobRunner(ctx context.Context, config porcupine.Config, memoryMB int) 
 	memoryLifetime, stopMemory := context.WithCancel(context.Background())
 	defer stopMemory()
 	limitJobMemory(memoryLifetime, memoryMB)
+	// The DuckLake allocator needs the same child budget even when cgroup
+	// delegation failed and /proc only exposes the larger parent group.
+	config.DuckLake.HostedJobMemoryMB = memoryMB
 	return runJobs(ctx, config, false, paused.Load)
 }
 

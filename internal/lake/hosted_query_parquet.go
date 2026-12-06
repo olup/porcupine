@@ -22,6 +22,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/olup/porcupine/internal/s3client"
 )
 
 // Large objects continue to use S3 ranges even when they fit in the worker
@@ -34,7 +35,6 @@ type hostedQueryParquetCache struct {
 	maxBytes       int64
 	diskHeadroom   int64
 	availableBytes func() (int64, error)
-	requestTimeout time.Duration
 	address        string
 	server         *http.Server
 	ctx            context.Context
@@ -68,7 +68,12 @@ type hostedQueryParquetRoute struct {
 	sizes     map[string]int64
 	// A non-nil leases map makes this an owned reader route. Every
 	// request must name a currently leased, manifest-listed object.
-	leases map[string]map[string]queryOwnedObject
+	leases map[string]hostedQueryRangeLease
+}
+
+type hostedQueryRangeLease struct {
+	ctx     context.Context
+	objects map[string]queryOwnedObject
 }
 
 type hostedQueryParquetKey struct {
@@ -91,6 +96,8 @@ type hostedQueryParquetDownload struct {
 	done      chan struct{}
 	status    int
 	wholeFile bool
+	waiters   int
+	cancel    context.CancelFunc
 }
 
 func newHostedQueryParquetCache(root string, remote *DuckLakeObjectStore, maxBytes int64) (*hostedQueryParquetCache, error) {
@@ -126,8 +133,7 @@ func newHostedQueryParquetCacheBudget(root string, remote *DuckLakeObjectStore, 
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &hostedQueryParquetCache{
 		remote: remote, dir: dir, maxBytes: maxBytes, diskHeadroom: headroom, availableBytes: availableBytes, address: listener.Addr().String(), ctx: ctx, cancel: cancel,
-		requestTimeout: time.Duration(remote.Config.RequestTimeoutSeconds) * time.Second,
-		routes:         make(map[string]hostedQueryParquetRoute), files: make(map[hostedQueryParquetKey]*list.Element),
+		routes: make(map[string]hostedQueryParquetRoute), files: make(map[hostedQueryParquetKey]*list.Element),
 		downloads: make(map[hostedQueryParquetKey]*hostedQueryParquetDownload),
 		blocks:    make(map[hostedQueryParquetKey]*list.Element),
 	}
@@ -161,7 +167,7 @@ func (c *hostedQueryParquetCache) registerRoute(scope HostedProjectScope, owned 
 	}
 	route := hostedQueryParquetRoute{catalogID: scope.CatalogID, prefix: c.remote.ProjectPrefix(scope.Key.ProjectID), stream: scope.StreamID, bearer: bearer}
 	if owned {
-		route.leases = make(map[string]map[string]queryOwnedObject)
+		route.leases = make(map[string]hostedQueryRangeLease)
 	}
 	c.routes[id] = route
 	release = func() {
@@ -217,15 +223,18 @@ func (c *hostedQueryParquetCache) serveHTTP(w http.ResponseWriter, r *http.Reque
 	}
 	size := route.sizes[relative]
 	owned := route.leases != nil
+	var leaseCtx context.Context
 	if owned {
 		lease, alias, ok := strings.Cut(relative, "/")
-		object, exists := route.leases[lease][alias]
+		rangeLease := route.leases[lease]
+		object, exists := rangeLease.objects[alias]
 		if !ok || !exists {
 			c.mu.Unlock()
 			http.NotFound(w, r)
 			return
 		}
 		relative, size = object.path, object.size
+		leaseCtx = rangeLease.ctx
 	}
 	c.requests.Add(1)
 	c.mu.Unlock()
@@ -238,9 +247,16 @@ func (c *hostedQueryParquetCache) serveHTTP(w http.ResponseWriter, r *http.Reque
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Accept-Ranges", "bytes")
-	ctx, cancel := context.WithTimeout(r.Context(), c.requestTimeout)
-	defer cancel()
-	r = r.WithContext(ctx)
+	if leaseCtx != nil {
+		ctx, cancel := context.WithCancel(leaseCtx)
+		stop := context.AfterFunc(r.Context(), cancel)
+		defer cancel()
+		defer stop()
+		if r.Context().Err() != nil {
+			cancel()
+		}
+		r = r.WithContext(ctx)
+	}
 	if r.Method == http.MethodHead {
 		c.serveHead(w, r, key, size)
 		return
@@ -276,32 +292,23 @@ func (c *hostedQueryParquetCache) serveHead(w http.ResponseWriter, r *http.Reque
 
 func (c *hostedQueryParquetCache) serveGet(w http.ResponseWriter, r *http.Request, key hostedQueryParquetKey, size int64) {
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
 	elem := c.files[key]
 	hit := elem != nil
 	download := c.downloads[key]
-	if elem == nil && download == nil {
-		download = &hostedQueryParquetDownload{done: make(chan struct{})}
-		c.downloads[key] = download
-		c.mu.Unlock()
-		// Other ranges may need this download after the first client
-		// disconnects. Keep the request deadline and worker shutdown signal.
-		deadline, _ := r.Context().Deadline()
-		ctx, cancel := context.WithDeadline(c.ctx, deadline)
-		download.status = c.download(ctx, key, size, false)
-		cancel()
-		c.mu.Lock()
-		delete(c.downloads, key)
-		close(download.done)
-		elem = c.files[key]
-	} else if elem == nil {
-		c.mu.Unlock()
-		select {
-		case <-download.done:
-		case <-r.Context().Done():
-			w.WriteHeader(hostedQueryObjectStatus(r.Context().Err()))
+	if elem == nil {
+		if download == nil {
+			download = c.startDownload(key, size, false)
+		}
+		if err := c.waitForDownload(r.Context(), download); err != nil {
+			c.mu.Unlock()
+			w.WriteHeader(hostedQueryObjectStatus(err))
 			return
 		}
-		c.mu.Lock()
 		elem = c.files[key]
 	}
 	if elem != nil {
@@ -337,6 +344,44 @@ func (c *hostedQueryParquetCache) serveGet(w http.ResponseWriter, r *http.Reques
 	c.serveRemoteRange(w, r, key.object)
 }
 
+// startDownload and waitForDownload are called with c.mu held. Sharing a
+// download lets overlapping requests complete after one client disconnects,
+// while the last waiter leaving (or worker shutdown) cancels the fill.
+func (c *hostedQueryParquetCache) startDownload(key hostedQueryParquetKey, size int64, wholeFile bool) *hostedQueryParquetDownload {
+	ctx, cancel := context.WithCancel(c.ctx)
+	download := &hostedQueryParquetDownload{done: make(chan struct{}), wholeFile: wholeFile, cancel: cancel}
+	c.downloads[key] = download
+	c.eachOwnedBlock(key, func(block hostedQueryParquetKey) { c.downloads[block] = download })
+	c.requests.Add(1)
+	go func() {
+		defer c.requests.Done()
+		defer cancel()
+		status := c.download(ctx, key, size, wholeFile)
+		c.mu.Lock()
+		download.status = status
+		delete(c.downloads, key)
+		c.eachOwnedBlock(key, func(block hostedQueryParquetKey) { delete(c.downloads, block) })
+		close(download.done)
+		c.mu.Unlock()
+	}()
+	return download
+}
+
+func (c *hostedQueryParquetCache) waitForDownload(ctx context.Context, download *hostedQueryParquetDownload) error {
+	download.waiters++
+	c.mu.Unlock()
+	select {
+	case <-download.done:
+	case <-ctx.Done():
+	}
+	c.mu.Lock()
+	download.waiters--
+	if download.waiters == 0 {
+		download.cancel()
+	}
+	return ctx.Err()
+}
+
 func (c *hostedQueryParquetCache) projectDir(catalogID string) string {
 	return filepath.Join(c.dir, catalogID)
 }
@@ -356,7 +401,7 @@ func (c *hostedQueryParquetCache) downloadPrefetch(ctx context.Context, key host
 	c.requests.Add(1)
 	c.mu.Unlock()
 	defer c.requests.Done()
-	ctx, cancel := context.WithTimeout(ctx, c.requestTimeout)
+	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(c.ctx, cancel)
 	defer stop()
 	defer cancel()
@@ -429,7 +474,7 @@ func (c *hostedQueryParquetCache) downloadFile(ctx context.Context, key hostedQu
 			}
 		}
 	}()
-	obj, err := c.remote.client.GetObject(ctx, input)
+	obj, err := c.remote.client.GetObject(ctx, input, c.readProgressOption())
 	if err != nil {
 		return hostedQueryObjectStatus(err)
 	}
@@ -454,9 +499,15 @@ func (c *hostedQueryParquetCache) downloadFile(ctx context.Context, key hostedQu
 	if errors.As(copyErr, &diskErr) || closeErr != nil {
 		return 0
 	}
+	if copyErr != nil {
+		return hostedQueryObjectStatus(copyErr)
+	}
 	_, eof := io.CopyN(io.Discard, obj.Body, 1)
-	if copyErr != nil || written != size || eof != io.EOF {
-		return http.StatusBadGateway
+	if written != size || eof != io.EOF {
+		return hostedQueryObjectStatus(eof)
+	}
+	if ctx.Err() != nil {
+		return hostedQueryObjectStatus(ctx.Err())
 	}
 	digestInput := key.stream + "\x00" + key.object
 	if key.rangeSize > 0 {
@@ -560,10 +611,14 @@ func (c *hostedQueryParquetCache) reserve(size int64, prefetch bool) bool {
 	return true
 }
 
+func (c *hostedQueryParquetCache) readProgressOption() func(*s3.Options) {
+	return s3client.ReadProgressOption(time.Duration(c.remote.Config.RequestTimeoutSeconds) * time.Second)
+}
+
 func (c *hostedQueryParquetCache) head(ctx context.Context, key string) (*s3.HeadObjectOutput, int) {
 	head, err := c.remote.client.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(c.remote.Config.Bucket), Key: aws.String(key),
-	})
+	}, c.readProgressOption())
 	if err != nil {
 		return nil, hostedQueryObjectStatus(err)
 	}
@@ -578,7 +633,7 @@ func (c *hostedQueryParquetCache) serveRemoteRange(w http.ResponseWriter, r *htt
 	if value := r.Header.Get("Range"); value != "" {
 		input.Range = aws.String(value)
 	}
-	obj, err := c.remote.client.GetObject(r.Context(), input)
+	obj, err := c.remote.client.GetObject(r.Context(), input, c.readProgressOption())
 	if err != nil {
 		w.WriteHeader(hostedQueryObjectStatus(err))
 		return

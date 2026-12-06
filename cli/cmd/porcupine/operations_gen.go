@@ -396,7 +396,7 @@ var operations = []operation{
 	},
 	{
 		ID: "get-job-backlog", Method: "GET", Path: "/api/v1/jobs/backlog",
-		Summary: "Read hosted background job backlog and active data files across project catalogs; deployment operator only",
+		Summary: "Read hosted job backlog, compaction debt, rates and runner recommendations across project catalogs; deployment operator only",
 	},
 	{
 		ID: "get-pipeline", Method: "GET", Path: "/api/v1/projects/{id}/pipelines/{pipeline_id}",

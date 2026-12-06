@@ -1,6 +1,6 @@
 # Background work as jobs: compaction by period, imports and exports
 
-Status: the hosted compaction queue and optional roles are implemented in v0.38.0; the other phases below describe proposals or separately implemented features, not the released job API. Written on 5 December 2026 against `31ff396` (v0.32.0 plus #251). Measurements come from the OVH load-test bench and apply to the revisions tested. See the [configuration reference](../reference/configuration.md#hosted-background-job-roles) and [runner placement guide](../reference/shared-deployment.md#place-and-size-compaction-runners) for the released behavior.
+Status: the hosted compaction queue and optional roles were introduced in v0.38.0; hosted asynchronous exports and scheduled SQL-to-S3 windows now also use the queue. Other proposed phases below are not the released job API. Written on 5 December 2026 against `31ff396` (v0.32.0 plus #251). Measurements come from the OVH load-test bench and apply to the revisions tested. See the [configuration reference](../reference/configuration.md#hosted-background-job-roles) and [runner placement guide](../reference/shared-deployment.md#place-and-size-compaction-runners) for the released behavior.
 
 ## Phase 1 implementation status
 
@@ -294,7 +294,8 @@ Budget per unit: one claim, a few renewals, one commit. No statement per event o
 ### Who enqueues
 
 - **Compaction:** the implemented source-wide scheduler runs every 20 seconds under an advisory lock, using the existing publication hints, indexed deadlines and phase-2 period inventory. It alone enqueues units, including closures. The train commit does not touch the queue.
-- **Future jobs:** imports would enqueue when the source manifest is sealed, exports on submission, and cleanup from a scheduler. Those kinds have not moved to this queue.
+- **Exports:** submission enqueues an output unit in the same transaction. The scheduler reconciles existing export admissions, closed SQL-to-S3 windows and output-retention cleanup.
+- **Future jobs:** imports would enqueue when the source manifest is sealed, and other cleanup from a scheduler. Those additional kinds have not moved to this queue.
 
 ### Optimistic commit: lock only when the data is ready
 
@@ -387,11 +388,11 @@ Expected bound: preparation CPU and the 30 MB/s upload link. Compacted output is
 
 ### Exports as jobs
 
-Export jobs (`export_jobs` in PostgreSQL) and scheduled SQL pipelines currently share query permits on the worker. They move to runners: pin a reconciled snapshot, stream the query with the same SQL policy and project scope, publish through the existing manifest, cursor and usage rules. Interactive queries stop competing with long exports.
+Hosted export jobs (`export_jobs` in PostgreSQL) and scheduled SQL-to-S3 windows run through the `export` queue kind. The runner uses the same retained snapshot, SQL policy, scope, cursor, manifest and usage contracts as before. The outer job lease fences claim and publication; the domain keeps its attempt checkpoints and lease. An interrupted export retries its whole query, while a scheduled pipeline can resume a persisted manifest without regenerating it. Interactive query permits are not used. Standalone retains its SQLite execution path. See [export design](export-design.md).
 
 ## Roles and placement
 
-One binary, optional roles. A process runs whichever roles it is given; by default it runs all of them, so a small node with little activity does capture, queries, compaction, imports and exports by itself.
+One binary, optional hosted roles. By default all roles are enabled, so a small hosted node with little activity can serve capture and queries while its child runs compaction and exports.
 
 ```sh
 porcupine serve                                # all roles (default)
@@ -400,15 +401,16 @@ porcupine serve --roles jobs                   # dedicated runner
 porcupine job run --kinds compact --until-idle # one-shot runner: claims units, exits when the queue is empty
 ```
 
-- `--roles` takes any combination of `capture`, `query` and `jobs`. `PORCUPINE_JOB_KINDS` narrows the job kinds a process claims (`compact`, `import`, `export`, `backfill`, `cleanup`), with a concurrency setting.
-- Every process registers its roles with its existing incarnation lease, so the operator API shows which nodes run which roles.
+- `--roles` takes any combination of `capture`, `query` and `jobs`. `PORCUPINE_JOB_KINDS` narrows the executable job kinds to `compact` and/or `export`; future kinds remain reserved.
+- Compaction uses `PORCUPINE_JOB_CONCURRENCY` slots; exports and scheduled SQL-to-S3 use `PORCUPINE_JOB_EXPORT_CONCURRENCY` slots. Each limit defaults to one per selected kind. A slot is dedicated to its kind and is never lent to another, including imports when those become jobs. Resource pressure can still stop claims.
+- Each process registers its roles and configured slots with its incarnation lease, so the operator API reports roles and aggregate advertised capacity by kind. A serving parent without a jobs role registers zero slots; its runner child registers its own capacity.
 - The queue and the optimistic commit behave the same wherever a unit runs: placement is a deployment choice, not a code path.
 
 **Colocated jobs.** When `jobs` runs next to `capture`, the process starts the job role as a child process of the same binary with a lower CPU priority (`nice` or a lower cgroup CPU weight) and its own memory limit, so a large merge can neither take capture's memory nor crash it. In-process goroutines cannot be CPU-limited, which is what #253 ran into. The colocated runner stops claiming new units while capture shows pressure (buffer filling, CPU pressure stall, long trains), generalizing today's yield to waiting live flushes (#220). Under sustained load compaction lags; that lag is the signal to add a runner elsewhere.
 
 | Deployment | Roles |
 | --- | --- |
-| Standalone, small self-hosted node | One process, all roles; jobs in a low-priority child process |
+| Standalone, small self-hosted node | Existing in-process maintenance and output workers |
 | Self-hosted, several nodes | Any mix: all roles everywhere, or workers without `jobs` plus one or more runners |
 | Hosted | Workers with `capture,query`; runners with `jobs`, started on demand and stopped when idle |
 
@@ -425,7 +427,7 @@ The queue contract (unit kinds, lease semantics, commit rules, backlog metrics) 
 
 ## Autoscaling signals
 
-This section proposes autoscaling signals and policies for the future role-based architecture. The role-specific metric contract and autoscaling controls are not part of the released service. Porcupine would publish load per role, while an external orchestrator (Kubernetes with KEDA, Porcupine's commercial control plane, or a script) would add or remove capacity. Each rule would have an operator-set minimum, maximum, cooldown between changes, and cost ceiling.
+Hosted job autoscaling signals are implemented through the operator backlog API and private metrics. Porcupine publishes queue load and recommends a total runner count; the external orchestrator (Kubernetes with KEDA, a control plane or a script) owns the scaling decision, minimum, cooldown and cost ceiling. Capture and query scaling policies below remain proposals.
 
 | Role | Scale out when | Scale in when | Notes |
 | --- | --- | --- | --- |
@@ -435,13 +437,13 @@ This section proposes autoscaling signals and policies for the future role-based
 | Import | Pending source bytes and estimated completion time above the job's target | No running import: zero | Period units run in parallel, so one large import can use several runners. |
 | Export | Pending exports and the age of the oldest against their promised delivery | Zero | Never takes interactive query slots. |
 
-**Compaction debt** is the main signal for compaction: per project, the files and bytes still below their target level. The runner count follows Little's law: needed runners ≈ arriving units per minute × mean unit duration ÷ units a runner processes concurrently. Porcupine would publish the debt, the arrival and completion rates, and a recommended runner count per job kind through metrics and the operator API.
+**Compaction debt** is the main signal for compaction: per project, the files and bytes still below their target level. Compaction runner demand uses observed net file retirement per compaction runner-minute, per-project debt growth and a 60-minute debt-drain target, with a five-minute downscale hold. Porcupine publishes these physical signals, five-minute unit arrival and completion rates, mean unit duration and a recommended runner count per job kind through metrics and the operator API. Exports use a separate queue-based estimate from Little's law with a one-minute pending drain term and their own reserved slot count. The compaction scheduler admits at most one active unit per project, so queue arrivals alone understate compaction work.
 
-**PostgreSQL does not scale out.** The recommendation is capped so that the added runners and trains stay within the PostgreSQL budget above; adding runners must never overload the catalog.
+**PostgreSQL does not scale out.** The recommendation is capped by a configurable fleet maximum and the operator-assigned residual PostgreSQL statement budget for jobs, modeled at two statements per unit using the direct-compaction path as its reference; exports have not been measured against this assumption. Reserve capacity for trains and queries when setting the budget, and leave headroom for renewals and retries. This recommendation is not a runtime rate limit.
 
 **Priority when everything is busy**: capture, then interactive queries, then imports and exports, then compaction, as long as compaction debt stays below the threshold that degrades queries.
 
-Phase 1 proposes pending units per kind, the age of the oldest unit, and active files per project. Later work would add debt in bytes, arrival and completion rates, and the recommended count. The planned K3s experiment would test KEDA scaling compaction runners on these signals.
+Phase 1 implemented pending units per kind, age of the oldest unit and active files per project. The autoscaling signals extend the existing metadata reads without adding a PostgreSQL exchange on requests or unit transitions. See [the metric contract](../reference/observability.md#hosted-background-jobs) and [runner configuration](../reference/configuration.md#hosted-background-job-roles). The K3s experiment tested queue-based activation; the physical recommendation still needs validation as a KEDA trigger.
 
 ## PostgreSQL budget
 

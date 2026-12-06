@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/olup/porcupine/internal/apierr"
 	"github.com/olup/porcupine/internal/auth"
+	"github.com/olup/porcupine/internal/featureflags"
 )
 
 const (
@@ -23,6 +24,7 @@ const (
 	hostedCaptureFreshness    = hostedCaptureWatchdog + hostedCaptureCheckGrace
 	hostedCaptureUsageAge     = hostedPolicyRefreshInterval + hostedCaptureCheckGrace
 	hostedCaptureCacheEntries = 4096
+	hostedFlagCacheEntries    = 128
 )
 
 type hostedCaptureKey struct {
@@ -36,6 +38,7 @@ const (
 	hostedCaptureAuthorityKind hostedAuthorityKind = iota
 	hostedQueryCredentialKind
 	hostedQueryProjectKind
+	hostedFlagProjectKind
 )
 
 type hostedCaptureAuthority struct {
@@ -45,6 +48,7 @@ type hostedCaptureAuthority struct {
 	project     hostedCaptureProject
 	projectErr  error
 	queryTenant Tenant
+	flags       []featureflags.Flag
 }
 
 type hostedCaptureProject struct {
@@ -73,6 +77,9 @@ type hostedCaptureCache struct {
 	usage         map[string]hostedCaptureUsage
 	cookielessDay string
 	entries       map[hostedCaptureKey]hostedCaptureAuthority
+	// Flag snapshots have a separate, smaller entry budget because each
+	// definition can be 64 KiB before decoding.
+	flagEntries map[hostedCaptureKey]hostedCaptureAuthority
 }
 
 type hostedCaptureQueryKey struct{}
@@ -134,8 +141,7 @@ func (c *hostedCaptureCache) refresh(ctx context.Context) error {
 		c.entries = make(map[hostedCaptureKey]hostedCaptureAuthority)
 	}
 	if c.version != version {
-		c.generation++
-		clear(c.entries)
+		c.advanceGeneration()
 	}
 	for key, authority := range prefill {
 		c.cacheAuthority(key, authority)
@@ -150,11 +156,17 @@ func (c *hostedCaptureCache) refresh(ctx context.Context) error {
 func (c *hostedCaptureCache) invalidate(disconnected bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.generation++
-	clear(c.entries)
+	c.advanceGeneration()
 	if disconnected {
 		c.checked = time.Time{}
 	}
+}
+
+// advanceGeneration is called with c.mu held.
+func (c *hostedCaptureCache) advanceGeneration() {
+	c.generation++
+	clear(c.entries)
+	clear(c.flagEntries)
 }
 
 // Called after a local control commit, before reporting it to the caller.
@@ -235,8 +247,7 @@ func (c *hostedCaptureCache) waitForChange(ctx context.Context, conn *pgx.Conn, 
 		c.mu.Lock()
 		changed := version > c.version
 		if changed {
-			c.generation++
-			clear(c.entries)
+			c.advanceGeneration()
 		}
 		c.mu.Unlock()
 		if changed {
@@ -282,6 +293,9 @@ func (c *hostedCaptureCache) resolveAuthority(ctx context.Context, key hostedCap
 	c.mu.RLock()
 	lease := hostedCaptureLease{generation: c.generation, deadline: c.checked.Add(hostedCaptureFreshness)}
 	value, found := c.entries[key]
+	if key.kind == hostedFlagProjectKind {
+		value, found = c.flagEntries[key]
+	}
 	c.mu.RUnlock()
 	if !time.Now().Before(lease.deadline) {
 		return hostedCaptureAuthority{}, lease, auth.ErrUnavailable
@@ -296,7 +310,8 @@ func (c *hostedCaptureCache) resolveAuthority(ctx context.Context, key hostedCap
 		}
 		cacheable := value.projectErr == nil && value.project.tenant != "" ||
 			key.kind == hostedQueryCredentialKind && value.actor.ID != "" ||
-			key.kind == hostedQueryProjectKind && value.queryTenant.ID != ""
+			key.kind == hostedQueryProjectKind && value.queryTenant.ID != "" ||
+			key.kind == hostedFlagProjectKind
 		if cacheable {
 			c.mu.Lock()
 			if c.generation == lease.generation {
@@ -310,13 +325,20 @@ func (c *hostedCaptureCache) resolveAuthority(ctx context.Context, key hostedCap
 
 // cacheAuthority is called with c.mu held.
 func (c *hostedCaptureCache) cacheAuthority(key hostedCaptureKey, value hostedCaptureAuthority) {
-	if _, alreadyCached := c.entries[key]; !alreadyCached && len(c.entries) == hostedCaptureCacheEntries {
-		for previous := range c.entries {
-			delete(c.entries, previous)
+	entries, limit := c.entries, hostedCaptureCacheEntries
+	if key.kind == hostedFlagProjectKind {
+		if c.flagEntries == nil {
+			c.flagEntries = make(map[hostedCaptureKey]hostedCaptureAuthority)
+		}
+		entries, limit = c.flagEntries, hostedFlagCacheEntries
+	}
+	if _, alreadyCached := entries[key]; !alreadyCached && len(entries) == limit {
+		for previous := range entries {
+			delete(entries, previous)
 			break
 		}
 	}
-	c.entries[key] = value
+	entries[key] = value
 }
 
 func earlierCaptureDeadline(a, b time.Time) time.Time {

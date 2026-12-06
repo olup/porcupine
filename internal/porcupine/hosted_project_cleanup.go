@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"maps"
+	"sync"
 	"time"
 
 	lakeapi "github.com/olup/porcupine/internal/lake"
@@ -27,7 +29,7 @@ CREATE TABLE hosted_project_cleanup_objects (
 );
 `
 
-var errHostedRecoveryFloor = errors.New("hosted project cleanup is waiting for the recovery floor")
+var errHostedRecoveryFloor = lakeapi.ErrHostedCleanupGuard
 
 // HostedRecoveryFloor supplies the earliest restore point still supported by the
 // deployment, including secondary backups and any other recovery procedures.
@@ -39,38 +41,109 @@ type hostedCleanupObject struct {
 	kind, storage, key, version, upload string
 }
 
-func (h *hostedRuntime) checkCleanupRecoveryFloor(ctx context.Context, observed, inventoried time.Time) error {
-	config := h.native.Config
-	if h.recoveryFloor == nil || config.RestoreWindow <= 0 || config.RestoreMaxReaderTime <= 0 || config.RestoreSafetyMargin <= 0 ||
-		observed.Before(inventoried.Add(config.CleanupGrace)) {
-		return errHostedRecoveryFloor
+// cleanupRecoveryFloor resolves the configured policy on every pass. Zero is
+// allowed only by the explicit no-restore configuration; a failed read never
+// turns into permission to delete.
+func (h *hostedRuntime) cleanupRecoveryFloor(ctx context.Context) (time.Time, error) {
+	if h.native.Config.RestoreFloorNone {
+		return time.Time{}, nil
+	}
+	if h.recoveryFloor == nil {
+		return time.Time{}, lakeapi.ErrCleanupFloorNotConfigured
 	}
 	floor, err := h.recoveryFloor(ctx)
-	if err != nil || floor.IsZero() || floor.Before(inventoried) || floor.After(observed) {
-		return errHostedRecoveryFloor
+	if err != nil {
+		if ctx.Err() != nil {
+			return time.Time{}, ctx.Err()
+		}
+		return time.Time{}, lakeapi.ErrCleanupFloorInvalid
+	}
+	if floor.IsZero() {
+		return time.Time{}, lakeapi.ErrCleanupFloorInvalid
+	}
+	return floor, nil
+}
+
+func (h *hostedRuntime) checkCleanupRecoveryFloor(ctx context.Context, observed, inventoried time.Time) error {
+	config := h.native.Config
+	if config.RestoreMaxReaderTime <= 0 || config.RestoreSafetyMargin <= 0 ||
+		(!config.RestoreFloorNone && config.RestoreWindow <= 0) {
+		return lakeapi.ErrCleanupPolicyInvalid
+	}
+	floor, err := h.cleanupRecoveryFloor(ctx)
+	if err != nil {
+		return err
+	}
+	if !config.RestoreFloorNone {
+		if floor.After(observed) {
+			return lakeapi.ErrCleanupFloorInvalid
+		}
+		if floor.Before(inventoried) {
+			return lakeapi.ErrCleanupFloorOlderThanInventory
+		}
+	}
+	if observed.Before(inventoried.Add(config.CleanupGrace)) {
+		return lakeapi.ErrCleanupGraceNotElapsed
 	}
 	return nil
+}
+
+type HostedProjectCleanupStatus struct {
+	WaitingProjects int            `json:"waiting_projects"`
+	WaitingReasons  map[string]int `json:"waiting_reasons,omitempty"`
+}
+
+type hostedProjectCleanupProgress struct {
+	mu      sync.Mutex
+	status  HostedProjectCleanupStatus
+	lastLog time.Time
+}
+
+func (p *hostedProjectCleanupProgress) snapshot() HostedProjectCleanupStatus {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	status := p.status
+	status.WaitingReasons = maps.Clone(status.WaitingReasons)
+	return status
+}
+
+func (p *hostedProjectCleanupProgress) record(now time.Time, status HostedProjectCleanupStatus) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.status = status
+	if status.WaitingProjects != 0 && (p.lastLog.IsZero() || !now.Before(p.lastLog.Add(5*time.Minute))) {
+		p.lastLog = now
+		slog.Info("hosted project cleanup waiting", "waiting_projects", status.WaitingProjects, "waiting_reasons", status.WaitingReasons)
+	}
 }
 
 func (s *Service) resumeHostedProjectCleanup(ctx context.Context) {
 	rows, err := s.control.QueryContext(ctx, `SELECT d.project_id FROM project_deletions d
 JOIN hosted_project_seals seal ON seal.project_id=d.project_id AND seal.tenant_id=d.tenant_id
 WHERE d.completed=0 ORDER BY d.project_id`)
+	warn := func(err error) {
+		if err != nil && ctx.Err() == nil {
+			slog.Warn("hosted project cleanup failed", "error_code", importCleanupErrorCode(err))
+		}
+	}
 	if err != nil {
+		warn(err)
 		return
 	}
 	var projects []string
 	for rows.Next() {
 		var project string
 		if err := rows.Scan(&project); err != nil {
-			rows.Close()
+			warn(errors.Join(err, rows.Close()))
 			return
 		}
 		projects = append(projects, project)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		warn(err)
 		return
 	}
+	status := HostedProjectCleanupStatus{WaitingReasons: make(map[string]int)}
 	for _, project := range projects {
 		if ctx.Err() != nil {
 			return
@@ -78,10 +151,14 @@ WHERE d.completed=0 ORDER BY d.project_id`)
 		work, cancel := context.WithTimeout(ctx, 30*time.Second)
 		err := s.cleanHostedProject(work, project)
 		cancel()
-		if err != nil && ctx.Err() == nil && !errors.Is(err, errHostedRecoveryFloor) && !errors.Is(err, errHostedProjectBusy) {
-			slog.Warn("hosted project cleanup pending", "project_id", project)
+		if reason := lakeapi.CleanupWaitingReason(err); reason != "" {
+			status.WaitingProjects++
+			status.WaitingReasons[reason]++
+		} else if err != nil && !errors.Is(err, errHostedProjectBusy) && !importCleanupPendingOnly(err) {
+			warn(err)
 		}
 	}
+	s.hosted.projectCleanup.record(time.Now(), status)
 }
 
 func (s *Service) cleanHostedProject(ctx context.Context, project string) error {

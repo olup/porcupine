@@ -107,7 +107,7 @@ func exportWorkerFixture(t *testing.T, fake *exportTestS3) (*ExportJobs, storedE
 	if err != nil {
 		t.Fatal(err)
 	}
-	job, err := s.claimExport(t.Context(), queued)
+	job, err := s.claimExport(t.Context(), queued, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

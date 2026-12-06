@@ -161,7 +161,7 @@ Default interactive limits are listed below.
 | Engine memory | Configured per project and shared by its work |
 | Physical scanned-row or read-byte quota | Not implemented |
 
-SQL, catalog reads, event profiles, exports, and scheduled S3 queries share worker-local capacity. One background job can start when the worker is idle and occupies one slot. Row or byte overflow returns an error. An explicit SQL `LIMIT` can bound a valid result. DuckDB's memory setting does not cap total process RSS; container limits remain necessary for containment.
+SQL, catalog reads and event profiles share worker-local capacity. In standalone mode exports and scheduled S3 queries also share that pool; one background job can start when the worker is idle and occupies one slot. Hosted exports and scheduled S3 queries instead run on the jobs role and never occupy interactive slots. Row or byte overflow returns an error. An explicit SQL `LIMIT` can bound a valid result. DuckDB's memory setting does not cap total process RSS; container limits remain necessary for containment.
 
 [Tenant budgets](tenants.md#interactive-query-limits) and [deployment ceilings](configuration.md#interactive-query-ceilings) can lower the effective limits. For each project, effective concurrency, timeout, row count, and result bytes are the lower of its tenant budget and the deployment ceiling. `get-event-schema` returns configured `tenant_budgets` and `deployment_limits` alongside effective `limits`; `limits.max_execution_ms` expresses the precise deadline. This reports configured allowances, including the monthly ingestion budget. Aggregate consumption is available through [tenant usage](tenants.md#monthly-ingestion-allowance). SQL, catalog reads, and event profiles also share tenant admission. When all of a tenant's interactive slots are in use, the server returns `429` with `tenant_query_concurrency_limit`. Background jobs have separate execution and output budgets.
 
@@ -197,4 +197,4 @@ Native engine errors are classified without returning their raw text, candidate 
 
 ### Analytical S3 request deadlines
 
-On native S3 deployments, `limits.object_storage_request_timeout_seconds` reports the per-request object-storage timeout. Automatic native HTTP retries are disabled. Cancellation does not immediately abort every native HTTP request, so an in-flight object read can extend the SQL deadline by this interval. This field is omitted for local analytical storage. [S3 configuration](ducklake-s3.md)
+On S3 deployments, `limits.object_storage_request_timeout_seconds` reports the configured object-storage I/O timeout. Go Parquet reads use it to limit waits for headers and body progress, not the total transfer duration. Automatic native HTTP retries are disabled. Cancellation does not immediately abort every native HTTP request, so the SQL deadline can pass while native I/O is still active. This field is omitted for local analytical storage. [S3 configuration](ducklake-s3.md)

@@ -29,6 +29,7 @@ type importManager struct {
 	sourceLimits        importSourceLimits
 	batchPolicyOverride *importer.BatchPolicy
 	quantum             syncx.ContextMutex
+	cleanupStatus       importCleanupTracker
 	wakeWork            chan struct{}
 	stop                context.CancelFunc
 	done                chan struct{}
@@ -110,9 +111,8 @@ func (m *importManager) start() {
 					}
 				}
 			}
-			if err := m.cleanupImportSources(ctx); err != nil && ctx.Err() == nil {
-				slog.Warn("import source cleanup pending", "store_changed", errors.Is(err, errImportSourceStoreChanged))
-			}
+			err = m.cleanupImportSources(ctx)
+			m.logSourceCleanup(slog.Default(), time.Now(), ctx.Err(), err)
 			if progressed {
 				select {
 				case <-ctx.Done():

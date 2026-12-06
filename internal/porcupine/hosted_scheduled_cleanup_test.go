@@ -47,7 +47,10 @@ func TestDuckLakeS3SharedPostgresHostedScheduledCleanup(t *testing.T) {
 		t.Cleanup(host.Close)
 		customerEndpoint = host.URL
 	}
-	base := Config{Profile: ProfileHosted, AcceptanceMode: AcceptanceModeBuffered, BootstrapToken: adminToken,
+	// This fixture installs interrupted artifacts directly and drives deletion.
+	// Leave background jobs to dedicated runners so they cannot retire the
+	// seeded inventory before the deletion journey observes it.
+	base := Config{Profile: ProfileHosted, AcceptanceMode: AcceptanceModeBuffered, BootstrapToken: adminToken, Roles: RoleCapture | RoleQuery,
 		Shared: &SharedConfig{DatabaseURL: dsn}, DuckLake: &lake,
 		Pipelines: &output.PipelineConfig{Key: bytes.Repeat([]byte{2}, 32), AllowedS3Endpoints: []string{customerEndpoint}},
 	}

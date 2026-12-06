@@ -185,6 +185,10 @@ func TestDuckLakeS3SharedPostgresClosedMonthPartialCache(t *testing.T) {
 		writeQueryOwnedRound7(t, ctx, writer, a, queryOwnedPeriodSeed, 1+i*4, at, a)
 		writeQueryOwnedRound7(t, ctx, writer, b, queryOwnedPeriodSeed, 1+i*4, at, b)
 	}
+	// Three separate raw January files let the test warm the cache,
+	// then compact precisely that closed month into a typed file.
+	writeQueryOwnedRound7(t, ctx, writer, a, queryOwnedPeriodSeed, 17, jan.AddDate(0, 0, 2), a)
+	writeQueryOwnedRound7(t, ctx, writer, a, queryOwnedPeriodSeed, 21, jan.AddDate(0, 0, 4), a)
 	writeQueryOwnedRound7(t, ctx, writer, b, queryOwnedPeriodSeed, 13, feb, b)
 	first := openQueryOwnedRound7Reader(t, config, true)
 	second := openQueryOwnedRound7Reader(t, config, true)
@@ -200,14 +204,15 @@ func TestDuckLakeS3SharedPostgresClosedMonthPartialCache(t *testing.T) {
 	limits.Timeout = 15 * time.Second
 	limits.PartialCacheScope = "scope-a"
 	query := "SELECT event,count(*) AS n,sum(id) AS total,min(id) AS lo,max(id) AS hi FROM events GROUP BY 1 ORDER BY 1"
-	run := func(r *HostedReader, project string, wantHit, wantFill bool) {
+	var parameters map[string]string
+	run := func(r *HostedReader, project string, wantHit, wantFill bool) queryOwnedRound7Trace {
 		t.Helper()
-		want, err := baseline.Query(ctx, project, query, nil, limits)
+		want, err := baseline.Query(ctx, project, query, parameters, limits)
 		if err != nil {
 			t.Fatal(err)
 		}
 		var trace queryOwnedRound7Trace
-		got, err := r.Query(WithHostedQueryTrace(ctx, trace.mark), project, query, nil, limits)
+		got, err := r.Query(WithHostedQueryTrace(ctx, trace.mark), project, query, parameters, limits)
 		if err != nil || !reflect.DeepEqual(got.Meta, want.Meta) || !reflect.DeepEqual(got.Data, want.Data) {
 			t.Fatalf("result diverged: %v, want %v, err=%v, trace=%v", got.Data, want.Data, err, trace.phases)
 		}
@@ -217,6 +222,7 @@ func TestDuckLakeS3SharedPostgresClosedMonthPartialCache(t *testing.T) {
 		if wantHit && !wantFill && trace.has("native_execute") {
 			t.Fatalf("fully warm query scanned: %v", trace.phases)
 		}
+		return trace
 	}
 	run(first, a, false, true)
 	run(second, a, true, false)
@@ -224,7 +230,37 @@ func TestDuckLakeS3SharedPostgresClosedMonthPartialCache(t *testing.T) {
 	query = "SELECT count(*) AS n,sum(id) AS total,min(id) AS lo,max(id) AS hi FROM events"
 	run(first, a, false, true)
 	run(second, a, true, false)
+	// Trend-shaped results preserve TIMESTAMPTZ day keys and JSON
+	// property strings (including NULL) through both parameter scopes.
+	query = `SELECT date_trunc('day',event_time) AS day,json_extract_string(properties,'$.plan') AS plan,
+count(*) AS views FROM events WHERE event=$event GROUP BY 1,2 ORDER BY 1,2`
+	parameters = map[string]string{"event": "page_viewed"}
+	run(first, a, false, true)
+	run(second, a, true, false)
+	parameters["event"] = "checkout_started"
+	run(first, a, false, true)
+	run(second, a, true, false)
+	parameters["event"] = "page_viewed"
+	coordinator := directLiveTestCoordinator(t, writer.SharedCatalog)
+	plan := compactionTestPlan(t, writer, sa, "current_events", "1")
+	assertCompactionTestSuccess(t, writer.compactHostedGroup(ctx, coordinator, nil, []hostedCompactionPlan{plan})[0], 3)
+	if err := second.store.refreshQueryOwnedMetadata(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Only January's immutable partial is invalidated by compaction.
+	// February and March still hit, even on a reader using the mixed
+	// typed/raw materialized execution path.
+	trace := run(second, a, true, true)
+	if !trace.has("query_owned_materialized") {
+		t.Fatalf("mixed typed/raw trend did not use materialized columns: %v", trace.phases)
+	}
+	run(second, a, true, false)
+	parameters["event"] = "checkout_started"
+	run(second, a, true, true)
+	run(second, a, true, false)
 	query = grouped
+	parameters = nil
+	run(second, a, true, true) // Compaction also invalidates previously cached aggregates.
 	run(second, b, false, true)
 	limits.PartialCacheScope = "scope-b"
 	run(second, a, false, true)
@@ -256,7 +292,6 @@ func TestDuckLakeS3SharedPostgresClosedMonthPartialCache(t *testing.T) {
 		t.Fatalf("expired sweep crossed projects or retained objects: %d, %v", n, err)
 	}
 	run(second, a, false, true)
-	coordinator := directLiveTestCoordinator(t, writer.SharedCatalog)
 	session := acquireFenceSession(t, coordinator, sa.Key)
 	defer session.Release()
 	fence := session.Fence(sa.StreamID)

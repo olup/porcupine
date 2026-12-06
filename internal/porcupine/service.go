@@ -42,17 +42,20 @@ import (
 )
 
 type Config struct {
-	Roles          RoleSet
-	JobKinds       []string
-	JobConcurrency int
-	ImportSource   *ImportSourceConfig
-	Profile        DeploymentProfile
-	DBPath         string
-	ControlDBPath  string
-	BootstrapToken string
-	QueueMaxEvents int
-	QueueMaxBytes  int64
-	AcceptanceMode AcceptanceMode
+	Roles                          RoleSet
+	JobKinds                       []string
+	JobExportConcurrency           int
+	JobConcurrency                 int
+	JobMaxRecommendedRunners       int
+	JobPostgresStatementsPerSecond int
+	ImportSource                   *ImportSourceConfig
+	Profile                        DeploymentProfile
+	DBPath                         string
+	ControlDBPath                  string
+	BootstrapToken                 string
+	QueueMaxEvents                 int
+	QueueMaxBytes                  int64
+	AcceptanceMode                 AcceptanceMode
 
 	// Standalone live admission limits. Zero leaves that dimension global-only.
 	QueueProjectMaxEvents int
@@ -771,6 +774,9 @@ func (s *Service) Handler() http.Handler {
 	m.HandleFunc("POST /flags", evaluateFlags)
 	m.HandleFunc("POST /flags/{$}", evaluateFlags)
 	flagHeaders := []string{"Content-Type", "Content-Encoding"}
+	if s.hosted != nil {
+		flagHeaders = append(flagHeaders, "Authorization")
+	}
 	captureHeaders["/flags"] = flagHeaders
 	captureHeaders["/flags/"] = flagHeaders
 	m.HandleFunc("GET /array/{token}/config", s.servePostHogFlagConfig)

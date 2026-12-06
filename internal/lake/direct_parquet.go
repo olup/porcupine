@@ -25,6 +25,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/google/uuid"
+	"github.com/olup/porcupine/internal/s3client"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -549,7 +550,7 @@ func (c *directCatalog) fetchParquet(ctx context.Context, uri string, size int64
 	}
 	obj, err := c.remote.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(c.remote.Config.Bucket), Key: aws.String(key),
-	})
+	}, s3client.ReadProgressOption(time.Duration(c.remote.Config.RequestTimeoutSeconds)*time.Second))
 	if err != nil {
 		return nil, analyticalS3Error(ctx)
 	}

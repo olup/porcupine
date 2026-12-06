@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## 0.41.0
+
+- Background jobs publish compaction debt (files and bytes below their target level, per project and total), arrival and completion rates, mean unit duration, measured runner throughput and a recommended runner count per job kind, computed from the physical debt with hysteresis and capped by `jobs.max_recommended_runners` and a PostgreSQL statement budget (`jobs.postgres_statements_per_second`). On the OVH bench at 2,000 events/s the recommendation rose to 2 while one runner let debt grow and to 3 while two runners still did. [PR #281](https://github.com/olup/porcupine/pull/281) · [Metrics](docs/reference/observability.md)
+- Hosted cleanup reports why it waits (recovery floor not configured, floor older than the inventory, grace not elapsed) in instance status and in rate-limited logs instead of a warning on every pass. Deployments without PostgreSQL point-in-time recovery can set `ducklake.restore_floor: "none"` so deletions wait only for the cleanup grace and active readers. [PR #289](https://github.com/olup/porcupine/pull/289) · [Hosted cleanup](docs/reference/ducklake-cleanup.md)
+- Control migration 48 and native registry migration 24. The public SQL contract is unchanged. Stop the hosted fleet to upgrade. [Upgrade from v0.40.0](docs/hosting.md#upgrade-from-v0400)
+
+## 0.40.0
+
+- Asynchronous exports and scheduled SQL-to-S3 pipelines run as background job units on the jobs role, with time-based progress checkpoints, the same authorization, project boundaries, idempotency, manifests, receipts and usage as before. They no longer use interactive query slots. Compaction and exports have separate capacities (`jobs.concurrency`, `jobs.export_concurrency`, default 1 each), reported in backlog metrics. Exported content is identical to the previous release. [PR #279](https://github.com/olup/porcupine/pull/279)
+- On the OVH bench with a dedicated jobs worker beside two serving workers, capture stayed at 99.91–100% and interactive query success was unchanged during long exports, compaction kept progressing (82 vs 91 units over a 30-day export, 16 vs 16 over a one-year export), and one-year export throughput rose 39%. On a single two-vCPU worker running everything, a long export still competes with capture and compaction for CPU: use a dedicated runner for heavy exports. These are single runs.
+- Control migration 47 (job capacity per worker). The public SQL contract is unchanged. Stop the hosted fleet to upgrade. [Upgrade from v0.39.0](docs/hosting.md#upgrade-from-v0390)
+
+## 0.39.0
+
+- Hosted feature flag evaluation (browser `pc_ci_` keys and server keys) resolves project, authority and flag definitions from the worker's capture authority cache, with no PostgreSQL statement on a warm evaluation. Control migration 46 adds a trigger so flag changes invalidate worker caches through the existing notifications; revocation and project deletion keep the same staleness bound as capture. On the OVH bench with flag evaluations alongside capture, PostgreSQL fell from 496.5 to 4.58 statements/s and flag latency p50/p95 from 5.45/236 ms to 2.61/108 ms. [PR #283](https://github.com/olup/porcupine/pull/283)
+- A server that finds a control, native registry or standalone schema newer than it supports stops at startup with one message naming the schema, the stored and supported versions, the binary version, and the action: restore the pre-upgrade recovery point or run the newer version. It writes nothing in that case. [PR #280](https://github.com/olup/porcupine/pull/280)
+- Analytical S3 reads time out on missing progress instead of total duration: `ducklake.s3.request_timeout_seconds` now bounds response headers and idle body reads, so large whole-file or range reads keep going while bytes arrive and stalled transfers still fail fast. Query and job deadlines still cancel transfers. [PR #282](https://github.com/olup/porcupine/pull/282) · [S3 settings](docs/reference/ducklake-s3.md)
+- Control migration 46 (flag cache invalidation trigger). The public SQL contract is unchanged. Stop the hosted fleet to upgrade; older binaries refuse the newer control schema. [Upgrade from v0.38.0](docs/hosting.md#upgrade-from-v0380)
+
 ## 0.38.0
 
 - Hosted servers run compaction as leased, project- and period-scoped background jobs. Default roles stay `capture,query,jobs`; the server supervises a lower-priority child process with a memory budget and pauses new child claims under capture pressure. Operators can opt into separate capture/query workers and jobs-only runners (`porcupine serve --roles jobs`), or run `porcupine job run --kinds compact --until-idle`. Only compaction uses the new queue; imports, exports and cleanup retain their previous execution paths. Standalone maintenance is unchanged. [PR #255](https://github.com/olup/porcupine/pull/255) · [Role settings](docs/reference/configuration.md#hosted-background-job-roles)

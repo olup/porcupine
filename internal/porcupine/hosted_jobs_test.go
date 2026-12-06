@@ -216,6 +216,16 @@ func TestSharedHostedJobBacklogAndStateConstraints(t *testing.T) {
 WHERE id=(SELECT id FROM hosted_jobs WHERE state='running' LIMIT 1)`); err != nil {
 		t.Fatal(err)
 	}
+	// An expired runner contributes no capacity. A serving parent and a
+	// pre-capacity worker register zero; a child contributes its own slots.
+	if _, err := q.control.ExecContext(ctx, `UPDATE hosted_worker_incarnations SET compact_slots=3,export_slots=1 WHERE incarnation_id='a';
+UPDATE hosted_worker_incarnations SET export_slots=2 WHERE incarnation_id='b';
+INSERT INTO hosted_worker_incarnations(incarnation_id,roles,expires_at,reclaim_after,compact_slots,export_slots)
+VALUES ('expired','jobs',clock_timestamp()-interval '1 minute',clock_timestamp()+interval '2 minutes',10,10),
+ ('parent','capture,query',clock_timestamp()+interval '1 minute',clock_timestamp()+interval '2 minutes',0,0),
+ ('legacy','jobs',clock_timestamp()+interval '1 minute',clock_timestamp()+interval '2 minutes',0,0)`); err != nil {
+		t.Fatal(err)
+	}
 	backlog, err := q.backlog(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -225,11 +235,13 @@ WHERE id=(SELECT id FROM hosted_jobs WHERE state='running' LIMIT 1)`); err != ni
 	}
 	for _, item := range backlog {
 		if item.Kind == hostedJobCompact {
-			if item.Pending != 2 || item.Running != 1 || item.OldestPendingAt.IsZero() {
+			if item.ConfiguredSlots != 3 || item.Pending != 2 || item.Running != 1 || item.OldestPendingAt.IsZero() {
 				t.Fatalf("unexpected compact backlog: %+v", item)
 			}
 		} else if item.Pending != 0 || item.Running != 0 || !item.OldestPendingAt.IsZero() {
 			t.Fatalf("unexpected unused kind backlog: %+v", item)
+		} else if item.Kind == hostedJobExport && item.ConfiguredSlots != 3 || item.Kind != hostedJobExport && item.ConfiguredSlots != 0 {
+			t.Fatalf("unexpected unused kind capacity: %+v", item)
 		}
 	}
 	for _, stmt := range []string{
@@ -245,7 +257,7 @@ WHERE id=(SELECT id FROM hosted_jobs WHERE state='running' LIMIT 1)`); err != ni
 	}
 	var role string
 	if err := q.control.QueryRowContext(ctx, `INSERT INTO hosted_worker_incarnations(incarnation_id,expires_at,reclaim_after)
-VALUES('legacy',clock_timestamp()+interval '1 hour',clock_timestamp()+interval '2 hours') RETURNING roles`).Scan(&role); err != nil || role != "capture,query,jobs" {
+VALUES('legacy-default',clock_timestamp()+interval '1 hour',clock_timestamp()+interval '2 hours') RETURNING roles`).Scan(&role); err != nil || role != "capture,query,jobs" {
 		t.Fatalf("legacy worker role default: %s %v", role, err)
 	}
 	var missing sql.NullString
@@ -275,8 +287,9 @@ VALUES('before-upgrade',clock_timestamp()+interval '1 hour',clock_timestamp()+in
 		t.Fatal(err)
 	}
 	var role string
-	if err := upgraded.QueryRowContext(ctx, `SELECT roles FROM hosted_worker_incarnations WHERE incarnation_id='before-upgrade'`).Scan(&role); role != "capture,query,jobs" || err != nil {
-		t.Fatalf("migration did not preserve incarnation: %s %v", role, err)
+	var compactSlots, exportSlots int
+	if err := upgraded.QueryRowContext(ctx, `SELECT roles,compact_slots,export_slots FROM hosted_worker_incarnations WHERE incarnation_id='before-upgrade'`).Scan(&role, &compactSlots, &exportSlots); role != "capture,query,jobs" || compactSlots != 0 || exportSlots != 0 || err != nil {
+		t.Fatalf("migration did not preserve incarnation: %s %d %d %v", role, compactSlots, exportSlots, err)
 	}
 	shape := func(db *sql.DB) string {
 		t.Helper()
@@ -285,7 +298,7 @@ VALUES('before-upgrade',clock_timestamp()+interval '1 hour',clock_timestamp()+in
  SELECT table_name||':'||column_name||':'||data_type||':'||is_nullable||':'||coalesce(column_default,'') AS def
  FROM information_schema.columns WHERE table_schema=current_schema() AND table_name IN ('hosted_jobs','hosted_worker_incarnations')
  UNION ALL
- SELECT conname||':'||pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='hosted_jobs'::regclass
+ SELECT conname||':'||pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid IN ('hosted_jobs'::regclass,'hosted_worker_incarnations'::regclass)
  UNION ALL
  SELECT indexdef FROM pg_indexes WHERE schemaname=current_schema() AND tablename='hosted_jobs'
  UNION ALL
@@ -299,5 +312,72 @@ SELECT string_agg(def,E'\\n' ORDER BY def) FROM definitions`).Scan(&result)
 	}
 	if got, want := shape(upgraded), shape(fresh); got != want {
 		t.Fatalf("upgraded schema differs from fresh schema\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestSharedHostedJobBacklogRecentRates(t *testing.T) {
+	t.Parallel()
+	q := hostedJobsFixture(t)
+	ctx := t.Context()
+	// Keep recent and old units in both projects. A recent stale claim
+	// counts as a queue departure, but not as a successful unit duration.
+	// An expired running lease stays pending, not a completed unit.
+	if _, err := q.control.ExecContext(ctx, `INSERT INTO hosted_jobs
+ (id,project_id,kind,unit_key,state,attempt,created_at,started_at,finished_at,output_manifest,lease_owner,lease_expires_at,available_at)
+VALUES
+ ('a','one','compact','a','done',1,statement_timestamp()-interval '2 minutes',statement_timestamp()-interval '62 seconds',statement_timestamp()-interval '60 seconds','manifest',NULL,NULL,statement_timestamp()),
+ ('b','two','compact','b','done',2,statement_timestamp()-interval '6 minutes',statement_timestamp()-interval '64 seconds',statement_timestamp()-interval '60 seconds','manifest',NULL,NULL,statement_timestamp()),
+ ('stale','one','compact','stale','done',1,statement_timestamp()-interval '1 minute',statement_timestamp()-interval '59 seconds',statement_timestamp()-interval '1 second','{"stale_input":true}',NULL,NULL,statement_timestamp()),
+ ('old','two','compact','old','done',1,statement_timestamp()-interval '9 minutes',statement_timestamp()-interval '8 minutes',statement_timestamp()-interval '7 minutes','manifest',NULL,NULL,statement_timestamp()),
+ ('waiting','one','compact','waiting','pending',1,statement_timestamp()-interval '2 minutes',NULL,NULL,'',NULL,NULL,statement_timestamp()+interval '1 minute'),
+ ('expired','two','compact','expired','running',1,statement_timestamp()-interval '3 minutes',statement_timestamp()-interval '2 minutes',NULL,'','a',statement_timestamp()-interval '1 second',statement_timestamp()),
+ ('active','one','compact','active','running',1,statement_timestamp()-interval '6 minutes',statement_timestamp()-interval '1 second',NULL,'','b',statement_timestamp()+interval '1 minute',statement_timestamp()),
+ ('import','two','import','import','done',1,statement_timestamp()-interval '3 minutes',statement_timestamp()-interval '1 minute',statement_timestamp()-interval '52 seconds','manifest',NULL,NULL,statement_timestamp())`); err != nil {
+		t.Fatal(err)
+	}
+	backlog, err := q.backlog(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range backlog {
+		switch item.Kind {
+		case hostedJobCompact:
+			if item.Pending != 2 || item.Running != 1 || item.ArrivalsPerMinute != 0.8 ||
+				item.CompletionsPerMinute != 0.6 || item.MeanDurationSeconds != 3 {
+				t.Fatalf("compact rates and durations: %+v", item)
+			}
+		case hostedJobImport:
+			if item.Pending != 0 || item.Running != 0 || item.ArrivalsPerMinute != 0.2 ||
+				item.CompletionsPerMinute != 0.2 || item.MeanDurationSeconds != 8 {
+				t.Fatalf("import rates and durations: %+v", item)
+			}
+		default:
+			if item.ArrivalsPerMinute != 0 || item.CompletionsPerMinute != 0 || item.MeanDurationSeconds != 0 {
+				t.Fatalf("unused kind rates: %+v", item)
+			}
+		}
+	}
+}
+
+func TestSharedHostedJobDirectRetirementWindow(t *testing.T) {
+	t.Parallel()
+	q := hostedJobsFixture(t)
+	ctx := t.Context()
+	if _, err := q.control.ExecContext(ctx, `INSERT INTO hosted_jobs
+(id,project_id,kind,unit_key,state,attempt,started_at,finished_at,output_manifest)
+VALUES
+ ('direct-a','one','compact','a','done',1,statement_timestamp()-interval '2 minutes',statement_timestamp()-interval '1 minute','{"snapshot":42,"objects":["a"],"input_file_ids":[1,2,3,4]}'),
+ ('direct-b','two','compact','b','done',1,statement_timestamp()-interval '2 minutes',statement_timestamp()-interval '1 minute','{"snapshot":43,"objects":["b","c"],"input_file_ids":[7,8,9]}'),
+ ('stale','one','compact','stale','done',1,statement_timestamp()-interval '2 minutes',statement_timestamp()-interval '1 minute','{"stale_input":true}'),
+ ('native','one','compact','native','done',1,statement_timestamp()-interval '2 minutes',statement_timestamp()-interval '1 minute','{"native_fallback":true,"files_processed":100,"files_created":1}'),
+ ('old-format','one','compact','old-format','done',1,statement_timestamp()-interval '2 minutes',statement_timestamp()-interval '1 minute','{"snapshot":44,"objects":["d"]}'),
+ ('other-kind','one','import','other-kind','done',1,statement_timestamp()-interval '2 minutes',statement_timestamp()-interval '1 minute','{"snapshot":45,"objects":["e"],"input_file_ids":[1,2,3,4]}'),
+ ('outside','one','compact','outside','done',1,statement_timestamp()-interval '8 minutes',statement_timestamp()-interval '7 minutes','{"snapshot":46,"objects":["f"],"input_file_ids":[1,2,3,4]}')`); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now()
+	retired, err := q.directFilesRetired(ctx, at.Add(-5*time.Minute), at)
+	if err != nil || len(retired) != 2 || retired["one"] != 3 || retired["two"] != 1 {
+		t.Fatalf("net files retired = %+v, %v", retired, err)
 	}
 }
