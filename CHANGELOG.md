@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.41.0
+
+- Background jobs publish compaction debt (files and bytes below their target level, per project and total), arrival and completion rates, mean unit duration, measured runner throughput and a recommended runner count per job kind, computed from the physical debt with hysteresis and capped by `jobs.max_recommended_runners` and a PostgreSQL statement budget (`jobs.postgres_statements_per_second`). On the OVH bench at 2,000 events/s the recommendation rose to 2 while one runner let debt grow and to 3 while two runners still did. [PR #281](https://github.com/olup/porcupine/pull/281) · [Metrics](docs/reference/observability.md)
+- Hosted cleanup reports why it waits (recovery floor not configured, floor older than the inventory, grace not elapsed) in instance status and in rate-limited logs instead of a warning on every pass. Deployments without PostgreSQL point-in-time recovery can set `ducklake.restore_floor: "none"` so deletions wait only for the cleanup grace and active readers. [PR #289](https://github.com/olup/porcupine/pull/289) · [Hosted cleanup](docs/reference/ducklake-cleanup.md)
+- Control migration 48 and native registry migration 24. The public SQL contract is unchanged. Stop the hosted fleet to upgrade. [Upgrade from v0.40.0](docs/hosting.md#upgrade-from-v0400)
+
 ## 0.40.0
 
 - Asynchronous exports and scheduled SQL-to-S3 pipelines run as background job units on the jobs role, with time-based progress checkpoints, the same authorization, project boundaries, idempotency, manifests, receipts and usage as before. They no longer use interactive query slots. Compaction and exports have separate capacities (`jobs.concurrency`, `jobs.export_concurrency`, default 1 each), reported in backlog metrics. Exported content is identical to the previous release. [PR #279](https://github.com/olup/porcupine/pull/279)
