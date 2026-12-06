@@ -1,13 +1,21 @@
 package lake
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	duckdb "github.com/duckdb/duckdb-go/v2"
 	"github.com/olup/porcupine/internal/event"
 	"github.com/olup/porcupine/internal/nativequery"
 )
@@ -165,6 +173,54 @@ func TestQueryOwnedPartialEnvelopeExactness(t *testing.T) {
 	oversized.append([]json.RawMessage{json.RawMessage(`"` + strings.Repeat("x", queryOwnedPartialMaxBytes) + `"`)})
 	if encodeQueryOwnedPartial("a", m, oversized) != nil {
 		t.Fatal("oversized partial encoded")
+	}
+}
+
+func TestQueryOwnedPartialRemoteReadBudget(t *testing.T) {
+	t.Parallel()
+	typ, err := duckdb.NewTypeInfo(duckdb.TYPE_BIGINT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	merger := newQueryOwnedMerge(nativequery.PartitionPlan{Columns: []nativequery.PartitionAggregate{nativequery.PartitionCount}},
+		[]AnalyticsResultColumn{{Name: "n", Type: "BIGINT"}}, []duckdb.TypeInfo{typ})
+	captured := &queryOwnedPartialRows{}
+	captured.append([]json.RawMessage{json.RawMessage(`42`)})
+	const key = "partial.json"
+	body := encodeQueryOwnedPartial(key, merger, captured)
+	var misses atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/missing.json") {
+			misses.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`<Error><Code>NoSuchKey</Code></Error>`))
+			return
+		}
+		// Typical S3 proxy delay that exceeded the previous cache budget.
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(350 * time.Millisecond):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(body)
+		}
+	}))
+	defer server.Close()
+	client := s3.New(s3.Options{Region: "fixture", BaseEndpoint: aws.String(server.URL), UsePathStyle: true,
+		Credentials: aws.NewCredentialsCache(credentials.NewStaticCredentialsProvider("fixture", "fixture", ""))})
+	p := analyticalProject{ProjectLake: &ProjectLake{sharedStore: &DuckLakeStore{Remote: &DuckLakeObjectStore{
+		client: client, Config: DuckLakeS3Config{Bucket: "fixture"}}}}}
+	rows, hit := p.readQueryOwnedPartial(t.Context(), key, merger, 100)
+	if !hit || len(rows) != 1 || string(rows[0][0]) != "42" {
+		t.Fatalf("delayed S3 cache response missed: %v", rows)
+	}
+	if _, hit := p.readQueryOwnedPartial(t.Context(), "missing.json", merger, 100); hit || misses.Load() != 1 {
+		t.Fatalf("ordinary S3 404 was retried or accepted: attempts=%d", misses.Load())
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if _, hit := p.readQueryOwnedPartial(ctx, key, merger, 100); hit {
+		t.Fatal("cache bypassed caller query deadline")
 	}
 }
 

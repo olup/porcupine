@@ -24,7 +24,7 @@ import (
 const (
 	queryOwnedPartialNamespace = "closed-month-partials-v1"
 	queryOwnedPartialMaxBytes  = 1 << 20
-	queryOwnedPartialTimeout   = 250 * time.Millisecond
+	queryOwnedPartialTimeout   = time.Second
 )
 
 // One digest per closed-month file set, including files pruned by the
@@ -296,7 +296,11 @@ func (p analyticalProject) readQueryOwnedPartial(ctx context.Context, key string
 	ctx, cancel := context.WithTimeout(ctx, queryOwnedPartialTimeout)
 	defer cancel()
 	remote := p.sharedStore.Remote
-	out, err := remote.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(remote.Config.Bucket), Key: aws.String(key)})
+	out, err := remote.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(remote.Config.Bucket), Key: aws.String(key)}, func(options *s3.Options) {
+		// Cache access is optional, and an ordinary miss must not wait
+		// for retry backoff before the authoritative query can execute.
+		options.RetryMaxAttempts = 1
+	})
 	if err != nil {
 		return nil, false
 	}
@@ -324,6 +328,8 @@ func (p analyticalProject) writeQueryOwnedPartial(ctx context.Context, key strin
 		Bucket: aws.String(remote.Config.Bucket), Key: aws.String(key),
 		Body: bytes.NewReader(body), ContentLength: aws.Int64(int64(len(body))),
 		ContentType: aws.String("application/json"), IfNoneMatch: aws.String("*"),
+	}, func(options *s3.Options) {
+		options.RetryMaxAttempts = 1
 	})
 	if err == nil {
 		HostedQueryPhase(ctx, "query_owned_partial_fill", p.engineID)
