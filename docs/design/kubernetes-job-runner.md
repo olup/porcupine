@@ -1,10 +1,13 @@
 # Kubernetes job runners
 
-Status: proposed integration, not a released feature. This design depends on
-[background jobs](background-jobs.md) and the work in
-[PR #255](https://github.com/olup/porcupine/pull/255). The v0.33.1
-[experimental K3s worker manifests](../../deployment/k8s/README.md) do not run
-separate job runners.
+Status: experimental integration, not a supported Kubernetes distribution.
+The released v0.38.0 [hosted background jobs](background-jobs.md) and
+[private metrics](../reference/observability.md#hosted-background-jobs)
+supply the roles and queue signals. The
+[experimental K3s manifests](../../deployment/k8s/README.md) include
+an optional KEDA integration tested on 6 December 2026. The test showed
+scale-out and intermittent scale-to-zero, but missed the capture and
+sustained file-growth objectives.
 
 ## Placement
 
@@ -14,90 +17,139 @@ claims work, renews leases and commits results using the same protocol as a
 self-hosted runner. Do not put project owners, a second queue or Kubernetes API
 calls on the capture path.
 
-Start with one continuous dedicated runner Deployment after the roles and
-runner commands are released. The capture/query worker enqueues work but does
-not process jobs. The dedicated runner needs its own CPU and memory budget,
-shared PostgreSQL and S3 credentials, and disposable scratch space. It does not
-accept client HTTP traffic or need a persistent SQLite journal.
+The capture/query worker enqueues compaction units but does not execute them
+when started with `--roles capture,query`. A jobs-only runner needs its own
+CPU and memory budget, shared PostgreSQL and S3 configuration, and disposable
+scratch space. It has no serving HTTP listener or persistent SQLite journal.
 
-| Option | Proposed command | Scaling signal |
+| Option | Released command | Scaling signal |
 | --- | --- | --- |
-| Dedicated Deployment | `porcupine serve --roles jobs` | Initially fixed replicas; later claimable + running units |
-| KEDA ScaledJob | `porcupine job run --kinds compact --until-idle` | Claimable units only |
+| Dedicated Deployment | `porcupine serve --roles jobs` | Pending plus running units (tested with KEDA) |
+| KEDA ScaledJob | `porcupine job run --kinds compact --until-idle` | Claimable units (proposed, not tested) |
 
-Choose the Deployment first for sustained traffic and to measure compaction
-capacity. A ScaledJob is a better fit for intermittent work. A Pod can complete
-several units and exit when none are immediately eligible. Kubernetes need not
-interrupt busy Jobs as the queue drains. In the Deployment case, HPA may still
-terminate a busy Pod; a graceful shutdown or lease expiry must permit recovery.
+A ScaledJob may fit intermittent work better. A Pod can complete several units
+and exit when none are immediately eligible. The command can return even when
+delayed retries or another runner's leases remain. In the Deployment case, the
+HPA can terminate a busy Pod; graceful shutdown or lease expiry must permit
+recovery.
 
-## Autoscaling contract
+## Autoscaling signal
 
-The draft phase 1 operator backlog report has a count of pending and running
-units. Pending includes delayed retries, so it is not an exact signal for burst
-scaling. The full report also includes catalog and worker information. Avoid
-polling it frequently from multiple scalers.
+The v0.38.0 queue metrics include pending units, running units with unexpired
+leases, oldest pending age and active data files by project. Pending includes
+delayed retries and expired running leases. Each serving worker refreshes the
+sample once a minute. A failed read leaves the previous sample and timestamp
+unchanged. These are instance-wide values, not per-worker counters.
 
-Propose an instance-scoped, read-only operator operation that exposes a small
-per-kind sample:
+The tested Prometheus query takes the maximum of pending plus running compact
+units across fresh, healthy worker targets. Do not sum duplicate instance
+samples. A sample older than 120 seconds, a failed scrape or no sample causes
+an empty result. KEDA was configured to report that as a trigger error,
+rather than silently treating it as no debt. The worker was stopped for the
+missing-source smoke; KEDA reported `TriggerError` and kept zero runners.
+This did not test an outage with live runners.
 
-- Claimable units: pending and available now, or running with an expired lease,
-  subject to the same project and tenant eligibility checks as a claim.
-- Running units with an unexpired lease, and delayed retries separately.
-- Oldest claimable age, oldest pending age and the sample's timestamp.
+Counting running units avoids declaring idle as soon as work is claimed.
+It does not prevent scale-in from interrupting an in-flight unit. The
+experiment used one concurrent unit per replica, four outstanding units per
+replica as the HPA target, activation above zero, 10-second polling while
+at zero, and 120-second cooldown and scale-down stabilization. The maximum
+of two replicas was imposed by the small test node, not a measured
+recommendation.
 
-The corresponding Prometheus gauge must be instance-wide, not per worker.
-Aggregate duplicate fresh samples with a maximum, never a sum. Stale or missing
-samples are an error rather than a zero backlog. Do not give a scaler PostgreSQL
-credentials or a general instance administrator credential. Add a dedicated
-instance-only read permission through the same Huma HTTP/MCP authorization
-contract and regenerate the CLI catalog. Project or tenant grants must not
-authorize the operation.
+The released operator API provides a fresh backlog report including worker
+and catalog information. Avoid polling it frequently from several
+autoscalers. A more precise scaler signal would distinguish units claimable
+now, leased units and delayed retries. Claim eligibility should use the same
+project and tenant fences as the actual queue claim. Oldest claimable age
+and a timestamp would make a ScaledJob integration easier to reason about.
 
-Begin with one runner slot per Pod and a measured upper replica limit. For a
-ready-only metric, use the KEDA ScaledJob strategy that accounts for Jobs still
-waiting to start without deducting leased work twice. The threshold is one
-claimable unit. Allow a cooldown and stabilization window for a Deployment
-using claimable plus running units. A claim is still a race; an empty Job exit
-is valid. On metric outage, preserve active Jobs and alert rather than creating
-unbounded replicas.
+Pending counts alone cannot size the pool. Expose eligible compaction debt
+in bytes, unit arrival and completion rates, unit duration and observed file
+creation and retirement rates. A tentative runner recommendation is arriving
+units/second × mean unit duration / concurrent slots per runner, bounded by
+CPU, memory, S3 and the PostgreSQL statement budget. A candidate scale-out gate is positive file-debt growth over ten minutes
+or oldest pending age above 120 seconds, provided capture still meets its
+99.9% target and the resource budgets permit another runner. These thresholds
+need a sizing experiment. These are proposed
+signals, not released controls.
 
-See the KEDA [ScaledJob](https://keda.sh/docs/2.21/reference/scaledjob-spec/)
-and [ScaledObject](https://keda.sh/docs/2.21/reference/scaledobject-spec/)
-references for controller semantics. No KEDA configuration is validated yet.
+## Experiment: WAW1, 6 December 2026
+
+The cluster used K3s v1.37.3+k3s1 on two 2 vCPU / 4 GiB VMs and a third
+matching VM running native PostgreSQL 16 outside Kubernetes. The worker had
+a 2 CPU / 2 GiB limit and a local-path journal PVC. The generator VM ran
+KEDA v2.21.1, Prometheus v3.16.0, the control plane and the load driver.
+Each of the two possible runner Pods had a 1 CPU / 1 GiB limit. This is not
+an isolated compaction CPU pool: runner activity can compete with the
+generator and the control plane.
+
+The full archive seed contained 103 projects, 106,945,000 events and 5,431
+active data files. The capture-silent run offered 1,000 events/s across 100
+projects for 30 minutes, following a one-minute warm-up. The autoscaler
+was paused at zero until about three measured minutes had passed, then
+enabled. The first observation already had 92 pending units before traffic began.
+
+| Measurement | Observed |
+| --- | --- |
+| Time from unpause to first ready runner and claim | About 9.1 s, 10 s sample resolution |
+| Peak / median ready runners while active | 2 / 2 |
+| Capture acknowledged by cutoff | 1,776,414 / 1,800,000 (98.690%) |
+| Loaded-project file-count change while runners active | +30.62 files/min |
+| Other-project file-count change while runners active | -18.04 files/min |
+| PostgreSQL statements/s while runners active | 14.99 (observer excluded) |
+| Active files at seed / last pre-cutoff sample / final sample | 5,431 / 7,501 / 5,446 |
+| First zero runner replica observation after cutoff | +220 s |
+| Queue rows completed / attempts at final observation | 1,266 / 1,495 |
+
+The controller started a runner within the first 10-second observation
+after unpause and reached two soon after. Existing backlog makes this an
+activation measurement, not a bound on detection time for new work.
+Capture missed the 99.9% objective, and loaded-project files kept growing
+while runners were active. Falling file counts in other projects masked
+some of that growth. After capture stopped, the scheduler continued to
+enqueue eligible groups, reactivating the runner pool after zero-replica
+intervals. At the end of a 20-minute drain both sampled and fresh queue
+counts were zero, but one runner remained. The test did not verify 120
+seconds of simultaneous empty queue and zero replicas. Do not claim
+terminal idle convergence or sustainable compaction capacity from this
+single run.
+
+Raw evidence: `artifacts/k3s-keda-2026-12-06/runs/20261206T064921637009Z-keda-1k/`
+(not in the repository). The experiment used a Prometheus signal only.
+It did not compare triggers against PostgreSQL polling, oldest-age scaling,
+or a KEDA ScaledJob. Retain colocated compaction as the default.
 
 ## Credentials and termination
 
-Use a dedicated namespace for runners and a service account with
-`automountServiceAccountToken: false`. Runners do not need Kubernetes API
-permissions. The KEDA controller needs only the workload permissions required
-by its selected scaler and the namespace-scoped Secret reference for its
-read-only metric credential. Do not share the application's database or S3
-Secret with the scaler. Keep the metrics endpoint private and authenticate the
-scaler's network path.
+Runners do not need Kubernetes API permissions. Set
+`automountServiceAccountToken: false`. The tested runner mounts a private
+JSON configuration Secret rather than resolving database and S3 credentials
+from its environment. KEDA resolves target environment values even for
+the Prometheus trigger, but the trigger itself does not use application
+credentials. The upstream KEDA controller role still has Secret access.
+Review and restrict that role and the metrics network path for a shared
+cluster. The experiment used a private cluster and no public metrics
+listener.
 
-Keep lease ownership and output publication in PostgreSQL. Graceful termination
-stops new claims. A cancelled or crashed attempt is retried after safe release
-or lease expiry. The next attempt must not install output twice; the existing
-commit witness and upload ledger govern recovery. A Job deletion must never
-delete analytical S3 objects. Set a termination grace based on the runner's
-actual shutdown behavior and measure recovery from SIGKILL.
+Keep lease ownership and output publication in PostgreSQL. The v0.38.0
+jobs process waits five seconds on cancellation; a terminated attempt
+can recover through its 45-second lease. The existing commit witness and
+upload ledger govern recovery. A Kubernetes Job deletion must never delete
+analytical S3 objects.
 
-## Acceptance tests
+## Remaining validation
 
-1. Deploy a merged/released image and verify its migrations and role contract.
-2. Exercise two projects, including concurrent claims and a project deletion,
-   while the capture worker continues to acknowledge durable events.
-3. Test scale from zero, a burst, an empty queue and delayed retries. Validate
-   the fresh claimable count and prove stale data cannot pretend to be zero.
-4. Terminate a runner during preparation, upload and commit, including a lost
+1. Test two projects, including concurrent claims and project deletion,
+   while the worker continues to acknowledge durable events.
+2. Exercise delayed retries, stale metrics with active runners and multiple
+   workers. Test a ScaledJob against a claimable count.
+3. Terminate a runner during preparation, upload and commit, including a lost
    commit reply. Verify row counts, active metadata, leases and cleanup scope.
-5. Run capture-silent and q2 on a matched seed with one fixed runner and one
-   burst-scaling configuration. Measure capture cutoff and visibility, query
-   latency, active file slope under sustained accepted ingestion, PostgreSQL
-   exchanges, resource use, startup and retry waste.
+4. Measure a fixed runner and a scaled pool with dedicated runner hardware on
+   matched seeds. Verify the capture objective and sustainable file slope
+   before choosing a replica target.
 
-Only try an autoscaler after the dedicated runner keeps up with compaction
-without harming capture. Scale-to-zero saves Pod resources, not the cost of
-nodes that remain allocated. Node scaling and durable journal failover require
-separate validation.
+Scaling Pod replicas to zero saves Pod resources, not the cost of an
+allocated node. Node scaling and durable journal failover require separate
+validation.

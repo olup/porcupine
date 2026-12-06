@@ -1,0 +1,35 @@
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: porcupine-compactor
+  annotations:
+    autoscaling.keda.sh/paused-replicas: "0"
+spec:
+  scaleTargetRef:
+    name: porcupine-compactor
+  pollingInterval: 10
+  cooldownPeriod: 120
+  minReplicaCount: 0
+  maxReplicaCount: 2
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 120
+  triggers:
+    - type: prometheus
+      metricType: AverageValue
+      metadata:
+        serverAddress: http://porcupine-prometheus.porcupine-bench.svc.cluster.local:9090
+        # Expired running leases are counted as pending. Include live leases to
+        # keep the activation signal nonzero until sampled work is complete.
+        # Missing/stale samples must be errors, not idle.
+        query: >-
+          max((porcupine_jobs_pending{job="porcupine",kind="compact"}
+          + porcupine_jobs_running{job="porcupine",kind="compact"})
+          and on(job,instance)
+          ((time() - porcupine_jobs_sample_timestamp_seconds{job="porcupine"}) < 120)
+          and on(job,instance) (up{job="porcupine"} == 1))
+        threshold: "4"
+        activationThreshold: "0"
+        ignoreNullValues: "false"

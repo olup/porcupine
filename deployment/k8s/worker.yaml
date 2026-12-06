@@ -89,7 +89,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: porcupine
-          image: ghcr.io/olup/porcupine:0.33.1
+          image: ghcr.io/olup/porcupine:0.38.0
           imagePullPolicy: IfNotPresent
           env:
             - name: POD_IP
