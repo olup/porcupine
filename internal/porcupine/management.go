@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -17,6 +16,7 @@ import (
 	"github.com/olup/porcupine/internal/apierr"
 	"github.com/olup/porcupine/internal/auth"
 	eventapi "github.com/olup/porcupine/internal/event"
+	"github.com/olup/porcupine/internal/operationcontract"
 	"github.com/olup/porcupine/internal/query"
 )
 
@@ -309,31 +309,7 @@ func (s *Service) registerManagement(m *http.ServeMux) huma.API {
 		}
 		next(huma.WithValue(ctx, actorContextKey{}, a))
 	})
-	op := func(id, method, path, summary string, access auth.OperationAccess, status int) huma.Operation {
-		responses := map[string]*huma.Response{}
-		errorSchema := &huma.Schema{Type: "object", Properties: map[string]*huma.Schema{"error": {Type: "string"}, "code": {Type: "string", Description: "Stable error category when available."}, "hint": {Type: "string", Description: "Safe recovery guidance when available."}, "field": {Type: "string", Description: "Query identifier or parameter involved, when safe to return."}}, Required: []string{"error"}}
-		for _, code := range []int{400, 401, 403, 404, 409, 410, 413, 415, 422, 429, 500, 503} {
-			responses[fmt.Sprint(code)] = &huma.Response{Description: http.StatusText(code), Content: map[string]*huma.MediaType{
-				"application/json": {Schema: errorSchema}, "application/problem+json": {Schema: errorSchema},
-			}}
-		}
-		security := []map[string][]string{{"bearerAuth": {}}}
-		if s.resources != nil {
-			scopes := []string{access.Permission}
-			for _, permission := range append(append([]string{}, access.InstancePermissions...), access.AdditionalPermissions...) {
-				if !slices.Contains(scopes, permission) {
-					scopes = append(scopes, permission)
-				}
-			}
-			security = []map[string][]string{{"oauth2": scopes}, {"serviceKey": {}}}
-			if s.externalAuthEnabled() {
-				security = []map[string][]string{{"oauth2": {}}, {"serviceKey": {}}}
-			}
-		}
-		return huma.Operation{OperationID: id, Method: method, Path: path, Summary: summary, DefaultStatus: status,
-			MaxBodyBytes: maxBodyBytes, Security: security,
-			Metadata: map[string]any{"access": access}, Responses: responses}
-	}
+	op := operationcontract.NewBuilder(maxBodyBytes, s.resources != nil, s.externalAuthEnabled())
 	huma.Register(api, op("get-instance-status", "GET", "/api/v1/status", "Read instance version, bounded storage checks, and optional service configuration without secrets or project data", auth.OperationAccess{Permission: "management:read"}, 200), s.getInstanceStatus)
 	huma.Register(api, op("get-job-backlog", "GET", "/api/v1/jobs/backlog", "Read hosted job backlog, compaction debt, rates and runner recommendations across project catalogs; deployment operator only", auth.OperationAccess{Permission: "instance:admin"}, 200), s.getJobBacklog)
 	huma.Register(api, op("get-event-input-contract", "GET", "/api/v1/projects/{id}/input-contract", "Discover native live and historical schemas, trusted server fields and import semantics", auth.OperationAccess{Permission: "events:read", ProjectParameter: "id"}, 200), s.getEventInputContract)
