@@ -7,6 +7,13 @@ import (
 	"time"
 )
 
+const hostedScheduledPresence = `SELECT EXISTS(SELECT 1 FROM hosted_s3_pipeline_state q
+JOIN pipeline_effect_definitions d ON (d.project_id,d.id)=(q.project_id,q.pipeline_id)
+WHERE d.state='active')`
+
+const hostedScheduledRetirementPresence = `SELECT EXISTS(SELECT 1 FROM hosted_s3_pipeline_runs
+WHERE state='canceled' AND attempt_id<>'')`
+
 func TestSharedHostedS3PollPreservesPendingWork(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()

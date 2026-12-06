@@ -79,23 +79,6 @@ func exportExternalActor(ctx context.Context, db exportQueryer, job storedExport
 	return auth.Principal{ID: job.ActorID, TenantIDs: []string{tenant}, Projects: []string{job.ProjectID}, Permissions: []string{"events:read"}}, nil
 }
 
-func (s *ExportJobs) exportArtifacts(ctx context.Context, jobID, attemptID string) ([]exportArtifact, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT file_index,object_key,upload_id,complete,rows,bytes,decoded_bytes,sha256 FROM export_files WHERE job_id=$1 AND attempt_id=$2 ORDER BY file_index`, jobID, attemptID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	artifacts := []exportArtifact{}
-	for rows.Next() {
-		var artifact exportArtifact
-		if err := rows.Scan(&artifact.Index, &artifact.Key, &artifact.UploadID, &artifact.Complete, &artifact.Rows, &artifact.Bytes, &artifact.DecodedBytes, &artifact.SHA256); err != nil {
-			return nil, err
-		}
-		artifacts = append(artifacts, artifact)
-	}
-	return artifacts, rows.Err()
-}
-
 func (s *ExportJobs) storedExportPage(ctx context.Context, project string, limit, offset int) ([]storedExport, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+s.exportColumns()+` FROM export_jobs WHERE project_id=$1 ORDER BY `+s.exportOrder()+` DESC LIMIT $2 OFFSET $3`, project, limit, offset)
 	if err != nil {
