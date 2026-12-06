@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.40.0
+
+- Asynchronous exports and scheduled SQL-to-S3 pipelines run as background job units on the jobs role, with time-based progress checkpoints, the same authorization, project boundaries, idempotency, manifests, receipts and usage as before. They no longer use interactive query slots. Compaction and exports have separate capacities (`jobs.concurrency`, `jobs.export_concurrency`, default 1 each), reported in backlog metrics. Exported content is identical to the previous release. [PR #279](https://github.com/olup/porcupine/pull/279)
+- On the OVH bench with a dedicated jobs worker beside two serving workers, capture stayed at 99.91–100% and interactive query success was unchanged during long exports, compaction kept progressing (82 vs 91 units over a 30-day export, 16 vs 16 over a one-year export), and one-year export throughput rose 39%. On a single two-vCPU worker running everything, a long export still competes with capture and compaction for CPU: use a dedicated runner for heavy exports. These are single runs.
+- Control migration 47 (job capacity per worker). The public SQL contract is unchanged. Stop the hosted fleet to upgrade. [Upgrade from v0.39.0](docs/hosting.md#upgrade-from-v0390)
+
 ## 0.39.0
 
 - Hosted feature flag evaluation (browser `pc_ci_` keys and server keys) resolves project, authority and flag definitions from the worker's capture authority cache, with no PostgreSQL statement on a warm evaluation. Control migration 46 adds a trigger so flag changes invalidate worker caches through the existing notifications; revocation and project deletion keep the same staleness bound as capture. On the OVH bench with flag evaluations alongside capture, PostgreSQL fell from 496.5 to 4.58 statements/s and flag latency p50/p95 from 5.45/236 ms to 2.61/108 ms. [PR #283](https://github.com/olup/porcupine/pull/283)
