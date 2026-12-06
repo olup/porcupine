@@ -48,6 +48,7 @@ type queryOwnedFile struct {
 	table            string
 	rows             int64
 	minTime, maxTime time.Time
+	timeNonNull      bool
 	eventBounds      queryOwnedEventBounds
 	deletes          []queryOwnedObject
 }
@@ -271,6 +272,7 @@ SELECT d.table_id,d.data_file_id,d.path,d.path_is_relative,d.record_count,d.file
        d.file_format,d.encryption_key,d.mapping_id,d.partial_max,
        CASE WHEN st.min_is_exact THEN st.min_value END,
        CASE WHEN st.max_is_exact THEN st.max_value END,
+       COALESCE(st.null_count=0 AND st.value_count=d.record_count,false),
        CASE WHEN es.min_is_exact THEN es.min_value END,
        CASE WHEN es.max_is_exact THEN es.max_value END,
        df.delete_file_id,df.path,df.path_is_relative,df.file_size_bytes,df.format,df.encryption_key,df.begin_snapshot,df.delete_count,df.partial_max
@@ -293,12 +295,12 @@ LIMIT $6`), m.head.snapshot, ids, events.id, timeColumn.id, eventColumn.id, quer
 	for rows.Next() {
 		var tableID, id, size, rowCount, begin int64
 		var filePath string
-		var relative bool
+		var relative, timeNonNull bool
 		var format, key, minBound, maxBound, minEvent, maxEvent, deletePath, deleteFormat, deleteKey sql.NullString
 		var mapping, partial, deleteID, deleteSize, deleteBegin, deleteCount, deletePartial sql.NullInt64
 		var deleteRelative sql.NullBool
 		if err := rows.Scan(&tableID, &id, &filePath, &relative, &rowCount, &size, &begin, &format, &key, &mapping, &partial,
-			&minBound, &maxBound, &minEvent, &maxEvent, &deleteID, &deletePath, &deleteRelative, &deleteSize, &deleteFormat, &deleteKey,
+			&minBound, &maxBound, &timeNonNull, &minEvent, &maxEvent, &deleteID, &deletePath, &deleteRelative, &deleteSize, &deleteFormat, &deleteKey,
 			&deleteBegin, &deleteCount, &deletePartial); err != nil {
 			return err
 		}
@@ -330,6 +332,7 @@ LIMIT $6`), m.head.snapshot, ids, events.id, timeColumn.id, eventColumn.id, quer
 			paths[obj.path] = true
 			f = queryOwnedFile{queryOwnedObject: obj, table: name, rows: rowCount}
 			f.minTime, f.maxTime = queryOwnedTimeBounds(minBound.String, maxBound.String)
+			f.timeNonNull = timeNonNull
 			if minEvent.Valid && maxEvent.Valid {
 				f.eventBounds = exactQueryOwnedEventBounds(minEvent.String, maxEvent.String)
 			}
@@ -433,4 +436,18 @@ func (f queryOwnedFile) overlaps(window *QueryTimeRange) bool {
 	// The catalog stores microseconds. Keep a file whose bounds touch an
 	// endpoint microsecond so SQL can apply the full nanosecond predicate.
 	return !f.maxTime.Before(window.From.Truncate(time.Microsecond)) && !f.minTime.After(window.To)
+}
+
+// A microsecond bound can describe any original timestamp within that
+// microsecond. Never elide a predicate at a fractional endpoint unless the
+// entire endpoint microsecond is outside the file's exact bounds.
+func (f queryOwnedFile) inside(window *QueryTimeRange) bool {
+	if window == nil || !f.timeNonNull || f.minTime.IsZero() || f.maxTime.IsZero() {
+		return false
+	}
+	lower := window.From.Truncate(time.Microsecond)
+	if !lower.Equal(window.From) {
+		lower = lower.Add(time.Microsecond)
+	}
+	return !f.minTime.Before(lower) && f.maxTime.Before(window.To.Truncate(time.Microsecond))
 }
