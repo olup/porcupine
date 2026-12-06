@@ -336,26 +336,6 @@ func boolToUint8(value bool) uint8 {
 	return 0
 }
 
-func insertCanonicalEvents(ctx context.Context, tx *sql.Tx, events []PreparedLakeProjection) error {
-	if len(events) == 0 {
-		return nil
-	}
-	rows := make([]lakeProjectionRow, 0, len(events))
-	for _, prepared := range events {
-		e := prepared.projection.Event
-		rows = append(rows, lakeProjectionRow{UUID: e.UUID, ID: e.ID, ProjectID: e.ProjectID, Event: e.Event, DistinctID: e.DistinctID, Properties: string(e.Properties), Timestamp: e.Timestamp, TimestampMS: prepared.timestamp.UnixMilli(), EventTime: prepared.timestamp.Format(time.RFC3339Nano), ReceivedAt: e.ReceivedAt, ReceivedAtMS: prepared.received.UnixMilli(), SourceID: e.SourceID, MessageID: e.MessageID, EventType: e.EventType, Context: string(e.Context), Imported: boolToUint8(e.Imported), Identity: e.IdentitySnapshot})
-	}
-	encoded, err := json.Marshal(rows)
-	if err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, lakeStageProjections, string(encoded)); err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, insertCanonicalEventRows)
-	return err
-}
-
 const insertCanonicalEventRows = `INSERT INTO lake.heads (uuid,event_id,revision,is_deleted,received_at) SELECT uuid,id,0,false,received_at FROM _pc_incoming;
 INSERT INTO lake.current_events (id,project_id,uuid,event,distinct_id,properties,timestamp,timestamp_ms,event_time,received_at,received_at_ms,revision,source_id,message_id,event_type,context,is_imported,identity_snapshot,original_snapshot)
  SELECT id,project_id,uuid,event,distinct_id,properties,timestamp,timestamp_ms,event_time,received_at,received_at_ms,0,source_id,message_id,event_type,context,is_imported,identity_snapshot,'' FROM _pc_incoming;

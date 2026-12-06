@@ -624,7 +624,7 @@ func openQueryOwnedRound7ReaderWithRanges(t *testing.T, config DuckLakeConfig, o
 		if err := store.queryParquet.Close(); err != nil {
 			t.Fatal(err)
 		}
-		store.queryParquet, err = newHostedQueryParquetCache(store.Root, store.Remote, budget)
+		store.queryParquet, err = newHostedQueryParquetCacheBudget(store.Root, store.Remote, budget, DefaultHostedDuckLakeQueryParquetCachePercent)
 		if err != nil {
 			t.Fatal(err)
 		}

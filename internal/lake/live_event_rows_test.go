@@ -1,10 +1,13 @@
 package lake
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	duckdb "github.com/duckdb/duckdb-go/v2"
 )
@@ -140,4 +143,24 @@ func TestDuckLakeLiveEventRowsMatchJSON(t *testing.T) {
 			t.Errorf("committed %s rows differ from the JSON baseline", table)
 		}
 	}
+}
+
+func insertCanonicalEvents(ctx context.Context, tx *sql.Tx, events []PreparedLakeProjection) error {
+	if len(events) == 0 {
+		return nil
+	}
+	rows := make([]lakeProjectionRow, 0, len(events))
+	for _, prepared := range events {
+		e := prepared.projection.Event
+		rows = append(rows, lakeProjectionRow{UUID: e.UUID, ID: e.ID, ProjectID: e.ProjectID, Event: e.Event, DistinctID: e.DistinctID, Properties: string(e.Properties), Timestamp: e.Timestamp, TimestampMS: prepared.timestamp.UnixMilli(), EventTime: prepared.timestamp.Format(time.RFC3339Nano), ReceivedAt: e.ReceivedAt, ReceivedAtMS: prepared.received.UnixMilli(), SourceID: e.SourceID, MessageID: e.MessageID, EventType: e.EventType, Context: string(e.Context), Imported: boolToUint8(e.Imported), Identity: e.IdentitySnapshot})
+	}
+	encoded, err := json.Marshal(rows)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, lakeStageProjections, string(encoded)); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, insertCanonicalEventRows)
+	return err
 }

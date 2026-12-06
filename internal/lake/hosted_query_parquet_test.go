@@ -85,7 +85,7 @@ func hostedQueryParquetFixtureWithTimeout(t *testing.T, root string, maxBytes in
 		t.Fatal(err)
 	}
 	t.Cleanup(remote.transport.CloseIdleConnections)
-	cache, err := newHostedQueryParquetCache(root, remote, maxBytes)
+	cache, err := newHostedQueryParquetCacheBudget(root, remote, maxBytes, DefaultHostedDuckLakeQueryParquetCachePercent)
 	if err != nil {
 		t.Fatal(err)
 	}
