@@ -2,6 +2,7 @@ package lake
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"reflect"
 	"regexp"
@@ -44,6 +45,7 @@ func TestDuckLakeS3SharedPostgresQueryOwnedPeriodParity(t *testing.T) {
 		}
 	}
 	coordinator := directLiveTestCoordinator(t, writer.SharedCatalog)
+	var selectedScope HostedProjectScope
 	for _, project := range projects {
 		scope := newCompactionTestProject(t, writer, config.SharedSourceID, project)
 		expected[project] = make(map[int]time.Time)
@@ -54,6 +56,7 @@ func TestDuckLakeS3SharedPostgresQueryOwnedPeriodParity(t *testing.T) {
 		writeQueryOwnedRound7(t, ctx, writer, project, `INSERT INTO lake.identity_profiles (identified_id,version,traits,is_identified) VALUES (?,1,?,true)`,
 			project+"-person", `{"fixture":"`+project+`"}`)
 		if project == projects[0] {
+			selectedScope = scope
 			for _, month := range []string{"1", "2"} {
 				plan := compactionTestPlan(t, writer, scope, "current_events", month)
 				assertCompactionTestSuccess(t, writer.compactHostedGroup(ctx, coordinator, nil, []hostedCompactionPlan{plan})[0], 3)
@@ -157,13 +160,17 @@ func TestDuckLakeS3SharedPostgresQueryOwnedPeriodParity(t *testing.T) {
 	const deletedID = 6 // A row from the compacted January output.
 	writeQueryOwnedRound7(t, ctx, writer, selected, `DELETE FROM lake.current_events WHERE id=?`, deletedID)
 	delete(expected[selected], deletedID)
+	snapshot := compactionTestSnapshot(t, writer, selectedScope)
 	if err := owned.store.refreshQueryOwnedMetadata(ctx); err != nil {
 		t.Fatal(err)
 	}
-	m := owned.store.queryOwned.get(selected)
-	if m == nil {
-		t.Fatal("missing refreshed manifest")
-	}
+	// A notification can replace the refresh's entry or hydration job before
+	// refresh returns. Inspect only the publication that includes the delete.
+	var m *queryOwnedManifest
+	waitQueryOwnedReconciliation(t, fmt.Sprintf("manifest for %s snapshot %d", selected, snapshot), func() bool {
+		m = owned.store.queryOwned.get(selected)
+		return m != nil && m.head.snapshot == snapshot
+	})
 	var typed, raw, deletes int
 	for _, file := range m.files {
 		if file.table != "current_events" {
