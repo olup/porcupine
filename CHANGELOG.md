@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.44.0
+
+- Hosted capture keeps admitting events when a train's PostgreSQL reservation times out before publication: the train is deferred and retried instead of blocking admission for every project. Cold PostgreSQL caches after a restart previously made capture fall to about 94% on the bench for the first minutes. [PR #295](https://github.com/olup/porcupine/pull/295)
+- The hosted live deduplication window stores exact, reversible binary keys (native registry migration 25). On the 103-project bench its indexes shrank from 378 MB to 217 MB, a cold lookup of 30,000 absent IDs went from 2.02 s to 0.76 s, capture after a cold restart went from 94.17% to 99.94% and under queries from 99.85% to 99.96%, with 23% fewer PostgreSQL statements. Single runs. [PR #296](https://github.com/olup/porcupine/pull/296)
+- Unreachable internal helpers were removed and PostgreSQL test fixtures consolidated, the first step of a code consolidation round. [PR #298](https://github.com/olup/porcupine/pull/298), [PR #297](https://github.com/olup/porcupine/pull/297)
+- The public SQL contract is unchanged.
+
 ## 0.43.0
 
 - Long-window queries are split into closed-month units; files entirely inside the window are read without the time predicate, and exact partial results are merged. [PR #284](https://github.com/olup/porcupine/pull/284) (included in #291)

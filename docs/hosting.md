@@ -1,6 +1,6 @@
 # Host Porcupine
 
-Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.43.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
+Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.44.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
 
 <a id="choose-a-storage-mode"></a>
 
@@ -67,6 +67,10 @@ Follow the steps for your installed version.
 ### Newer-schema refusal during rollback
 
 For binaries with the newer-schema diagnostic, the startup error names the schema, the stored and supported schema versions, and the running binary version. It ends with "this database was upgraded by a newer Porcupine; restore the pre-upgrade recovery point or run the newer version". The refused schema is not modified. Older, already published binaries may only log a generic startup failure. Follow the rollback steps for your version below rather than trying to downgrade the schema in place.
+
+### Upgrade from v0.43.0
+
+v0.44.0 applies native registry migration 25, which rewrites the hosted live deduplication table with compact binary keys in one transaction. Event IDs, arrival times and the deduplication window are unchanged. Control schemas, worker journals, analytical layouts and the public SQL contract are unchanged. Stop the hosted fleet, take a recovery point, and start v0.44.0 on the same storage and journal volumes. The rewrite runs at startup and needs free PostgreSQL disk for a second copy of the table and its indexes plus WAL; on a 3.7-million-row table it took about a minute. Older binaries refuse the newer registry, so returning to v0.43.0 needs the pre-upgrade PostgreSQL recovery point.
 
 ### Upgrade from v0.42.0
 
