@@ -48,6 +48,7 @@ type DuckLakeStore struct {
 	queryImages      *hostedQueryImages
 	queryOwned       *queryOwnedMetadata
 	engineMetrics    atomic.Pointer[hostedEngineMetrics]
+	importReceipts   importReceiptCache
 	// cacheBudget bounds the external file cache bytes that resident engines
 	// last reported together. Zero disables the check.
 	cacheBudget int64
@@ -128,6 +129,10 @@ func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
 	if err = lockWriter(owner); err != nil {
 		owner.Close()
 		return nil, errors.New("DuckLake directory already has a writer")
+	}
+	if err := resetImportScratch(root); err != nil {
+		owner.Close()
+		return nil, err
 	}
 	s := &DuckLakeStore{Root: root, Config: config, owner: owner, Projects: make(map[string]*ProjectLake), opening: make(map[string]*projectOpening)}
 	s.memoryBudget = budget
@@ -772,6 +777,7 @@ func validateExistingHostedCatalog(ctx context.Context, db *sql.DB, catalogID st
 }
 
 func (s *DuckLakeStore) DeleteProject(ctx context.Context, project string) error {
+	s.importReceipts.purge(project)
 	if s.SharedCatalog != nil {
 		return s.deleteSharedNativeProject(ctx, project)
 	}
@@ -1109,6 +1115,7 @@ func (s *DuckLakeStore) Close() error {
 		}
 	}
 	s.closed = true
+	s.importReceipts.close()
 	if s.queryOwned != nil {
 		s.queryOwned.cancel()
 		<-s.queryOwned.done

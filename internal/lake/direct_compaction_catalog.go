@@ -12,6 +12,11 @@ import (
 	"strings"
 )
 
+// The native writer also uses merge_adjacent and the bookkeeping author.
+// Only our direct file merge writes this retained commit message. Unmarked
+// (including older direct) compactions are not delta-rebase candidates.
+const directCompactionCommitMessage = "porcupine-direct-merge-adjacent-v1"
+
 type directCompactionInput struct {
 	directFile
 	pathRelative bool
@@ -264,8 +269,8 @@ WHERE `+readyHostedStream+` AND h.state='open' AND h.generation=$7 AND h.fence_e
 		return err
 	}
 	_, err = c.exec(ctx, c.sql(`
-INSERT INTO meta.ducklake_snapshot_changes(snapshot_id,changes_made,author,commit_extra_info)
-VALUES($1,$2,'porcupine-bookkeeping-v1',$3)`), c.snapshot.id+1, strings.Join(directChanges("merge_adjacent:", tables), ","), change)
+INSERT INTO meta.ducklake_snapshot_changes(snapshot_id,changes_made,author,commit_message,commit_extra_info)
+VALUES($1,$2,'porcupine-bookkeeping-v1',$3,$4)`), c.snapshot.id+1, strings.Join(directChanges("merge_adjacent:", tables), ","), directCompactionCommitMessage, change)
 	return err
 }
 

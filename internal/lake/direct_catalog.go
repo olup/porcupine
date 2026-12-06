@@ -78,6 +78,7 @@ type directCatalog struct {
 	snapshot             directSnapshot
 	tables               map[string]*directTable
 	stagedCapacity       int64
+	importScratch        *directImportScratch
 	bufferBudget         *semaphore.Weighted
 	stageLimit           int64
 	compactionInputBytes int64
@@ -122,6 +123,7 @@ type directFile struct {
 	partitions     []string
 	stats          []directColumnStats
 	data           []byte
+	scratchPath    string
 	rowIDStart     sql.NullInt64
 	partialMax     sql.NullInt64
 }
@@ -318,7 +320,7 @@ func directCatalogLayoutSQL(schemaArg, extraFields string) string {
  JOIN meta.ducklake_column col ON col.table_id=t.table_id AND col.begin_snapshot<=l.snapshot_id AND (col.end_snapshot IS NULL OR col.end_snapshot>l.snapshot_id)
  WHERE s.schema_name='main'
  AND t.table_name IN ('heads','current_events','project_write_guard','hosted_write_guard','native_usage_totals',
-                      'native_commit_proofs','schema_version','identity_links','identity_profiles','import_person_state','catalog_identity')
+                      'native_commit_proofs','schema_version','identity_links','identity_profiles','import_person_state','import_file_heads','catalog_identity')
 ), layout_partitions AS (
  SELECT p.table_id,p.partition_id,k.partition_key_index,col.column_name,k.transform
  FROM latest l
@@ -426,6 +428,11 @@ func (c *directCatalog) validateTables() error {
 		"identity_links":       "anonymous_id:varchar identified_id:varchar version:uint64",
 		"identity_profiles":    "identified_id:varchar version:uint64 traits:varchar is_identified:boolean",
 		"import_person_state":  "distinct_id:varchar person_id:varchar person_version:uint64 mapping_version:uint64 profile_version:uint64 deleted:boolean source_id:varchar",
+	}
+	// Older direct-writer layout fixtures did not include the import cursor.
+	// Bind it when present; imports require it separately.
+	if c.tables["import_file_heads"] != nil {
+		expected["import_file_heads"] = "job_id:varchar file_id:varchar manifest_sha256:varchar source_id:varchar format:varchar effect_seq:int64 checkpoint_json:varchar"
 	}
 	paths := make(map[string]bool, len(expected))
 	tableIDs := make(map[int64]bool, len(expected))

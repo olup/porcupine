@@ -16,6 +16,7 @@ type ImportChunkKey struct {
 	JobID, FileID      string
 	Start, ExpectedEnd int64
 	Phase              string
+	PolicyVersion      int `json:",omitempty"`
 }
 
 func (k ImportChunkKey) ID() string {

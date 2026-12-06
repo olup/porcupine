@@ -131,6 +131,58 @@ To avoid wasted rewrites, compaction and backfill may still take an advisory **p
 
 ### Imports as jobs
 
+**Implementation status:** the hosted import runner can now prepare a bounded source-order chunk without taking the project write fence. Both the original writer and the direct writer use the same historical reducer. The direct writer reserves candidate IDs in one sequence query and prepares sorted, ZSTD Parquet files by calendar month, with the existing catalog statistics. It also prepares the import cursor and historical identity changes against the pinned snapshot.
+
+The final commit reconciles pending proofs, rechecks the job revision and execution authority, and requires the prepared logical effect high water mark to remain current. It can rebase across a bounded, verified sequence of direct compaction commits when the layout is unchanged and all whole-file delete targets remain active. Positional deletes and unmarked snapshots still require preparation retry. Preparation registers its immutable output keys in the upload ledger before the first PUT, without holding the project write fence. The final catalog transaction claims the uploaded keys and commits the canonical files, identity changes, and proof together. A conflict leaves the durable source cursor unchanged. Cleanup reclaims the expired attempt through the ledger. Unsupported catalog layouts use the original import writer. Project deletion drains preparation through the hosted activity ticket.
+
+New hosted jobs freeze a version-2 source-range policy with ceilings of 100,000 rows, 64 MiB decoded input, 384 MiB retained state, 4,096 identity rows, 8,192 explicit identity IDs, 64 event months, and a separate 5 MiB packed receipt-row budget. Typical source-bound digest UUIDs limit a range to about 61,000 rows. Existing jobs retain their original processing policy. The reader verifies immutable source blocks before parsing, and the reducer keeps source order. Accepted events are grouped by UTC month and sorted by occurrence time and ID. The encoder stages private scratch files, uses two bounded workers and the compaction ZSTD and row-group options, and splits oversized outputs. Global heads are separately sorted by UUID. A single reservation, identity reduction, deduplication pass and catalog commit cover the source range. The compact v2 proof retains exact row outcomes and is stored within the existing 8 MiB PostgreSQL evidence ceiling. Legacy proof bytes and fingerprints are unchanged.
+
+The acceptance boundary is deliberately not independently committable by period. UUID ownership is project-wide, including deleted events. A later source row can depend on an earlier row in another period, and a duplicate may only acquire a UUID when the first candidate is accepted. Reordering by period could also expose a non-prefix of accepted source after cancellation. Physical period files therefore install together with the same cursor and proof. Receipt checks remain global and exact. For an initially empty stream the runner maintains a bounded temporary SQLite index keyed by stream and logical high water mark. An intervening logical write, index failure or project change discards the index and falls back to DuckLake. Per-file identifier filters and validating a logical write by its exact changed identifiers and identity heads remain unimplemented; the current writer retries the range on any logical advancement. The preparation deadline is separate from the 30 s fenced phase.
+
+The `porcupine_hosted_import_fence_hold_seconds` histogram measures the final held phase per chunk through proof publication. The `porcupine_hosted_import_receipt_cache_chunks_total` counter distinguishes the exact temporary index from native receipt lookup.
+
+**Pass 1 bench F result, 6 December 2026:** main `3f6ca22` and candidate `c83570f` each received the same 30 M-row heavy-2 source through the product CLI. Both runs slowed substantially and were cancelled after one hour of sealed processing. Neither completed the dataset. Each arm included a fixed five-minute window of live capture at 1,000 events/s on the 103-project seed. There was one measurement per configuration; the bench was restored afterward.
+
+| Metric | Main | Candidate |
+| --- | ---: | ---: |
+| Rows accepted at one hour | 2,008,192 | 1,881,920 |
+| Observed accepted events/s after seal | 557.7 | 522.6 |
+| CLI source upload and preflight | 1,214 s | 1,686 s |
+| PostgreSQL statements during processing, approximate | 126,384 | 171,953 |
+| Average worker CPU during processing | 0.270 cores | 0.316 cores |
+| Peak sampled worker RSS | 841 MiB | 747 MiB |
+| Import project advisory lock occupied, 1 Hz samples | 99.889% | 32.380% |
+| Capture acknowledged by cutoff | 299,770 / 300,000 (99.923%) | 299,402 / 300,000 (99.801%) |
+| Live projects visible after 45 s drain | 4 / 100 | 69 / 100 |
+
+The candidate recorded 298 final fence holds with mean 0.617 s, p95 at most 1 s, and p99 at most 2.5 s. Main has no comparable exact per-chunk histogram. The common one-second advisory-lock samples estimate occupancy, not individual hold times; reacquisitions on the same backend can appear continuous. The candidate used its exact receipt index for 418 measured chunks.
+
+The shorter fence improves live visibility, but throughput fell 6.3%, PostgreSQL statements rose 36.1%, and the capture cutoff rate fell 0.123 percentage points. The 90 M / 30-minute target and capture-isolation target were not met. Neither censored run supports a reliable 30 M or 90 M completion-time extrapolation. The raw comparison, harness, and timing evidence are in the external artifacts directory `artifacts/import-jobs-2026-12-05/REPORT.md`.
+
+**Pass 2 profile (bench F):** one freshly initialized 8,192-row range on the pass-1 candidate took 2.958 s, including 715 ms to read/parse source, 30 ms to canonicalize, 35 ms to look up receipts, 116 ms to load/reduce/project identity, 5 ms to reserve IDs, 158 ms to encode, 903 ms for object uploads, 372 ms to validate/install the catalog and 190 ms for remaining commit/publication. The traced interval counted 198 PostgreSQL statements (24,170 per million rows when normalized to this single small range). The profile ran without live load and does not characterize a mature catalog. The bench was restored after the profile. Raw trace and methodology are in `artifacts/import-jobs-2026-12-05/pass2/PROFILE.md`.
+
+**Pass 2 bench F result:** the candidate `1909325` (rebased onto v0.35.0 `a1ed8a3`) processed the same 30 M-row input on the same worker and restored seed. It was cancelled at the same one-hour sealed cutoff. The earlier main and pass 1 candidate ran on v0.33.1; no new v0.35.0 main control was measured, so changes in main also contribute to the comparison.
+
+| Metric | Pass 1 main | Pass 1 candidate | Pass 2 candidate |
+| --- | ---: | ---: | ---: |
+| Rows accepted at sealed one-hour cutoff | 2,008,192 | 1,881,920 | 11,200,000 |
+| Observed accepted/s after seal | 557.7 | 522.6 | 3,109.9 |
+| Observed accepted/s including source upload | 417.1 | 355.9 | 2,111.7 |
+| CLI source upload/preflight (s) | 1,214 | 1,686 | 1,702 |
+| PG statements per million accepted, sealed interval (approximate) | 62,934 | 91,371 | 14,194 |
+| Worker mean CPU cores | 0.27 | 0.32 | 0.88 |
+| Sampled worker peak RSS (MiB) | 841 | 747 | 934 |
+| Worker cgroup peak (MiB) | 882 | 795 | 1,838 |
+| Import project advisory lock occupancy (1 Hz) | 99.89% | 32.38% | 36.82% |
+| Exact final-phase fence mean, p50/p95/p99 bucket bounds (s) | unavailable | 0.62, ≤1/1/2.5 | 1.18, ≤2.5/2.5/2.5 |
+| Capture acknowledged by cutoff | 99.923% | 99.801% | 99.911% |
+| Capture 503 responses | 130 | 85 | 5 |
+| Live projects visible after drain | 4/100 | 69/100 | 73/100 |
+
+The pass 2 rate was 5.58 times the measured main rate and 5.95 times pass 1, but the final ten minutes slowed to 1,330 accepted/s. The 10× review threshold and 50,000/s target both failed. Capture met 99.9%, but was 0.012 percentage points below old main. PG statements include concurrent capture and background activity. The capture window covered 300 seconds at 1,000 offered events/s on other projects; it does not establish throughput with live writes to the same import project. No arm completed all 30 M rows. The censored runs cannot support an exact completion-time forecast or a full-source parity comparison. The new mixed-period parity/recovery and format/overlap integration tests passed on the real shared PG/S3 CI suite. Evidence and raw counts are in `artifacts/import-jobs-2026-12-05/pass2/BENCHMARK.md` and `comparison.json`.
+
+**Target protocol (not all implemented):**
+
 The durable import design (#246) keeps its caller contract, source blocks on S3, sealed manifest and job state. Only processing changes:
 
 1. **Fetch and classify** source blocks into per-period buckets on the runner's scratch disk, deduplicating within the import.
@@ -141,7 +193,7 @@ The durable import design (#246) keeps its caller contract, source blocks on S3,
 
 #246 rejected client-generated Parquet because clients would make canonicalization and identity decisions. That reasoning holds: here the files are written by trusted server code that applies the same canonicalization, deduplication and identity rules, only in bulk.
 
-Expected bound: preparation CPU and the 30 MB/s upload link. Compacted output is a few tens of bytes per event, so one d2-4 runner could reach tens to hundreds of thousands of events per second, and several runners can import different periods in parallel. Proposed acceptance: 90 M events in under 30 minutes on two runners.
+Expected bound: preparation CPU and the 30 MB/s upload link. Compacted output is a few tens of bytes per event, so one d2-4 runner could reach tens to hundreds of thousands of events per second, and several runners can import different periods in parallel. Acceptance target: 90 M events in under 30 minutes on the bench worker, with capture at 1,000 events/s unaffected.
 
 ### Exports as jobs
 
