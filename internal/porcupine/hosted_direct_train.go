@@ -73,6 +73,13 @@ func (f *hostedLiveFlusher) flushDirectTrain(ctx context.Context, batches []acce
 		}
 	}()
 	if err != nil {
+		// Reservation precedes every PUT and native publication. A deadline
+		// here is temporary resource pressure, not a failed project write.
+		// Keep the original sealed batches and admit only within the existing
+		// journal and buffer limits while they retry.
+		if errors.Is(err, context.DeadlineExceeded) {
+			err = errors.Join(acceptance.ErrFlushDeferred, err)
+		}
 		for _, index := range indices {
 			results[index] = err
 		}
