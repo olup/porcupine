@@ -1,10 +1,8 @@
 package porcupine
 
 import (
-	"crypto/subtle"
 	"html/template"
 	"net/http"
-	"net/url"
 	"slices"
 
 	"github.com/olup/porcupine/internal/auth"
@@ -23,24 +21,15 @@ func (s *Service) oauthTenantConsent(w http.ResponseWriter, r *http.Request, ses
 		return
 	}
 	if r.Method == http.MethodGet {
-		w.Header().Set("Referrer-Policy", "same-origin")
-		callback, _ := url.Parse(request.RedirectURI)
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' "+callback.Scheme+"://"+callback.Host+"; frame-ancestors 'none'; base-uri 'none'")
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		auth.ConsentPageHeaders(w, request.RedirectURI)
 		_ = tenantConsentPage.Execute(w, struct {
 			ClientName, ClientID, RedirectURI, Resource, CSRF string
 			Tenants                                           []tenantConsentOption
 		}{request.ClientName, request.ClientID, request.RedirectURI, request.Resource, session.CSRF, options})
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
-	if r.Header.Get("Origin") != s.oauth.issuer || r.URL.RawQuery != "" || r.ParseForm() != nil || len(r.PostForm["csrf"]) != 1 || subtle.ConstantTimeCompare([]byte(r.PostForm.Get("csrf")), []byte(session.CSRF)) != 1 || len(r.PostForm["decision"]) != 1 || len(r.PostForm["project"]) != 0 {
-		http.Error(w, "Invalid consent submission", http.StatusBadRequest)
-		return
-	}
-	decision := r.PostForm.Get("decision")
-	if decision != "deny" && decision != "approve" {
-		http.Error(w, "Invalid consent decision", http.StatusBadRequest)
+	decision, ok := auth.ReadConsentSubmission(w, r, s.oauth.issuer, session.CSRF, true)
+	if !ok {
 		return
 	}
 	tenant := r.PostForm.Get("tenant")
@@ -54,30 +43,6 @@ func (s *Service) oauthTenantConsent(w http.ResponseWriter, r *http.Request, ses
 			return
 		}
 	}
-	if !s.oauth.browser.Consume(sessionKey) {
-		http.Error(w, "Consent already used", http.StatusBadRequest)
-		return
-	}
-	s.oauth.browser.Cookie(w, "", -1)
-	if decision == "deny" {
-		if _, err := s.control.ExecContext(r.Context(), `UPDATE oauth_authorization_requests SET consumed=1 WHERE request_hash=$1 AND consumed=0`, hash(request.ID)); err != nil {
-			http.Error(w, "Authorization could not be completed", http.StatusServiceUnavailable)
-			return
-		}
-		target, _ := url.Parse(request.RedirectURI)
-		query := target.Query()
-		query.Set("error", "access_denied")
-		query.Set("state", request.State)
-		query.Set("iss", s.oauth.issuer)
-		target.RawQuery = query.Encode()
-		http.Redirect(w, r, target.String(), http.StatusSeeOther)
-		return
-	}
 	approved := auth.Principal{ID: human.ID, Permissions: []string{tenantAdminScope}, Projects: []string{}, TenantAdmins: []string{tenant}}
-	location, err := s.issueOAuthAuthorizationCode(r.Context(), request, human.ID, session.Proof, approved)
-	if err != nil {
-		http.Error(w, "Authorization could not be completed", http.StatusForbidden)
-		return
-	}
-	http.Redirect(w, r, location, http.StatusSeeOther)
+	s.completeOAuthConsent(w, r, sessionKey, session, request, decision, approved)
 }

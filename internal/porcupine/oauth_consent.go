@@ -1,7 +1,6 @@
 package porcupine
 
 import (
-	"crypto/subtle"
 	"html/template"
 	"net/http"
 	"net/url"
@@ -83,10 +82,7 @@ func (s *Service) oauthOIDCConsent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodGet {
-		w.Header().Set("Referrer-Policy", "same-origin")
-		callback, _ := url.Parse(request.RedirectURI)
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' "+callback.Scheme+"://"+callback.Host+"; frame-ancestors 'none'; base-uri 'none'")
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		auth.ConsentPageHeaders(w, request.RedirectURI)
 		_ = oidcConsentPage.Execute(w, struct {
 			ClientName, ClientID, RedirectURI, Resource, Scope, CSRF string
 			Admin                                                    bool
@@ -94,14 +90,8 @@ func (s *Service) oauthOIDCConsent(w http.ResponseWriter, r *http.Request) {
 		}{request.ClientName, request.ClientID, request.RedirectURI, request.Resource, strings.Join(permissions, " "), session.CSRF, admin, projectsOffered})
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
-	if r.Header.Get("Origin") != s.oauth.issuer || r.URL.RawQuery != "" || r.ParseForm() != nil || len(r.PostForm["csrf"]) != 1 || subtle.ConstantTimeCompare([]byte(r.PostForm.Get("csrf")), []byte(session.CSRF)) != 1 || len(r.PostForm["decision"]) != 1 {
-		http.Error(w, "Invalid consent submission", 400)
-		return
-	}
-	decision := r.PostForm.Get("decision")
-	if decision != "deny" && decision != "approve" {
-		http.Error(w, "Invalid consent decision", 400)
+	decision, ok := auth.ReadConsentSubmission(w, r, s.oauth.issuer, session.CSRF, false)
+	if !ok {
 		return
 	}
 	projects := []string{}
@@ -120,6 +110,12 @@ func (s *Service) oauthOIDCConsent(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Select at most 64 projects", 400)
 		return
 	}
+	approved := auth.Principal{ID: human.ID, Permissions: permissions, Projects: projects}
+	s.completeOAuthConsent(w, r, key, session, request, decision, approved)
+}
+
+func (s *Service) completeOAuthConsent(w http.ResponseWriter, r *http.Request, key string, session *auth.LoginSession, request oauthAuthorizationRequest, decision string, approved auth.Principal) {
+	o := s.oauth.browser
 	if !o.Consume(key) {
 		http.Error(w, "Consent already used", 400)
 		return
@@ -139,8 +135,7 @@ func (s *Service) oauthOIDCConsent(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, target.String(), http.StatusSeeOther)
 		return
 	}
-	approved := auth.Principal{ID: human.ID, Permissions: permissions, Projects: projects}
-	location, err := s.issueOAuthAuthorizationCode(r.Context(), request, human.ID, session.Proof, approved)
+	location, err := s.issueOAuthAuthorizationCode(r.Context(), request, approved.ID, session.Proof, approved)
 	if err != nil {
 		http.Error(w, "Authorization could not be completed", 403)
 		return
