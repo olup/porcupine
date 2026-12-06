@@ -182,9 +182,6 @@ SELECT id FROM hosted_s3_pipeline_runs WHERE project_id=$1 AND pipeline_id=$2 AN
 	return err
 }
 
-const hostedScheduledRetirementPresence = `SELECT EXISTS(SELECT 1 FROM hosted_s3_pipeline_runs
-WHERE state='canceled' AND attempt_id<>'')`
-
 const hostedScheduledRetirementFrom = `
 FROM hosted_s3_pipeline_runs r JOIN hosted_pipeline_configs c ON (c.project_id,c.id)=(r.project_id,r.pipeline_id)
 WHERE r.state='canceled' AND r.attempt_id<>'' AND r.next_attempt<=clock_timestamp()

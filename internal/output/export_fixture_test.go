@@ -128,3 +128,20 @@ func applyExportEvent(t *testing.T, s *ExportJobs, project, id, padding string) 
 	}
 }
 func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+
+func (s *ExportJobs) exportArtifacts(ctx context.Context, jobID, attemptID string) ([]exportArtifact, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT file_index,object_key,upload_id,complete,rows,bytes,decoded_bytes,sha256 FROM export_files WHERE job_id=$1 AND attempt_id=$2 ORDER BY file_index`, jobID, attemptID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	artifacts := []exportArtifact{}
+	for rows.Next() {
+		var artifact exportArtifact
+		if err := rows.Scan(&artifact.Index, &artifact.Key, &artifact.UploadID, &artifact.Complete, &artifact.Rows, &artifact.Bytes, &artifact.DecodedBytes, &artifact.SHA256); err != nil {
+			return nil, err
+		}
+		artifacts = append(artifacts, artifact)
+	}
+	return artifacts, rows.Err()
+}
