@@ -179,7 +179,7 @@ VALUES ('project','pipeline','tenant','Report',$1,$2,0,'s3');`, string(config), 
 	}
 	work, err := first.claimHostedScheduled(ctx, hostedScheduledCandidate{project: "project", pipeline: "pipeline", start: 0}, nil)
 	if err != nil || work == nil {
-		t.Fatalf("claim failed: %+v %v", work, err)
+		t.Fatalf("claim failed: claimed=%v err=%v", work != nil, err)
 	}
 	if err = first.prepareHostedScheduledAttempt(ctx, work); err != nil {
 		t.Fatal(err)
@@ -210,10 +210,13 @@ VALUES ('project','pipeline','tenant','Report',$1,$2,0,'s3');`, string(config), 
 	if n := pipelineCount(t, db, `SELECT count(*) FROM hosted_s3_pipeline_runs WHERE state='running' AND manifest='' AND attempts=1`); n != 1 {
 		t.Fatal("crash point did not precede manifest checkpoint")
 	}
+	second := openJobs()
+	if done, err := second.RunHostedJob(ctx, "project", "pipeline:pipeline:0", nil); err != nil || done || reader.reads != 0 || reader.cuts != 1 {
+		t.Fatalf("live claim was taken over: completed=%v err=%v reader=%+v", done, err, reader)
+	}
 	if _, err = db.Exec(`UPDATE hosted_s3_pipeline_runs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1`, work.id); err != nil {
 		t.Fatal(err)
 	}
-	second := openJobs()
 	if done, err := second.RunHostedJob(ctx, "project", "pipeline:pipeline:0", nil); err != nil || !done {
 		t.Fatalf("takeover completed=%v err=%v", done, err)
 	}
