@@ -13,6 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	eventapi "github.com/olup/porcupine/internal/event"
+	"github.com/olup/porcupine/internal/importer"
 	lakeapi "github.com/olup/porcupine/internal/lake"
 )
 
@@ -147,6 +152,9 @@ func runSharedHostedPostgresPITR(t *testing.T, writer HostedLiveWriter) {
 		t.Fatal("the PITR drill requires the isolated S3 fixture")
 	}
 	fixture := nativeS3Fixture(t)
+	if writer == HostedLiveWriterDirect {
+		fixture = pitrVersionedFixture(t, fixture)
+	}
 	pg := newPITRPostgres(t, bin)
 	postgresAdmin := pg.admin()
 	if _, err := postgresAdmin.ExecContext(t.Context(), "CREATE DATABASE hosted"); err != nil {
@@ -205,10 +213,19 @@ WHERE project_id IN ($1,$2,$3,$4)`, projectA, projectB, projectC, hostedProject)
 			t.Fatalf("restore target has %d direct-written projects, want 4: %v", directProjects, err)
 		}
 	}
+	var importProof lakeapi.NativeCommitEvidence
+	var importRows []lakeapi.ImportRowOutcome
+	if writer == HostedLiveWriterDirect {
+		importProof, importRows = pitrCreateImportReceipt(t, primary, admin)
+	}
 	// Commit an empty history pass before creating the restore point.
 	idleAt := time.Now()
 	restoreFloor.Store(&idleAt)
-	for range 4 {
+	historyProjects := 4
+	if importProof.Import != nil {
+		historyProjects++
+	}
+	for range historyProjects {
 		if err := hosted.hosted.native.CleanupHostedDue(t.Context(), idleAt, hosted.hosted.flusher.coordinator, hosted.cleanupHostedHistory); err != nil {
 			t.Fatal(err)
 		}
@@ -228,6 +245,12 @@ WHERE project_id IN ($1,$2,$3,$4)`, projectA, projectB, projectC, hostedProject)
 	restoreFloor.Store(&restoreAt)
 	if _, err := postgresAdmin.ExecContext(t.Context(), "SELECT pg_create_restore_point($1)", pitrRestorePoint); err != nil {
 		t.Fatal(err)
+	}
+
+	if importProof.Import != nil {
+		// The content-addressed key now has a newer version with different bytes.
+		// Restoration must follow the original retained version, not the latest key.
+		fixture.put(t, importProof.Import.ReceiptPages[0].Object.Key, "post-restore-point rewrite")
 	}
 
 	eventPath := "/api/v1/projects/" + projectA + "/events/" + uuid
@@ -294,6 +317,9 @@ WHERE project_id IN ($1,$2,$3,$4)`, projectA, projectB, projectC, hostedProject)
 	restoredHosted, restoredHTTP, _ := hostedCleanupWorker(t, hostedConfig)
 	assertIdlePass(restoredHosted)
 	restored := pitrWorker{restoredHTTP, restoredHosted}
+	if importProof.Import != nil {
+		pitrAssertImportReceipt(t, restoredHosted, importProof, importRows)
+	}
 	pitrAssertEvent(t, restored.URL, hostedProject, hostedReader, "hosted")
 	pitrAssertEvent(t, restored.URL, projectA, revoked, "original")
 
@@ -339,5 +365,109 @@ func pitrAssertEvent(t *testing.T, origin, project, key, want string) {
 	}
 	if len(rows) != 1 || rows[0].(map[string]any)["event"] != want {
 		t.Fatalf("want event %q, got %v", want, rows)
+	}
+}
+
+// Versioning is bucket-wide; never enable it on the shared parallel-test fixture.
+func pitrVersionedFixture(t *testing.T, fixture duckLakeS3Fixture) duckLakeS3Fixture {
+	t.Helper()
+	fixture.storage.Bucket = "porcupine-pitr-" + eventapi.NewID()
+	bucket := aws.String(fixture.storage.Bucket)
+	_, err := fixture.client.CreateBucket(t.Context(), &s3.CreateBucketInput{Bucket: bucket})
+	s3FixtureError(t, fixture, "create PITR versioned bucket", err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		for {
+			page, err := fixture.client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: bucket})
+			s3FixtureError(t, fixture, "list PITR object versions", err)
+			var objects []types.ObjectIdentifier
+			for _, object := range page.Versions {
+				objects = append(objects, types.ObjectIdentifier{Key: object.Key, VersionId: object.VersionId})
+			}
+			for _, marker := range page.DeleteMarkers {
+				objects = append(objects, types.ObjectIdentifier{Key: marker.Key, VersionId: marker.VersionId})
+			}
+			if len(objects) == 0 {
+				break
+			}
+			result, err := fixture.client.DeleteObjects(ctx, &s3.DeleteObjectsInput{Bucket: bucket, Delete: &types.Delete{Objects: objects}})
+			s3FixtureError(t, fixture, "delete PITR object versions", err)
+			if len(result.Errors) != 0 {
+				t.Fatal("PITR versioned object cleanup failed")
+			}
+		}
+		_, err := fixture.client.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: bucket})
+		s3FixtureError(t, fixture, "delete PITR versioned bucket", err)
+	})
+	_, err = fixture.client.PutBucketVersioning(t.Context(), &s3.PutBucketVersioningInput{Bucket: bucket, VersioningConfiguration: &types.VersioningConfiguration{Status: types.BucketVersioningStatusEnabled}})
+	s3FixtureError(t, fixture, "enable PITR bucket versioning", err)
+	return fixture
+}
+
+func pitrCreateImportReceipt(t *testing.T, worker pitrWorker, admin string) (lakeapi.NativeCommitEvidence, []lakeapi.ImportRowOutcome) {
+	t.Helper()
+	project, _ := sharedJourneyProjectAs(t, worker.URL, admin, defaultTenantID, "import receipt project")
+	accounts := "/api/v1/tenants/" + defaultTenantID + "/service-accounts"
+	permissions := []string{"imports:write", "events:write", "events:read"}
+	projects := []string{project}
+	body, _ := json.Marshal(TenantServiceAccountSpec{Name: "archive", Permissions: permissions, Projects: projects, SourceID: "archive"})
+	account := sharedJourneyHTTP(t, worker.URL, http.MethodPost, accounts, admin, body, nil, 201)
+	body, _ = json.Marshal(TenantServiceKeySpec{Name: "archive key", Audience: "api", Permissions: permissions, Projects: projects})
+	key := sharedJourneyHTTP(t, worker.URL, http.MethodPost, accounts+"/"+account["client_id"].(string)+"/api-keys", admin, body, nil, 201)["token"].(string)
+	const row = `{"uuid":"pitr-import","event":"historical","distinct_id":"actor","timestamp":"2020-01-01T00:00:00Z","properties":{}}` + "\n"
+	job := stageHostedImport(t, worker.service, project, key, "posthog", "pitr-receipts", map[string][]byte{"events.jsonl": []byte(row + row + "invalid\n")})
+	counts := importer.ImportCounts{Rows: 3, Accepted: 1, Duplicates: 1, Invalid: 1}
+	assertHostedImportCounts(t, importTestWait(t, worker.service, project, key, job), counts)
+	store := worker.service.lake
+	scope, err := store.LookupHostedProjectExisting(t.Context(), lakeapi.ProjectWriteKey{SourceID: store.Config.SharedSourceID, ProjectID: project})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proofs, err := store.PendingNativeEffects(t.Context(), scope, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, proof := range proofs.Evidence {
+		if proof.Import == nil || proof.Import.Key.JobID != job.ID || proof.Import.Delta.Rows == 0 {
+			continue
+		}
+		if proof.Import.Key.PolicyVersion != 3 || proof.Import.Delta != counts || len(proof.Import.ReceiptPages) != 1 || proof.Import.ReceiptPages[0].Object.VersionID == "" {
+			t.Fatal("missing version-pinned v3 import receipt")
+		}
+		rows := pitrImportRows(t, store, *proof.Import)
+		if len(rows) != 3 || rows[0].Position != 1 || rows[1].Position != 2 || rows[2].Position != 3 || rows[0].EventID <= 0 || rows[0].EventID != rows[1].EventID || rows[0].Counts.Accepted != 1 || rows[1].Counts.Duplicates != 1 || rows[2].Counts.Invalid != 1 {
+			t.Fatalf("unexpected original receipt rows: %+v", rows)
+		}
+		return proof, rows
+	}
+	t.Fatal("native import receipt proof missing before PITR")
+	return lakeapi.NativeCommitEvidence{}, nil
+}
+
+func pitrImportRows(t *testing.T, store *lakeapi.DuckLakeStore, outcome lakeapi.ImportChunkOutcome) []lakeapi.ImportRowOutcome {
+	t.Helper()
+	var rows []lakeapi.ImportRowOutcome
+	if err := store.ReadImportReceiptPages(t.Context(), outcome, func(page []lakeapi.ImportRowOutcome) error {
+		rows = append(rows, page...)
+		return nil
+	}); err != nil {
+		t.Fatal("read pinned import receipt", err)
+	}
+	return rows
+}
+
+func pitrAssertImportReceipt(t *testing.T, s *Service, original lakeapi.NativeCommitEvidence, originalRows []lakeapi.ImportRowOutcome) {
+	t.Helper()
+	proofs, err := s.lake.PendingNativeEffects(t.Context(), original.Scope, original.Sequence-1, 1)
+	if err != nil || len(proofs.Evidence) != 1 || proofs.Evidence[0].Import == nil {
+		t.Fatal("restore lost import proof", err)
+	}
+	restored := proofs.Evidence[0]
+	if restored.OperationID != original.OperationID || restored.ProofFingerprint != original.ProofFingerprint || !slices.Equal(restored.Import.ReceiptPages, original.Import.ReceiptPages) {
+		t.Fatal("restore changed import proof or exact version pin")
+	}
+	if rows := pitrImportRows(t, s.lake, *restored.Import); !slices.Equal(rows, originalRows) {
+		t.Fatalf("restore changed original import row outcomes: got %+v, want %+v", rows, originalRows)
 	}
 }
