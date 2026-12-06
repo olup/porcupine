@@ -36,6 +36,7 @@ type outputSink struct {
 	beginUpload               func(int, string) (*exportstore.Upload, error)
 	completeUpload            func(*outputFile) error
 	progress                  func() error
+	waitBackground            func(context.Context) error
 	encoder                   *delivery.RowEncoder
 	columns                   []lakeapi.AnalyticsResultColumn
 	limiter                   *rate.Limiter
@@ -59,6 +60,11 @@ func newOutputSink(ctx context.Context, config ExportConfig, format, prefix stri
 }
 
 func (w *outputSink) setColumns(columns []lakeapi.AnalyticsResultColumn) error {
+	if w.waitBackground != nil {
+		if err := w.wait(); err != nil {
+			return err
+		}
+	}
 	if w.encoder != nil {
 		return errExportSink
 	}
@@ -75,8 +81,16 @@ func (w *outputSink) setColumns(columns []lakeapi.AnalyticsResultColumn) error {
 	return nil
 }
 
+// Yield before encoding a row or starting a file, outside checkpoint transactions.
+func (w *outputSink) wait() error {
+	if w.waitBackground != nil {
+		return w.waitBackground(w.ctx)
+	}
+	return w.ctx.Err()
+}
+
 func (w *outputSink) writeRow(values []json.RawMessage) error {
-	if err := w.ctx.Err(); err != nil {
+	if err := w.wait(); err != nil {
 		return err
 	}
 	row, err := w.encoder.Encode(values)
@@ -190,6 +204,11 @@ func (w *outputSink) completeFile() error {
 }
 
 func (w *outputSink) finish() error {
+	if w.waitBackground != nil {
+		if err := w.wait(); err != nil {
+			return err
+		}
+	}
 	if w.writeEmptyFile && w.current == nil && w.files == 0 {
 		if err := w.beginFile(); err != nil {
 			return err

@@ -63,6 +63,9 @@ func (s *PipelineJobs) buildScheduledManifest(ctx context.Context, w *s3Pipeline
 	if hosted == nil {
 		_, err = s.lake.Export(ctx, w.pipeline.ProjectID, w.spec.SQL, w.spec.Parameters, &window, maxRowBytes, callbacks)
 	} else {
+		if err = sink.wait(); err != nil {
+			return pipelineS3Manifest{}, err
+		}
 		_, err = s.pg.scheduled.Reader.ExportWindowAtSnapshot(ctx, w.pipeline.ProjectID, w.spec.SQL, w.spec.Parameters, window, hosted.snapshot, maxRowBytes, callbacks)
 	}
 	if err != nil {

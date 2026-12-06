@@ -19,6 +19,7 @@ func newExportSink(ctx context.Context, s *ExportJobs, job storedExport) *export
 	w := &exportSink{outputSink: newOutputSink(ctx, s.config, job.Format, job.ID+"/"+job.AttemptID+"/"),
 		s: s, job: job, lastProgress: time.Now()}
 	w.writeEmptyFile = true
+	w.waitBackground = s.waitBackground
 	w.beginUpload, w.completeUpload, w.outputSink.progress = w.beginExportUpload, w.completeExportUpload, w.recordProgress
 	return w
 }

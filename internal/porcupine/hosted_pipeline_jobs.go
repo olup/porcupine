@@ -80,7 +80,7 @@ func (s *Service) newHostedPipelines(c *output.PipelineConfig, effects *output.P
 	d := output.HostedPipelineDependencies{
 		PipelineDependencies: output.PipelineDependencies{
 			Control: s.control, Clock: func() time.Time { return s.clock() },
-			WebhookClient: s.pipelineClient, Acquire: s.queries.TryBackground,
+			WebhookClient: s.pipelineClient, Acquire: s.queries.TryBackground, WaitBackground: s.queries.WaitHostedBackground,
 			Usage: usage.NewRecorder(s.control, "pipelines-"+sourceID, s.clock),
 		},
 		Effects: effects,

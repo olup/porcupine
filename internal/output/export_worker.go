@@ -267,6 +267,9 @@ func (s *ExportJobs) executeExport(ctx context.Context, job storedExport) error 
 	var result lakeapi.ExportStreamResult
 	var err error
 	if s.retained != nil {
+		if err = sink.wait(); err != nil {
+			return err
+		}
 		result, err = s.retained.ExportAtSnapshot(ctx, job.ProjectID, job.SQL, job.Parameters, job.Snapshot, s.config.MaxRowBytes, callbacks)
 	} else {
 		result, err = s.lake.Export(ctx, job.ProjectID, job.SQL, job.Parameters, nil, s.config.MaxRowBytes, callbacks)

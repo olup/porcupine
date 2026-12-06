@@ -11,7 +11,7 @@ import (
 // InteractiveQueryConfig defines deployment safety ceilings. Tenant policy can
 // reduce these limits, but cannot increase the deployment's available capacity.
 type InteractiveQueryConfig struct {
-	MaxConcurrent  int `json:"max_concurrent" doc:"Worker analytical slots, including the background export safety slot; also bounds the effective tenant concurrency policy. Shared mode additionally enforces tenant permits across workers."`
+	MaxConcurrent  int `json:"max_concurrent" doc:"Worker interactive analytical slots; also bounds effective tenant concurrency. Standalone background exports share these slots. Hosted workers have a separate background slot, reserve one configured slot during live flushes, and enforce tenant permits across workers."`
 	TimeoutMS      int `json:"timeout_ms" doc:"Maximum interactive execution duration in milliseconds."`
 	MaxRows        int `json:"max_rows"`
 	MaxResultBytes int `json:"max_result_bytes"`

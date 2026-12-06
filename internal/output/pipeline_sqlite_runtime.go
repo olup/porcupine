@@ -44,6 +44,7 @@ type PipelineJobs struct {
 	requireActive     func(context.Context, string) error
 	beginActivity     func(context.Context, string) (context.Context, func(), bool)
 	acquire           func(context.Context) (func(), bool)
+	waitBackground    func(context.Context) error
 
 	activeS3Mu     sync.Mutex
 	activeS3ID     string

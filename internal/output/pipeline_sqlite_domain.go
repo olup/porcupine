@@ -29,6 +29,7 @@ type PipelineDependencies struct {
 	RequireActive     func(context.Context, string) error
 	BeginActivity     func(context.Context, string) (context.Context, func(), bool)
 	Acquire           func(context.Context) (func(), bool)
+	WaitBackground    func(context.Context) error
 	WebhookClient     *http.Client
 }
 
@@ -58,7 +59,7 @@ func newPipelineJobs(d PipelineDependencies, config *PipelineConfig) (*PipelineJ
 	s.db, s.control, s.clock, s.lake, s.usage = d.Journal, d.Control, d.Clock, d.Reader, d.Usage
 	s.loadActor, s.credentialMissing = d.LoadActor, d.CredentialMissing
 	s.requireActive = d.RequireActive
-	s.beginActivity, s.acquire = d.BeginActivity, d.Acquire
+	s.beginActivity, s.acquire, s.waitBackground = d.BeginActivity, d.Acquire, d.WaitBackground
 	if s.clock == nil {
 		s.clock = time.Now
 	}

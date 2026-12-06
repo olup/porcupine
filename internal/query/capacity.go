@@ -17,6 +17,7 @@ type capacity struct {
 	active      int
 	byTenant    map[string]int
 	liveFlushes int
+	background  bool
 	waiting     list.List
 	changed     chan struct{}
 }
@@ -33,12 +34,13 @@ func (c *capacity) tryAcquire(tenant string, limit int) (func(), error) {
 	return c.reserve(tenant), nil
 }
 
-// Background jobs start only when no query runs or waits, and occupy one
-// analytical slot. They yield to a live flush only for its reserved slot:
-// flushes can overlap back to back under sustained ingestion, so waiting for
-// none to run could starve outputs and exports indefinitely.
+// TryBackground grants at most one shared export/scheduled S3 reservation.
+// Standalone jobs continue to occupy a slot in the interactive pool.
 func (r *Runtime) TryBackground(ctx context.Context) (func(), bool) {
 	c := &r.capacity
+	if r.hosted != nil {
+		return c.tryHostedBackground(ctx)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if ctx.Err() != nil || c.active != 0 || c.waiting.Len() != 0 || !c.hostedSlotAvailable() {

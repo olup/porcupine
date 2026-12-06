@@ -58,6 +58,7 @@ func (s *Service) configureHostedExports(config *output.ExportConfig,
 		return errors.New("hosted exports require a retained DuckLake reader")
 	}
 	d := s.exportDependencies()
+	d.WaitBackground = s.queries.WaitHostedBackground
 	d.LoadActorTx = func(ctx context.Context, tx *sql.Tx, id string) (auth.Principal, error) {
 		actor, err := s.loadCredentialActorFrom(ctx, tx, id)
 		if errors.Is(err, errInteractiveGrant) {

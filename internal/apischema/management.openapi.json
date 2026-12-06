@@ -444,7 +444,7 @@
           },
           "deployment_limits": {
             "$ref": "#/components/schemas/InteractiveQueryConfig",
-            "description": "Worker safety ceilings, including analytical capacity shared with background work. Shared deployments additionally enforce tenant concurrency through PostgreSQL permits."
+            "description": "Worker interactive query safety ceilings. Standalone shares analytical capacity with background output work; hosted deployments have a separate background slot and enforce tenant concurrency through PostgreSQL permits."
           },
           "enabled": {
             "type": "boolean"
@@ -3302,7 +3302,7 @@
         "additionalProperties": false,
         "properties": {
           "max_concurrent": {
-            "description": "Worker analytical slots, including the background export safety slot; also bounds the effective tenant concurrency policy. Shared mode additionally enforces tenant permits across workers.",
+            "description": "Worker interactive analytical slots; also bounds effective tenant concurrency. Standalone background exports share these slots. Hosted workers have a separate background slot, reserve one configured slot during live flushes, and enforce tenant permits across workers.",
             "format": "int64",
             "type": "integer"
           },
