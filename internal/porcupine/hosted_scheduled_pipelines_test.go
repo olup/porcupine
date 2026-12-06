@@ -39,7 +39,7 @@ func TestDuckLakeS3SharedPostgresHostedScheduledPipeline(t *testing.T) {
 				ExportLimits: output.ExportConfig{MaxExecutionSeconds: 45}},
 			OAuth: &OAuthConfig{Issuer: "http://127.0.0.1:42999"},
 		}
-		s, err := openHostedProfile(cfg, acceptance.DefaultBufferConfig())
+		s, err := open(cfg, acceptance.DefaultBufferConfig())
 		if err != nil {
 			t.Fatal(err)
 		}
