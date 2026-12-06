@@ -443,7 +443,7 @@ Hosted job autoscaling signals are implemented through the operator backlog API 
 
 **Priority when everything is busy**: capture, then interactive queries, then imports and exports, then compaction, as long as compaction debt stays below the threshold that degrades queries.
 
-Phase 1 implemented pending units per kind, age of the oldest unit and active files per project. The autoscaling signals extend the existing metadata reads without adding a PostgreSQL exchange on requests or unit transitions. See [the metric contract](../reference/observability.md#hosted-background-jobs) and [runner configuration](../reference/configuration.md#hosted-background-job-roles). The K3s experiment tests KEDA on these signals.
+Phase 1 implemented pending units per kind, age of the oldest unit and active files per project. The autoscaling signals extend the existing metadata reads without adding a PostgreSQL exchange on requests or unit transitions. See [the metric contract](../reference/observability.md#hosted-background-jobs) and [runner configuration](../reference/configuration.md#hosted-background-job-roles). The K3s experiment tested queue-based activation; the physical recommendation still needs validation as a KEDA trigger.
 
 ## PostgreSQL budget
 
