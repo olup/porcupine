@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	directClosedCompactionRowGroupRows = 131_072
+	directClosedCompactionRowGroupRows = 1_048_576
 	directClosedCompactionFileTarget   = 192 << 20
 	directClosedCompactionFileLimit    = 256 << 20
 	directClosedCompactionOutputLimit  = 512 << 20

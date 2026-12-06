@@ -414,12 +414,16 @@ func TestDirectClosedCompactionFingerprintCanonicalCells(t *testing.T) {
 func TestDirectCompactionStreamExactRowGroups(t *testing.T) {
 	t.Parallel()
 	catalog := directCatalog{}
-	if catalog.compactionGroupRows() != 131_072 {
+	if catalog.compactionGroupRows() != 1_048_576 {
 		t.Fatal("unexpected default row group")
 	}
-	catalog.compactionRowGroupRows = 1_048_576
+	catalog.compactionRowGroupRows = 32_768
+	if catalog.compactionGroupRows() != 32_768 {
+		t.Fatal("small runner row group override not honored")
+	}
+	catalog.compactionRowGroupRows = 2_097_152
 	if catalog.compactionGroupRows() != 1_048_576 {
-		t.Fatal("row group experiment override not honored")
+		t.Fatal("row group maximum not enforced")
 	}
 
 	ctx := t.Context()

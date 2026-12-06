@@ -200,7 +200,8 @@ target UTC hour, day, Monday-start week or month, then sorts by event and
 occurrence time. It preserves row and snapshot IDs and uses ZSTD-1
 compression. The L1 writer retains the existing small input and output
 limits; the closed-period writer sorts larger units on local scratch and
-streams bounded batches into larger row groups. It stages output files
+streams bounded batches into larger row groups, up to 1,048,576 rows
+in the full-workspace runner. The small runner uses its lower clamp. It stages output files
 on disk and registers them in the upload ledger before upload. The final
 transaction revalidates the files under the project write fence.
 

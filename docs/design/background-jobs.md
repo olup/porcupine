@@ -203,7 +203,8 @@ inputs below their target tier; same-tier upgrades remain outside that
 debt measure. Closed preparation reserves spare native memory (up to 384 MiB for the sort,
 plus engine overhead) against the worker's existing engine budget. It does not
 evict foreground engines to start and releases the reservation before upload.
-It streams bounded batches into row groups (131,072 rows by default) and splits
+It streams bounded batches into row groups (up to 1,048,576 rows in the
+full-workspace runner; the small runner retains its lower clamp) and splits
 outputs around a 192 MiB target, with a 256 MiB file limit. Smaller periods
 produce smaller files. It does not hold all decoded rows, typed values or
 staged objects in the Go heap. A unit that
@@ -245,6 +246,24 @@ See [Parquet layout](parquet-layout.md#phase-2-compaction-work) for the physical
 format and remaining work.
 
 #### Measured phase 2 limits
+
+A subsequent full-year closed-layout comparison measured the 131,072-row
+and 1,048,576-row group settings on the same 100 M-event seed. The larger
+setting left 104 active event files and 180 row groups; typed-key and UTC-day
+coverage remained exact across all 100 M rows. Times for the reference
+daily page-view counts grouped by plan were:
+
+| Window | 131,072 rows, cold/warm (s) | 1,048,576 rows, cold/warm (s) |
+| --- | ---: | ---: |
+| 7 d | 3.187 / 0.075 | 3.472 / 0.103 |
+| 30 d | 9.299 / 0.188 | 4.340 / 0.176 |
+| 365 d | 118.199 / 1.236 | 35.737 / 1.126 |
+| All time | 145.005 / 1.265 | 30.599 / 1.210 |
+
+The larger setting is the full-workspace default. Its annual warm result
+still exceeds the 1 s target. These measurements are of the compaction layout
+candidate (`c9aeeb9d`), not an integrated jobs-role throughput measurement;
+the small-workspace row-group clamp and L1 writer remain unchanged.
 
 The first phase-2 implementation (#261) rewrote all 100 M year-1 event rows in the OVH bench
 on 6 December 2026. The catalog retained the same logical counts. The
