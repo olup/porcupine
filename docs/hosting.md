@@ -70,6 +70,8 @@ Hosted startup applies PostgreSQL native registry migration 16. It extends the u
 
 The control schemas, standalone SQLite schemas, worker journal format, and public SQL contract are unchanged. Restart standalone instances on the new image. Existing hosted jobs keep their original processing policy, registered source blocks, manifest, and durable cursor. They do not need to be reuploaded or resubmitted. New hosted jobs use the larger bounded range policy.
 
+Compaction now writes period-bounded, typed-property files as it rewrites existing data; older files stay readable and are rewritten gradually. Set `ducklake.typed_property_max_columns: 0` to stop adding typed columns.
+
 Use a fleet-wide stop and restart rather than a rolling upgrade. Older binaries refuse registry schema 16.
 
 1. Pause producers and other mutations. Stop submitting new imports. Wait for expected events to become queryable, then remove every worker from ingress and drain it. Verify delivery and resolve any drain or recovery errors before continuing. Record the IDs and progress of unfinished imports; do not cancel them merely to upgrade. [Drain a worker](reference/shared-deployment.md#drain-a-worker)
