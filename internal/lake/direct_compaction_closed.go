@@ -24,6 +24,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	duckdb "github.com/duckdb/duckdb-go/v2"
+	"github.com/olup/porcupine/internal/s3client"
 )
 
 const (
@@ -398,7 +399,7 @@ func (c *directCatalog) fetchClosedCompactionParquet(ctx context.Context, input 
 	if !ok || !strings.HasPrefix(input.uri, c.dataPath) {
 		return nil, "", errors.New("compaction Parquet object outside scoped project")
 	}
-	obj, err := c.remote.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(c.remote.Config.Bucket), Key: aws.String(key)}, directSingleS3Attempt, directCompactionTransferOptions(input.size))
+	obj, err := c.remote.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(c.remote.Config.Bucket), Key: aws.String(key)}, directSingleS3Attempt, s3client.ReadProgressOption(time.Duration(c.remote.Config.RequestTimeoutSeconds)*time.Second))
 	if err != nil {
 		return nil, "", analyticalS3Error(ctx)
 	}

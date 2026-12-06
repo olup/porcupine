@@ -10,9 +10,9 @@ import (
 	"github.com/olup/porcupine/internal/event"
 )
 
-// Closed-period files can take longer to transfer than the small train
-// objects. Bound each request independently inside the attempt deadline,
-// without mutating the shared S3 client's train or query configuration.
+// Closed-period PUTs can take longer than the small train objects. Bound
+// each upload independently inside the attempt deadline, without mutating
+// the shared S3 client's settings. GETs use the usual progress timeout.
 func directCompactionTransferTimeout(base time.Duration, size int64) time.Duration {
 	return min(40*time.Second, max(base, time.Second+time.Duration(size)*time.Second/(8<<20)))
 }
