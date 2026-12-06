@@ -104,9 +104,7 @@ func enqueueWebhookDestinationGroup(ctx context.Context, tx *sql.Tx, events []ev
 				continue
 			}
 		}
-		interval := spec.IntervalSeconds * 1000
-		start := received.UnixMilli() / interval * interval
-		end := start + interval
+		start, end := spec.BatchWindow(received)
 		if chunk == nil || chunk.end != end {
 			if err := flush(); err != nil {
 				return 0, 0, err

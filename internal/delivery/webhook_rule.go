@@ -1,5 +1,7 @@
 package delivery
 
+import "time"
+
 // WebhookRule is the persisted routing rule. The private destination is encrypted
 // separately from this metadata.
 type WebhookRule struct {
@@ -25,4 +27,12 @@ func (rule WebhookRule) Matches(event string) bool {
 		}
 	}
 	return false
+}
+
+// BatchWindow returns the receipt-time window bounds in Unix milliseconds.
+// The caller must already have validated the batch interval.
+func (rule WebhookRule) BatchWindow(received time.Time) (start, end int64) {
+	interval := rule.IntervalSeconds * 1000
+	start = received.UnixMilli() / interval * interval
+	return start, start + interval
 }
