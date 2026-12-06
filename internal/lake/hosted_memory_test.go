@@ -222,3 +222,76 @@ func TestHostedQueryEngineWarmupRespectsSpareCapacity(t *testing.T) {
 		t.Fatal("warmup admitted work after close")
 	}
 }
+
+func TestClosedCompactionWorkspaceReservation(t *testing.T) {
+	t.Parallel()
+	store := &DuckLakeStore{
+		Config:       DuckLakeConfig{Hosted: true, MaxOpenProjects: 4},
+		memoryBudget: workermemory.Detect(),
+		Projects:     map[string]*ProjectLake{},
+		opening:      map[string]*projectOpening{},
+	}
+	limit := store.memoryBudget.EngineBytes()
+	sortBytes := min(directClosedCompactionSortMaxBytes, (limit*3/8)>>20<<20)
+	charge := sortBytes + hostedEngineOverhead
+	if sortBytes < directClosedCompactionSortDefaultBytes {
+		if _, _, err := store.reserveClosedCompactionMemoryLocked(false); !errors.Is(err, ErrHostedEngineMemory) {
+			t.Fatalf("sub-minimum engine budget admitted compaction: %v", err)
+		}
+		return
+	}
+	// A foreground engine fits on its own, but not beside this reservation.
+	store.Config.MemoryLimitMB = int((limit-charge-hostedEngineOverhead)>>20) + 2
+	key := hostedQueryEngineKey("query")
+	if !store.hasWarmEngineRoomLocked(key) {
+		t.Fatal("empty pool incorrectly refused warm room")
+	}
+
+	// Drive the same locked admission independently of the host's current
+	// pressure, which can vary during parallel tests.
+	reserve := func(pressure bool) (int64, func(), error) {
+		t.Helper()
+		if err := store.Mu.Lock(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer store.Mu.Unlock()
+		return store.reserveClosedCompactionMemoryLocked(pressure)
+	}
+	if _, _, err := reserve(true); !errors.Is(err, ErrHostedEngineMemory) || store.privateCompactionBytes != 0 {
+		t.Fatalf("memory pressure admitted work or leaked charge: %v; %d", err, store.privateCompactionBytes)
+	}
+
+	idle := &ProjectLake{idleMemoryBytes: limit - charge}
+	store.Projects["idle"] = idle
+	if _, _, err := reserve(false); !errors.Is(err, ErrHostedEngineMemory) ||
+		store.privateCompactionBytes != 0 || store.Projects["idle"] != idle {
+		t.Fatalf("compaction evicted an idle engine or exceeded budget: %v", err)
+	}
+	delete(store.Projects, "idle")
+
+	got, release, err := reserve(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if got != sortBytes || store.privateCompactionBytes != charge {
+		t.Fatalf("sort budget=%d, charge=%d; want %d, %d", got, store.privateCompactionBytes, sortBytes, charge)
+	}
+	if _, _, err := reserve(false); !errors.Is(err, ErrHostedEngineMemory) || store.privateCompactionBytes != charge {
+		t.Fatalf("second closed preparation bypassed runner isolation: %v, charge %d", err, store.privateCompactionBytes)
+	}
+	if store.hasWarmEngineRoomLocked(key) {
+		t.Fatal("warmup ignored native compaction reservation")
+	}
+	if err := store.reserveHostedEngineLocked(nil, false); !errors.Is(err, ErrHostedEngineMemory) {
+		t.Fatalf("foreground engine ignored compaction reservation: %v", err)
+	}
+	if err := store.Close(); err == nil {
+		t.Fatal("store closed during private compaction")
+	}
+	release()
+	release()
+	if store.privateCompactionBytes != 0 || !store.hasWarmEngineRoomLocked(key) {
+		t.Fatalf("released workspace still prevents admission: %d", store.privateCompactionBytes)
+	}
+}

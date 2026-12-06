@@ -212,7 +212,9 @@ func (s *Service) runClaimedHostedJob(parent context.Context, queue hostedJobQue
 		return err
 	})
 	outcome := "completed"
-	if claimed.ClaimOutcome() == "stale" {
+	if stats.JobRoute == "deferred" {
+		outcome = "deferred"
+	} else if claimed.ClaimOutcome() == "stale" {
 		outcome = "stale"
 	}
 	if err != nil {
@@ -222,7 +224,7 @@ func (s *Service) runClaimedHostedJob(parent context.Context, queue hostedJobQue
 	attrs := []slog.Attr{
 		slog.String("kind", string(job.Kind)), slog.Int64("attempt", job.Attempt),
 		slog.String("outcome", outcome), slog.Int64("duration_ms", elapsed.Milliseconds()), slog.String("error_code", hostedMaintenanceErrorCode(err)),
-		slog.Int64("files_processed", stats.FilesProcessed), slog.Int64("files_created", stats.FilesCreated),
+		slog.Int64("files_processed", stats.FilesProcessed), slog.Int64("files_created", stats.FilesCreated), slog.Int64("rows_compacted", stats.RowsCompacted),
 		slog.String("route", stats.JobRoute), slog.String("fallback_reason", stats.JobFallbackReason), slog.String("fallback_stage", stats.JobFallbackStage),
 	}
 	slog.LogAttrs(ctx, slog.LevelInfo, "hosted job attempt", append(attrs, hostedJobTimingAttrs(claimed.ClaimMS, stats.JobTiming)...)...)

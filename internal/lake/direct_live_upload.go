@@ -40,6 +40,7 @@ type directGroupUpload struct {
 	timing      *DirectLiveMemberTiming
 	putTimings  []directGroupPUTTiming
 	train       bool
+	prepared    bool // off-fence closed-period compaction
 }
 
 type directGroupPUTResult struct {
@@ -200,7 +201,12 @@ func (s *DuckLakeStore) runDirectGroupPUTs(uploads []*directGroupUpload) {
 	}
 	queue := make(chan job)
 	var workers sync.WaitGroup
-	for range min(directGroupUploadWorkers, total) {
+	concurrency := directGroupUploadWorkers
+	// A large prepared compaction must not monopolize live train PUT slots.
+	if len(uploads) == 1 && uploads[0].prepared {
+		concurrency = 2
+	}
+	for range min(concurrency, total) {
 		workers.Go(func() {
 			for job := range queue {
 				upload, i := job.upload, job.index
@@ -242,6 +248,9 @@ func (u *directGroupUpload) put(i int) (result directGroupPUTResult) {
 	file, key := u.files[i], u.intent.Keys[i]
 	timeout := time.Duration(u.catalog.remote.Config.RequestTimeoutSeconds) * time.Second
 	attempts := 1
+	if u.prepared {
+		timeout = directCompactionTransferTimeout(timeout, file.size)
+	}
 	if u.train {
 		// Most train objects are small. Allow larger bodies additional time
 		// at 8 MiB/s, without exceeding the configured request timeout.
@@ -256,7 +265,12 @@ func (u *directGroupUpload) put(i int) (result directGroupPUTResult) {
 		}
 		ctx, cancel := context.WithTimeout(u.putCtx, timeout)
 		result.attempts++
-		err := u.catalog.upload(ctx, file, key)
+		var err error
+		if u.prepared {
+			err = u.catalog.upload(ctx, file, key, directCompactionTransferOptions(file.size))
+		} else {
+			err = u.catalog.upload(ctx, file, key)
+		}
 		var response *smithyhttp.ResponseError
 		status := 0
 		if errors.As(err, &response) {

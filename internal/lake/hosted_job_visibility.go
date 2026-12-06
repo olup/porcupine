@@ -64,8 +64,8 @@ var hostedFileInventorySQL = strings.NewReplacer(
 	"AND d.end_snapshot IS NULL AND d.file_size_bytes BETWEEN 1 AND $1",
 	"AND d.partition_id IS NULL AND d.end_snapshot IS NULL AND d.file_size_bytes BETWEEN 1 AND $1",
 	"WHERE d.end_snapshot IS NULL AND d.file_size_bytes>0 AND d.record_count>0",
-	`WHERE d.end_snapshot IS NULL AND d.file_size_bytes BETWEEN 1 AND $2 AND d.record_count BETWEEN 1 AND $3
-   AND coalesce(d.path !~ '-period-4\.parquet$',true)`,
+	fmt.Sprintf(`WHERE d.end_snapshot IS NULL AND d.file_size_bytes BETWEEN 1 AND %d AND d.record_count BETWEEN 1 AND %d
+   AND coalesce(d.path !~ '-period-4\.parquet$',true)`, directClosedCompactionInputBytes, directClosedCompactionMaxRows),
 	"meta.ducklake_file_partition_value v JOIN event_tables t USING(table_id)",
 	"meta.ducklake_file_partition_value v JOIN event_active d USING(table_id,data_file_id)",
 	"meta.ducklake_file_column_stats st JOIN event_time_columns c USING(table_id,column_id)",
@@ -73,7 +73,7 @@ var hostedFileInventorySQL = strings.NewReplacer(
 ).Replace(`WITH ` + hostedCompactionHeadsInventorySQL + `, ` + hostedCompactionEventInventorySQL + `, debt AS (
  SELECT file_size_bytes FROM active WHERE partition_id IS NULL AND NOT final
  UNION ALL
- SELECT file_size_bytes FROM event_groups WHERE bounded AND level<target
+ SELECT file_size_bytes FROM event_bounded WHERE bounded AND level<target
 )
 SELECT (SELECT count(*) FROM meta.ducklake_data_file WHERE end_snapshot IS NULL) AS active_files,
  count(*) AS debt_files,coalesce(sum(file_size_bytes),0)::bigint AS debt_bytes

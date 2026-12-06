@@ -14,6 +14,9 @@ const (
 	directCompactionPrepareBudget  = 10 * time.Second
 	directCompactionLockBudget     = 4 * time.Second
 	directCompactionCommitReserve  = time.Second
+	directClosedPrepareBudget      = 5 * time.Minute
+	directClosedUploadBudget       = 90 * time.Second
+	directClosedCompactionTimeout  = directClosedPrepareBudget + directClosedUploadBudget + directCompactionLockBudget + 10*time.Second
 )
 
 // Each prepare worker can hold remote file data, decoded rows and Arrow
@@ -53,11 +56,25 @@ type preparedHostedCompaction struct {
 	fence        ProjectWriteFence
 	upload       *directGroupUpload
 	finish       func() error
+	prepareTime  time.Duration
+	uploadTime   time.Duration
+}
+
+func (u hostedCompactionUnit) isClosedEventCompaction() bool {
+	return u.table == "current_events" && u.tier >= 2
+}
+
+func (p hostedCompactionPlan) hasClosedEventCompaction() bool {
+	return slices.ContainsFunc(p.units, hostedCompactionUnit.isClosedEventCompaction)
 }
 
 func (s *DuckLakeStore) compactHostedGroup(ctx context.Context, coordinator *PostgresProjectCoordinator, activity HostedCompactionActivity, plans []hostedCompactionPlan) []hostedCompactionOutcome {
 	started := time.Now()
-	ctx, cancelCycle := context.WithTimeout(ctx, hostedCompactionTimeout)
+	budget := hostedCompactionTimeout
+	if slices.ContainsFunc(plans, hostedCompactionPlan.hasClosedEventCompaction) {
+		budget = directClosedCompactionTimeout
+	}
+	ctx, cancelCycle := context.WithTimeout(ctx, budget)
 	defer cancelCycle()
 	deadline, _ := ctx.Deadline()
 	reserve := min(directCompactionLockBudget, max(0, time.Until(deadline))/2)
@@ -82,17 +99,26 @@ func (s *DuckLakeStore) compactHostedGroup(ctx context.Context, coordinator *Pos
 				outcomes[i].err = errors.Join(outcomes[i].err, finish())
 			}
 			outcomes[i].stats.CompactMS = float64(time.Since(started)) / float64(time.Millisecond)
+			outcomes[i].stats.PrepareMS = float64(prepared[i].prepareTime) / float64(time.Millisecond)
+			outcomes[i].stats.UploadMS = float64(prepared[i].uploadTime) / float64(time.Millisecond)
 		}
 	}()
 
 	jobs := make(chan int)
 	var workers sync.WaitGroup
 	prepareWorkers, _ := s.directCompactionMemory()
+	if budget == directClosedCompactionTimeout {
+		prepareWorkers = 1
+	}
 	for range min(prepareWorkers, len(plans)) {
 		workers.Go(func() {
 			for i := range jobs {
 				p := &prepared[i]
-				member, cancel := context.WithTimeout(preparing, directCompactionPrepareBudget)
+				memberBudget := directCompactionPrepareBudget
+				if plans[i].hasClosedEventCompaction() {
+					memberBudget = directClosedPrepareBudget + directClosedUploadBudget
+				}
+				member, cancel := context.WithTimeout(preparing, memberBudget)
 				if activity != nil {
 					p.finish, outcomes[i].err = activity(member, plans[i].key)
 				}
@@ -119,9 +145,9 @@ func (s *DuckLakeStore) compactHostedGroup(ctx context.Context, coordinator *Pos
 		return outcomes
 	}
 
-	// All GETs, decoding and encoding have completed. A busy project is
-	// skipped. Only ledger authorization, immutable PUTs and the metadata
-	// transaction consume the writer-side lock budget.
+	// Closed event units have already completed their immutable PUTs.
+	// Small L0/L1 and heads units retain the short grouped upload path.
+	// A busy project is skipped rather than holding up its live writer.
 	lockStarted := time.Now()
 	locked, cancel := context.WithTimeout(ctx, directCompactionLockBudget)
 	defer cancel()
@@ -134,11 +160,13 @@ func (s *DuckLakeStore) compactHostedGroup(ctx context.Context, coordinator *Pos
 		}
 		return outcomes
 	}
+	acquired := time.Now()
 	defer func() {
 		_ = group.Release()
 		for i := range prepared {
 			if prepared[i].session != nil {
-				outcomes[i].stats.LockHeldMS = float64(time.Since(lockStarted)) / float64(time.Millisecond)
+				outcomes[i].stats.LockWaitMS = float64(acquired.Sub(lockStarted)) / float64(time.Millisecond)
+				outcomes[i].stats.LockHeldMS = float64(time.Since(acquired)) / float64(time.Millisecond)
 			}
 		}
 	}()
@@ -147,6 +175,21 @@ func (s *DuckLakeStore) compactHostedGroup(ctx context.Context, coordinator *Pos
 }
 
 func (s *DuckLakeStore) prepareHostedCompaction(ctx context.Context, plan hostedCompactionPlan, p *preparedHostedCompaction) error {
+	started := time.Now()
+	defer func() { p.prepareTime = time.Since(started) - p.uploadTime }()
+	if err := s.stageHostedCompaction(ctx, plan, p); err != nil {
+		return err
+	}
+	if plan.hasClosedEventCompaction() {
+		uploadStarted := time.Now()
+		err := s.prepareClosedCompactionUpload(ctx, p)
+		p.uploadTime = time.Since(uploadStarted)
+		return err
+	}
+	return nil
+}
+
+func (s *DuckLakeStore) stageHostedCompaction(ctx context.Context, plan hostedCompactionPlan, p *preparedHostedCompaction) error {
 	if err := s.checkDirectLiveCatalog(plan.key); err != nil {
 		return err
 	}
@@ -183,18 +226,45 @@ func (s *DuckLakeStore) prepareHostedCompaction(ctx context.Context, plan hosted
 	if err := tx.Rollback(); err != nil {
 		return err
 	}
+	stageCtx := ctx
+	var releaseWorkspace func()
+	if plan.hasClosedEventCompaction() {
+		catalog.compactionSortBytes, releaseWorkspace, err = s.reserveClosedCompactionMemory(ctx)
+		if err != nil {
+			return err
+		}
+		defer releaseWorkspace()
+		catalog.compactionCheckPressure = s.memoryBudget.UnderPressure
+		if err := catalog.enableImportScratch(s.Root); err != nil {
+			return err
+		}
+		var cancel context.CancelFunc
+		stageCtx, cancel = context.WithTimeout(ctx, directClosedPrepareBudget)
+		defer cancel()
+	}
 	for i, unit := range plan.units {
 		replacement := &p.replacements[i]
 		for {
-			replacement.outputs, err = catalog.stageCompaction(ctx, replacement.inputs, unit.tier)
+			replacement.outputs, err = catalog.stageCompaction(stageCtx, replacement.inputs, unit.tier)
 			if err == nil {
 				break
 			}
 			// Compressed catalog sizes cannot predict decoded and Arrow memory
 			// exactly. Trim a failed event unit before staging any output, keep
 			// the newest pending file, and let the next plan handle the rest.
-			if ctx.Err() != nil || unit.table != "current_events" || !errors.Is(err, errDirectCompactionInputBudget) || len(unit.fileIDs) <= 1 {
+			if stageCtx.Err() != nil || unit.table != "current_events" || !errors.Is(err, errDirectCompactionInputBudget) || len(unit.fileIDs) <= 1 {
 				return err
+			}
+			if unit.isClosedEventCompaction() {
+				if len(plan.units) != 1 {
+					return err
+				}
+				// An interrupted large sort can leave partial scratch runs.
+				// No other replacement exists in this isolated unit.
+				catalog.releaseBuffers()
+				if err := catalog.enableImportScratch(s.Root); err != nil {
+					return err
+				}
 			}
 			unit.fileIDs, replacement.inputs = shrinkDirectCompactionInputs(unit.fileIDs, replacement.inputs)
 		}
@@ -229,6 +299,9 @@ func (s *DuckLakeStore) installHostedCompactionGroup(ctx context.Context, group 
 			continue
 		}
 		p.fence = p.session.Fence(p.scope.StreamID)
+		if p.upload != nil && p.upload.prepared {
+			continue // the immutable objects were authorized and uploaded off-fence
+		}
 		var files []directFile
 		for _, replacement := range p.replacements {
 			files = append(files, replacement.outputs...)
@@ -238,16 +311,20 @@ func (s *DuckLakeStore) installHostedCompactionGroup(ctx context.Context, group 
 			uploads = append(uploads, p.upload)
 		}
 	}
-	if len(uploads) == 0 {
-		return
-	}
 	deadline, ok := ctx.Deadline()
 	if !ok {
 		deadline = time.Now().Add(directCompactionLockBudget)
 	}
 	reserve := min(directCompactionCommitReserve, max(0, time.Until(deadline))/2)
+	uploadStarted := time.Now()
 	s.uploadDirectGroup(ctx, uploads, deadline.Add(-reserve), &stats)
-	ready := make([]int, 0, len(uploads))
+	uploadDuration := time.Since(uploadStarted)
+	for i := range prepared {
+		if prepared[i].upload != nil && !prepared[i].upload.prepared {
+			prepared[i].uploadTime = uploadDuration
+		}
+	}
+	ready := make([]int, 0, len(prepared))
 	for i := range prepared {
 		if outcomes[i].err != nil {
 			continue
@@ -258,6 +335,15 @@ func (s *DuckLakeStore) installHostedCompactionGroup(ctx context.Context, group 
 			ready = append(ready, i)
 		}
 	}
+	catalogStarted := time.Now()
+	defer func() {
+		duration := float64(time.Since(catalogStarted)) / float64(time.Millisecond)
+		for i := range prepared {
+			if prepared[i].session != nil && prepared[i].upload != nil && prepared[i].upload.err == nil {
+				outcomes[i].stats.CatalogMS = duration
+			}
+		}
+	}()
 	for len(ready) > 0 {
 		deltas := make(map[int]queryOwnedDelta, len(ready))
 		memberFailed := false
@@ -270,7 +356,7 @@ func (s *DuckLakeStore) installHostedCompactionGroup(ctx context.Context, group 
 					continue
 				}
 				if err == nil {
-					deltas[i], err = s.writeDirectCompaction(ctx, install, stream, p.fence, p.upload.intent.AttemptID)
+					deltas[i], err = s.writeDirectCompaction(ctx, install, stream, p.fence, p.upload)
 				}
 				if err != nil {
 					outcomes[i].err = err
@@ -295,6 +381,9 @@ func (s *DuckLakeStore) installHostedCompactionGroup(ctx context.Context, group 
 				s.publishQueryOwnedDelta(deltas[i])
 				for _, r := range prepared[i].replacements {
 					outcomes[i].stats.FilesProcessed += int64(len(r.inputs))
+					for _, input := range r.inputs {
+						outcomes[i].stats.RowsCompacted += input.rows
+					}
 					outcomes[i].stats.FilesCreated += int64(len(r.outputs))
 				}
 				outcomes[i].stats.Completed = true
@@ -308,7 +397,7 @@ func (s *DuckLakeStore) installHostedCompactionGroup(ctx context.Context, group 
 // unexpected read errors require rollback before another member can proceed.
 func canSkipHostedCompaction(err error) bool {
 	return errors.Is(err, errDirectSnapshotConflict) || errors.Is(err, ErrProjectWriteFenceStale) ||
-		errors.Is(err, errSharedNativeDeleted) || errors.Is(err, ErrHostedProjectNotReady) ||
+		errors.Is(err, ErrProjectWriteSealed) || errors.Is(err, errSharedNativeDeleted) || errors.Is(err, ErrHostedProjectNotReady) ||
 		errors.Is(err, ErrDirectLiveUnsupported) || errors.Is(err, sql.ErrNoRows)
 }
 
@@ -321,7 +410,11 @@ func (s *DuckLakeStore) revalidateHostedCompaction(ctx context.Context, group *P
 	if err != nil {
 		return hostedStreamState{}, directCompactionInstall{}, err
 	}
-	if stream.Scope != p.scope || p.upload.intent.AttemptID == "" {
+	if _, err := stream.openScope(false); err != nil {
+		return hostedStreamState{}, directCompactionInstall{}, err
+	}
+	if stream.Scope != p.scope || p.upload.intent.AttemptID == "" || p.fence.Epoch < stream.Epoch ||
+		(p.fence.Epoch == stream.Epoch && p.fence.AcquisitionID != stream.Nonce) {
 		return hostedStreamState{}, directCompactionInstall{}, ErrProjectWriteFenceStale
 	}
 	install, err := s.validateDirectCompactionInstall(ctx, tx, p.catalog, p.scope, p.replacements)
