@@ -381,6 +381,19 @@ The shorter fence improves live visibility, but throughput fell 6.3%, PostgreSQL
 
 The pass 2 rate was 5.58 times the measured main rate and 5.95 times pass 1, but the final ten minutes slowed to 1,330 accepted/s. The 10× review threshold and 50,000/s target both failed. Capture met 99.9%, but was 0.012 percentage points below old main. PG statements include concurrent capture and background activity. The capture window covered 300 seconds at 1,000 offered events/s on other projects; it does not establish throughput with live writes to the same import project. No arm completed all 30 M rows. The censored runs cannot support an exact completion-time forecast or a full-source parity comparison. The new mixed-period parity/recovery and format/overlap integration tests passed on the real shared PG/S3 CI suite. Evidence and raw counts are in `artifacts/import-jobs-2026-12-05/pass2/BENCHMARK.md` and `comparison.json`.
 
+**Pass 4 bench F result:** the v0.38.0 candidate (`7d53f77e`) used the same 30 M-event source stream as pass 2, repackaged into six 5 M-row files to exercise file-local windows. Both arms ran once on the restored 2-core, 2-GiB worker and were cancelled after the prespecified one-hour sealed observation.
+
+| Metric | 1 M row ceiling | 5 M row ceiling |
+| --- | ---: | ---: |
+| Accepted rows at cutoff | 3,000,000 | 5,000,000 |
+| Sealed events/s | 833 | 1,388 |
+| PG statements per accepted million (approximate) | 27,384 | 16,848 |
+| Mean worker CPU cores / cgroup peak (MiB) | 1.42 / 2,048.5 | 1.36 / 2,048.4 |
+| Fence mean / p95 bucket upper bound (s) | 0.096 / 0.25 | 0.143 / 0.5 |
+| Capture acknowledged by cutoff | 99.974% | 99.856% |
+
+The 1 M arm committed three windows by sealed +660 s. The 5 M arm committed two windows (3,413,928 and 1,586,072 rows) by +1,442 s. Neither advanced further at cutoff. Both hit the cgroup memory limit without an OOM kill. The final fence was short, but the preparation counters exceeded the committed proof counts. This points to wasted preparation; the measurements do not isolate the reason for each retry. Neither throughput reached the 20,000/s review threshold, and the 5 M arm missed the capture gate. No matched new main control or full-source parity measurement was made. Raw results and restoration evidence are in the external artifact directory `artifacts/import-windows-2026-12-06/BENCHMARK.md`.
+
 **Further optimization (not implemented):** retain the contiguous source-window acceptance boundary. Prepare period-local outputs in parallel after global ordered classification. Prune candidate identifier files with exact follow-up checks, and validate intervening logical writes by their exact changed UUID and identity heads. Never expose independent period commits for an arbitrarily interleaved source.
 
 #246 rejected client-generated Parquet because clients would make canonicalization and identity decisions. That reasoning holds: here the files are written by trusted server code that applies the same canonicalization, deduplication and identity rules, only in bulk.
