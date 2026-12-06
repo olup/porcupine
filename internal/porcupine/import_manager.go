@@ -41,16 +41,6 @@ func (m *importManager) authorityQuery(tx *sql.Tx) oauthQueryer {
 	}
 	return tx
 }
-func (m *importManager) projectExists(ctx context.Context, id string) error {
-	var exists int
-	if err := m.db.QueryRowContext(ctx, `SELECT count(*) FROM projects WHERE id=$1`, id).Scan(&exists); err != nil {
-		return apierr.New(503, "project storage unavailable")
-	}
-	if exists == 0 {
-		return apierr.New(404, "project not found")
-	}
-	return nil
-}
 func (m *importManager) wake() {
 	if m == nil || m.wakeWork == nil {
 		return
