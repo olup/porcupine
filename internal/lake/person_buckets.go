@@ -65,13 +65,62 @@ func personBucketCTE(source string, window *QueryTimeRange, bucket, buckets int)
 	return "WITH events AS NOT MATERIALIZED (SELECT * FROM " + source + " WHERE " + predicate + ") "
 }
 
+// These views have already been bound to the project's immutable snapshot,
+// including position deletes. Only the recognized, duplicate-insensitive
+// templates may bypass the public projection's profile join.
+func personBucketRawCTE(window *QueryTimeRange) string {
+	predicate := "identity_snapshot=''"
+	if window != nil {
+		predicate += " AND " + eventTimeBound(window.From, true) + " AND " + eventTimeBound(window.To, false)
+	}
+	return "WITH raw_events AS NOT MATERIALIZED (SELECT distinct_id,event,event_time,timestamp FROM " + queryOwnedEventsTable + " WHERE " + predicate + "), " +
+		"person_links AS NOT MATERIALIZED (SELECT anonymous_id,identified_id FROM temp.main._pc_owned_identity_links) "
+}
+
+func personResolvedBucketPredicate(bucket, buckets int) string {
+	if buckets == 1 {
+		return "true"
+	}
+	return fmt.Sprintf("COALESCE(hash(COALESCE(l.identified_id,e.distinct_id)),0) %% %d = %d", buckets, bucket)
+}
+
+func personBucketDistinctSQL(bucket, buckets int) string {
+	filter := "distinct_id IS NOT NULL"
+	if buckets > 1 {
+		// A raw ID can resolve into a different bucket. Include links into
+		// this bucket before the raw DISTINCT, then check exact membership
+		// after resolution. This also bounds the expensive raw grouping
+		// when an out-of-memory retry subdivides a bucket.
+		filter += fmt.Sprintf(" AND (hash(distinct_id) %% %d = %d OR distinct_id IN (SELECT anonymous_id FROM person_links WHERE hash(identified_id) %% %d = %d))", buckets, bucket, buckets, bucket)
+	}
+	return "SELECT count(DISTINCT nullif(COALESCE(l.identified_id,e.distinct_id),'')) AS people " +
+		"FROM (SELECT DISTINCT distinct_id FROM raw_events WHERE " + filter + ") e " +
+		"LEFT JOIN person_links l ON l.anonymous_id=e.distinct_id WHERE " + personResolvedBucketPredicate(bucket, buckets)
+}
+
+func personBucketQuery(source, canonical string, window *QueryTimeRange, template personBucketTemplate, bucket, buckets int) (prefix, statement string) {
+	if template.name == "heavy-distinct" {
+		return personBucketRawCTE(window), personBucketDistinctSQL(bucket, buckets)
+	}
+	if statement, ok := personBucketRetentionSQL(template, bucket, buckets, window); ok {
+		return personBucketRawCTE(window), statement
+	}
+	if statement, ok := personBucketFunnelSQL(template); ok {
+		events := ", events AS NOT MATERIALIZED (SELECT COALESCE(l.identified_id,e.distinct_id) AS person_id,e.event,e.event_time FROM raw_events e " +
+			"LEFT JOIN person_links l ON l.anonymous_id=e.distinct_id WHERE " + personResolvedBucketPredicate(bucket, buckets) + ") "
+		return personBucketRawCTE(window) + events, statement
+	}
+	return personBucketCTE(source, window, bucket, buckets), canonical
+}
+
 // Each partial reads the same immutable events and identity views on the same
 // connection. Bucket membership is based on the resolved ID, not distinct_id.
 func executePersonBuckets(ctx context.Context, conn *sql.Conn, engineID uint64, source, canonical string, args []any, columns []AnalyticsResultColumn, types []duckdb.TypeInfo, limits QueryExecutionLimits, template personBucketTemplate, buckets int) (AnalyticsResult, error) {
 	merger := newPersonBucketMerger(template, limits)
 	for bucket := range buckets {
 		err := runPersonBucket(ctx, bucket, buckets, func(bucket, buckets int) error {
-			partial, err := executeAnalyticsRows(ctx, conn, engineID, personBucketCTE(source, limits.TimeRange, bucket, buckets), canonical, args, columns, types, limits, limits.MaxRows, false)
+			prefix, statement := personBucketQuery(source, canonical, limits.TimeRange, template, bucket, buckets)
+			partial, err := executeAnalyticsRows(ctx, conn, engineID, prefix, statement, args, columns, types, limits, limits.MaxRows, false)
 			if err != nil {
 				return err
 			}

@@ -33,6 +33,11 @@ func TestPersonBucketTemplateRecognition(t *testing.T) {
 		strings.ReplaceAll(bucketOrderedFunnelSQL, "10 minutes", "1 day"),
 		strings.ReplaceAll(bucketOrderedFunnelSQL, "purchase_time>=signup_time", "purchase_time> =signup_time"),
 		strings.ReplaceAll(bucketOrderedFunnelSQL, "$middle_event", "$wrong_event"),
+		// Exclusions, arbitrary windows and breakdowns are general SQL, not
+		// one of the exact additive funnel templates.
+		strings.Replace(bucketOrderedFunnelSQL, "AND nullif(person_id,'') IS NOT NULL", "AND nullif(person_id,'') IS NOT NULL AND person_id NOT IN (SELECT person_id FROM events WHERE event='cancelled')", 1),
+		strings.Replace(bucketOrderedFunnelSQL, "10 minutes", "30 minutes", 1),
+		strings.Replace(bucketOrderedFunnelSQL, "FROM people", "FROM people GROUP BY person_id", 1),
 		strings.ReplaceAll(bucketHeavyDistinctSQL, "person_id", "person _id"),
 		strings.ReplaceAll(bucketHeavyDistinctSQL, "''", "' '"),
 		strings.ReplaceAll(bucketHeavyDistinctSQL, "''", "'''"),
@@ -47,6 +52,26 @@ func TestPersonBucketTemplateRecognition(t *testing.T) {
 	} {
 		if _, ok := identifyPersonBucketTemplate(query); ok {
 			t.Fatalf("recognized unsupported SQL: %q", query)
+		}
+	}
+}
+
+func TestPersonBucketInitialCount(t *testing.T) {
+	t.Parallel()
+	manifest := &queryOwnedManifest{files: map[int64]queryOwnedFile{
+		1: {table: "current_events", rows: 100_000_000},
+		2: {table: "identity_links", rows: 1_671_525},
+	}}
+	for _, template := range personBucketTemplates {
+		want := 3
+		switch template.name {
+		case "daily-volume":
+			want = 9
+		case "heavy-distinct", "retention", "heavy-retention", "heavy-retention-profile":
+			want = 1
+		}
+		if got := personBucketInitialCount(template, manifest, nil, 768); got != want {
+			t.Errorf("%s: got %d initial buckets, want %d", template.name, got, want)
 		}
 	}
 }

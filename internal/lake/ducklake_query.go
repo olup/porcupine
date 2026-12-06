@@ -125,8 +125,8 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 	if p.manifest != nil && selection == nil && limits.InternalParameter == "" && statement.NeedsPerson() {
 		if template, ok := identifyPersonBucketTemplate(rawSQL); ok {
 			window := personBucketWindow(template, limits.TimeRange, parameters)
-			buckets := personBucketCount(p.manifest, window, p.sharedStore.Config.MemoryLimitMB)
-			if buckets > 1 {
+			buckets := personBucketInitialCount(template, p.manifest, window, p.sharedStore.Config.MemoryLimitMB)
+			if template.name != "daily-volume" || buckets > 1 {
 				result, err := executePersonBuckets(ctx, conn, p.engineID, "temp.main.events", canonical, args, columns, types, limits, template, buckets)
 				if err != nil {
 					return AnalyticsResult{}, err
@@ -145,6 +145,25 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 	}
 	result.Statistics.Elapsed = time.Since(start).Seconds()
 	return result, nil
+}
+
+func personBucketInitialCount(template personBucketTemplate, manifest *queryOwnedManifest, window *QueryTimeRange, memoryMB int) int {
+	base := personBucketCount(manifest, window, memoryMB)
+	switch template.name {
+	case "daily-volume":
+		return base
+	case "heavy-distinct", "retention", "heavy-retention", "heavy-retention-profile":
+		// These plans aggregate raw actors before joining identity links. Start
+		// with one scan; split on a native resource error if cardinality is high.
+		return 1
+	case "ordered-funnel", "round7-funnel-three-original", "round7-funnel-four-original", "round7-funnel-four", "heavy-funnel", "heavy-funnel-profile":
+		// The funnel buffers only rows matching a step, with a timestamp and
+		// compact mask. Use fewer initial buckets than the full-event plan;
+		// the adaptive split still handles unusually dense step activity.
+		return (base + 2) / 3
+	default:
+		return base
+	}
 }
 
 func executeAnalyticsRows(ctx context.Context, conn *sql.Conn, engineID uint64, prefix, canonical string, args []any, columns []AnalyticsResultColumn, types []duckdb.TypeInfo, limits QueryExecutionLimits, maxRows int, correction bool) (AnalyticsResult, error) {

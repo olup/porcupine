@@ -109,6 +109,14 @@ func personBucketParityFixture(t *testing.T) (*sql.DB, QueryTimeRange) {
 		}
 	}
 	exec("SET TimeZone='UTC'; CREATE SCHEMA lake; " + duckLakeSchema + duckLakeEventsView)
+	if err := registerPersonFunnel(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	// The optimized executor consumes these private views on the owned path.
+	// As with the actual owned binding, the raw events and links are scoped
+	// to the selected project's immutable snapshot.
+	exec(`CREATE TEMP VIEW _pc_owned_current_events AS SELECT * FROM lake.current_events;
+CREATE TEMP VIEW _pc_owned_identity_links AS SELECT * FROM lake.identity_links`)
 	// Give one person three distinct IDs in different input buckets, plus a
 	// real identified profile. Bucketing the original ID would split the funnel.
 	exec(`INSERT INTO lake.identity_links VALUES ('alias-one','merged',1), ('alias-two','merged',1), ('alias-three','merged',1);

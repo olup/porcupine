@@ -65,44 +65,51 @@ The worker limits the completed cache by entries and estimated bytes, charging t
 
 ## Exact person buckets
 
-Large queries matching the supported additive person-count, daily volume/people,
-ordered funnel and retention templates use a series of disjoint person buckets.
-The owned reader estimates the physical event rows in files overlapping the
-request's time range from its pinned manifest. It budgets 16,000 physical
-event rows per MiB of configured DuckDB memory, up to 128 buckets. Small selections keep the original plan. A native
-out-of-memory error can split a failed bucket into two disjoint remainder
-classes, without reusing any partial result from the failed attempt.
-This is an estimate, not a bound on heap usage: identifier lengths, identity
-joins, duplicate activity and skew in person activity can change the memory
-required. The existing execution deadline and resource limits still apply.
+The owned reader recognizes a fixed set of additive person-count, daily
+volume/people, ordered funnel and retention SQL templates. Each executes on
+one leased connection and immutable manifest, with disjoint resolved-person
+buckets when needed. A native out-of-memory error can split a failed bucket
+into two disjoint remainder classes, up to 128 buckets, without using any
+partial result from the failed attempt.
 
-Each subquery runs sequentially on the same leased connection and immutable
-manifest. The private events CTE adds a `hash(person_id) % N = i` predicate
-after the existing identity resolution
-(`COALESCE(identity_links.identified_id, distinct_id)`). All events belonging
-to the same currently resolved person therefore enter the same subquery, even
-if the events were recorded under different distinct IDs. NULL and empty
-identifiers still participate in event-volume counts, but are excluded by the
-existing person-count definition. Time-range endpoints, conversion-window
-rules and cohort definitions remain in the original SQL. Go adds the partial
-counts for each output group and applies the existing result limits. The
-original query runs unchanged for SQL outside the recognized templates and
-for the DuckLake fallback; arbitrary SQL cannot safely be partitioned this way.
-Template matching accepts whitespace changes and leading recipe comments, but
-not arbitrary semantic variants or case changes.
+The person-count and retention plans start with one bucket. They reduce
+raw actors to distinct IDs or activity masks before joining the scoped identity
+links. Retention merges masks with bitwise OR for all aliases of each resolved
+person, takes the earliest observed period as the cohort, and counts set bits
+per cohort. Sparse 64-period blocks keep the state proportional to observed
+activity even for all-time queries. A short enough bounded query uses one mask
+per person.
 
-No event data, aggregates or identity encodings are stored ahead of time.
-The current physical layout supplies no statistics for the resolved-person
-hash, so a bucket can still scan all overlapping files. Bucketing reduces
-person-dependent aggregate and window state, but repeated scans and identity
-joins can increase total work. It does not guarantee a latency improvement.
-For nine equally sized buckets, that means up to nine visits to each
-relevant row group. A future compaction layout with a versioned, stable hash
-bucket column and row groups aligned with those buckets could reduce repeated
-scans. It must account for identity
-merges after compaction: a bucket computed from a historical distinct ID cannot
-be used to prune a current-person bucket unless the reader can prove that no
-matching aliases are excluded. No such physical pruning is used here.
+The funnel plans resolve identities once per matching event, group compact
+step masks into timestamp-ordered lists per person, and score each list in a
+single pass. The scorer starts at the first entry event, handles equal-time
+steps together, and never restarts the inclusive conversion window. The owned
+reader budgets initial buckets from file row counts and configured DuckDB
+memory, allowing fewer buckets for this narrower state than the original
+full-event plan. The daily volume template retains the original plan and
+16,000 physical event rows per MiB estimate. These estimates do not guarantee
+memory use: identifier lengths, alias count and skew still matter.
+
+Bucket membership always uses `hash(person_id) % N = i` after resolving
+`COALESCE(identity_links.identified_id, distinct_id)`. Counts ignore NULL and
+empty resolved identifiers except for the daily volume event count. The owned
+raw views enforce the same pinned snapshot, deletes, project scope and hidden
+identity-event filtering as the public projection. Go merges the partial
+counts and enforces the existing result limits and shared execution deadline.
+
+The optimization is limited to exact whole-query templates. Template matching
+accepts whitespace changes and leading recipe comments, not arbitrary semantic
+variants or case changes. The recognized funnel recipes do not define
+exclusions or breakdowns. Such queries and all other arbitrary SQL keep the
+existing execution path, as does the DuckLake fallback. No public function,
+API, on-disk encoding or pre-aggregated data is introduced.
+
+The physical layout does not currently supply resolved-person hash statistics,
+so bucket retries can scan overlapping files again. The narrower state reduces
+blocking work but does not guarantee a latency improvement. A future
+compaction layout with stable, versioned bucket columns could prune row
+groups, provided identity merges cannot exclude matching aliases. No such
+physical pruning is used here.
 
 ## Failure semantics and rollout
 
