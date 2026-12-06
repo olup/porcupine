@@ -16,11 +16,12 @@ import (
 	lakeapi "github.com/olup/porcupine/internal/lake"
 )
 
-// The real PG transaction commits; only its response is lost to the publisher.
-// Other transactions, including reservation and checkpoint rereads, are ordinary.
+// The real PG publication or reservation commits; only its response is lost.
+// Other transactions and checkpoint rereads are ordinary.
 type hostedLostCommitDriver struct {
 	lose             *atomic.Bool
 	reservationReads *atomic.Int64
+	reserveDeadline  *atomic.Bool
 }
 
 func (d hostedLostCommitDriver) Open(dsn string) (driver.Conn, error) {
@@ -28,7 +29,7 @@ func (d hostedLostCommitDriver) Open(dsn string) (driver.Conn, error) {
 	if e != nil {
 		return nil, e
 	}
-	return &hostedLostCommitConn{Conn: c, lose: d.lose, reservationReads: d.reservationReads}, nil
+	return &hostedLostCommitConn{Conn: c, lose: d.lose, reservationReads: d.reservationReads, reserveDeadline: d.reserveDeadline}, nil
 }
 
 type hostedLostCommitConn struct {
@@ -36,6 +37,7 @@ type hostedLostCommitConn struct {
 	lose             *atomic.Bool
 	publishing       bool
 	reservationReads *atomic.Int64
+	reserveDeadline  *atomic.Bool
 }
 
 func (c *hostedLostCommitConn) Begin() (driver.Tx, error) {
@@ -71,11 +73,15 @@ func (c *hostedLostCommitConn) QueryContext(ctx context.Context, q string, a []d
 		c.reservationReads.Add(1)
 	}
 	rows, err := c.Conn.(driver.QueryerContext).QueryContext(ctx, q, a)
-	if err != nil || !strings.HasPrefix(q, "SELECT commit_hosted_direct_train(") || !c.lose.CompareAndSwap(true, false) {
+	if err != nil {
 		return rows, err
 	}
+	lostReservation := c.reserveDeadline != nil && strings.HasPrefix(q, "CALL reserve_hosted_direct_train(") && c.reserveDeadline.CompareAndSwap(true, false)
+	if !lostReservation && (!strings.HasPrefix(q, "SELECT commit_hosted_direct_train(") || !c.lose.CompareAndSwap(true, false)) {
+		return rows, nil
+	}
 	// Drain the real implicit transaction before losing its result. The
-	// production client must recover the proof even if no reply reached it.
+	// production client must recover even if no reply reached it.
 	values := make([]driver.Value, len(rows.Columns()))
 	for err == nil {
 		err = rows.Next(values)
@@ -83,6 +89,9 @@ func (c *hostedLostCommitConn) QueryContext(ctx context.Context, q string, a []d
 	closeErr := rows.Close()
 	if err != io.EOF || closeErr != nil {
 		return nil, errors.Join(err, closeErr)
+	}
+	if lostReservation {
+		return nil, context.DeadlineExceeded
 	}
 	return nil, errors.New("injected lost actual PG commit response")
 }
