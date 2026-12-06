@@ -35,11 +35,12 @@ type queryOwnedMetadata struct {
 }
 
 type queryOwnedEntry struct {
-	head       hostedQueryHead
-	manifest   *queryOwnedManifest
-	checked    time.Time
-	err        error
-	generation uint64
+	head             hostedQueryHead
+	manifest         *queryOwnedManifest
+	checked          time.Time
+	err              error
+	generation       uint64
+	requiredSnapshot int64
 }
 
 var queryOwnedGenerations atomic.Uint64
@@ -66,6 +67,12 @@ func (s *DuckLakeStore) startQueryOwnedMetadata() {
 		interval: interval, ctx: ctx, cancel: cancel, done: make(chan struct{}),
 	}
 	s.queryOwned = cache
+	wake := make(chan struct{}, 1)
+	listenerDone := make(chan struct{})
+	go func() {
+		defer close(listenerDone)
+		s.watchQueryOwnedHeads(ctx, wake)
+	}()
 	go func() {
 		defer close(cache.done)
 		ticker := time.NewTicker(interval)
@@ -77,9 +84,11 @@ func (s *DuckLakeStore) startQueryOwnedMetadata() {
 				// Synchronize with hydration admission before waiting for jobs.
 				cache.mu.Lock()
 				cache.mu.Unlock()
+				<-listenerDone
 				cache.workers.Wait()
 				return
 			case <-ticker.C:
+			case <-wake:
 			}
 		}
 	}()
@@ -96,7 +105,7 @@ func (c *queryOwnedMetadata) get(project string) *queryOwnedManifest {
 }
 
 func (c *queryOwnedMetadata) fresh(entry *queryOwnedEntry) bool {
-	return entry != nil && time.Since(entry.checked) <= 2*c.interval
+	return entry != nil && entry.head.snapshot >= entry.requiredSnapshot && time.Since(entry.checked) <= 2*c.interval
 }
 
 func (c *queryOwnedMetadata) invalidate(project string) {
@@ -169,6 +178,9 @@ func (s *DuckLakeStore) prefetchQueryOwnedManifest(scope HostedProjectScope) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	entry := cache.projects[project]
+	if entry == nil && cache.pending[project] == nil {
+		return
+	}
 	if entry != nil && entry.head.scope != scope {
 		cache.invalidateLocked(project)
 		entry = nil
@@ -196,6 +208,9 @@ func (s *DuckLakeStore) queueQueryOwnedHydrationLocked(project string, head host
 	}
 	ctx, cancel := context.WithCancel(cache.ctx)
 	job := &queryOwnedHydration{done: make(chan struct{}), cancel: cancel, requested: make(chan struct{})}
+	if previous != nil {
+		job.scope, job.snapshot = previous.head.scope, previous.requiredSnapshot
+	}
 	cache.pending[project] = job
 	cache.queued++
 	cache.workers.Add(1)
@@ -236,6 +251,21 @@ func (s *DuckLakeStore) hydrateQueryOwnedManifest(ctx context.Context, project s
 		return
 	}
 	defer func() { <-slots }()
+
+	// A local delta may have won while this notice-triggered job waited for
+	// capacity. A fresh publication at the required head needs no PG read.
+	cache.mu.Lock()
+	current := cache.projects[project]
+	redundant := job.snapshot > 0 && cache.fresh(current) &&
+		current.head.scope == job.scope && current.head.snapshot >= job.snapshot &&
+		(head.scope.StreamID == "" || sameQueryOwnedHead(current.head, head))
+	if redundant && cache.pending[project] == job {
+		delete(cache.pending, project)
+	}
+	cache.mu.Unlock()
+	if redundant {
+		return
+	}
 
 	registry := s.registry.(*postgresNativeRegistry)
 	ctx, cancel := registry.metadataContext(ctx)
@@ -292,6 +322,13 @@ func (s *DuckLakeStore) hydrateQueryOwnedManifest(ctx context.Context, project s
 			cache.mu.Unlock()
 			head = hostedQueryHead{}
 			continue
+		}
+		// A local delta or another validated head may already have made this
+		// job redundant. Do not replace its publication generation.
+		if current := cache.projects[project]; cache.fresh(current) && current.head.scope == head.scope && sameQueryOwnedHead(current.head, head) && !errors.Is(current.err, errQueryOwnedCapacity) {
+			delete(cache.pending, project)
+			cache.mu.Unlock()
+			return
 		}
 		job.err = entry.err
 		if entry.err == nil || errors.Is(entry.err, errQueryOwnedUnsupported) ||
@@ -352,7 +389,7 @@ func (s *DuckLakeStore) refreshQueryOwnedMetadata(ctx context.Context) error {
 			cache.invalidateLocked(project)
 			entry, before[project] = nil, nil
 		}
-		if entry != nil && sameQueryOwnedHead(entry.head, head) && !errors.Is(entry.err, errQueryOwnedCapacity) {
+		if entry != nil && head.snapshot >= entry.requiredSnapshot && sameQueryOwnedHead(entry.head, head) && !errors.Is(entry.err, errQueryOwnedCapacity) {
 			current := *entry
 			current.checked = checked
 			cache.projects[project] = &current
@@ -395,6 +432,9 @@ func (s *DuckLakeStore) refreshQueryOwnedMetadata(ctx context.Context) error {
 }
 
 func (s *DuckLakeStore) pollQueryOwnedHeads(ctx context.Context, tracked []string) ([]hostedQueryHead, error) {
+	if len(tracked) == 0 {
+		return nil, nil
+	}
 	registry := s.registry.(*postgresNativeRegistry)
 	ctx, cancel := registry.metadataContext(ctx)
 	defer cancel()
@@ -407,8 +447,9 @@ WHERE p.source_id=$1 AND n.fingerprint=$2 AND n.encrypted=$3
   AND p.ready=1 AND p.deleted=0 AND h.state='open' AND h.identity_ready
   AND to_regclass('pc_lake_' || replace(p.catalog_id,'-','') || '.ducklake_snapshot') IS NOT NULL
   AND to_regclass('pc_lake_' || replace(p.catalog_id,'-','') || '.ducklake_metadata') IS NOT NULL
-ORDER BY (p.project_id=ANY($5::text[])) DESC NULLS LAST,p.project_id LIMIT $4`, pgx.QueryExecModeExec,
-		registry.source, registry.fingerprint, s.Config.Encrypted, queryOwnedProjectLimit, tracked)
+  AND p.project_id=ANY($4::text[])
+ORDER BY p.project_id`, pgx.QueryExecModeExec,
+		registry.source, registry.fingerprint, s.Config.Encrypted, tracked)
 	if err != nil {
 		return nil, err
 	}
