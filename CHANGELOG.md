@@ -2,6 +2,133 @@
 
 ## Unreleased
 
+## 0.38.0
+
+- Hosted servers run compaction as leased, project- and period-scoped background jobs. Default roles stay `capture,query,jobs`; the server supervises a lower-priority child process with a memory budget and pauses new child claims under capture pressure. Operators can opt into separate capture/query workers and jobs-only runners (`porcupine serve --roles jobs`), or run `porcupine job run --kinds compact --until-idle`. Only compaction uses the new queue; imports, exports and cleanup retain their previous execution paths. Standalone maintenance is unchanged. [PR #255](https://github.com/olup/porcupine/pull/255) · [Role settings](docs/reference/configuration.md#hosted-background-job-roles)
+- An independent twenty-second scheduler plans eligible groups without adding enqueue work to live publication trains. The claim authorizes an attempt-specific upload prefix in PostgreSQL. The common direct path uses one claim and one commit statement; the latter validates the processed inputs, installs all period outputs, consumes the current attempt's upload reservation and finishes the job atomically. Concurrent appends alone do not invalidate the input witness. Lease renewal, empty polls, retries and exceptional native fallback incur additional statements. Abandoned prefixes retain their cleanup and restore-floor protection; the history and unresolved-prefix retention policy is not yet bounded.
+- The new operator operation `get-job-backlog` (HTTP `GET /api/v1/jobs/backlog`, CLI and MCP) requires `instance:admin` and reports pending and running units, oldest pending age, active file counts and unexpired worker roles. Private metrics provide sampled queue and file counts with timestamps. [Status](docs/reference/instance-status.md#hosted-job-backlog) · [Metrics](docs/reference/observability.md#hosted-background-jobs)
+- Hosted startup applies PostgreSQL control migrations 41–45 and native registry migrations 17–23. Standalone schemas, durable worker journals, capture acknowledgment and the public SQL contract are unchanged. Stop the entire hosted fleet and take a complete recovery point before upgrading. Older binaries refuse these schemas; rollback requires restore. [Upgrade from v0.37.0](docs/hosting.md#upgrade-from-v0370)
+
+### OVH benchmark measurements
+
+Bench C measured the integrated candidate `4dec6012` once in each placement, on three workers capped at 2 vCPUs and 2 GiB each, with separate PostgreSQL and S3, project-affine ingress and four job slots per runner. Each twenty-minute capture-only arm offered 2,000 events/s to 100 projects from the same reset seed of 106,945,000 events in 103 projects. Colocated used all roles on three workers; dedicated used two capture/query workers and one jobs-only runner. Both acknowledged every offered event after drain.
+
+| Metric | Colocated | Dedicated |
+| --- | ---: | ---: |
+| Capture acknowledged by cutoff | 2,399,889/2,400,000 (99.995375%) | 2,399,889/2,400,000 (99.995375%) |
+| Loaded-project active event files at minutes 0 / 10 / 20 | 684 / 1,951 / 1,486 | 616 / 882 / 1,562 |
+| Loaded-project active file slope / delta, final 10 minutes | −85.25/min / −465 | +61.62/min / +680 |
+| All-catalog active file slope / delta, final 10 minutes | −109.22/min / −718 | +32.83/min / +382 |
+| Direct / native completions | 1,303 / 4 | 1,329 / 3 |
+| Direct unit p95 | 4.596 s | 3.661 s |
+| PostgreSQL statements/s | 38.179 | 25.648 |
+| Observed trains, all two exchanges | 248 | 171 |
+
+Both arms passed the 99.9% capture threshold and the direct-path PostgreSQL budget. Colocated passed the final-ten-minute loaded-file trend gate. Dedicated lowered PostgreSQL traffic but **failed the file-growth gate** despite matching capture. Both inventories grew over the full twenty minutes, so neither result establishes indefinite stability. Keep colocated jobs as the default; size and validate dedicated runners separately before relying on them. No completed current-attempt direct prefix remained in sampled ledger checks; superseded attempts await restore-safe cleanup.
+
+One five-minute colocated q2 run from the same reset seed offered 2,000 events/s with query and dashboard traffic: 599,920/600,000 captures by cutoff (99.986667%), all after drain, zero capture 503s, 610/624 successful queries (14 tenant-limited 429s; no query deadlines), successful p50/p95 of 149/556 ms and one of three dashboards complete under two seconds. PostgreSQL averaged 72.647 statements/s; 318 direct units completed without renewals and all 65 trains used two exchanges. The five-minute loaded-file slope was +85.26/min and is not a ten-minute gate. These single runs compare placement on the integrated code, not v0.37.0 against v0.38.0, and do not establish a sustained throughput or latency guarantee. [Benchmark details](docs/design/background-jobs.md#integrated-phase-1-and-2-bench-c)
+
+## 0.37.0
+
+- The hosted import runner for supported unencrypted direct-writer layouts prepares sorted, ZSTD-compressed monthly Parquet files before taking the project write fence. An upload ledger tracks the prepared objects, and the final commit validates the pinned logical state and installs the files with the durable import cursor and proof. Global exact deduplication and historical identity effects still follow source order. Physical month files commit together; they are not independently committable import units. A conflicting logical write retries from the durable cursor. Other layouts retain the existing writer. [PR #266](https://github.com/olup/porcupine/pull/266) · [Import guide](docs/imports.md#resume-after-interruption)
+- New hosted jobs freeze a larger bounded range policy, with a maximum of 100,000 rows, 64 MiB decoded input, and 64 UTC event months. Identity state, retained state, and proof size can reduce the range further. For these jobs, the direct writer stages Parquet files on disposable local scratch storage. A compact versioned proof retains exact original row outcomes within the existing 8 MiB evidence limit. Existing jobs keep their original policy and accepted progress; standalone imports retain the durable journal policy. The public upload protocol and SQL contract are unchanged.
+- Hosted startup applies PostgreSQL native registry migration 16 for prepared upload attempts. The control schemas, standalone schemas, and worker journal format are unchanged. Stop the fleet and take a complete recovery point before upgrading; older binaries refuse the newer registry. [Upgrade from v0.36.0](docs/hosting.md#upgrade-from-v0360)
+
+The shared PostgreSQL/S3 integration suite passed an 8,199-row mixed-period import parity and recovery test, along with native, PostHog, and Segment coverage, live capture overlap, and two-project isolation with deletion during preparation. This is separate evidence from the incomplete benchmark below.
+
+- Hosted compaction writes UTC period-bounded files sorted by event and time, compressed with ZSTD, with exact `VARCHAR` columns for each project's frequent property keys and a per-row UTC day. The worker-owned query path reads `properties->>'key'` from those columns when a file has them and falls back to the JSON otherwise; results are unchanged and the public SQL contract is identical. Settings: `ducklake.typed_property_min_share` (default 1%) and `ducklake.typed_property_max_columns` (default 50; 0 disables new typed columns). On a 100-million-event year on the OVH bench, compaction rewrote every row in 153 minutes, storage fell from 22.19 to 11.38 GB, and the reference daily trend went from 10.2 s cold / 0.47 s warm to 2.94 / 0.34 s over 7 days and from a failed cold run / 27.0 s warm to 188.7 / 14.0 s over a year. Typed coverage of that query's property was still partial in this release. [PR #261](https://github.com/olup/porcupine/pull/261) · [Configuration](docs/reference/configuration.md)
+
+### OVH benchmark measurements
+
+One run per configuration on the same two-vCPU, 2 GiB worker with separate PostgreSQL and S3. Each run restored the same 106.9-million-event seed across 103 projects and uploaded the same 30-million-row historical source through the product CLI. All three imports were cancelled at the one-hour post-seal checkpoint, before completing the source. A five-minute measurement of live capture offered 1,000 events/s to 100 other projects during each import.
+
+The first two builds, `3f6ca22` and `c83570f`, used a v0.33.1 base; the larger-range build `1909325` used a v0.35.0 base. No new matched control was measured. The final rebase of the import patch was not benchmarked again, so these measurements are not a direct v0.36.0 to v0.37.0 comparison.
+
+| Metric | Earlier main | Pass 1, prepared files | Pass 2, larger ranges |
+| --- | ---: | ---: | ---: |
+| Rows accepted in one sealed hour | 2,008,192 | 1,881,920 | 11,200,000 |
+| Observed accepted events/s after seal | 558 | 523 | 3,110 |
+| Observed accepted events/s including upload | 417 | 356 | 2,112 |
+| PostgreSQL statements per million accepted, sealed interval (approx.) | 62,934 | 91,371 | 14,194 |
+| Import project advisory lock occupied, 1 Hz samples | 99.89% | 32.38% | 36.82% |
+| Capture acknowledged by cutoff | 99.923% | 99.801% | 99.911% |
+| Worker cgroup peak | 882 MiB | 795 MiB | 1,838 MiB |
+
+Pass 1 reduced measured lock occupancy but slowed acceptance. Pass 2 accepted events at 5.58 times the earlier main rate after seal and reduced PostgreSQL statements per million accepted rows, including concurrent capture and background activity. Its final ten-minute rate fell to 1,330 accepted events/s. It missed both the 10× review threshold and the 50,000 events/s target. Capture exceeded 99.9% in pass 2 but was slightly below earlier main. Lock samples estimate occupancy, not individual lock durations. No arm completed the source, and none establishes completion time, same-project capture isolation, or full-source identity parity. [Benchmark details](docs/design/background-jobs.md#imports-as-jobs)
+
+## 0.36.0
+
+- Hosted workers with query-owned metadata listen for PostgreSQL notifications of committed DuckLake catalog changes, settings, and project lifecycle changes. They refresh affected tracked manifests and reconcile tracked catalog heads after reconnecting and periodically to recover missed notifications. Projects without tracked manifests hydrate on query demand rather than on write activity. Notifications are hints, not a replacement for verified catalog state. The flush interval is not a visibility guarantee. [PR #273](https://github.com/olup/porcupine/pull/273) · [Hosted query caches](docs/reference/shared-deployment.md#hosted-query-caches)
+- The hosted deployment guide recommends project-based rendezvous affinity at the ingress for capture and queries across several workers, with health and capacity-aware fallback. No project owner or built-in balancer is introduced. [PR #272](https://github.com/olup/porcupine/pull/272) · [Routing several workers](docs/reference/shared-deployment.md#route-several-workers)
+- Hosted startup applies PostgreSQL native registry migration 15. The control schemas, standalone schemas, worker journals, analytical file layouts, and public SQL contract are unchanged. Stop the fleet and take a complete recovery point before upgrading; older binaries refuse the newer registry. [Upgrade from v0.35.0](docs/hosting.md#upgrade-from-v0350)
+
+### OVH benchmark measurements
+
+One five-minute measured run per configuration after one minute of warmup, on three workers limited to two vCPUs and 2 GiB of memory each, sharing PostgreSQL and S3. Both runs used capture and query rendezvous affinity and the same seed of 106.9 million events in 103 projects. The workload offered 3,000 events/s, two scheduled queries/s, and three eight-panel dashboard openings. The measured comparison is the matched branch base `fe1f03f` against candidate `264412b`. The later correction to trigger installation on replayed bookkeeping cutovers is not included in the measurements.
+
+| Metric | Matched control | With #273 |
+| --- | ---: | ---: |
+| PostgreSQL top-level statements/s | 124.16 | 83.36 |
+| Capture acknowledged by cutoff | 99.962% | 99.980% |
+| Successful queries | 617/624 | 613/624 |
+| Successful query p50 / p95 | 195.4 / 733.3 ms | 185.5 / 734.7 ms |
+| Routed visibility p50 / p95 | 10.58 / 20.33 s | 8.11 / 16.10 s |
+| Direct cross-worker visibility p50 / p95 | 8.28 / 30.56 s | 8.58 / 24.86 s |
+
+PostgreSQL statement rate fell by 32.9%, but remained above the 30 statements/s target. Query success fell by four requests. Direct cross-worker p95 is the largest of six remote observations per run, not evidence of a general latency bound. The two values for capture measure acknowledgment by cutoff, not final retained event counts. These single paired runs are not throughput, recovery, or visibility guarantees.
+
+## 0.35.0
+
+- With durable admission, hosted direct flush trains seal newly selected journal batches in one SQLite transaction before transferring them to the writer. This reduces the time capture must wait for the queue lock. Whole requests, stable batch IDs, and acknowledgment after the journal commit are unchanged. [PR #265](https://github.com/olup/porcupine/pull/265)
+- Train object uploads get at most two PUT attempts within the existing deadline on transient failures. If a conditional retry finds an object already at the reserved key, the worker verifies its exact bytes before accepting it. Exhausted transient failures defer the sealed batch for retry without imposing new admission backpressure. Existing queue limits still apply. Permanent or fenced failures retain their previous handling. [Hosted writer settings](docs/reference/shared-deployment.md#choose-the-hosted-live-writer)
+- Hosted durable admission with the direct writer can opt in to `acceptance.adaptive_flush` or `PORCUPINE_ACCEPTANCE_ADAPTIVE_FLUSH`. After five seconds the worker checks charged queue occupancy, process CPU, and recent train duration. Spare capacity permits an early departure. Otherwise it uses the configured maximum interval, 30 seconds by default. The setting defaults to false. Ordinary warm direct trains still use two PostgreSQL exchanges. [Hosted flush settings](docs/reference/shared-deployment.md#tune-the-hosted-flush-timer)
+- No migrations. The public SQL contract and stored formats are unchanged. Drain and restart the hosted fleet. [Upgrade from v0.34.0](docs/hosting.md#upgrade-from-v0340)
+
+### OVH benchmark measurements
+
+One five-minute measured run per configuration after one minute of warmup, on the same two-vCPU worker, separate PostgreSQL VM, and OVH S3. Each run started from the same seed of 106.9 million events in 103 projects. The normal workload offered 1,000 events/s across 100 projects, with two scheduled queries/s and dashboard traffic. The light workload offered 100 events/s across ten projects with the same query load. Candidate configurations used a one-minute maintenance interval and train tracing, unlike the fleet baseline.
+
+| Normal workload metric | Before #265 | Grouped sealing and PUT retry, fixed timer | Adaptive timer |
+| --- | ---: | ---: | ---: |
+| Capture acknowledged by cutoff | 99.467% | 99.897% | 99.701% |
+| Successful queries | 624/624 | 619/624 | 598/624 |
+| Successful query p50 / p95 | 272 / 1,829 ms | 322 / 1,943 ms | 283 / 2,651 ms |
+| Completed dashboards | 3/3 | 3/3 | 0/3 |
+| Public query visibility p95 | 60.56 s | 38.36 s | 38.54 s |
+| PostgreSQL top-level statements/s | 19.16 | 17.82 | 17.62 |
+
+With the fixed timer, all 300,000 scheduled events were acknowledged by the end of drain, but 309 were late at the measurement cutoff. The 99.897% result fell nine events short of the 99.9% target. The adaptive normal run used the 30-second timer throughout and had more capture misses and query failures than the fixed-timer candidate.
+
+| Light workload metric | Fixed timer | Adaptive timer |
+| --- | ---: | ---: |
+| Capture acknowledged by cutoff | 100% | 100% |
+| Successful queries | 624/624 | 624/624 |
+| Public query visibility p95 | 54.65 s | 26.37 s |
+| Successful query p50 / p95 | 138 / 488 ms | 305 / 774 ms |
+| PostgreSQL top-level statements/s | 14.26 | 18.33 |
+| Growth in active data files | +201 | +515 |
+
+All 150 traced ordinary direct train attempts used exactly two PostgreSQL exchanges. Fallbacks and more frequent metadata refreshes still add PostgreSQL work. Active data file counts grew in every candidate; this test does not establish long-term compaction stability. Adaptive departures are opt-in because earlier visibility under light load comes with more files and higher aggregate PostgreSQL traffic, and the normal-load run regressed. These are single runs, not throughput or visibility guarantees.
+
+## 0.34.0
+
+- Hosted workers share eligible concurrent SQL reads that are identical (same project, credential scope, effective limits, SQL, bindings, time range and published snapshot) and keep small successful results per snapshot in a bounded process-local cache. Every request is authorized and counted separately, keeps its own deadline and cancellation, and never sees a snapshot older than it would have pinned. Defaults: coalescing on, a 16 MiB result cache and 256 KiB per entry; both can be turned off. [PR #260](https://github.com/olup/porcupine/pull/260) · [Settings](docs/reference/configuration.md#hosted-query-result-reuse)
+- Prometheus counts result reuse by outcome (`hit`, `miss`, `coalesced`, `evicted` and others) in `porcupine_hosted_query_result_cache_total`. [Metrics](docs/reference/observability.md)
+- No migrations. The public SQL contract and standalone schemas are unchanged. Drain and restart the hosted fleet. [Upgrade from v0.33.1](docs/hosting.md#upgrade-from-v0331)
+
+### OVH benchmark measurements
+
+One ten-minute crowded-dashboard run per build on a two-vCPU worker with a 2 GiB cgroup limit, a separate PostgreSQL VM and OVH S3: five viewers opening the same eight-panel dashboards across five projects every 30 seconds, plus background queries (about 14 queries/s).
+
+| Crowded dashboard metric | Before | v0.34.0 candidate |
+| --- | ---: | ---: |
+| Query success | 11.53% | 72.09% |
+| Dashboard openings complete under 2 s | 0/500 | 280/500 |
+| Successful query p50 / p95 | 355 / 2,153 ms | 56 / 577 ms |
+| Worker CPU | | −7.6% |
+
+The regular two-queries/s workload stayed within single-run noise (620 and 619 of 624 successful). Capture in these runs was limited on both builds by the issue fixed in v0.33.1. These are single runs, not throughput guarantees.
+
 ## 0.33.1
 
 - Hosted flush trains keep committing on large catalogs. Live UUID pruning now deletes bounded candidates by tuple ID instead of joining the window table. After PostgreSQL refreshed its statistics, the earlier plan could trigger JIT compilation costing about 54 ms per project, so a 100-project train exceeded its five-second commit deadline and clients received retry responses. The bounded statement measured 0.231 ms. If you cannot upgrade immediately, set `jit = off` for the Porcupine database. [PR #262](https://github.com/olup/porcupine/pull/262)

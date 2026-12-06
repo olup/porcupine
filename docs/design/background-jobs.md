@@ -1,8 +1,101 @@
 # Background work as jobs: compaction by period, imports and exports
 
-Status: proposed design, not a released API. Written on 5 December 2026 against `31ff396` (v0.32.0 plus #251). Measurements come from the OVH load-test bench and apply to the revisions tested.
+Status: the hosted compaction queue and optional roles are implemented in v0.38.0; the other phases below describe proposals or separately implemented features, not the released job API. Written on 5 December 2026 against `31ff396` (v0.32.0 plus #251). Measurements come from the OVH load-test bench and apply to the revisions tested. See the [configuration reference](../reference/configuration.md#hosted-background-job-roles) and [runner placement guide](../reference/shared-deployment.md#place-and-size-compaction-runners) for the released behavior.
+
+## Phase 1 implementation status
+
+The initial implementation is for the hosted PostgreSQL profile. Standalone mode retains its current SQLite-backed, in-process maintenance path. Phase 1 schedules the period-bounded compactor with typed columns introduced in phase 2. It does not move imports or exports to this queue or introduce adaptive trains or external orchestrator integrations. Main has a separate opt-in adaptive flush setting; the phase 1 throughput measurements leave it disabled.
+
+Phase 1 uses the existing hosted compaction planner and writer, including the phase 2 tiers. The second pass removes the enqueue trigger from the publication train. The train keeps the same SQL as main, including the existing native deadlines. A source-wide scheduler runs every 20 seconds. It plans due projects and idle projects with at least sixteen pending file hints, without changing the train. It queues only eligible compaction groups. The existing phase 2 thresholds and absolute period deadlines determine eligibility. The runner rechecks the selected group at claim and includes eligible files in the same period within the existing resource limits. Direct Go compaction reserves a project- and attempt-specific object prefix in the upload ledger with the claim, then validates the selected inputs and installs all period outputs in the optimistic catalog commit that finishes the unit. New files alone do not invalidate the unit. A recorded native continuation does not prevent an eligible direct group from running; direct commits preserve the continuation until the scheduler drains direct work and checks native inventory. The attempt log reports the actual route, a bounded fallback reason and elapsed claim, preparation, read/decode, merge/encode, upload and commit times. Parallel reader work sums are reported separately. At claim, event groups prefer a compressed-byte bound of one quarter of the detected decoding workspace; if fewer than two files fit, the original bound is tried. Heads retain their original bounds.
+
+The DuckDB fallback for incompatible layouts retains its existing bounded write fence and does not yet finish the job in the same transaction as its catalog change. It can retry maintenance after an interrupted queue completion. The second-pass direct path reads the required metadata and authorizes the pre-upload ledger in one claim statement. A single installation statement takes the project fence, validates the input witness, installs the replacement and finishes the job. A lease renewal runs after 15 seconds when preparation is still in progress. The exceptional native fallback still uses additional statements. Completed unit records remain in PostgreSQL until project deletion. Superseded attempts retain their prefix ledger for late PUT discovery; cleanup checks discovered exact keys against the restore floor. A bounded history and unresolved-prefix retention policy remains open.
+
+The historical pre-phase-2 measurements below do not measure the integrated layout. The first phase 1 OVH measurements used `9f1d37d`, based on main `51f8766` (including compaction-only ZSTD from #256). Each capture-silent arm ran once for 30 minutes at 1,000 offered events/s and the default 30-second train cadence. The five-minute q2 arm used colocated jobs, the placement with higher capture.
+
+| Measurement | Colocated | Dedicated |
+| --- | ---: | ---: |
+| Capture by cutoff | 14.181% | 11.218% |
+| Active event files, 100 loaded projects | 443 → 539 | 349 → 421 |
+| Active event files, all 103 catalogs | 2,534 → 2,166 | 2,430 → 2,048 |
+| Completed units (actual rewrites) | 618 (408) | 454 (298) |
+| Unit duration p50 / p95 | 0.271 / 1.771 s | 0.330 / 1.977 s |
+| PostgreSQL statements/s | 32.22 | 26.11 |
+| Identifiable job statement calls per completion, lower bound | 12.75 | 15.65 |
+| Trains at the 5 s commit deadline | 49/60 | 53/60 |
+| Train p95 | 11.076 s | 12.635 s |
+
+Neither placement met the capture target. Active-file trends reflect the low accepted load, not sustained compaction at 1,000 events/s. q2 reached 614/624 successful queries (p50 243 ms, p95 2,192 ms), but capture reached only 67.816%. Every measured direct train still used two PostgreSQL exchanges. Most failing trains spent the full five seconds in the commit phase, including on the dedicated placement. PostgreSQL wait sampling found no blocking locks in the sampled commits. The synchronous per-project threshold enqueue was the strongest suspect. The second pass removes it entirely.
+
+The second-pass revision `2e37c4c` ran one 20-minute colocated capture-silent arm on the same fixture. It reached 17.739% capture (212,872/1,200,000), against main's 99.876% on a five-minute run. All 40 trains used two statements, but 32 commits reached the five-second deadline. The failure again began on the seventh train; removal of the enqueue trigger alone does not fix the regression. Active event files in the 100 loaded projects went from 447 to 439, and all-catalog files from 2,577 to 2,530. The low accepted load precludes a sustained compaction claim.
+
+The direct jobs completed 242 rewrites and zero no-op units. Unit duration p50/p95 was 0.381/1.493 seconds; the successful path used one combined claim and one commit, with zero renewals in this test. The instance used 12.08 PostgreSQL statements/s, down from the first-pass 32.22 colocated. The claim counter includes empty polling (879 total calls). The real wire integration test verifies two statements for a direct rewrite and one for a stale plan. Dedicated and q2 measurements were gated off because capture failed.
+
+PR #262 subsequently isolated the capture regression to the correlated live UUID prune. PostgreSQL statistics refresh inflated its estimated cost enough to trigger JIT, adding about 54 ms per project even when no tuples were pruned. The bounded tuple-ID rewrite on main removes that work. Rebased on v0.33.1 (`07114f54`), phase 1 revision `d9de21f1` reached 99.921% capture in a 20-minute colocated capture-silent run, with 0/48 train commits near the five-second deadline (commit p95 1.960 s). Main with #262 had reached 99.925% on the same seed over 10 minutes.
+
+The remaining gate is sustained file growth. Loaded-project active files rose 447 → 2,400, all-catalog files 2,577 → 4,491, and the final ten-minute loaded-project slope was +165 files/min. There were 342 completed rewrites (321 direct, 21 native fallback), zero no-op or stale units, and no renewals. Direct units used two statements; the exceptional fallback exceeded that budget. The total PostgreSQL rate was 17.847 statements/s, and job p50/p95 was 0.601/4.551 s. Worker capture/query and child CPU were 0.335 and 0.117 CPU-s/s respectively. The dedicated and q2 arms were not run because the active-file gate failed. Phase 1 remains a draft.
+
+Five 20-minute colocated throughput arms ran on bench E (DE1), the same archive seed and 1,000 events/s across 100 projects. Bench A was occupied by phase 2. E's five-minute main reference reached 99.905% capture; A results above are historical, not a controlled cross-region comparison.
+
+| Revision and setting | Capture by cutoff | Loaded-project file slope, final 10 min | Completed direct / native units | Train commit p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Claim expansion, one slot (`ead854eb`) | 99.9963% | +152.18/min | 242 / 14 | 1.740 s |
+| Same revision, four slots | 99.990% | +41.98/min | 420 / 23 | 1.698 s |
+| 20 s scheduler, eight-file wake (`32bbad18`) | 99.6158% | +66.36/min | 949 / 37 | 1.583 s |
+| Restore 16-file wake, prefer direct (`a165f301`) | 99.5239% | +9.47/min | 581 / 29 | 1.724 s |
+| Event memory bound and timing (`de36854d`) | **99.9875%** | **−24.22/min** | 508 / 8 | 1.885 s |
+
+The final arm passes the specified colocated capture and slope thresholds; active loaded files were 539 → 1,515 (minute 10 → 20: 1,056 → 1,515), so the negative regression slope does not prove long-term steady state. The candidate was rebased onto main `6310eebf` (v0.36.0, including #265 and #273) before measurement, with adaptive flush disabled. The new main and fewer pressure departures confound attribution to the compaction changes alone. Four slots retained nice +10 and the existing memory watchdog; no child restarts or OOM. All 42 trains used two exchanges and none reached the deadline. PostgreSQL recorded 14.360 statements/s; each successful direct unit used its combined claim and commit with zero renewals in this arm. Empty polls, retries and native fallback add overhead outside that budget.
+
+The step-four native reason was `parquet_size` in 49 of 51 attempts and `runner_budget` in two. Step five had no `parquet_size` fallback; five native completions reported `parquet_variant` and three `runner_budget`. Direct completed attempt p50/p95 was 0.965/3.825 s; native p50/p95 11.317/14.707 s. Direct phase p95: claim 54 ms, local setup 4 ms, parallel GET/decode 1,401 ms, merge/sort/encode 1,604 ms, upload 1,042 ms, commit 46 ms. Separate phase percentiles are not additive. Dedicated and q2 remain unmeasured in this pass: the E region's three-instance quota is full, and phase 1 remains draft until the dedicated gate is verified.
+
+### Integrated phase 1 and 2, Bench C
+
+The integrated revision `4dec6012` is based on main `9d03811e`. The two
+capture-silent arms each offered 2,000 events/s for 20 minutes, after a
+one-minute warm-up and verified reset of the same 103-project, 106,945,000-row
+seed. Bench C has three workers constrained to 2 vCPU and 2 GiB each, a separate
+PostgreSQL server, and project-affine ingress. Colocated uses default roles
+on all three workers; dedicated uses two capture/query workers and a third
+jobs-only worker. Each runner has four unit slots.
+
+| Measurement | Colocated | Dedicated |
+| --- | ---: | ---: |
+| Capture by cutoff (2,400,000 offered) | 99.995375% | 99.995375% |
+| Loaded active event files, minute 0 → 10 → 20 | 684 → 1,951 → 1,486 | 616 → 882 → 1,562 |
+| Last 10 min loaded slope / delta | −85.25/min / −465 | +61.62/min / +680 |
+| Last 10 min all-catalog slope / delta | −109.22/min / −718 | +32.83/min / +382 |
+| Direct / native completions | 1,303 / 4 | 1,329 / 3 |
+| Direct unit p95 | 4.596 s | 3.661 s |
+| Successful direct claim+commit | 2 statements, 0 renewals | 2 statements, 0 renewals |
+| Total PostgreSQL statements/s | 38.179 | 25.648 |
+| Trains (all 2 exchanges) / commit p95 | 248 / 442 ms | 171 / 666 ms |
+
+Both arms acknowledged every offered event after drain. The successful direct
+path retains the two-exchange budget; idle polling, retries and the native
+fallback add separate PostgreSQL work. One colocated native attempt renewed
+its lease. No sampled completed current-attempt direct upload ledger rows
+remained after commit. Superseded attempts retain their prefixes for cleanup.
+
+Colocated passed the specified final-ten-minute file-growth and capture gates.
+Dedicated matched capture and reduced PostgreSQL load but missed the file
+gate. Both runs grew their file inventories over the full 20 minutes, so even
+the colocated result is not proof of indefinitely stable file counts. The last
+ten minutes are also sensitive to batch eligibility and period closures.
+The dedicated file gate failed. Colocated remains the recommended default; dedicated runners are supported but require workload-specific sizing and validation.
+
+A single five-minute q2 run on colocated, after another verified reset and
+with 2,000 offered events/s, acknowledged 599,920 of 600,000 by cutoff
+(99.9867%) and all after drain. It returned 610/624 scheduled queries
+successfully (14 tenant admission limits); successful p50/p95 was 149/556 ms.
+One of three dashboards completed, in under two seconds. PostgreSQL averaged
+72.647 statements/s, and 318 direct units completed with no renewals.
+The shorter run is not a ten-minute file-growth gate.
+
+See the [configuration reference](../reference/configuration.md#hosted-background-job-roles) for the implemented operator settings.
 
 ## Decision in one paragraph
+
+The following sections describe the target design beyond the implemented scope above.
 
 The hosted worker keeps three duties: capture, publication trains and interactive queries. Everything else that reads or rewrites large amounts of data runs as **jobs**: compaction, imports, asynchronous exports, layout backfills and object cleanup. A job is the same `porcupine` binary started with a job subcommand. It claims one small, resumable unit from PostgreSQL, prepares its output without holding any project lock, and installs it with an optimistic commit: the existing project write fence is taken only once the data is ready, for a short validation of what changed and the catalog commit. Compaction works per **project and time period**, so data on S3 ends up in time-bounded, sorted, typed files, in the spirit of ClickHouse's MergeTree, Druid segments and Cassandra's time-window compaction, written in Go around DuckDB. Roles are optional: by default one process runs everything, which suits a small node; jobs can also run on separate runners started by any orchestrator.
 
@@ -36,7 +129,7 @@ A runner is stateless apart from a scratch directory. Any runner can take any un
 
 ## Data layout the jobs produce
 
-Files never cross a period boundary. Period size grows with age (tiers), so short windows prune to a few small files and long windows read few large ones.
+The target layout uses period-bounded files. Period size grows with age (tiers), so short windows prune to overlapping periods and long windows read fewer files. The table below describes the design target; the implementation details follow.
 
 | Level | Period | Produced by | Trigger | Typical cadence, active project |
 | --- | --- | --- | --- | --- |
@@ -54,6 +147,104 @@ Files never cross a period boundary. Period size grows with age (tiers), so shor
 - **Typed property columns**: compaction at L1 and above writes, next to the unchanged `properties` JSON, one typed column for each of the project's frequent keys (for example present in at least 1–5 % of events, at most 50–100 keys per project). Each column holds exactly what `properties->>'key'` returns. The owned query path (#251) maps that expression to the column for files that have it and falls back to JSON for files that do not; results are identical. This is layout, not pre-aggregation: every row keeps its value and every query stays possible.
 
 The period, level, sort key and typed-column map of each file are recorded with its catalog entry, so the worker's owned metadata can prune files and route property access without reading S3.
+
+### Phase 2 implementation
+
+The hosted direct compactor now plans event files against UTC period boundaries
+and their catalog time bounds. A week starts on Monday and stops at a native
+calendar-month boundary. Legacy files may span several periods; the writer
+splits their rows before writing and sorts each output by `(event, event_time)`.
+Heads retain their size-based compaction policy. The live train format and
+native fallback are unchanged. L1 considers a group of at least two train
+files when the group reaches 16 files, hits its byte or row limit, or the
+oldest file is 15 minutes old. L2 becomes eligible two hours after the UTC
+day closes. L3 and L4 become eligible at week and month close. Closed day
+and week groups below 8 MiB wait for the next tier.
+
+Once a period has a current-tier output, a new late group waits for seven
+pending files or 8 MiB. Older backlog and lower-tier outputs can still
+advance. A group with no pending inputs is not rewritten merely because
+it contains many current-tier files.
+
+Phase 2 provides the bounded preparation step called by both the legacy worker
+maintenance path and the leased job runner. A replacement may have several
+output files. The fence, upload ledger and snapshot transaction validate and
+install the entire replacement together, preserving the original DuckLake row
+and snapshot IDs. Adaptive publication and window-dependent query freshness
+are separate changes.
+
+The current Go writer retains its existing memory limits. Units contain at
+most 100,000 event rows and 32 MiB of compressed input; decoded data, Arrow
+buffers and staged output have separate limits. The writer uses ZSTD-1 and
+row groups of up to 100,000 rows. It keeps each period together within
+a 56 MiB estimated decoded event-output budget where possible. If a
+selected event unit exceeds the input memory limit before staging, the
+writer retries a smaller newest-input prefix and leaves the other inputs
+active for the next pass. This does not yet implement the proposed
+256 MiB monthly output target or streaming merge of large inputs. On the
+year-1 PostgreSQL catalog, the planner inventory aggregation executed in
+81 ms in an EXPLAIN diagnostic, down from 4.86 s when PostgreSQL repeatedly
+scanned partition metadata inside a nested loop.
+
+Each project-scoped rewrite counts property keys in its selected input rows.
+It materializes frequent keys as VARCHAR next to the unchanged JSON, with
+a default minimum share of 1% and a maximum of 50 keys per file. Resource
+and object-key limits can reduce that count. Columns may differ between files
+as the key distribution changes. The private file name records the period tier
+and ordered key list in catalog metadata. The compact writer also records UTC
+midnight per row; the owned engine can use it for UTC day truncation.
+
+The owned reader uses typed columns only for supported, unambiguous expressions
+and evaluates the original JSON expression for files without the column.
+When a compatible query truncates in UTC and both range endpoints are at
+UTC midnight, the owned reader can filter by the materialized day rather
+than the original occurrence time. A proven single-event equality can
+also exclude files with exact event-name bounds outside that value.
+Other SQL shapes and the DuckLake fallback continue to use JSON. The
+[public SQL contract](../reference/analytics.md#sql-stability) is unchanged.
+See [Parquet layout](parquet-layout.md#phase-2-compaction-work) for the physical
+format and remaining work.
+
+#### Measured phase 2 limits
+
+The product compactor rewrote all 100 M year-1 event rows in the OVH bench
+on 6 December 2026. The catalog retained the same logical counts. The
+event inventory went from 1,572 raw files to 1,610 compacted files; the
+existing bounded units did not consolidate the large monthly groups.
+Country was typed in all event files, but `plan` was present in only 117
+files covering 2.94% of rows. The decoded-output budget can drop otherwise
+frequent keys. It must not be mistaken for the configured key cap.
+
+The year job took 153 minutes and 7,909 CPU-s, including the existing
+heads compaction path, which stopped on its size bound. PostgreSQL recorded
+43,717 top-level statements and 186.6 seconds of execution. These are
+statement counts, not network round trips. The other seed projects took
+8.8 minutes; 148 original event files remained across the seed. All
+logical catalog counts matched.
+
+Reference daily page-view counts by plan, cold/warm seconds, same bench:
+
+| Window | Main `3f6ca22b` JSON | Product typed layout | Earlier typed-day diagnostic |
+| --- | ---: | ---: | ---: |
+| 7 d | 10.18 / 0.47 | 2.94 / 0.34 | 0.45 / 0.06 |
+| 30 d | 64.02 / 1.93 | 16.93 / 1.20 | 0.98 / 0.16 |
+| 365 d | failed / 27.03 | 188.69 / 14.01 | 5.02 / 1.10 |
+| All time | 488.97 / 21.49 | 190.97 / 12.39 | 5.04 / 0.93 |
+
+The diagnostic used only matching raw rows in a much smaller file set;
+it was not the product layout. The main cold annual query failed after
+468 seconds, so its warm attempt followed a partial cache fill. Successful
+result digests match. The fully materialized country trend took
+7.85/0.20 s on 30 days and 84.03/1.72 s on a year. The 30-day
+distinct-person query took 49.51/4.83 s and the funnel 29.62/3.31 s.
+Their annual queries failed in both conditions. In the matched live
+bench arms, capture-silent acknowledgment by cutoff was 99.51% on main
+and 99.81% on the candidate. At q2 it was 98.90% and 99.09%, with 621/624
+and 623/624 successful queries respectively. The candidate's successful
+query p50/p95 rose from 239/1,933 ms to 276/2,124 ms; all three dashboards
+completed under 2 s in both arms. The reference targets are not met. Larger streaming period units and better use of the typed
+key budget remain necessary before enabling this design as a performance
+improvement at year scale.
 
 ## Publication cadence
 
@@ -102,9 +293,8 @@ Budget per unit: one claim, a few renewals, one commit. No statement per event o
 
 ### Who enqueues
 
-- **L1 triggers** are known by the worker when a train commits: it already counts the files it adds per project and hour. The train's existing commit transaction inserts the `compact` unit when a threshold is crossed: zero extra round trips.
-- **Closures** (day, week, month) and cleanup come from one scheduler loop per instance, held by an advisory lock, once a minute, reading the worker-owned metadata and enqueuing what is due.
-- **Imports** enqueue their period units when the source manifest is sealed (#246). **Exports** enqueue when submitted.
+- **Compaction:** the implemented source-wide scheduler runs every 20 seconds under an advisory lock, using the existing publication hints, indexed deadlines and phase-2 period inventory. It alone enqueues units, including closures. The train commit does not touch the queue.
+- **Future jobs:** imports would enqueue when the source manifest is sealed, exports on submission, and cleanup from a scheduler. Those kinds have not moved to this queue.
 
 ### Optimistic commit: lock only when the data is ready
 
@@ -131,6 +321,58 @@ To avoid wasted rewrites, compaction and backfill may still take an advisory **p
 
 ### Imports as jobs
 
+**Implementation status:** the hosted import runner can now prepare a bounded source-order chunk without taking the project write fence. Both the original writer and the direct writer use the same historical reducer. The direct writer reserves candidate IDs in one sequence query and prepares sorted, ZSTD Parquet files by calendar month, with the existing catalog statistics. It also prepares the import cursor and historical identity changes against the pinned snapshot.
+
+The final commit reconciles pending proofs, rechecks the job revision and execution authority, and requires the prepared logical effect high water mark to remain current. It can rebase across a bounded, verified sequence of direct compaction commits when the layout is unchanged and all whole-file delete targets remain active. Positional deletes and unmarked snapshots still require preparation retry. Preparation registers its immutable output keys in the upload ledger before the first PUT, without holding the project write fence. The final catalog transaction claims the uploaded keys and commits the canonical files, identity changes, and proof together. A conflict leaves the durable source cursor unchanged. Cleanup reclaims the expired attempt through the ledger. Unsupported catalog layouts use the original import writer. Project deletion drains preparation through the hosted activity ticket.
+
+New hosted jobs freeze a version-2 source-range policy with ceilings of 100,000 rows, 64 MiB decoded input, 384 MiB retained state, 4,096 identity rows, 8,192 explicit identity IDs, 64 event months, and a separate 5 MiB packed receipt-row budget. Typical source-bound digest UUIDs limit a range to about 61,000 rows. Existing jobs retain their original processing policy. The reader verifies immutable source blocks before parsing, and the reducer keeps source order. Accepted events are grouped by UTC month and sorted by occurrence time and ID. The encoder stages private scratch files, uses two bounded workers and the compaction ZSTD and row-group options, and splits oversized outputs. Global heads are separately sorted by UUID. A single reservation, identity reduction, deduplication pass and catalog commit cover the source range. The compact v2 proof retains exact row outcomes and is stored within the existing 8 MiB PostgreSQL evidence ceiling. Legacy proof bytes and fingerprints are unchanged.
+
+The acceptance boundary is deliberately not independently committable by period. UUID ownership is project-wide, including deleted events. A later source row can depend on an earlier row in another period, and a duplicate may only acquire a UUID when the first candidate is accepted. Reordering by period could also expose a non-prefix of accepted source after cancellation. Physical period files therefore install together with the same cursor and proof. Receipt checks remain global and exact. For an initially empty stream the runner maintains a bounded temporary SQLite index keyed by stream and logical high water mark. An intervening logical write, index failure or project change discards the index and falls back to DuckLake. Per-file identifier filters and validating a logical write by its exact changed identifiers and identity heads remain unimplemented; the current writer retries the range on any logical advancement. The preparation deadline is separate from the 30 s fenced phase.
+
+The `porcupine_hosted_import_fence_hold_seconds` histogram measures the final held phase per chunk through proof publication. The `porcupine_hosted_import_receipt_cache_chunks_total` counter distinguishes the exact temporary index from native receipt lookup.
+
+**Pass 1 bench F result, 6 December 2026:** main `3f6ca22` and candidate `c83570f` each received the same 30 M-row heavy-2 source through the product CLI. Both runs slowed substantially and were cancelled after one hour of sealed processing. Neither completed the dataset. Each arm included a fixed five-minute window of live capture at 1,000 events/s on the 103-project seed. There was one measurement per configuration; the bench was restored afterward.
+
+| Metric | Main | Candidate |
+| --- | ---: | ---: |
+| Rows accepted at one hour | 2,008,192 | 1,881,920 |
+| Observed accepted events/s after seal | 557.7 | 522.6 |
+| CLI source upload and preflight | 1,214 s | 1,686 s |
+| PostgreSQL statements during processing, approximate | 126,384 | 171,953 |
+| Average worker CPU during processing | 0.270 cores | 0.316 cores |
+| Peak sampled worker RSS | 841 MiB | 747 MiB |
+| Import project advisory lock occupied, 1 Hz samples | 99.889% | 32.380% |
+| Capture acknowledged by cutoff | 299,770 / 300,000 (99.923%) | 299,402 / 300,000 (99.801%) |
+| Live projects visible after 45 s drain | 4 / 100 | 69 / 100 |
+
+The candidate recorded 298 final fence holds with mean 0.617 s, p95 at most 1 s, and p99 at most 2.5 s. Main has no comparable exact per-chunk histogram. The common one-second advisory-lock samples estimate occupancy, not individual hold times; reacquisitions on the same backend can appear continuous. The candidate used its exact receipt index for 418 measured chunks.
+
+The shorter fence improves live visibility, but throughput fell 6.3%, PostgreSQL statements rose 36.1%, and the capture cutoff rate fell 0.123 percentage points. The 90 M / 30-minute target and capture-isolation target were not met. Neither censored run supports a reliable 30 M or 90 M completion-time extrapolation. The raw comparison, harness, and timing evidence are in the external artifacts directory `artifacts/import-jobs-2026-12-05/REPORT.md`.
+
+**Pass 2 profile (bench F):** one freshly initialized 8,192-row range on the pass-1 candidate took 2.958 s, including 715 ms to read/parse source, 30 ms to canonicalize, 35 ms to look up receipts, 116 ms to load/reduce/project identity, 5 ms to reserve IDs, 158 ms to encode, 903 ms for object uploads, 372 ms to validate/install the catalog and 190 ms for remaining commit/publication. The traced interval counted 198 PostgreSQL statements (24,170 per million rows when normalized to this single small range). The profile ran without live load and does not characterize a mature catalog. The bench was restored after the profile. Raw trace and methodology are in `artifacts/import-jobs-2026-12-05/pass2/PROFILE.md`.
+
+**Pass 2 bench F result:** the candidate `1909325` (rebased onto v0.35.0 `a1ed8a3`) processed the same 30 M-row input on the same worker and restored seed. It was cancelled at the same one-hour sealed cutoff. The earlier main and pass 1 candidate ran on v0.33.1; no new v0.35.0 main control was measured, so changes in main also contribute to the comparison.
+
+| Metric | Pass 1 main | Pass 1 candidate | Pass 2 candidate |
+| --- | ---: | ---: | ---: |
+| Rows accepted at sealed one-hour cutoff | 2,008,192 | 1,881,920 | 11,200,000 |
+| Observed accepted/s after seal | 557.7 | 522.6 | 3,109.9 |
+| Observed accepted/s including source upload | 417.1 | 355.9 | 2,111.7 |
+| CLI source upload/preflight (s) | 1,214 | 1,686 | 1,702 |
+| PG statements per million accepted, sealed interval (approximate) | 62,934 | 91,371 | 14,194 |
+| Worker mean CPU cores | 0.27 | 0.32 | 0.88 |
+| Sampled worker peak RSS (MiB) | 841 | 747 | 934 |
+| Worker cgroup peak (MiB) | 882 | 795 | 1,838 |
+| Import project advisory lock occupancy (1 Hz) | 99.89% | 32.38% | 36.82% |
+| Exact final-phase fence mean, p50/p95/p99 bucket bounds (s) | unavailable | 0.62, ≤1/1/2.5 | 1.18, ≤2.5/2.5/2.5 |
+| Capture acknowledged by cutoff | 99.923% | 99.801% | 99.911% |
+| Capture 503 responses | 130 | 85 | 5 |
+| Live projects visible after drain | 4/100 | 69/100 | 73/100 |
+
+The pass 2 rate was 5.58 times the measured main rate and 5.95 times pass 1, but the final ten minutes slowed to 1,330 accepted/s. The 10× review threshold and 50,000/s target both failed. Capture met 99.9%, but was 0.012 percentage points below old main. PG statements include concurrent capture and background activity. The capture window covered 300 seconds at 1,000 offered events/s on other projects; it does not establish throughput with live writes to the same import project. No arm completed all 30 M rows. The censored runs cannot support an exact completion-time forecast or a full-source parity comparison. The new mixed-period parity/recovery and format/overlap integration tests passed on the real shared PG/S3 CI suite. Evidence and raw counts are in `artifacts/import-jobs-2026-12-05/pass2/BENCHMARK.md` and `comparison.json`.
+
+**Target protocol (not all implemented):**
+
 The durable import design (#246) keeps its caller contract, source blocks on S3, sealed manifest and job state. Only processing changes:
 
 1. **Fetch and classify** source blocks into per-period buckets on the runner's scratch disk, deduplicating within the import.
@@ -141,7 +383,7 @@ The durable import design (#246) keeps its caller contract, source blocks on S3,
 
 #246 rejected client-generated Parquet because clients would make canonicalization and identity decisions. That reasoning holds: here the files are written by trusted server code that applies the same canonicalization, deduplication and identity rules, only in bulk.
 
-Expected bound: preparation CPU and the 30 MB/s upload link. Compacted output is a few tens of bytes per event, so one d2-4 runner could reach tens to hundreds of thousands of events per second, and several runners can import different periods in parallel. Proposed acceptance: 90 M events in under 30 minutes on two runners.
+Expected bound: preparation CPU and the 30 MB/s upload link. Compacted output is a few tens of bytes per event, so one d2-4 runner could reach tens to hundreds of thousands of events per second, and several runners can import different periods in parallel. Acceptance target: 90 M events in under 30 minutes on the bench worker, with capture at 1,000 events/s unaffected.
 
 ### Exports as jobs
 
@@ -181,14 +423,34 @@ porcupine job run --kinds compact --until-idle # one-shot runner: claims units, 
 
 The queue contract (unit kinds, lease semantics, commit rules, backlog metrics) is documented so any of these can replace the built-in colocated runner, following [control-plane contracts](control-plane-contracts.md): no hosted-only hook, and the built-in runner can be disabled per node by leaving `jobs` out of its roles.
 
+## Autoscaling signals
+
+This section proposes autoscaling signals and policies for the future role-based architecture. The role-specific metric contract and autoscaling controls are not part of the released service. Porcupine would publish load per role, while an external orchestrator (Kubernetes with KEDA, Porcupine's commercial control plane, or a script) would add or remove capacity. Each rule would have an operator-set minimum, maximum, cooldown between changes, and cost ceiling.
+
+| Role | Scale out when | Scale in when | Notes |
+| --- | --- | --- | --- |
+| Capture | Train duration above half its interval, buffer above 60 % for 5 minutes, or capture 503s | CPU below 30 % and short trains for 30 minutes | A durable worker drains its journal before it stops. Keep at least one worker, two for availability. |
+| Queries | Admission wait p95 above target, `worker_limited` refusals, or latency p95 above objective | Slots mostly idle for a long period | A new worker starts with cold caches; with cache-affinity routing, add capacity before it is needed. |
+| Compaction | Compaction debt grows: files created faster than retired for 10 minutes, or the oldest pending unit is too old | Empty queue: scale to zero | Deferrable during peaks, but debt above a threshold slows queries and forces scale-out. |
+| Import | Pending source bytes and estimated completion time above the job's target | No running import: zero | Period units run in parallel, so one large import can use several runners. |
+| Export | Pending exports and the age of the oldest against their promised delivery | Zero | Never takes interactive query slots. |
+
+**Compaction debt** is the main signal for compaction: per project, the files and bytes still below their target level. The runner count follows Little's law: needed runners ≈ arriving units per minute × mean unit duration ÷ units a runner processes concurrently. Porcupine would publish the debt, the arrival and completion rates, and a recommended runner count per job kind through metrics and the operator API.
+
+**PostgreSQL does not scale out.** The recommendation is capped so that the added runners and trains stay within the PostgreSQL budget above; adding runners must never overload the catalog.
+
+**Priority when everything is busy**: capture, then interactive queries, then imports and exports, then compaction, as long as compaction debt stays below the threshold that degrades queries.
+
+Phase 1 proposes pending units per kind, the age of the oldest unit, and active files per project. Later work would add debt in bytes, arrival and completion rates, and the recommended count. The planned K3s experiment would test KEDA scaling compaction runners on these signals.
+
 ## PostgreSQL budget
 
 | Path | Exchanges |
 | --- | --- |
 | Capture request | 0 (unchanged) |
-| Train | 2 (unchanged); enqueuing L1 rides on the second |
-| Job unit | 1 claim + 1 renewal per 15 s + 1 commit (+ 1 period claim for rewrites) |
-| Scheduler | 1 per minute per instance |
+| Train | 2 (unchanged); no queue access |
+| Direct compaction unit | 1 combined claim/period reservation + 1 renewal per 15 s if needed + 1 optimistic commit; native fallback and retries cost more |
+| Compaction scheduler | 1 call per worker per 20 s tick; source-wide lock and deadline prevent duplicate planning |
 | Query | 0 on the owned path (unchanged) |
 
 ## Query side this layout enables
@@ -214,5 +476,6 @@ The queue contract (unit kinds, lease semantics, commit rules, backlog metrics) 
 3. Thresholds: L1 trigger, small-project merge size, period sizes for very large projects (split a month by event range?).
 4. Colocated runner on a single node: is a lower-priority child process with back-off enough to keep capture at ≥ 99.9 %?
 7. External orchestration: which integration to document first (Kubernetes with KEDA, one-shot jobs, systemd), and which backlog metric drives scaling.
+8. Autoscaling thresholds: values for the scale-out and scale-in rules above, measured on the multi-worker bench.
 5. Deletion and mutation requests: rewrite the affected periods as `backfill` units, or keep DuckDB's delete files until the next period merge.
 6. Standalone mode: keep compaction in-process with the same unit code, or keep its current SQLite-era path.

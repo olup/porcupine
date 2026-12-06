@@ -21,6 +21,9 @@ func ValidateConfig(c Config) error {
 
 // validateConfig resolves local database paths for startup as it checks them.
 func validateConfig(c *Config) error {
+	if err := c.validateRoles(); err != nil {
+		return err
+	}
 	if c.Auth != nil {
 		if c.Auth.Mode != "builtin" && c.Auth.Mode != "external" {
 			return errors.New("auth.mode must be builtin or external")
@@ -38,6 +41,9 @@ func validateConfig(c *Config) error {
 		} else if c.Auth.PublicURL != "" || c.Auth.External.Issuer != "" {
 			return errors.New("external settings require auth.mode external")
 		}
+	}
+	if c.Profile == ProfileHosted && !c.Roles.Has(RoleCapture) && c.AcceptanceMode == "" {
+		c.AcceptanceMode = AcceptanceModeBuffered
 	}
 	if err := validateDeploymentProfile(*c); err != nil {
 		return err

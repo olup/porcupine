@@ -63,6 +63,7 @@ Native resource settings are deployment controls. The configuration file uses `d
 | `PORCUPINE_DUCKLAKE_QUERY_PARQUET_CACHE_MB` | Hosted only | 2,048 MiB per worker | 0 through 65,536 MiB on [disposable scratch storage](shared-deployment.md#hosted-query-caches) |
 | `PORCUPINE_DUCKLAKE_MAINTENANCE_INTERVAL` | 2 seconds | [Hosted maintenance](ducklake-cleanup.md#hosted-profile) | 1 second through 24 hours |
 | `PORCUPINE_ACCEPTANCE_FLUSH_INTERVAL` | Hosted only | 30 seconds durable, 2 seconds buffered | 1 through 30 seconds |
+| `PORCUPINE_ACCEPTANCE_ADAPTIVE_FLUSH` | Hosted durable direct writer only | false | true or false |
 | `PORCUPINE_HOSTED_FLUSH_CONCURRENCY` | Hosted only | 8 per worker | 1 through 16 |
 
 These ranges validate configuration; they are not safe combined sizing recommendations. Keep the total engine budgets below the host's available memory with room for other allocations.

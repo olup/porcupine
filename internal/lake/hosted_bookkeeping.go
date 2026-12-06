@@ -173,19 +173,16 @@ func encodeHostedBookkeepingChange(fence ProjectWriteFence, state hostedStreamSt
 		if err := ValidateNativeCommitEvidence(*proof); err != nil {
 			return "", err
 		}
-		raw, err := json.Marshal(proof)
+		version, raw, err := encodeNativeCommitProof(*proof)
 		if err != nil {
 			return "", err
-		}
-		if len(raw) > maxNativeProofBytes {
-			return "", errors.New("native proof exceeds bound")
 		}
 		total := proof.Totals[0]
 		// The guarded snapshot trigger reads the operation delta without
 		// decoding the retained proof body or touching cumulative usage.
 		change.CompactionRows = max(proof.AcceptedLive, proof.AcceptedImport)
 		change.Proof = &hostedBookkeepingProof{
-			Version: nativeProofVersion, Operation: proof.OperationID, InputFingerprint: proof.InputFingerprint,
+			Version: version, Operation: proof.OperationID, InputFingerprint: proof.InputFingerprint,
 			ProofFingerprint: proof.ProofFingerprint, Kind: proof.Kind, Evidence: string(raw), Tenant: proof.TenantID,
 			Day: total.Day, Live: total.Live, Imported: total.Import,
 		}

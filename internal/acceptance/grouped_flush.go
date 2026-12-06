@@ -18,6 +18,9 @@ type FlushGroupConfig struct {
 	Writer      FlushGroupFunc
 	MaxBytes    int64
 	MaxDuration time.Duration
+	// AdaptiveCPUTime enables adaptive timer departures. It returns cumulative
+	// process CPU time and the worker's CPU capacity (logical cores).
+	AdaptiveCPUTime func() (time.Duration, int)
 	// OnDeparture may wake background work once per group outside shutdown.
 	// It must not block.
 	OnDeparture func()
@@ -39,20 +42,72 @@ type groupedFlushCandidate struct {
 }
 
 const (
-	groupTimer    = "timer"
-	groupPressure = "pressure"
-	groupBytes    = "bytes"
-	groupDrain    = "drain"
+	groupTimer               = "timer"
+	groupPressure            = "pressure"
+	groupBytes               = "bytes"
+	groupDrain               = "drain"
+	minAdaptiveFlushInterval = 5 * time.Second
 )
 
 type groupedSchedule struct {
 	cutoff, nextTick time.Time
 	generation       uint64
 	more             bool
+	interval         time.Duration
+	sampledAt        time.Time
+	cpuTime          time.Duration
+	cycleStarted     time.Time
+	recentCycle      time.Duration
+}
+
+func (b *Buffer) resetGroupTimer(now time.Time, s *groupedSchedule) {
+	s.interval = b.config.FlushInterval
+	if sample := b.config.FlushGroup.AdaptiveCPUTime; sample != nil && s.interval > minAdaptiveFlushInterval {
+		s.interval = minAdaptiveFlushInterval
+		s.cpuTime, _ = sample()
+		s.sampledAt = now
+	}
+	s.nextTick = now.Add(s.interval)
+}
+
+// A short departure commits more frequently only if both capture load and
+// total process CPU usage leave headroom. A slow preceding train also keeps
+// the longer cadence: do not run trains continuously just because CPU is idle
+// while waiting on object storage.
+func (b *Buffer) adaptiveGroupTimerDue(now time.Time, s *groupedSchedule) bool {
+	if now.Before(s.nextTick) {
+		return false
+	}
+	config := b.config.FlushGroup
+	if config.AdaptiveCPUTime == nil || s.interval >= b.config.FlushInterval {
+		return true
+	}
+	cpu, cores := config.AdaptiveCPUTime()
+	wall := now.Sub(s.sampledAt)
+	// Use current charged occupancy, not a train's completed output size. A
+	// full interval of capture at this rate should produce reasonably sized
+	// trains; do not turn sustained input into many small files.
+	small := b.bytes < max(1, min(b.config.MaxBytes, config.MaxBytes)/20) &&
+		b.events < max(1, b.config.MaxEvents/20)
+	spareCPU := s.cpuTime > 0 && cpu >= s.cpuTime && cores > 0 &&
+		wall > 0 && float64(cpu-s.cpuTime) < float64(wall)*float64(cores)*0.5
+	if b.events == 0 || small && spareCPU && s.recentCycle < minAdaptiveFlushInterval {
+		return true
+	}
+	// Extend this timer once, keeping its original phase. Pressure and
+	// byte-tail departures can still happen before the extended tick.
+	s.nextTick = s.nextTick.Add(b.config.FlushInterval - s.interval)
+	s.interval = b.config.FlushInterval
+	return !now.Before(s.nextTick)
 }
 
 func (b *Buffer) scheduleGrouped(now time.Time, s *groupedSchedule, wait *time.Duration) {
 	config := *b.config.FlushGroup
+	adaptive := config.AdaptiveCPUTime != nil && b.config.FlushInterval > minAdaptiveFlushInterval
+	if adaptive && b.groupRunning == 0 && !s.cycleStarted.IsZero() {
+		s.recentCycle = now.Sub(s.cycleStarted)
+		s.cycleStarted = time.Time{}
+	}
 	// Each group uses one slot. Other slots remain available to oversized
 	// requests and recovery that needs a standalone flush.
 	slots := b.config.MaxFlushes - b.running + max(0, b.groupRunning-1)
@@ -60,7 +115,6 @@ func (b *Buffer) scheduleGrouped(now time.Time, s *groupedSchedule, wait *time.D
 		return
 	}
 	canGroup := b.groupRunning == 0
-	interval := b.config.FlushInterval
 	// Leave room for requests arriving while the next group is in flight.
 	workerPressure := b.events >= b.config.MaxEvents-b.config.MaxEvents/10 ||
 		b.bytes >= b.config.MaxBytes-b.config.MaxBytes/10
@@ -68,7 +122,7 @@ func (b *Buffer) scheduleGrouped(now time.Time, s *groupedSchedule, wait *time.D
 	switch {
 	case b.draining:
 		trigger = groupDrain
-	case canGroup && !now.Before(s.nextTick):
+	case canGroup && b.adaptiveGroupTimerDue(now, s):
 		trigger = groupTimer
 	case canGroup && s.more:
 		trigger = groupBytes
@@ -135,8 +189,9 @@ func (b *Buffer) scheduleGrouped(now time.Time, s *groupedSchedule, wait *time.D
 	}
 
 	var group []FlushBatch
+	var seals []pendingSeal
 	waitingForSlot := false
-	departure := FlushDeparture{Trigger: trigger, Closure: "time", Interval: interval}
+	departure := FlushDeparture{Trigger: trigger, Closure: "time", Interval: s.interval}
 	for _, c := range candidates {
 		if b.ctx.Err() != nil {
 			return
@@ -158,13 +213,17 @@ func (b *Buffer) scheduleGrouped(now time.Time, s *groupedSchedule, wait *time.D
 			departure.LeftBehind++
 			continue
 		}
-		if !b.makeReady(c.project, p, wait) {
-			continue
+		var batch *FlushBatch
+		if len(p.ready) > 0 {
+			batch = p.ready[0]
+		} else {
+			seal := b.prepareSeal(c.project, p)
+			seals = append(seals, seal)
+			batch = seal.batch
 		}
 		if len(group) == 0 {
 			slots--
 		}
-		batch := p.ready[0]
 		group = append(group, *batch)
 		departure.Bytes += batch.bytes
 		departure.Events += len(batch.Events)
@@ -173,15 +232,38 @@ func (b *Buffer) scheduleGrouped(now time.Time, s *groupedSchedule, wait *time.D
 		}
 	}
 	if trigger == groupTimer && !waitingForSlot {
-		// Keep the original phase after a pressure departure or a slow cycle.
-		s.nextTick = s.nextTick.Add((now.Sub(s.nextTick)/interval + 1) * interval)
+		if adaptive {
+			if b.events == 0 {
+				s.recentCycle = 0
+			}
+			b.resetGroupTimer(now, s)
+		} else {
+			// Keep the original phase after a pressure departure or a slow cycle.
+			s.nextTick = s.nextTick.Add((now.Sub(s.nextTick)/s.interval + 1) * s.interval)
+		}
 	}
 	if canGroup && !waitingForSlot {
 		s.more = departure.LeftBehind > 0
 	}
 	if len(group) > 0 && b.ctx.Err() == nil {
+		// A single durable commit seals the newly selected members before any
+		// of them leave the pending queue or reach the grouped writer.
+		if err := b.sealPending(seals); err != nil {
+			for _, seal := range seals {
+				p := b.projects[seal.batch.ProjectID]
+				b.retryJournal(p, "seal")
+				*wait = min(*wait, p.retryDelay)
+			}
+			return
+		}
+		if b.ctx.Err() != nil {
+			return
+		}
 		if s.more {
 			departure.Closure = groupBytes
+		}
+		if adaptive {
+			s.cycleStarted = now
 		}
 		slices.SortFunc(group, func(a, b FlushBatch) int { return strings.Compare(a.ProjectID, b.ProjectID) })
 		b.startGrouped(group, s.generation, departure)

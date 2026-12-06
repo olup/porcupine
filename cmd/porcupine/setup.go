@@ -11,10 +11,12 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/olup/porcupine/internal/porcupine"
 	"github.com/olup/porcupine/internal/workermemory"
@@ -68,8 +70,13 @@ func run(args []string, input io.Reader, output io.Writer) error {
 	}
 	check := len(command) == 2 && command[0] == "config" && command[1] == "check"
 	restore := len(command) == 1 && command[0] == "restore-native-backup"
-	if len(command) != 0 && !check && !restore {
-		return errors.New("usage: porcupine [--config FILE] [--version|init|config check|config install|restore-native-backup]")
+	var jobs jobCommand
+	if !check && !restore {
+		var err error
+		jobs, err = parseJobCommand(command)
+		if err != nil {
+			return err
+		}
 	}
 	s, err := loadSettings(path, explicit)
 	if err != nil {
@@ -100,6 +107,20 @@ func run(args []string, input io.Reader, output io.Writer) error {
 	if err != nil {
 		return err
 	}
+	roles, kinds, concurrency, jobMemoryMB, err := s.jobConfig()
+	if err != nil {
+		return err
+	}
+	if jobs.roles != "" {
+		roles, err = porcupine.ParseRoles(jobs.roles)
+		if err != nil {
+			return err
+		}
+	}
+	if jobs.kinds != "" {
+		kinds = parseJobKinds(jobs.kinds)
+	}
+	config.Roles, config.JobKinds, config.JobConcurrency = roles, kinds, concurrency
 	if err := validateServerConfig(addr, config); err != nil {
 		return err
 	}
@@ -116,6 +137,10 @@ func run(args []string, input io.Reader, output io.Writer) error {
 			"PORCUPINE_QUERY_MAX_CONCURRENT": "2", "PORCUPINE_QUERY_TIMEOUT_MS": "5000", "PORCUPINE_QUERY_MAX_ROWS": "1000", "PORCUPINE_QUERY_MAX_RESULT_BYTES": "1048576",
 			"PORCUPINE_DUCKLAKE_DIR": config.DuckLake.Directory,
 		}
+		defaults["PORCUPINE_ROLES"] = roles.String()
+		defaults["PORCUPINE_JOB_KINDS"] = "compact"
+		defaults["PORCUPINE_JOB_CONCURRENCY"] = strconv.Itoa(concurrency)
+		defaults["PORCUPINE_JOB_MEMORY_MB"] = strconv.Itoa(jobMemoryMB)
 		defaults["PORCUPINE_METRICS_ENABLED"] = strconv.FormatBool(config.MetricsEnabled)
 		if config.MetricsEnabled {
 			defaults["PORCUPINE_METRICS_LISTEN"] = metricsAddr
@@ -144,7 +169,26 @@ func run(args []string, input io.Reader, output io.Writer) error {
 		previous := debug.SetMemoryLimit(min(debug.SetMemoryLimit(-1), workermemory.Detect().GoBytes()))
 		defer debug.SetMemoryLimit(previous)
 	}
-	return serve(config, addr, metricsAddr)
+	if config.Roles == porcupine.RoleJobs {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if jobs.childMemoryMB > 0 {
+			// The child never opens a parent's local scratch or journal.
+			engineMB := config.DuckLake.MemoryLimitMB
+			if engineMB == 0 {
+				engineMB = 256
+			}
+			config.DuckLake.MemoryLimitMB = min(engineMB, max(64, jobs.childMemoryMB/3))
+			return childJobRunner(ctx, config, jobs.childMemoryMB)
+		}
+		return runJobs(ctx, config, jobs.untilIdle, nil)
+	}
+	var child *childJobs
+	if config.Profile == porcupine.ProfileHosted && config.Roles.Has(porcupine.RoleJobs) {
+		child = &childJobs{configPath: path, explicitConfig: explicit, memoryMB: jobMemoryMB}
+		config.Roles &^= porcupine.RoleJobs
+	}
+	return serve(config, addr, metricsAddr, child)
 }
 
 func validateServerConfig(addr string, config porcupine.Config) error {

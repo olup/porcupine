@@ -90,7 +90,7 @@ func TestDuckLakeS3SharedPostgresHostedHistoryCleanupKeepsRestoreFloor(t *testin
 		MaintenanceInterval: 24 * time.Hour, SnapshotRetention: time.Second, CleanupInterval: time.Second, CleanupGrace: 3 * time.Second,
 		RestoreWindow: time.Second, RestoreMaxReaderTime: time.Second, RestoreSafetyMargin: time.Second}
 	var floor atomic.Pointer[time.Time]
-	config := Config{Profile: ProfileHosted, AcceptanceMode: AcceptanceModeBuffered, BootstrapToken: adminToken,
+	config := Config{Roles: RoleCapture | RoleQuery, Profile: ProfileHosted, AcceptanceMode: AcceptanceModeBuffered, BootstrapToken: adminToken,
 		Shared: &SharedConfig{DatabaseURL: dsn}, DuckLake: &lake,
 		HostedRecoveryFloor: func(context.Context) (time.Time, error) {
 			if at := floor.Load(); at != nil {

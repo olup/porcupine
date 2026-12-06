@@ -1,6 +1,6 @@
 # Host Porcupine
 
-Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.33.1). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
+Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.38.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
 
 <a id="choose-a-storage-mode"></a>
 
@@ -8,7 +8,7 @@ Start a new instance with the [quickstart](../README.md#quickstart) and install 
 
 - For a laptop, start with the [local quickstart](../README.md#local-setup).
 - For a standalone VM, configure [HTTPS and persistent storage](#one-vm). To store analytical files in S3, start with the [S3 profile](#one-vm-with-analytical-s3).
-- For replaceable workers behind an ingress, follow the [hosted setup and recovery runbook](reference/shared-deployment.md#configuration).
+- For replaceable workers behind an ingress, follow the [hosted setup and recovery runbook](reference/shared-deployment.md#configuration) and [compaction runner sizing](reference/shared-deployment.md#place-and-size-compaction-runners).
 
 See [storage and acknowledgment by profile](storage.md#deployment-profiles) and [offline image loading](reference/hosting-options.md#load-an-image-without-registry-access).
 
@@ -63,6 +63,94 @@ Review [persistent storage and memory settings](reference/hosting-options.md#per
 ## Upgrade
 
 Follow the steps for your installed version.
+
+### Upgrade from v0.37.0
+
+Hosted compaction now runs as leased background jobs. The default hosted deployment keeps capture and queries in the serving process and starts a supervised compaction child. Imports, exports and history cleanup retain their existing execution paths. Review the [role settings](reference/configuration.md#hosted-background-job-roles) and [runner placement and sizing](reference/shared-deployment.md#place-and-size-compaction-runners) before splitting the fleet. No role changes are required for an existing deployment.
+
+Hosted startup advances the PostgreSQL control schema from 40 to 45 and the PostgreSQL native registry from 16 to 23:
+
+| Schema | Migration | Change |
+| --- | --- | --- |
+| Control | 41 | Durable job units, leases, deletion fence and worker role registration |
+| Control | 42 | Atomic compaction claim and upload reservation |
+| Control | 43 | Refresh the queued group at the claim snapshot |
+| Control | 44 | Record bounded native fallback reasons |
+| Control | 45 | Claim period-bounded compaction groups |
+| Native registry | 17 | Job scheduler and initial enqueue functions |
+| Native registry | 18 | Attempt-specific upload ledger ownership and prefixes |
+| Native registry | 19 | Atomic direct multi-file commit and job completion |
+| Native registry | 20 | Independent scheduler, replacing publication-triggered enqueueing |
+| Native registry | 21 | Faster scheduling of eligible idle projects |
+| Native registry | 22 | Restore the sixteen-file threshold and prioritize eligible direct groups over native continuations |
+| Native registry | 23 | Period-aware scheduler and absolute promotion deadlines |
+
+Standalone SQLite control, journal and native registry schemas, hosted worker journals, and the public SQL contract are unchanged. Standalone instances retain in-process maintenance and can restart on the new image.
+
+Use a fleet-wide stop and restart. Do not mix versions: v0.37.0 refuses the newer PostgreSQL schemas and must not run its old compaction loop alongside the new jobs queue.
+
+1. Pause producers and other mutations, including new import and export submissions. Wait for expected events to become queryable, remove all workers from ingress, and drain them. Verify delivery and resolve any drain or recovery errors. Record unfinished import and export progress. [Drain a worker](reference/shared-deployment.md#drain-a-worker)
+2. Stop every v0.37.0 process. Take a complete pre-upgrade recovery point covering PostgreSQL control and DuckLake metadata, the referenced S3 objects (including job sources and results), and the persistent journals of all durable capture workers. Keep the v0.37.0 image and private configuration, including credentials and keys. [Hosted recovery](reference/shared-deployment.md#recovery-and-retention)
+3. Run `porcupine config check` with the new image and start one v0.38.0 worker using the existing storage and its original durable journal volume. Wait for readiness. In the hosted database, confirm that `SELECT value FROM metadata WHERE key='schema_version';` returns 45 and `SELECT version FROM pc_native_registry_version WHERE id=1;` returns 23. Start the remaining workers on v0.38.0 with their original journals. Include the default colocated jobs role unless a dedicated pool has been sized and verified for the workload.
+4. Update the CLI. Verify ingestion, SQL visibility on every capture/query worker, progress of unfinished imports and exports, and compaction queue and file trends with `porcupine get-job-backlog`. Resume traffic only after the delivery and recovery checks pass. [Verify delivery](reference/instance-status.md#verify-delivery-before-routing-traffic) · [Job backlog](reference/instance-status.md#hosted-job-backlog)
+
+To return to v0.37.0 in hosted mode, pause producers and mutations, drain the capture workers, stop the entire v0.38.0 fleet including dedicated runners and colocated children, and preserve the newer recovery state for reconciliation. Restore the complete pre-upgrade recovery point, including PostgreSQL, the referenced S3 object versions and matching copies of all durable worker journals. Restart using the retained v0.37.0 image and configuration; do not downgrade either schema in place. Reconcile writes, imports, exports, credential revocations, deletions and other mutations after the recovery point before restoring traffic. A database restore alone does not restore journals or object versions, and committed work after the recovery point is not automatically recovered. [Restore PostgreSQL and S3 together](reference/shared-deployment.md#restore-postgresql-and-s3-together)
+
+### Upgrade from v0.36.0
+
+Hosted startup applies PostgreSQL native registry migration 16. It extends the upload ledger to track prepared import files before the worker takes the project write fence. For new hosted jobs on supported unencrypted direct-writer layouts, the importer prepares larger contiguous source ranges as sorted monthly Parquet files on disposable local scratch storage. It retains a versioned compact proof of the original row outcomes and commits all physical outputs of a range together. Allow space for up to 1 GiB of staged Parquet per preparation under the private DuckLake scratch directory, in addition to existing cache and spill requirements. [Import processing and recovery](imports.md#resume-after-interruption)
+
+The control schemas, standalone SQLite schemas, worker journal format, and public SQL contract are unchanged. Restart standalone instances on the new image. Existing hosted jobs keep their original processing policy, registered source blocks, manifest, and durable cursor. They do not need to be reuploaded or resubmitted. New hosted jobs use the larger bounded range policy.
+
+Compaction now writes period-bounded, typed-property files as it rewrites existing data; older files stay readable and are rewritten gradually. Set `ducklake.typed_property_max_columns: 0` to stop adding typed columns.
+
+Use a fleet-wide stop and restart rather than a rolling upgrade. Older binaries refuse registry schema 16.
+
+1. Pause producers and other mutations. Stop submitting new imports. Wait for expected events to become queryable, then remove every worker from ingress and drain it. Verify delivery and resolve any drain or recovery errors before continuing. Record the IDs and progress of unfinished imports; do not cancel them merely to upgrade. [Drain a worker](reference/shared-deployment.md#drain-a-worker)
+2. Stop all v0.36.0 workers. Take a complete pre-upgrade recovery point covering PostgreSQL control and DuckLake metadata, the referenced S3 objects (including import sources), and persistent worker journals. Keep the v0.36.0 image and private configuration. [Hosted recovery](reference/shared-deployment.md#recovery-and-retention)
+3. Run `porcupine config check` with the new image. Start v0.37.0 using the existing storage and each durable worker's original journal volume. Wait for readiness and confirm that `SELECT version FROM pc_native_registry_version WHERE id=1;` returns 16 in the analytical metadata database.
+4. Verify ingestion, SQL visibility on every worker, and progress of resumed imports before restoring normal traffic. Uncommitted preparation can be rebuilt from the immutable source and durable cursor. Existing authority and source retention limits still apply. [Verify delivery](reference/instance-status.md#verify-delivery-before-routing-traffic)
+
+To return to v0.36.0, pause producers and other mutations, drain and stop the new fleet, and preserve the newer recovery state for reconciliation. Restore the complete pre-upgrade recovery point, including PostgreSQL and its referenced S3 objects. Restore matching worker journal copies; a PostgreSQL restore does not roll back local journals. Do not try to downgrade the registry in place. Reconcile events, mutations, imports, credential changes, deletions, and jobs since the recovery point before resuming traffic. Accepted import ranges and other writes committed after that point are not restored automatically. [Restore PostgreSQL and S3 together](reference/shared-deployment.md#restore-postgresql-and-s3-together)
+
+### Upgrade from v0.35.0
+
+Hosted startup applies PostgreSQL native registry migration 15. This installs notification triggers for existing and newly created DuckLake catalog streams and project lifecycle changes. Workers with query-owned metadata refresh affected tracked manifests on committed notifications, reconcile after reconnecting, and check tracked catalog heads periodically if notifications are missed. A project without a tracked manifest hydrates its metadata on query demand. Budget one additional PostgreSQL connection per worker with query-owned metadata enabled. [Hosted query caches](reference/shared-deployment.md#hosted-query-caches)
+
+The control schemas, standalone SQLite schemas, worker journal format, analytical file layouts, and public SQL contract are unchanged. Restart standalone instances on the new image.
+
+Use a fleet-wide stop and restart rather than a rolling upgrade. The previous version cannot open registry schema 15.
+
+1. Pause producers and other mutations. Stop submitting new imports. Wait for expected events to become queryable, then remove every worker from ingress and drain it. Verify delivery and resolve any drain or recovery errors before continuing. [Drain a worker](reference/shared-deployment.md#drain-a-worker)
+2. Stop all v0.35.0 workers. Take a complete pre-upgrade recovery point covering PostgreSQL control and DuckLake metadata, the referenced S3 objects (including import sources), and persistent worker journals. Keep the v0.35.0 image and private configuration. [Hosted recovery](reference/shared-deployment.md#recovery-and-retention)
+3. Run `porcupine config check` with the new image. Start v0.36.0 using the existing storage and each durable worker's original journal volume. Wait for readiness and confirm that `SELECT version FROM pc_native_registry_version WHERE id=1;` returns 15 in the analytical metadata database.
+4. Verify ingestion, SQL visibility on every worker, and progress of resumed imports before restoring normal traffic. [Verify delivery](reference/instance-status.md#verify-delivery-before-routing-traffic)
+5. For several workers, prefer project-based rendezvous affinity in the ingress for live capture and interactive queries, with fallback to another ready worker with available capacity. Affinity is a routing preference, not project ownership or authorization. Porcupine does not implement the balancer. [Route several workers](reference/shared-deployment.md#route-several-workers)
+
+v0.35.0 refuses to start against the migrated PostgreSQL native registry, even if query-owned metadata is disabled. To return to v0.35.0, pause producers and other mutations, drain and stop the new fleet, and preserve the newer recovery state for reconciliation. Restore the complete pre-upgrade recovery point on compatible storage, including PostgreSQL and its referenced S3 objects. A PostgreSQL restore does not roll back a local worker journal; restore matching journal copies rather than opening the newer journals against older shared state. Reconcile events, mutations, imports, credential changes, deletions, and jobs since the recovery point before resuming traffic. Writes committed after that point are not restored automatically. [Restore PostgreSQL and S3 together](reference/shared-deployment.md#restore-postgresql-and-s3-together)
+
+### Upgrade from v0.34.0
+
+v0.35.0 applies no migrations. The control schemas, native registry, worker journal format, analytical layouts, and public SQL contract are unchanged. Restart standalone instances on the new image.
+
+Hosted direct flush trains seal newly selected journal batches in one SQLite transaction. Transient object upload failures can defer a batch without blocking further admission within the existing queue limits. The durable acknowledgment contract is unchanged. The 30-second durable flush timer remains the default. To opt in to shorter timer departures on lightly loaded workers, set `acceptance.adaptive_flush: true` or `PORCUPINE_ACCEPTANCE_ADAPTIVE_FLUSH=true`. [Hosted flush settings](reference/shared-deployment.md#tune-the-hosted-flush-timer)
+
+Use a fleet-wide restart rather than a rolling upgrade. Mixed-version operation has not been verified.
+
+1. Pause producers and drain all hosted workers. Verify accepted events in SQL and resolve any drain or recovery errors.
+2. Stop the fleet. Take a complete recovery point covering PostgreSQL, S3, import sources, and persistent worker journals. Keep the v0.34.0 image and configuration. [Hosted recovery](reference/shared-deployment.md#recovery-and-retention)
+3. Run `porcupine config check` with the new image. Start v0.35.0 on the same storage and, in durable mode, the same journal volumes.
+4. Wait for readiness. Verify ingestion, SQL visibility on every worker, and progress of any resumed imports before restoring traffic. [Verify delivery](reference/instance-status.md#verify-delivery-before-routing-traffic)
+
+To return to v0.34.0, pause producers and drain the new fleet before stopping it. Restart with the old configuration and the same storage. Remove `acceptance.adaptive_flush` and its environment override before starting the older image, even if the value is false. The schemas do not require a restore.
+
+### Upgrade from v0.33.1
+
+v0.34.0 applies no migrations. The control schemas, native registry, worker journals, analytical layouts, and public SQL contract are unchanged. Restart standalone instances on the new image.
+
+Hosted workers now share identical concurrent SQL reads and keep small successful results per published snapshot, by default. Each request is still authorized and counted on its own, and a new snapshot invalidates its cached results. Set `query.coalesce: false` and `query.result_cache_mb: 0` (or `PORCUPINE_QUERY_COALESCE=false` and `PORCUPINE_QUERY_RESULT_CACHE_MB=0`) to keep the previous behaviour. [Hosted query result reuse](reference/configuration.md#hosted-query-result-reuse)
+
+Drain and restart the hosted fleet as for v0.33.1. To return to v0.33.1, drain and stop the fleet, remove the new `query` settings and their environment overrides, and restart on the previous image with the same storage.
 
 ### Upgrade from v0.33.0
 

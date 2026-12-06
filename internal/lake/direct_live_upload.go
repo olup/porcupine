@@ -2,13 +2,30 @@ package lake
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"io"
+	"net/http"
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
-const directGroupUploadWorkers = 64
+const (
+	directGroupUploadWorkers = 64
+	directTrainPUTTimeout    = time.Second
+)
+
+// ErrDirectUploadDeferred means a transient upload failure prevented a train
+// member from reaching the catalog commit. Its sealed batch stays queued.
+var ErrDirectUploadDeferred = errors.New("direct object upload deferred")
+
+var directPUTRetry = retry.NewStandard()
 
 type directGroupUpload struct {
 	ctx         context.Context
@@ -22,11 +39,13 @@ type directGroupUpload struct {
 	err         error
 	timing      *DirectLiveMemberTiming
 	putTimings  []directGroupPUTTiming
+	train       bool
 }
 
 type directGroupPUTResult struct {
-	attempted bool
+	attempts  int64
 	err       error
+	transient bool
 }
 
 type directGroupPUTTiming struct{ started, ended time.Time }
@@ -190,12 +209,13 @@ func (s *DuckLakeStore) runDirectGroupPUTs(uploads []*directGroupUpload) {
 				case s.directPUTSlots <- struct{}{}:
 				case <-upload.putCtx.Done():
 					result.err = context.Cause(upload.putCtx)
+					result.transient = errors.Is(result.err, context.DeadlineExceeded)
 					continue
 				}
 				if upload.putTimings != nil {
 					upload.putTimings[i].started = time.Now()
 				}
-				result.attempted, result.err = upload.put(i)
+				*result = upload.put(i)
 				if upload.putTimings != nil {
 					upload.putTimings[i].ended = time.Now()
 				}
@@ -216,26 +236,76 @@ func (s *DuckLakeStore) runDirectGroupPUTs(uploads []*directGroupUpload) {
 	workers.Wait()
 }
 
-func (u *directGroupUpload) put(i int) (bool, error) {
-	if err := context.Cause(u.putCtx); err != nil {
-		return false, err
-	}
+func directSingleS3Attempt(options *s3.Options) { options.Retryer = aws.NopRetryer{} }
+
+func (u *directGroupUpload) put(i int) (result directGroupPUTResult) {
+	file, key := u.files[i], u.intent.Keys[i]
 	timeout := time.Duration(u.catalog.remote.Config.RequestTimeoutSeconds) * time.Second
-	ctx, cancel := context.WithTimeout(u.putCtx, timeout)
-	defer cancel()
-	if err := u.catalog.upload(ctx, u.files[i], u.intent.Keys[i]); err != nil {
-		return true, directLivePhaseError(ctx, err)
+	attempts := 1
+	if u.train {
+		// Most train objects are small. Allow larger bodies additional time
+		// at 8 MiB/s, without exceeding the configured request timeout.
+		timeout = min(timeout, directTrainPUTTimeout+time.Duration(file.size)*time.Second/(8<<20))
+		attempts = 2
 	}
-	return true, nil
+	for range attempts {
+		if err := context.Cause(u.putCtx); err != nil {
+			result.err = err
+			result.transient = errors.Is(err, context.DeadlineExceeded)
+			return result
+		}
+		ctx, cancel := context.WithTimeout(u.putCtx, timeout)
+		result.attempts++
+		err := u.catalog.upload(ctx, file, key)
+		var response *smithyhttp.ResponseError
+		status := 0
+		if errors.As(err, &response) {
+			status = response.HTTPStatusCode()
+		}
+		// A lost response may leave the reserved immutable object in S3.
+		// Never accept a conditional rejection without witnessing exact bytes.
+		if result.attempts > 1 && status == http.StatusPreconditionFailed &&
+			u.catalog.remote.matchesDirectUpload(ctx, file, key) {
+			err = nil
+		}
+		if err == nil {
+			cancel()
+			result.err, result.transient = nil, false
+			return result
+		}
+		result.transient = errors.Is(ctx.Err(), context.DeadlineExceeded) ||
+			status == http.StatusConflict || status == http.StatusTooManyRequests || directPUTRetry.IsErrorRetryable(err)
+		// Do not expose raw SDK/storage errors to callers or logs.
+		result.err = directLivePhaseError(ctx, analyticalS3Error(ctx))
+		cancel()
+		if !result.transient {
+			break
+		}
+	}
+	return result
+}
+
+func (s *DuckLakeObjectStore) matchesDirectUpload(ctx context.Context, file directFile, key string) bool {
+	obj, err := s.client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(s.Config.Bucket), Key: aws.String(key),
+	}, directSingleS3Attempt)
+	if err != nil {
+		return false
+	}
+	defer obj.Body.Close()
+	digest := sha256.New()
+	n, err := io.Copy(digest, io.LimitReader(obj.Body, file.size+1))
+	return err == nil && n == file.size && [sha256.Size]byte(digest.Sum(nil)) == sha256.Sum256(file.data)
 }
 
 func (u *directGroupUpload) recordPUTs(stats *DirectLiveCycleStats) {
 	var err error
+	allTransient := true
 	var first, last time.Time
 	for i, result := range u.results {
-		if result.attempted {
-			stats.AttemptedPUTs++
-			stats.CompressedBytes += u.files[i].size
+		if result.attempts > 0 {
+			stats.AttemptedPUTs += result.attempts
+			stats.CompressedBytes += result.attempts * u.files[i].size
 			if u.putTimings != nil {
 				timing := u.putTimings[i]
 				if first.IsZero() || timing.started.Before(first) {
@@ -247,7 +317,7 @@ func (u *directGroupUpload) recordPUTs(stats *DirectLiveCycleStats) {
 			}
 		}
 		switch {
-		case !result.attempted:
+		case result.attempts == 0:
 			u.intent.Pending = append(u.intent.Pending, u.intent.Keys[i])
 		case result.err == nil:
 			u.intent.Uploaded = append(u.intent.Uploaded, u.intent.Keys[i])
@@ -255,9 +325,15 @@ func (u *directGroupUpload) recordPUTs(stats *DirectLiveCycleStats) {
 		if err == nil || errors.Is(result.err, context.DeadlineExceeded) {
 			err = result.err
 		}
+		if result.err != nil && !result.transient {
+			allTransient = false
+		}
 	}
 	if u.timing != nil && !first.IsZero() {
 		u.timing.Upload = last.Sub(first)
+	}
+	if err != nil && u.train && allTransient && u.ctx.Err() == nil {
+		err = errors.Join(ErrDirectUploadDeferred, err)
 	}
 	u.setError(err)
 }

@@ -16,10 +16,17 @@ import (
 // allowlist, so a newly supported setting cannot be forgotten by validation.
 type FileConfig struct {
 	ImportSource ImportSourceFileConfig `json:"import_source"`
-	Profile      string                 `json:"profile,omitempty" env:"PORCUPINE_PROFILE"`
-	Acceptance   struct {
+	Roles        []string               `json:"roles,omitempty" env:"PORCUPINE_ROLES"`
+	Jobs         struct {
+		Kinds       []string `json:"kinds,omitempty" env:"PORCUPINE_JOB_KINDS"`
+		Concurrency *int     `json:"concurrency,omitempty" env:"PORCUPINE_JOB_CONCURRENCY"`
+		MemoryMB    *int     `json:"memory_mb,omitempty" env:"PORCUPINE_JOB_MEMORY_MB"`
+	} `json:"jobs"`
+	Profile    string `json:"profile,omitempty" env:"PORCUPINE_PROFILE"`
+	Acceptance struct {
 		Mode             string `json:"mode,omitempty" env:"PORCUPINE_ACCEPTANCE_MODE"`
 		FlushInterval    string `json:"flush_interval,omitempty" env:"PORCUPINE_ACCEPTANCE_FLUSH_INTERVAL"`
+		AdaptiveFlush    *bool  `json:"adaptive_flush,omitempty" env:"PORCUPINE_ACCEPTANCE_ADAPTIVE_FLUSH"`
 		FlushConcurrency *int   `json:"flush_concurrency,omitempty" env:"PORCUPINE_HOSTED_FLUSH_CONCURRENCY"`
 		LiveWriter       string `json:"live_writer,omitempty" env:"PORCUPINE_HOSTED_LIVE_WRITER"`
 		LiveDedupWindow  string `json:"live_dedup_window,omitempty" env:"PORCUPINE_HOSTED_LIVE_DEDUP_WINDOW"`
@@ -60,25 +67,27 @@ type FileConfig struct {
 		MaxSnapshotBytes *int64 `json:"max_snapshot_bytes,omitempty" env:"PORCUPINE_USAGE_MAX_SNAPSHOT_BYTES"`
 	} `json:"usage"`
 	DuckLake struct {
-		Encrypted              *bool        `json:"encrypted,omitempty" env:"PORCUPINE_DUCKLAKE_ENCRYPTED"`
-		MemoryMB               *int         `json:"memory_mb,omitempty" env:"PORCUPINE_DUCKLAKE_MEMORY_MB"`
-		Threads                *int         `json:"threads,omitempty" env:"PORCUPINE_DUCKLAKE_THREADS"`
-		MaxOpenProjects        *int         `json:"max_open_projects,omitempty" env:"PORCUPINE_DUCKLAKE_MAX_OPEN_PROJECTS"`
-		QueryParquetCacheMB    *int         `json:"query_parquet_cache_mb,omitempty" env:"PORCUPINE_DUCKLAKE_QUERY_PARQUET_CACHE_MB"`
-		QueryOwnedMetadata     *bool        `json:"query_owned_metadata,omitempty" env:"PORCUPINE_DUCKLAKE_QUERY_OWNED_METADATA"`
-		MetadataTimeoutSeconds *int         `json:"metadata_timeout_seconds,omitempty" env:"PORCUPINE_DUCKLAKE_METADATA_TIMEOUT_SECONDS"`
-		PostgresURL            string       `json:"postgres_url,omitempty" env:"PORCUPINE_DUCKLAKE_POSTGRES_URL" secret:"true"`
-		PostgresURLFile        string       `json:"postgres_url_file,omitempty" env:"PORCUPINE_DUCKLAKE_POSTGRES_URL_FILE" secret:"true"`
-		MaintenanceInterval    string       `json:"maintenance_interval,omitempty" env:"PORCUPINE_DUCKLAKE_MAINTENANCE_INTERVAL"`
-		CleanupEnabled         *bool        `json:"cleanup_enabled,omitempty" env:"PORCUPINE_DUCKLAKE_CLEANUP_ENABLED"`
-		SnapshotRetention      string       `json:"snapshot_retention,omitempty" env:"PORCUPINE_DUCKLAKE_SNAPSHOT_RETENTION"`
-		CleanupGrace           string       `json:"cleanup_grace,omitempty" env:"PORCUPINE_DUCKLAKE_CLEANUP_GRACE"`
-		CleanupInterval        string       `json:"cleanup_interval,omitempty" env:"PORCUPINE_DUCKLAKE_CLEANUP_INTERVAL"`
-		RestoreWindow          string       `json:"restore_window,omitempty" env:"PORCUPINE_DUCKLAKE_RESTORE_WINDOW"`
-		RestoreFloorFile       string       `json:"restore_floor_file,omitempty" env:"PORCUPINE_DUCKLAKE_RESTORE_FLOOR_FILE"`
-		RestoreMaxReaderTime   string       `json:"restore_max_reader_time,omitempty" env:"PORCUPINE_DUCKLAKE_RESTORE_MAX_READER_TIME"`
-		RestoreSafetyMargin    string       `json:"restore_safety_margin,omitempty" env:"PORCUPINE_DUCKLAKE_RESTORE_SAFETY_MARGIN"`
-		S3                     S3FileConfig `json:"s3" envprefix:"PORCUPINE_DUCKLAKE_S3_"`
+		Encrypted               *bool        `json:"encrypted,omitempty" env:"PORCUPINE_DUCKLAKE_ENCRYPTED"`
+		MemoryMB                *int         `json:"memory_mb,omitempty" env:"PORCUPINE_DUCKLAKE_MEMORY_MB"`
+		Threads                 *int         `json:"threads,omitempty" env:"PORCUPINE_DUCKLAKE_THREADS"`
+		MaxOpenProjects         *int         `json:"max_open_projects,omitempty" env:"PORCUPINE_DUCKLAKE_MAX_OPEN_PROJECTS"`
+		QueryParquetCacheMB     *int         `json:"query_parquet_cache_mb,omitempty" env:"PORCUPINE_DUCKLAKE_QUERY_PARQUET_CACHE_MB"`
+		QueryOwnedMetadata      *bool        `json:"query_owned_metadata,omitempty" env:"PORCUPINE_DUCKLAKE_QUERY_OWNED_METADATA"`
+		TypedPropertyMinShare   *float64     `json:"typed_property_min_share,omitempty" env:"PORCUPINE_DUCKLAKE_TYPED_PROPERTY_MIN_SHARE"`
+		TypedPropertyMaxColumns *int         `json:"typed_property_max_columns,omitempty" env:"PORCUPINE_DUCKLAKE_TYPED_PROPERTY_MAX_COLUMNS"`
+		MetadataTimeoutSeconds  *int         `json:"metadata_timeout_seconds,omitempty" env:"PORCUPINE_DUCKLAKE_METADATA_TIMEOUT_SECONDS"`
+		PostgresURL             string       `json:"postgres_url,omitempty" env:"PORCUPINE_DUCKLAKE_POSTGRES_URL" secret:"true"`
+		PostgresURLFile         string       `json:"postgres_url_file,omitempty" env:"PORCUPINE_DUCKLAKE_POSTGRES_URL_FILE" secret:"true"`
+		MaintenanceInterval     string       `json:"maintenance_interval,omitempty" env:"PORCUPINE_DUCKLAKE_MAINTENANCE_INTERVAL"`
+		CleanupEnabled          *bool        `json:"cleanup_enabled,omitempty" env:"PORCUPINE_DUCKLAKE_CLEANUP_ENABLED"`
+		SnapshotRetention       string       `json:"snapshot_retention,omitempty" env:"PORCUPINE_DUCKLAKE_SNAPSHOT_RETENTION"`
+		CleanupGrace            string       `json:"cleanup_grace,omitempty" env:"PORCUPINE_DUCKLAKE_CLEANUP_GRACE"`
+		CleanupInterval         string       `json:"cleanup_interval,omitempty" env:"PORCUPINE_DUCKLAKE_CLEANUP_INTERVAL"`
+		RestoreWindow           string       `json:"restore_window,omitempty" env:"PORCUPINE_DUCKLAKE_RESTORE_WINDOW"`
+		RestoreFloorFile        string       `json:"restore_floor_file,omitempty" env:"PORCUPINE_DUCKLAKE_RESTORE_FLOOR_FILE"`
+		RestoreMaxReaderTime    string       `json:"restore_max_reader_time,omitempty" env:"PORCUPINE_DUCKLAKE_RESTORE_MAX_READER_TIME"`
+		RestoreSafetyMargin     string       `json:"restore_safety_margin,omitempty" env:"PORCUPINE_DUCKLAKE_RESTORE_SAFETY_MARGIN"`
+		S3                      S3FileConfig `json:"s3" envprefix:"PORCUPINE_DUCKLAKE_S3_"`
 	} `json:"ducklake"`
 	OAuth struct {
 		Issuer                   string `json:"issuer,omitempty" env:"PORCUPINE_OAUTH_ISSUER"`
@@ -209,6 +218,8 @@ func fileSettings(c FileConfig) settings {
 			result[name] = v.String()
 		case reflect.Int, reflect.Int64:
 			result[name] = strconv.FormatInt(v.Int(), 10)
+		case reflect.Float64:
+			result[name] = strconv.FormatFloat(v.Float(), 'g', -1, 64)
 		case reflect.Bool:
 			result[name] = strconv.FormatBool(v.Bool())
 		case reflect.Slice:

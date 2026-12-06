@@ -7,7 +7,7 @@ import (
 )
 
 func (s *DuckLakeStore) inventorySealedDirectUploads(ctx context.Context, r *postgresNativeRegistry, scope HostedProjectScope) ([]string, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT object_key,state,witnessed_at FROM pc_native_direct_uploads
+	rows, err := r.db.QueryContext(ctx, `SELECT object_key,state,witnessed_at,attempt_id,object_prefix FROM pc_native_direct_uploads
 WHERE source_id=$1 AND project_id=$2 AND catalog_id=$3 AND stream_id=$4 AND retired`,
 		scope.Key.SourceID, scope.Key.ProjectID, scope.CatalogID, scope.StreamID)
 	if err != nil {
@@ -17,7 +17,7 @@ WHERE source_id=$1 AND project_id=$2 AND catalog_id=$3 AND stream_id=$4 AND reti
 	var candidates []directUploadCandidate
 	for rows.Next() {
 		var c directUploadCandidate
-		if err := rows.Scan(&c.key, &c.state, &c.witness); err != nil {
+		if err := rows.Scan(&c.key, &c.state, &c.witness, &c.attempt, &c.prefix); err != nil {
 			return nil, err
 		}
 		candidates = append(candidates, c)
@@ -27,6 +27,17 @@ WHERE source_id=$1 AND project_id=$2 AND catalog_id=$3 AND stream_id=$4 AND reti
 	}
 	keys := make([]string, 0, len(candidates))
 	for _, c := range candidates {
+		if c.prefix {
+			if err := s.validateDirectUploadCleanupPrefix(scope, c.key, c.attempt); err != nil {
+				return nil, err
+			}
+			discovered, err := s.Remote.directUploadPrefixKeys(ctx, c.key)
+			if err != nil {
+				return nil, err
+			}
+			keys = append(keys, discovered...)
+			continue
+		}
 		if err := s.validateDirectUploadCleanupKey(scope, c.key); err != nil {
 			return nil, err
 		}
@@ -75,7 +86,11 @@ func (s *DuckLakeStore) CleanupHostedRetiredDirectUploads(ctx context.Context, n
 		if scope.CatalogID != SharedNativeCatalogID(scope.Key.SourceID, scope.Key.ProjectID) || s.Remote.sourceID != scope.Key.SourceID {
 			return false, ErrProjectWriteFenceStale
 		}
-		if err := s.validateDirectUploadCleanupKey(scope, candidate.key); err != nil {
+		validate := s.validateDirectUploadCleanupKey(scope, candidate.key)
+		if candidate.prefix {
+			validate = s.validateDirectUploadCleanupPrefix(scope, candidate.key, candidate.attempt)
+		}
+		if err := validate; err != nil {
 			return false, err
 		}
 		if _, err := s.reconcileDirectUpload(ctx, r, scope, candidate.directUploadCandidate, now); err != nil {
@@ -104,7 +119,7 @@ func (r *postgresNativeRegistry) claimRetiredDirectUploads(ctx context.Context, 
 )
 UPDATE pc_native_direct_uploads u SET next_check_at=clock_timestamp()+INTERVAL '1 minute' FROM eligible
 WHERE u.source_id=$1 AND u.project_id=eligible.project_id AND u.object_key=eligible.object_key
-RETURNING u.project_id,u.catalog_id,u.stream_id,u.object_key,u.state,u.witnessed_at`,
+RETURNING u.project_id,u.catalog_id,u.stream_id,u.object_key,u.state,u.witnessed_at,u.attempt_id,u.object_prefix`,
 		r.source, now, fileBefore, directUploadSweepSize)
 	if err != nil {
 		return nil, err
@@ -113,7 +128,7 @@ RETURNING u.project_id,u.catalog_id,u.stream_id,u.object_key,u.state,u.witnessed
 	var candidates []retiredDirectUpload
 	for rows.Next() {
 		c := retiredDirectUpload{scope: HostedProjectScope{Key: ProjectWriteKey{SourceID: r.source}}}
-		if err := rows.Scan(&c.scope.Key.ProjectID, &c.scope.CatalogID, &c.scope.StreamID, &c.key, &c.state, &c.witness); err != nil {
+		if err := rows.Scan(&c.scope.Key.ProjectID, &c.scope.CatalogID, &c.scope.StreamID, &c.key, &c.state, &c.witness, &c.attempt, &c.prefix); err != nil {
 			return nil, err
 		}
 		candidates = append(candidates, c)

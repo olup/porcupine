@@ -27,7 +27,27 @@ const (
 
 var ErrImportBatchCapacity = errors.New("native import historical state exceeds retained budget")
 
+type nativeImportBounds struct {
+	bytes                           int64
+	rows, identityRows, identityIDs int
+	retained                        int64
+}
+
+func importBounds(version int) nativeImportBounds {
+	if version == 2 {
+		p := importer.HostedBatchPolicy()
+		return nativeImportBounds{p.MaxDecodedBytes, p.MaxRows, p.MaxIdentityRows, p.MaxIdentityIDs, p.MaxRetainedBytes}
+	}
+	return nativeImportBounds{MaxNativeImportBatchBytes, MaxNativeImportBatchRows, maxNativeImportIdentityRows, maxNativeImportIdentityIDs, maxNativeImportRetainedBytes}
+}
+
+const MaxNativeImportPeriodRows = 100_000
+
 func historicalBatchInputs(candidates []ImportCandidate) ([]string, int64, error) {
+	return historicalBatchInputsBounded(candidates, importBounds(0))
+}
+
+func historicalBatchInputsBounded(candidates []ImportCandidate, bounds nativeImportBounds) ([]string, int64, error) {
 	ids := map[string]bool{}
 	var retained int64
 	identityRows := 0
@@ -41,7 +61,7 @@ func historicalBatchInputs(candidates []ImportCandidate) ([]string, int64, error
 		if metadata := c.Row.Ingestion; metadata != nil {
 			retained += 128 + 4*int64(len(metadata.MessageID)+len(metadata.EventType)+len(metadata.Context)+len(metadata.Protocol))
 		}
-		if retained > maxNativeImportRetainedBytes {
+		if retained > bounds.retained {
 			return nil, 0, ErrImportBatchCapacity
 		}
 		target, anonymous := importer.HistoricalStateIDs(c.Row)
@@ -52,7 +72,7 @@ func historicalBatchInputs(candidates []ImportCandidate) ([]string, int64, error
 		if anonymous != "" {
 			ids[anonymous] = true
 		}
-		if identityRows > maxNativeImportIdentityRows || len(ids) > maxNativeImportIdentityIDs || retained > maxNativeImportRetainedBytes {
+		if identityRows > bounds.identityRows || len(ids) > bounds.identityIDs || retained > bounds.retained {
 			return nil, 0, ErrImportBatchCapacity
 		}
 	}
@@ -65,13 +85,14 @@ func historicalBatchInputs(candidates []ImportCandidate) ([]string, int64, error
 }
 
 type historicalBatchState struct {
-	values                   map[string]importer.HistoricalIdentityState
-	profiles, links, persons map[string]bool
-	retained                 int64
+	values                            map[string]importer.HistoricalIdentityState
+	profiles, links, persons          map[string]bool
+	existingProfiles, existingPersons map[string]bool
+	retained, limit                   int64
 }
 
 func (s *historicalBatchState) retain(n int64) error {
-	if n < 0 || n > maxNativeImportRetainedBytes-s.retained {
+	if n < 0 || n > s.limit-s.retained {
 		return ErrImportBatchCapacity
 	}
 	s.retained += n
@@ -79,15 +100,15 @@ func (s *historicalBatchState) retain(n int64) error {
 }
 
 func loadHistoricalBatchState(ctx context.Context, tx *sql.Tx, ids []string) (*historicalBatchState, error) {
-	return loadHistoricalBatchStateRetained(ctx, tx, ids, 0)
+	return loadHistoricalBatchStateRetained(ctx, tx, ids, 0, importBounds(0))
 }
 
-func loadHistoricalBatchStateRetained(ctx context.Context, tx *sql.Tx, ids []string, retained int64) (*historicalBatchState, error) {
-	s := &historicalBatchState{values: map[string]importer.HistoricalIdentityState{}, profiles: map[string]bool{}, links: map[string]bool{}, persons: map[string]bool{}}
+func loadHistoricalBatchStateRetained(ctx context.Context, tx *sql.Tx, ids []string, retained int64, bounds nativeImportBounds) (*historicalBatchState, error) {
+	s := &historicalBatchState{values: map[string]importer.HistoricalIdentityState{}, profiles: map[string]bool{}, links: map[string]bool{}, persons: map[string]bool{}, existingProfiles: map[string]bool{}, existingPersons: map[string]bool{}, limit: bounds.retained}
 	if err := s.retain(retained); err != nil {
 		return nil, err
 	}
-	if len(ids) > maxNativeImportIdentityIDs {
+	if len(ids) > bounds.identityIDs {
 		return nil, ErrImportBatchCapacity
 	}
 	for _, id := range ids {
@@ -109,7 +130,7 @@ func loadHistoricalBatchStateRetained(ctx context.Context, tx *sql.Tx, ids []str
 	if err != nil {
 		return nil, err
 	}
-	if size > maxNativeImportRetainedBytes/8 {
+	if size > bounds.retained/8 {
 		return nil, ErrImportBatchCapacity
 	}
 	if err = s.retain(8*size + int64(len(ids))*1024); err != nil {
@@ -132,6 +153,7 @@ func loadHistoricalBatchStateRetained(ctx context.Context, tx *sql.Tx, ids []str
 			return nil, errors.New("invalid stored historical person state")
 		}
 		p.Found = true
+		s.existingPersons[id] = true
 		v.Person = p
 		s.values[id] = v
 	}
@@ -157,6 +179,7 @@ func loadHistoricalBatchStateRetained(ctx context.Context, tx *sql.Tx, ids []str
 			return nil, errors.New("invalid stored historical profile")
 		}
 		v.ProfileFound = true
+		s.existingProfiles[id] = true
 		v.ProfileVersion = version
 		v.Profile = identity.Profile{Traits: json.RawMessage(traits), Identified: identified}
 		s.values[id] = v

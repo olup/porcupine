@@ -25,11 +25,11 @@ import (
 
 const postgresVersion postgres.PostgresVersion = "17.11.1"
 
-// With SharedGoTestParallelFlags, budget 176 sessions for four hosted worker
-// pairs: 4 idle control, 8 idle registry, 2 LISTEN, and 8 DuckLake sessions
-// per worker (2 engines with 4 SQL connections each). Budget 120 for four lake
-// tests with three stores each (2 idle registry and 8 DuckLake per store).
-// The remaining 88 cover active work, smaller packages, and fixture administration.
+// With SharedGoTestParallelFlags, budget 184 sessions for four hosted worker
+// pairs: 4 idle control, 8 idle registry, 3 LISTEN, and 8 DuckLake sessions
+// per worker (2 engines with 4 SQL connections each). Budget 132 for four lake
+// tests with three stores each (2 idle registry, 1 LISTEN and 8 DuckLake per store).
+// The remaining 68 cover active work, smaller packages, and fixture administration.
 const postgresConnectionLimit = 384
 
 func main() {

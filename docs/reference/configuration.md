@@ -14,9 +14,10 @@ The generated file groups settings by purpose. Keep existing generated secrets w
 
 | Section | Common keys and purpose |
 | --- | --- |
-| Top level | `profile`, `listen`, `bootstrap_token`, `allowed_origins`, `trusted_proxies`, `geoip_database` |
+| Top level | `profile`, `roles` ([hosted roles](#hosted-background-job-roles)), `listen`, `bootstrap_token`, `allowed_origins`, `trusted_proxies`, `geoip_database` |
+| `jobs` | `kinds`, `concurrency`, `memory_mb`: hosted compaction runner settings. [Hosted roles](#hosted-background-job-roles) |
 | `metrics` | `enabled`, `listen`: private Prometheus listener. Requires a checkout with [operator monitoring](observability.md). |
-| `acceptance` | `mode` confirms the acknowledgment policy. Standalone defaults to `"durable"`. Hosted requires explicit `"durable"` or `"buffered"` and supports `flush_interval` (30s durable or 2s buffered) and `flush_concurrency` (8 per worker). [Hosted flush settings](shared-deployment.md#tune-the-hosted-flush-timer). Hosted can also set [`live_writer` and `live_dedup_window`](shared-deployment.md#choose-the-hosted-live-writer). |
+| `acceptance` | `mode` confirms the acknowledgment policy. Standalone defaults to `"durable"`. Hosted requires explicit `"durable"` or `"buffered"` and supports `flush_interval` (30s durable or 2s buffered) and `flush_concurrency` (8 per worker). Hosted durable with the direct writer can opt in to `adaptive_flush` (default false), which shortens the timer when the worker has spare capacity. [Hosted flush settings](shared-deployment.md#tune-the-hosted-flush-timer). Hosted can also set [`live_writer` and `live_dedup_window`](shared-deployment.md#choose-the-hosted-live-writer). |
 | `storage` | `journal`, `control`, `ducklake`: standalone paths. Hosted durable admission requires a private persistent `journal` path per worker. Hosted also accepts a disposable `ducklake` path. |
 | `queue` | `max_events`, `max_bytes`, and `receipt_retention`. Use `"0"` to keep local receipts (the default) or a duration such as `"720h"` for optional pruning. Standalone also supports `project_max_events` and `project_max_bytes`. [Queue limits](reliability.md#acceptance-and-queue-limits) |
 | `query` | `max_concurrent`, `timeout_ms`, `max_rows`, `max_result_bytes`: deployment ceilings; hosted also supports `coalesce`, `result_cache_mb`, and `result_cache_max_bytes` ([hosted query result reuse](#hosted-query-result-reuse)) |
@@ -25,7 +26,7 @@ The generated file groups settings by purpose. Keep existing generated secrets w
 | `auth` | `mode` defaults to `builtin`; `external` selects a resource server with `public_url` and the explicit issuer, JWKS, audiences, algorithms, token types, clock tolerance, and token lifetime in `auth.external`. See the [external contract](external-auth.md). |
 | `email` | `admin_email`, `host`, `port`, `tls`, `from`, `username`, `password_file` |
 | `oidc` | `issuer`, `client_id`, and either `client_secret` or `client_secret_file` |
-| `ducklake` | `encrypted`, `memory_mb`, `threads`, `max_open_projects` ([defaults by profile](hosting-options.md#persistent-storage-and-resources)), `query_owned_metadata` and `query_parquet_cache_mb` ([hosted query caches](shared-deployment.md#hosted-query-caches)), maintenance/cleanup settings, `postgres_url` or `postgres_url_file`, and analytical `s3` |
+| `ducklake` | `encrypted`, `memory_mb`, `threads`, `max_open_projects` ([defaults by profile](hosting-options.md#persistent-storage-and-resources)), `query_owned_metadata` and `query_parquet_cache_mb` ([hosted query caches](shared-deployment.md#hosted-query-caches)), [typed property settings](#hosted-compaction), maintenance/cleanup settings, `postgres_url` or `postgres_url_file`, and analytical `s3` |
 | `shared` | `control_database_url` or `control_database_url_file`: hosted PostgreSQL connection |
 | `pipeline` | `key` or `key_file` for destination encryption, plus allowed `s3_endpoints` |
 | `export` | Separate export-result `s3` settings and job/output limits |
@@ -43,11 +44,43 @@ In standalone the generated control path is the journal path plus `.control`. Se
 
 `ducklake.s3`, `backup.s3`, and `export.s3` have distinct destinations. Common fields are `bucket`, `prefix`, `region`, `endpoint`, `path_style`, `access_key_id`, `secret_access_key`, and `session_token`. Empty explicit credentials use the configured AWS credential chain. Analytical and backup S3 also support `ca_cert_file` and `request_timeout_seconds`. A query destination does not configure analytical storage or backups.
 
+## Hosted background job roles
+
+The hosted server supports three roles: `capture`, `query`, and `jobs`. By default all three are enabled. Set `PORCUPINE_ROLES` to a comma-separated list or pass `--roles` to `porcupine serve`. A hosted worker that leaves compaction to other processes uses `porcupine serve --roles capture,query`.
+
+A dedicated runner uses `porcupine serve --roles jobs`. It shares the worker's PostgreSQL database and analytical S3 configuration, has no HTTP listener, and does not open a live journal. The **server binary** (not the standalone API CLI) also provides `porcupine job run --kinds compact --until-idle` for a runner that exits when no unit is currently claimable; later eligible units, delayed retries, or other runners may still have work. Only `compact` is supported in this release. Imports, exports and history cleanup retain their existing execution paths.
+
+When serving roles and jobs share a server, the server starts a separate process of the same binary for compaction. The child uses lower CPU priority and its own memory budget. It pauses new claims under capture or resource pressure. The parent restarts the child after an unexpected exit. Keep this default unless you have sized and verified a separate pool: the measured dedicated configuration matched capture but failed the file-growth gate. See [runner placement and sizing](shared-deployment.md#place-and-size-compaction-runners).
+
+| JSON key | Environment variable | Default |
+| --- | --- | --- |
+| `roles` | `PORCUPINE_ROLES` | `capture,query,jobs` |
+| `jobs.kinds` | `PORCUPINE_JOB_KINDS` | `compact` |
+| `jobs.concurrency` | `PORCUPINE_JOB_CONCURRENCY` | `1` (1–16 units per runner) |
+| `jobs.memory_mb` | `PORCUPINE_JOB_MEMORY_MB` | Derived from the worker's memory budget (192–512 MiB; accepted range 192–32768 MiB) |
+
+The JSON `roles` and `jobs.kinds` fields are arrays of strings. Environment variables use comma-separated lists. The memory setting bounds the colocated child, not the dedicated runner. Set the dedicated process's container or cgroup memory limit separately. Concurrency is per runner, not per fleet; increasing it adds parallel work, not a guaranteed increase in completed units.
+
+Standalone mode continues to run its existing in-process maintenance. Split roles and the job runner require the hosted profile. A hosted process without the capture role does not need a live journal. Keep the original durable journal attached to each capture worker on restart. Changing role placement does not change the acknowledgment mode.
+
+An instance administrator can inspect the queue with `porcupine get-job-backlog` (the `GET /api/v1/jobs/backlog` operator operation). The response includes pending and running units by kind, the age of the oldest pending unit, and the active file count per project. The response also lists live worker incarnations and their roles. [Private metrics](observability.md#hosted-background-jobs) expose queue and file counts sampled once per minute. Their sample timestamps indicate staleness.
+
 ## Hosted worker memory
 
 The hosted profile derives a memory budget from the worker's Linux memory cgroup. The budget uses 2 GiB when the process has no visible finite limit. `ducklake.memory_mb` and `ducklake.max_open_projects` remain upper bounds. The budget can reduce both effective limits. Hosted live admission also caps `queue.max_bytes` at one-eighth of the worker limit. The worker also sets a Go runtime soft limit and honors a lower `GOMEMLIMIT`. [Worker memory budget](shared-deployment.md#worker-memory-budget)
 
 For hosted direct uploads, `ducklake.s3.request_timeout_seconds` or `PORCUPINE_DUCKLAKE_S3_REQUEST_TIMEOUT_SECONDS` bounds each PUT after it gets an upload slot. The preset is 5 seconds. The flush deadline can end the request sooner. [Analytical S3 timeouts](ducklake-s3.md)
+
+## Hosted compaction
+
+Hosted compaction can store frequent event properties in additional VARCHAR columns. Capture still writes the original JSON. These settings affect new compacted files; they do not change existing files or the public SQL relations.
+
+| JSON key under `ducklake` | Environment equivalent | Default | Accepted range |
+| --- | --- | --- | --- |
+| `typed_property_min_share` | `PORCUPINE_DUCKLAKE_TYPED_PROPERTY_MIN_SHARE` | 0.01 (1%) | Greater than 0, at most 1 |
+| `typed_property_max_columns` | `PORCUPINE_DUCKLAKE_TYPED_PROPERTY_MAX_COLUMNS` | 50 | Integer 0 through 100; 0 disables new typed columns |
+
+The minimum share expresses the fraction of event rows in a project-scoped compaction unit in which a property key must occur to qualify. The cap limits the number of qualifying keys stored as extra columns. The original JSON remains available for all properties, including those that do not qualify.
 
 ## Import source storage
 

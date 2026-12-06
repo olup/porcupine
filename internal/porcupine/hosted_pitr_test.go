@@ -63,6 +63,8 @@ func runDirectCompactionPITR(t *testing.T, bin, restorePoint string, before bool
 	}
 	pg.backup()
 	config := hostedJourneyConfig(t, pg.dsn("hosted"), fixture)
+	// Keep compaction under explicit control between the restore points.
+	config.Roles = RoleCapture | RoleQuery
 	config.HostedLiveWriter = HostedLiveWriterDirect
 	config.OAuth = &OAuthConfig{Issuer: "https://porcupine-pitr-hosted.invalid"}
 	s, host, closePrimary := hostedCleanupWorker(t, config)
@@ -82,7 +84,7 @@ func runDirectCompactionPITR(t *testing.T, bin, restorePoint string, before bool
 		t.Helper()
 		var files, merged int
 		err := s.control.QueryRowContext(ctx, `
-SELECT count(*), count(*) FILTER(WHERE right(d.path,18) IN ('-compact-1.parquet','-compact-2.parquet'))
+SELECT count(*), count(*) FILTER(WHERE d.path ~ '-period-[1-4]\.parquet$')
 FROM `+schema+`.ducklake_data_file d
 JOIN `+schema+`.ducklake_table t USING(table_id)
 WHERE t.table_name='current_events' AND t.end_snapshot IS NULL AND d.end_snapshot IS NULL`).Scan(&files, &merged)
@@ -103,8 +105,8 @@ WHERE t.table_name='current_events' AND t.end_snapshot IS NULL AND d.end_snapsho
 	if before {
 		recordRestorePoint()
 	}
-	// Advance the scheduler past the daily sweep so three old files suffice.
-	if err := s.hosted.native.CompactHostedGroupsDue(ctx, time.Now().Add(25*time.Hour), s.hosted.flusher.coordinator, s.beginHostedCompactionActivity, s.compactHostedProject); err != nil {
+	// Close the month so a quiet project can skip to the month tier.
+	if err := s.hosted.native.CompactHostedGroupsDue(ctx, time.Now().Add(32*24*time.Hour), s.hosted.flusher.coordinator, s.beginHostedCompactionActivity, s.compactHostedProject); err != nil {
 		t.Fatal(err)
 	}
 	if files, merged := layout(s); files != 1 || merged != 1 {
@@ -153,6 +155,7 @@ func runSharedHostedPostgresPITR(t *testing.T, writer HostedLiveWriter) {
 	// The base backup predates all service records and migrations.
 	pg.backup()
 	hostedConfig := hostedJourneyConfig(t, pg.dsn("hosted"), fixture)
+	hostedConfig.Roles = RoleCapture | RoleQuery
 	hostedConfig.HostedLiveWriter = writer
 	hostedConfig.OAuth = &OAuthConfig{Issuer: "https://porcupine-pitr-hosted.invalid"}
 	hostedConfig.DuckLake.MaintenanceInterval = time.Hour

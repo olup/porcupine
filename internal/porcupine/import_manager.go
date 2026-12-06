@@ -63,6 +63,9 @@ func (m *importManager) importBatchPolicy() importer.BatchPolicy {
 	if m.batchPolicyOverride != nil {
 		return *m.batchPolicyOverride
 	}
+	if m.hosted != nil {
+		return importer.HostedBatchPolicy()
+	}
 	p := importer.DefaultBatchPolicy()
 	if m.hosted == nil && m.rules != nil {
 		if m.rules.queueMax > 0 {
@@ -154,11 +157,11 @@ func importJobFile(job storedImportJob) (storedImportSourceFile, error) {
 // The standalone runner joins the same activity fence as deletion, then admits
 // the complete batch and cursor in a single bounded SQLite transaction.
 func (m *importManager) runImportQuantum(ctx context.Context, project string) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, importChunkCommitTimeout)
-	defer cancel()
 	if m.hosted != nil {
 		return m.runHostedImportQuantum(ctx, project)
 	}
+	ctx, cancel := context.WithTimeout(ctx, importChunkCommitTimeout)
+	defer cancel()
 	if err := m.quantum.Lock(ctx); err != nil {
 		return true, err
 	}
@@ -203,7 +206,7 @@ func (m *importManager) buildImportBatch(ctx context.Context, job storedImportJo
 	state.Format = job.Manifest.Format
 	state.LineNumber = job.Progress.LineNumber
 	state.Counts = job.Progress.Checkpoint.Counts
-	batch, err := importer.BuildBatch(ctx, reader, state, file.DecodedBytes-job.Progress.DecodedOffset, job.Policy)
+	batch, err := importer.BuildBatchForSource(ctx, reader, state, file.DecodedBytes-job.Progress.DecodedOffset, job.Policy, job.SourceID)
 	if err != nil {
 		return batch, err
 	}

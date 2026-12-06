@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -122,11 +123,28 @@ func (j journal) load(ctx context.Context, b *Buffer) error {
 	return rows.Err()
 }
 
-func (j journal) seal(ctx context.Context, batch *FlushBatch, requests int) error {
-	_, err := j.db.ExecContext(ctx, `UPDATE requests SET batch_id=? WHERE seq IN (
-		SELECT seq FROM requests WHERE project_id=? AND batch_id IS NULL ORDER BY seq LIMIT ?)`,
-		batch.ID, batch.ProjectID, requests)
-	return err
+func (j journal) seal(ctx context.Context, seals []pendingSeal) error {
+	tx, err := j.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, seal := range seals {
+		result, err := tx.ExecContext(ctx, `UPDATE requests SET batch_id=? WHERE seq IN (
+			SELECT seq FROM requests WHERE project_id=? AND batch_id IS NULL ORDER BY seq LIMIT ?)`,
+			seal.batch.ID, seal.batch.ProjectID, seal.requests)
+		if err != nil {
+			return err
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count != int64(seal.requests) {
+			return fmt.Errorf("worker journal seal updated %d requests, want %d", count, seal.requests)
+		}
+	}
+	return tx.Commit()
 }
 
 // Split both children in one transaction before letting either reach DuckLake.

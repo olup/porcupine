@@ -2,11 +2,13 @@ package lake
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,8 +35,15 @@ const (
 )
 
 func (c *directCatalog) stageDirectEvents(ctx context.Context, events []PreparedLakeProjection) ([]directFile, error) {
+	return c.stageDirectEventsLayout(ctx, events, false)
+}
+
+func (c *directCatalog) stageDirectEventsLayout(ctx context.Context, events []PreparedLakeProjection, historical bool) ([]directFile, error) {
 	if len(events) == 0 {
 		return nil, nil
+	}
+	if historical && c.importScratch != nil {
+		return c.stageHistoricalPeriodEvents(ctx, events)
 	}
 	heads := make([][]any, 0, len(events))
 	byMonth := make(map[[2]string][][]any)
@@ -42,22 +51,27 @@ func (c *directCatalog) stageDirectEvents(ctx context.Context, events []Prepared
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		e := prepared.projection.Event
-		heads = append(heads, []any{liveEventText(e.UUID), e.ID, uint64(0), false, e.ReceivedAt})
+		heads = append(heads, directEventHeadRow(prepared))
 		timestamp := prepared.timestamp.UTC()
 		if timestamp.Year() < 1 || timestamp.Year() > 9999 {
 			return nil, fmt.Errorf("%w: event occurrence year outside the supported partition range", ErrDirectLiveUnsupported)
 		}
 		month := [2]string{strconv.Itoa(timestamp.Year()), strconv.Itoa(int(timestamp.Month()))}
-		byMonth[month] = append(byMonth[month], []any{
-			e.ID, liveEventText(e.ProjectID), liveEventText(e.UUID), liveEventText(e.Event),
-			liveEventText(e.DistinctID), liveEventText(string(e.Properties)),
-			e.Timestamp, timestamp.UnixMilli(), timestamp, e.ReceivedAt, prepared.received.UnixMilli(),
-			uint64(0), liveEventText(e.SourceID), liveEventText(e.MessageID), liveEventText(e.EventType),
-			liveEventText(string(e.Context)), boolToUint8(e.Imported), liveEventText(e.IdentitySnapshot), "",
+		byMonth[month] = append(byMonth[month], directEventRow(prepared))
+	}
+	if historical {
+		slices.SortFunc(heads, func(a, b []any) int {
+			return strings.Compare(a[0].(string), b[0].(string))
 		})
 	}
-	headFile, err := c.stage(ctx, "heads", heads)
+	var headFile directFile
+	var err error
+	if historical {
+		table := c.tables["heads"]
+		headFile, err = c.stageParquetWithProperties(ctx, table, table.columns, heads, nil, false, directCompactionParquetWriterProperties(table.columns))
+	} else {
+		headFile, err = c.stage(ctx, "heads", heads)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -77,13 +91,41 @@ func (c *directCatalog) stageDirectEvents(ctx context.Context, events []Prepared
 	})
 	files := []directFile{headFile}
 	for _, month := range partitions {
-		f, err := c.stageParquet(ctx, eventsTable, eventsTable.columns, byMonth[month], month[:], false)
+		rows := byMonth[month]
+		var props *parquet.WriterProperties
+		if historical {
+			slices.SortFunc(rows, func(a, b []any) int {
+				if t := a[8].(time.Time).Compare(b[8].(time.Time)); t != 0 {
+					return t
+				}
+				return cmp.Compare(a[0].(int64), b[0].(int64))
+			})
+			props = directCompactionParquetWriterProperties(eventsTable.columns)
+		}
+		f, err := c.stageParquetWithProperties(ctx, eventsTable, eventsTable.columns, rows, month[:], false, props)
 		if err != nil {
 			return nil, err
 		}
 		files = append(files, f)
 	}
 	return files, nil
+}
+
+func directEventHeadRow(prepared PreparedLakeProjection) []any {
+	e := prepared.projection.Event
+	return []any{liveEventText(e.UUID), e.ID, uint64(0), false, e.ReceivedAt}
+}
+
+func directEventRow(prepared PreparedLakeProjection) []any {
+	e := prepared.projection.Event
+	timestamp := prepared.timestamp.UTC()
+	return []any{
+		e.ID, liveEventText(e.ProjectID), liveEventText(e.UUID), liveEventText(e.Event),
+		liveEventText(e.DistinctID), liveEventText(string(e.Properties)),
+		e.Timestamp, timestamp.UnixMilli(), timestamp, e.ReceivedAt, prepared.received.UnixMilli(),
+		uint64(0), liveEventText(e.SourceID), liveEventText(e.MessageID), liveEventText(e.EventType),
+		liveEventText(string(e.Context)), boolToUint8(e.Imported), liveEventText(e.IdentitySnapshot), "",
+	}
 }
 
 func (c *directCatalog) stage(ctx context.Context, name string, rows [][]any) (directFile, error) {
@@ -99,6 +141,9 @@ func (c *directCatalog) stageParquet(ctx context.Context, table *directTable, co
 }
 
 func (c *directCatalog) stageParquetWithProperties(ctx context.Context, table *directTable, columns []directColumn, rows [][]any, partitions []string, deletion bool, props *parquet.WriterProperties) (directFile, error) {
+	if c.importScratch != nil {
+		return c.stageImportScratchParquet(ctx, table, columns, rows, partitions, deletion, props)
+	}
 	limit := int64(maxDirectStagedBytes)
 	if c.bufferBudget != nil {
 		limit = min(limit, c.stageLimit)
@@ -116,6 +161,17 @@ func (c *directCatalog) stageParquetWithProperties(ctx context.Context, table *d
 	if err != nil {
 		return directFile{}, fmt.Errorf("encode %s Parquet: %w", table.name, err)
 	}
+	f, err = c.nameStagedParquet(f, table, partitions, deletion)
+	if err != nil {
+		return directFile{}, err
+	}
+	f.data = buf.data
+	c.stagedCapacity += int64(cap(buf.data))
+	buf.data = nil
+	return f, nil
+}
+
+func (c *directCatalog) nameStagedParquet(f directFile, table *directTable, partitions []string, deletion bool) (directFile, error) {
 	id, err := uuid.NewV7()
 	if err != nil {
 		return directFile{}, err
@@ -134,20 +190,28 @@ func (c *directCatalog) stageParquetWithProperties(ctx context.Context, table *d
 	if err != nil {
 		return directFile{}, err
 	}
-	f.data = buf.data
-	c.stagedCapacity += int64(cap(buf.data))
-	buf.data = nil
 	return f, nil
 }
 
 func (c *directCatalog) upload(ctx context.Context, f directFile, key string) error {
-	if _, err := c.remote.client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(c.remote.Config.Bucket), Key: aws.String(key), Body: bytes.NewReader(f.data),
-		ContentLength: aws.Int64(f.size), IfNoneMatch: aws.String("*"),
-	}, func(options *s3.Options) { options.Retryer = aws.NopRetryer{} }); err != nil {
-		return analyticalS3Error(ctx)
+	var body io.ReadSeeker = bytes.NewReader(f.data)
+	if f.scratchPath != "" {
+		staged, err := os.Open(f.scratchPath)
+		if err != nil {
+			return err
+		}
+		defer staged.Close()
+		stat, err := staged.Stat()
+		if err != nil || !stat.Mode().IsRegular() || stat.Size() != f.size {
+			return errors.New("invalid prepared import scratch object")
+		}
+		body = staged
 	}
-	return nil
+	_, err := c.remote.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(c.remote.Config.Bucket), Key: aws.String(key), Body: body,
+		ContentLength: aws.Int64(f.size), IfNoneMatch: aws.String("*"),
+	}, directSingleS3Attempt)
+	return err
 }
 
 func directArrowType(kind string) (arrow.DataType, error) {
@@ -219,24 +283,49 @@ func (b *directParquetBuffer) release() {
 }
 
 func (c *directCatalog) releaseBuffers() {
+	if c != nil && c.importScratch != nil {
+		_ = os.RemoveAll(c.importScratch.dir)
+		c.importScratch = nil
+	}
 	if c != nil && c.bufferBudget != nil && c.stagedCapacity != 0 {
 		c.bufferBudget.Release(c.stagedCapacity)
 		c.stagedCapacity = 0
 	}
 }
 
-func encodeDirectParquet(ctx context.Context, columns []directColumn, rows [][]any, buf *directParquetBuffer, props *parquet.WriterProperties) (directFile, error) {
+type directParquetSink interface {
+	io.Writer
+	reserve(int) error
+	sinkError() error
+	sizeAndFooter() (size, footer int64, err error)
+}
+
+func (b *directParquetBuffer) sinkError() error { return b.err }
+
+func (b *directParquetBuffer) sizeAndFooter() (int64, int64, error) {
+	if len(b.data) < 8 {
+		return 0, 0, errors.New("truncated Parquet output")
+	}
+	return int64(len(b.data)), int64(binary.LittleEndian.Uint32(b.data[len(b.data)-8 : len(b.data)-4])), nil
+}
+
+func directParquetRowBytes(row []any) int64 {
+	inputBytes := int64(directParquetCellBytes * len(row))
+	for _, value := range row {
+		if s, ok := value.(string); ok {
+			inputBytes += int64(len(s))
+		}
+	}
+	return inputBytes
+}
+
+func encodeDirectParquet(ctx context.Context, columns []directColumn, rows [][]any, buf directParquetSink, props *parquet.WriterProperties) (directFile, error) {
 	if len(rows) == 0 || len(columns) == 0 {
 		return directFile{}, errors.New("direct live writer must stage nonempty rows")
 	}
 	var inputBytes int64
 	for _, row := range rows {
-		for _, value := range row {
-			inputBytes += directParquetCellBytes
-			if s, ok := value.(string); ok {
-				inputBytes += int64(len(s))
-			}
-		}
+		inputBytes += directParquetRowBytes(row)
 		if inputBytes > maxDirectParquetFileBytes {
 			return directFile{}, directUnsupported(directFallbackFileSize, "Parquet source exceeds the direct file input limit")
 		}
@@ -289,13 +378,13 @@ func encodeDirectParquet(ctx context.Context, columns []directColumn, rows [][]a
 	if props == nil {
 		props = parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))
 	}
-	writer, err := pqarrow.NewFileWriter(schema, buf, props, pqarrow.DefaultWriterProps())
+	writer, err := newDirectParquetWriter(schema, buf, props)
 	if err != nil {
 		return directFile{}, err
 	}
 	writeErr, closeErr := writer.Write(record), writer.Close()
 	// The pinned Arrow writer can drop a sink error while closing the footer.
-	if err := errors.Join(writeErr, closeErr, buf.err); err != nil {
+	if err := errors.Join(writeErr, closeErr, buf.sinkError()); err != nil {
 		return directFile{}, err
 	}
 	meta, err := writer.FileMetadata()
@@ -312,10 +401,26 @@ func encodeDirectParquet(ctx context.Context, columns []directColumn, rows [][]a
 			stats[j].size += chunk.TotalCompressedSize()
 		}
 	}
-	data := buf.data
-	f := directFile{rows: int64(len(rows)), stats: stats, size: int64(len(data)), groups: meta.NumRowGroups(),
-		footer: int64(binary.LittleEndian.Uint32(data[len(data)-8 : len(data)-4]))}
+	size, footer, err := buf.sizeAndFooter()
+	if err != nil {
+		return directFile{}, err
+	}
+	f := directFile{rows: int64(len(rows)), stats: stats, size: size, groups: meta.NumRowGroups(), footer: footer}
 	return f, nil
+}
+
+// The pinned Arrow constructor panics on failure to write the magic bytes.
+// Propagate a real sink I/O failure without swallowing unrelated panics.
+func newDirectParquetWriter(schema *arrow.Schema, sink directParquetSink, props *parquet.WriterProperties) (writer *pqarrow.FileWriter, err error) {
+	defer func() {
+		if cause := recover(); cause != nil {
+			if cause != "failed to write magic number" || sink.sinkError() == nil {
+				panic(cause)
+			}
+			err = sink.sinkError()
+		}
+	}()
+	return pqarrow.NewFileWriter(schema, sink, props, pqarrow.DefaultWriterProps())
 }
 
 const directSignBit = 1 << 63

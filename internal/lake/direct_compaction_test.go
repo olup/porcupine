@@ -86,7 +86,7 @@ func TestDuckLakeS3SharedPostgresDirectCompactionEquivalence(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	files := directLiveTestRows(t, p.DB, `SELECT data_file FROM ducklake_list_files('lake','current_events') WHERE data_file LIKE '%-compact-1.parquet'`)
+	files := directLiveTestRows(t, p.DB, `SELECT data_file FROM ducklake_list_files('lake','current_events') WHERE data_file LIKE '%-period-4.parquet'`)
 	if len(files) != 1 || !strings.Contains(files[0], "/year=2026/month=1/") {
 		t.Fatalf("unexpected compacted partition paths: %v", files)
 	}
@@ -193,7 +193,10 @@ func TestDuckLakeS3SharedPostgresDirectCompactionSweep(t *testing.T) {
 	}
 	plan := compactionTestPlan(t, writer, scope, "current_events", "1")
 	plan.units[0].tier = 2
-	assertCompactionTestSuccess(t, writer.compactHostedGroup(ctx, coordinator, nil, []hostedCompactionPlan{plan})[0], 3)
+	if got := writer.compactHostedGroup(ctx, coordinator, nil, []hostedCompactionPlan{plan})[0]; got.err != nil || !got.stats.Completed ||
+		got.stats.FilesProcessed != 3 || got.stats.FilesCreated != 6 {
+		t.Fatalf("day compaction = %+v", got)
+	}
 	oldSnapshot := compactionTestSnapshot(t, writer, scope)
 	rowsAt := func(snapshot int64) []string {
 		t.Helper()
@@ -221,7 +224,7 @@ func TestDuckLakeS3SharedPostgresDirectCompactionSweep(t *testing.T) {
 	}
 	defer release()
 	files := directLiveTestRows(t, p.DB, `SELECT data_file FROM ducklake_list_files('lake','current_events')`)
-	if len(files) != 1 || !strings.HasSuffix(files[0], "-compact-2.parquet") {
+	if len(files) != 1 || !strings.HasSuffix(files[0], "-period-4.parquet") {
 		t.Fatalf("sweep wrote unexpected event files: %v", files)
 	}
 	if got := directLiveTestRows(t, p.DB, `SELECT uuid FROM read_parquet(?,file_row_number=true) ORDER BY file_row_number`, files[0]); len(got) != 8 || got[0] != "batch-3-second" || got[7] != "batch-0-first" {
@@ -370,7 +373,7 @@ func TestDuckLakeS3SharedPostgresDirectCompactionConcurrentWrites(t *testing.T) 
 		}
 	}
 	keys := newDirectLiveTestParquetKeys(t, writer, stale.Key.ProjectID, before)
-	orphans := slices.DeleteFunc(keys, func(key string) bool { return !strings.HasSuffix(key, "-compact-1.parquet") })
+	orphans := slices.DeleteFunc(keys, func(key string) bool { return !strings.HasSuffix(key, "-period-4.parquet") })
 	if len(orphans) != 1 {
 		t.Fatalf("stale compaction left no staged output for reconciliation: %v", orphans)
 	}
@@ -497,7 +500,11 @@ func compactionTestBatch(t *testing.T, store *DuckLakeStore, scope HostedProject
 
 func compactionTestPlan(t *testing.T, store *DuckLakeStore, scope HostedProjectScope, table, month string) hostedCompactionPlan {
 	t.Helper()
-	unit := hostedCompactionUnit{table: table, tier: 1}
+	tier := 1
+	if table == "current_events" {
+		tier = 4
+	}
+	unit := hostedCompactionUnit{table: table, tier: tier}
 	query := compactionTestSQL(scope, `
 SELECT d.data_file_id,d.file_size_bytes FROM meta.ducklake_data_file d
 JOIN meta.ducklake_table t USING(table_id)

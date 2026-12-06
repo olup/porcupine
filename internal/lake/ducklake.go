@@ -33,6 +33,13 @@ const (
 	DisableDuckLakeQueryParquetCache         = -1
 )
 
+const (
+	DefaultDuckLakeTypedPropertyMinShare   = 0.01
+	DefaultDuckLakeTypedPropertyMaxColumns = 50
+	MaxDuckLakeTypedPropertyColumns        = 100
+	DisableDuckLakeTypedPropertyColumns    = -1
+)
+
 // DuckLakeCacheBudgetEngines bounds the remote Parquet blocks that resident
 // engines cache together to this many engine memory limits. An idle engine
 // keeps its cache until it closes, so many resident engines could otherwise
@@ -69,6 +76,11 @@ type DuckLakeConfig struct {
 	// QueryOwnedMetadata defaults to true for hosted analytics with a Parquet cache.
 	QueryOwnedMetadata     *bool
 	QueryOwnedPollInterval time.Duration
+	// Typed properties are selected during hosted compaction, not capture.
+	// Zero uses the defaults; DisableDuckLakeTypedPropertyColumns disables
+	// the extra columns.
+	TypedPropertyMinShare   float64
+	TypedPropertyMaxColumns int
 }
 
 func (c DuckLakeConfig) QueryOwnedMetadataEnabled() bool {
@@ -97,6 +109,14 @@ func (c *DuckLakeConfig) ApplyResourceDefaults() error {
 	}
 	if c.QueryOwnedMetadataEnabled() && (!c.Hosted || c.PostgresURL == "" || c.S3 == nil || c.QueryParquetCacheMB <= 0 || c.QueryOwnedPollInterval < 0) {
 		return errors.New("query-owned metadata requires hosted DuckLake with shared storage and a local Parquet cache")
+	}
+	c.TypedPropertyMinShare = cmp.Or(c.TypedPropertyMinShare, DefaultDuckLakeTypedPropertyMinShare)
+	c.TypedPropertyMaxColumns = cmp.Or(c.TypedPropertyMaxColumns, DefaultDuckLakeTypedPropertyMaxColumns)
+	if !(c.TypedPropertyMinShare > 0 && c.TypedPropertyMinShare <= 1) {
+		return errors.New("invalid DuckLake typed property minimum share")
+	}
+	if c.TypedPropertyMaxColumns < DisableDuckLakeTypedPropertyColumns || c.TypedPropertyMaxColumns > MaxDuckLakeTypedPropertyColumns {
+		return errors.New("invalid DuckLake typed property maximum columns")
 	}
 	return nil
 }

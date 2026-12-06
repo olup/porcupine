@@ -3,21 +3,46 @@ package lake
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/olup/porcupine/internal/importer"
 )
 
 const nativeProofVersion = 1
+const nativeCompactProofVersion = 2
 const nativeProofColumns = `proof_version,effect_seq,operation_id,input_fingerprint,proof_fingerprint,kind,evidence_json`
 
-// Large native import outcomes retain up to 8192 per-row classifications.
-// This changes only the admission/read bound; proof version and bytes stay fixed.
 const maxNativeProofBytes = 8 << 20
+
+func nativeEvidenceVersion(e NativeCommitEvidence) int {
+	if e.Kind == NativeCommitImport && e.Import != nil && e.Import.Key.PolicyVersion == 2 {
+		return nativeCompactProofVersion
+	}
+	return nativeProofVersion
+}
 
 func nativeEvidenceFingerprint(e NativeCommitEvidence) (string, error) {
 	e.ProofFingerprint = ""
-	raw, err := json.Marshal(struct {
+	var raw []byte
+	var err error
+	if nativeEvidenceVersion(e) == nativeCompactProofVersion {
+		raw, err = encodeNativeCompactProof(e)
+		if err != nil {
+			return "", err
+		}
+		// Domain-separate the compact serialization from the released v1 hash.
+		h := sha256.New()
+		h.Write([]byte("native-proof-v2\n"))
+		h.Write(raw)
+		return hex.EncodeToString(h.Sum(nil)), nil
+	}
+	raw, err = json.Marshal(struct {
 		Version  int
 		Evidence NativeCommitEvidence
 	}{nativeProofVersion, e})
@@ -26,6 +51,203 @@ func nativeEvidenceFingerprint(e NativeCommitEvidence) (string, error) {
 	}
 	digest := sha256.Sum256(raw)
 	return hex.EncodeToString(digest[:]), nil
+}
+
+func encodeNativeCommitProof(e NativeCommitEvidence) (int, []byte, error) {
+	version := nativeEvidenceVersion(e)
+	var raw []byte
+	var err error
+	if version == nativeCompactProofVersion {
+		raw, err = encodeNativeCompactProof(e)
+	} else {
+		raw, err = json.Marshal(e)
+	}
+	if err == nil && len(raw) > maxNativeProofBytes {
+		err = errors.New("native proof exceeds bound")
+	}
+	return version, raw, err
+}
+
+// The v2 import proof stores only compact receipt rows and the same original
+// outcome envelope. Row positions are positive deltas from the previous line,
+// IDs are signed varints, and classification/reason codes are fixed. All rows
+// share the commit timestamp. JSON's byte-slice encoding transports the binary
+// receipts through the existing bounded PostgreSQL text column.
+type nativeCompactProof struct {
+	Evidence NativeCommitEvidence
+	Rows     []byte
+}
+
+var errNativeCompactProof = errors.New("invalid compact native import proof")
+
+var nativeProofReasons = [...]string{"", "invalid_row", "invalid_metadata", "row_too_large", "unresolved_identity", "ignored_row"}
+
+func encodeNativeCompactProof(e NativeCommitEvidence) ([]byte, error) {
+	if e.Import == nil || len(e.Import.Rows) > MaxNativeImportPeriodRows {
+		return nil, errNativeCompactProof
+	}
+	outcome := *e.Import
+	rows := outcome.Rows
+	outcome.Rows = nil
+	e.Import = &outcome
+	proof := nativeCompactProof{Evidence: e}
+	if rows != nil {
+		proof.Rows = make([]byte, 0, min(len(rows)*48, importer.MaxNativeImportProofRowBudget))
+	}
+	last := outcome.Previous.LineNumber
+	budget := 0
+	accountedAt := outcome.AccountedAt.Format(time.RFC3339Nano)
+	for _, r := range rows {
+		if last < 0 || r.Position <= last || !validImportCounts(r.Counts) || r.Counts.Rows != 1 || r.ReceivedAt != outcome.AccountedAt && r.ReceivedAt.Format(time.RFC3339Nano) != accountedAt {
+			return nil, errNativeCompactProof
+		}
+		budget += importer.NativeImportProofRowBudget(r.UUID)
+		if budget > importer.MaxNativeImportProofRowBudget {
+			return nil, errors.New("native import proof row budget exceeded")
+		}
+		reason := -1
+		for i, name := range nativeProofReasons {
+			if name == r.Reason {
+				reason = i
+				break
+			}
+		}
+		if reason < 0 {
+			return nil, errNativeCompactProof
+		}
+		class := 0
+		switch {
+		case r.Counts.Accepted == 1:
+		case r.Counts.Duplicates == 1:
+			class = 1
+		case r.Counts.Ignored == 1:
+			class = 2
+		case r.Counts.Invalid == 1:
+			class = 3
+		}
+		if r.Counts.Unresolved == 1 {
+			class |= 4
+		}
+		proof.Rows = binary.AppendUvarint(proof.Rows, uint64(r.Position-last))
+		proof.Rows = binary.AppendVarint(proof.Rows, r.EventID)
+		proof.Rows = append(proof.Rows, byte(reason<<3|class))
+		var err error
+		proof.Rows, err = appendNativeProofUUID(proof.Rows, r.UUID)
+		if err != nil {
+			return nil, err
+		}
+		last = r.Position
+	}
+	if len(proof.Rows) > importer.MaxNativeImportProofRowBudget {
+		return nil, errors.New("native import proof row budget exceeded")
+	}
+	return json.Marshal(proof)
+}
+
+// Tags 0..128 encode the length of ordinary UUIDs. The remaining tags encode
+// exact canonical strings in 16 or 64 bytes; noncanonical forms stay raw.
+const (
+	nativeProofUUIDTag         = 129
+	nativeProofSourceDigestTag = 130
+	nativeProofPersonDigestTag = 131
+)
+
+func appendNativeProofUUID(dst []byte, value string) ([]byte, error) {
+	if len(value) <= 128 {
+		if len(value) == 36 {
+			if parsed, err := uuid.Parse(value); err == nil && parsed.String() == value {
+				return append(append(dst, nativeProofUUIDTag), parsed[:]...), nil
+			}
+		}
+		return append(append(dst, byte(len(value))), value...), nil
+	}
+	for tag, prefix := range []string{SourceEventUUIDPrefix, importer.PostHogPersonUUIDPrefix} {
+		if validUUIDDigest(value, prefix) {
+			dst = append(dst, byte(nativeProofSourceDigestTag+tag))
+			return hex.AppendDecode(dst, []byte(value[len(prefix):]))
+		}
+	}
+	return nil, errNativeCompactProof
+}
+
+func consumeNativeProofUUID(raw []byte) (string, []byte, error) {
+	if len(raw) == 0 {
+		return "", nil, errNativeCompactProof
+	}
+	tag := raw[0]
+	raw = raw[1:]
+	switch {
+	case tag <= 128 && len(raw) >= int(tag):
+		return string(raw[:tag]), raw[tag:], nil
+	case tag == nativeProofUUIDTag && len(raw) >= 16:
+		return uuid.UUID(raw[:16]).String(), raw[16:], nil
+	case (tag == nativeProofSourceDigestTag || tag == nativeProofPersonDigestTag) && len(raw) >= 64:
+		prefix := SourceEventUUIDPrefix
+		if tag == nativeProofPersonDigestTag {
+			prefix = importer.PostHogPersonUUIDPrefix
+		}
+		return prefix + hex.EncodeToString(raw[:64]), raw[64:], nil
+	default:
+		return "", nil, errNativeCompactProof
+	}
+}
+
+func decodeNativeCompactProof(raw []byte) (NativeCommitEvidence, error) {
+	var proof nativeCompactProof
+	if err := json.Unmarshal(raw, &proof); err != nil {
+		return NativeCommitEvidence{}, err
+	}
+	e := proof.Evidence
+	o := e.Import
+	if nativeEvidenceVersion(e) != nativeCompactProofVersion || o.Rows != nil || o.Delta.Rows < 0 || o.Delta.Rows > MaxNativeImportPeriodRows || o.Previous.LineNumber < 0 || len(proof.Rows) > importer.MaxNativeImportProofRowBudget || o.Delta.Rows > int64(len(proof.Rows))/4 {
+		return NativeCommitEvidence{}, errNativeCompactProof
+	}
+	if proof.Rows != nil {
+		o.Rows = make([]ImportRowOutcome, 0, int(o.Delta.Rows))
+	}
+	last := o.Previous.LineNumber
+	packed := proof.Rows
+	for index := int64(0); index < o.Delta.Rows; index++ {
+		delta, n := binary.Uvarint(packed)
+		if n <= 0 || delta == 0 || delta > uint64(math.MaxInt64-last) {
+			return NativeCommitEvidence{}, errNativeCompactProof
+		}
+		packed = packed[n:]
+		id, n := binary.Varint(packed)
+		if n <= 0 || len(packed) <= n {
+			return NativeCommitEvidence{}, errNativeCompactProof
+		}
+		class := packed[n] & 7
+		reason := packed[n] >> 3
+		if int(reason) >= len(nativeProofReasons) || class == 5 || class == 7 {
+			return NativeCommitEvidence{}, errNativeCompactProof
+		}
+		value, remainder, err := consumeNativeProofUUID(packed[n+1:])
+		if err != nil {
+			return NativeCommitEvidence{}, err
+		}
+		packed = remainder
+		counts := importer.ImportCounts{Rows: 1}
+		switch class & 3 {
+		case 0:
+			counts.Accepted = 1
+		case 1:
+			counts.Duplicates = 1
+		case 2:
+			counts.Ignored = 1
+		case 3:
+			counts.Invalid = 1
+		}
+		if class&4 != 0 {
+			counts.Unresolved = 1
+		}
+		last += int64(delta)
+		o.Rows = append(o.Rows, ImportRowOutcome{Position: last, UUID: value, Reason: nativeProofReasons[reason], EventID: id, Counts: counts, ReceivedAt: o.AccountedAt})
+	}
+	if len(packed) != 0 {
+		return NativeCommitEvidence{}, errNativeCompactProof
+	}
+	return e, nil
 }
 
 // ValidateNativeCommitEvidence checks the common envelope and its implemented
@@ -84,14 +306,20 @@ func scanNativeCommitProof(row nativeProofScanner, scope HostedProjectScope) (Na
 }
 
 func decodeNativeCommitProof(version int, sequence int64, id, input, fingerprint, kind, raw string, scope HostedProjectScope) (NativeCommitEvidence, error) {
-	if version != nativeProofVersion || len(raw) > maxNativeProofBytes {
+	if version != nativeProofVersion && version != nativeCompactProofVersion || len(raw) > maxNativeProofBytes {
 		return NativeCommitEvidence{}, errors.New("invalid or unsupported native commit proof")
 	}
 	var e NativeCommitEvidence
-	if err := json.Unmarshal([]byte(raw), &e); err != nil {
+	var err error
+	if version == nativeCompactProofVersion {
+		e, err = decodeNativeCompactProof([]byte(raw))
+	} else {
+		err = json.Unmarshal([]byte(raw), &e)
+	}
+	if err != nil {
 		return e, err
 	}
-	if e.Scope != scope || e.Sequence != sequence || e.OperationID != id || e.InputFingerprint != input || e.ProofFingerprint != fingerprint || string(e.Kind) != kind {
+	if nativeEvidenceVersion(e) != version || e.Scope != scope || e.Sequence != sequence || e.OperationID != id || e.InputFingerprint != input || e.ProofFingerprint != fingerprint || string(e.Kind) != kind {
 		return NativeCommitEvidence{}, errors.New("native proof envelope mismatch")
 	}
 	return e, ValidateNativeCommitEvidence(e)

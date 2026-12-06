@@ -25,6 +25,9 @@ func (s *DuckLakeStore) refreshQueryOwnedAfterCommit(scope HostedProjectScope) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	previous := cache.projects[project]
+	if previous == nil && cache.pending[project] == nil {
+		return
+	}
 	cache.invalidateLocked(project)
 	if job, err := s.queueQueryOwnedHydrationLocked(project, hostedQueryHead{}, previous, time.Time{}); err == nil {
 		job.scope = scope
@@ -40,6 +43,9 @@ func (s *DuckLakeStore) publishQueryOwnedDelta(delta queryOwnedDelta) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	entry := cache.projects[project]
+	if entry == nil && cache.pending[project] == nil {
+		return
+	}
 	if entry != nil && entry.head.scope != delta.scope {
 		cache.invalidateLocked(project)
 		entry = nil
@@ -54,6 +60,7 @@ func (s *DuckLakeStore) publishQueryOwnedDelta(delta queryOwnedDelta) {
 	}
 	current := entry.manifest
 	if current == nil {
+		s.rehydrateQueryOwnedDeltaLocked(delta, entry)
 		return
 	}
 	if !sameQueryOwnedSnapshot(current.head.witness, delta.before) || delta.before.schemaVersion != delta.after.schemaVersion {
@@ -69,7 +76,7 @@ func (s *DuckLakeStore) publishQueryOwnedDelta(delta queryOwnedDelta) {
 				s.rehydrateQueryOwnedDeltaLocked(delta, entry)
 				return
 			}
-			next.bytes -= queryOwnedObjectBytes(file.queryOwnedObject)
+			next.bytes -= file.metadataBytes()
 			for _, ref := range file.deletes {
 				next.bytes -= queryOwnedObjectBytes(ref)
 			}
@@ -101,14 +108,23 @@ func (s *DuckLakeStore) publishQueryOwnedDelta(delta queryOwnedDelta) {
 				newFile.minTime, newFile.maxTime = queryOwnedTimeBounds(*stat.min, *stat.max)
 			}
 		}
+		if newFile.table == "current_events" {
+			at = slices.IndexFunc(file.table.columns, func(col directColumn) bool { return col.name == "event" && col.kind == "varchar" })
+			if at >= 0 && at < len(file.stats) {
+				stat := file.stats[at]
+				if !stat.unknown && stat.min != nil && stat.max != nil {
+					newFile.eventBounds = exactQueryOwnedEventBounds(*stat.min, *stat.max)
+				}
+			}
+		}
 		next.files[id] = newFile
-		next.bytes += queryOwnedObjectBytes(obj)
+		next.bytes += newFile.metadataBytes()
 	}
 	if len(next.files) > queryOwnedFileLimit || next.bytes > hostedQueryMaxMetadataBytes {
 		s.rehydrateQueryOwnedDeltaLocked(delta, entry)
 		return
 	}
-	updated := &queryOwnedEntry{head: next.head, manifest: &next, checked: entry.checked}
+	updated := &queryOwnedEntry{head: next.head, manifest: &next, checked: entry.checked, requiredSnapshot: entry.requiredSnapshot}
 	_ = cache.publishLocked(project, updated)
 }
 

@@ -170,6 +170,15 @@ func TestDuckLakeS3SharedPostgresHostedProfileProcesses(t *testing.T) {
 	if len(listed["events"].([]any)) != 4 {
 		t.Fatalf("recent event discovery did not read the hosted catalog: %v", listed)
 	}
+	sharedJourneyHTTP(t, cold.origin, "GET", "/api/v1/jobs/backlog", reader, nil, nil, 403)
+	backlog := sharedJourneyHTTP(t, cold.origin, "GET", "/api/v1/jobs/backlog", adminToken, nil, nil, 200)
+	files := backlog["active_files"].(map[string]any)
+	if count, ok := files[project].(float64); !ok || count < 1 || files[other] == nil {
+		t.Fatalf("operator backlog omitted active catalog files: %v", backlog)
+	}
+	if len(backlog["workers"].([]any)) == 0 || len(backlog["kinds"].([]any)) == 0 {
+		t.Fatalf("operator backlog omitted worker and job status: %v", backlog)
+	}
 	control, err := sql.Open("pgx", dsn)
 	if err != nil {
 		t.Fatal(err)

@@ -19,7 +19,14 @@ import (
 	"github.com/olup/porcupine/internal/s3client"
 )
 
-var directUploadName = regexp.MustCompile(`^ducklake-[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(-delete|-compact-[12])?\.parquet$`)
+const directUploadUUID = `[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}`
+
+var (
+	directUploadName            = regexp.MustCompile(`^ducklake-` + directUploadUUID + `(-delete|-compact-[12])?\.parquet$`)
+	directUploadJobName         = regexp.MustCompile(`^ducklake-` + directUploadUUID + `-` + directUploadUUID + `-compact-[12]\.parquet$`)
+	directUploadPrefixName      = regexp.MustCompile(`^ducklake-` + directUploadUUID + `-$`)
+	directUploadPrefixChildName = regexp.MustCompile(`^` + directUploadUUID + `-`)
+)
 
 func (s *DuckLakeStore) directUploadRegistry(scope HostedProjectScope, fence ProjectWriteFence) (*postgresNativeRegistry, error) {
 	r, ok := s.registry.(*postgresNativeRegistry)
@@ -40,7 +47,7 @@ func (s *DuckLakeStore) directUploadKey(scope HostedProjectScope, uri string) (s
 }
 
 func validDirectUploadSuffix(suffix string) bool {
-	return safeHostedDeletionSuffix(suffix) && directUploadName.MatchString(path.Base(suffix))
+	return safeHostedDeletionSuffix(suffix) && (directUploadName.MatchString(path.Base(suffix)) || directUploadJobName.MatchString(path.Base(suffix)) || directCompactionPeriodTier(suffix) != 0)
 }
 
 func (s *DuckLakeStore) validateDirectUploadCleanupKey(scope HostedProjectScope, key string) error {
@@ -49,6 +56,20 @@ func (s *DuckLakeStore) validateDirectUploadCleanupKey(scope HostedProjectScope,
 		return errors.New("invalid direct writer cleanup key")
 	}
 	return nil
+}
+
+func (s *DuckLakeStore) validateDirectUploadCleanupPrefix(scope HostedProjectScope, key, attempt string) error {
+	suffix, ok := strings.CutPrefix(key, s.Remote.ProjectPrefix(scope.Key.ProjectID))
+	if !ok || !safeHostedDeletionSuffix(suffix) || !directUploadPrefixName.MatchString(path.Base(suffix)) ||
+		path.Base(suffix) != "ducklake-"+attempt+"-" {
+		return errors.New("invalid direct writer cleanup prefix")
+	}
+	return nil
+}
+
+func directUploadPrefixOwns(prefix, key string) bool {
+	return strings.HasPrefix(key, prefix) && path.Dir(key) == path.Dir(prefix) && directUploadPrefixChildName.MatchString(strings.TrimPrefix(key, prefix)) &&
+		(directUploadJobName.MatchString(path.Base(key)) || directCompactionPeriodTier(key) != 0)
 }
 
 type directUploadIntent struct {
@@ -195,8 +216,9 @@ func directUploadRowCount(result sql.Result, err error, want int) error {
 const directUploadSweepSize = 32
 
 type directUploadCandidate struct {
-	key, state string
-	witness    sql.NullTime
+	key, state, attempt string
+	prefix              bool
+	witness             sql.NullTime
 }
 
 // Reconciliation runs under the successor project session. Retirement fences
@@ -216,20 +238,26 @@ func (s *DuckLakeStore) reconcileDirectUploads(ctx context.Context, scope Hosted
 	if len(candidates) == 0 {
 		return 0, false, nil
 	}
-	names := make([]string, len(candidates))
-	for i, c := range candidates {
+	names := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		if c.prefix {
+			if err := s.validateDirectUploadCleanupPrefix(scope, c.key, c.attempt); err != nil {
+				return 0, more, err
+			}
+			continue
+		}
 		if err := s.validateDirectUploadCleanupKey(scope, c.key); err != nil {
 			return 0, more, err
 		}
-		names[i] = path.Base(c.key)
+		names = append(names, path.Base(c.key))
 	}
 	referenced, err := r.directUploadReferences(ctx, scope, names)
 	if err != nil {
 		return 0, more, err
 	}
 	var removed int64
-	for i, c := range candidates {
-		if referenced[names[i]] {
+	for _, c := range candidates {
+		if !c.prefix && referenced[path.Base(c.key)] {
 			if err := r.deferDirectUploadCheck(ctx, scope, c.key, false, now.Add(time.Minute)); err != nil {
 				return removed, more, err
 			}
@@ -245,6 +273,17 @@ func (s *DuckLakeStore) reconcileDirectUploads(ctx context.Context, scope Hosted
 }
 
 func (s *DuckLakeStore) reconcileDirectUpload(ctx context.Context, r *postgresNativeRegistry, scope HostedProjectScope, c directUploadCandidate, now time.Time) (int64, error) {
+	if c.prefix {
+		keys, err := s.Remote.directUploadPrefixKeys(ctx, c.key)
+		if err != nil {
+			return 0, err
+		}
+		// A prefix permits an unknown number of late PUTs. Discover exact
+		// keys for the ordinary restore-floor/reference checks; never treat
+		// the absence of a listing or the presence of one key as settlement
+		// of the entire prefix.
+		return 0, r.discoverDirectUploadKeys(ctx, scope, c.key, keys, now.Add(time.Minute))
+	}
 	if !c.witness.Valid {
 		settled := c.state != "started"
 		if !settled {
@@ -271,14 +310,15 @@ func (r *postgresNativeRegistry) retireDirectUploads(ctx context.Context, scope 
 	defer cancel()
 	rows, err := r.db.QueryContext(ctx, `WITH eligible AS (
  SELECT object_key FROM pc_native_direct_uploads
- WHERE source_id=$1 AND project_id=$2 AND catalog_id=$3 AND stream_id=$4 AND fence_epoch<$5
+ WHERE source_id=$1 AND project_id=$2 AND catalog_id=$3 AND stream_id=$4
+ AND (job_id IS NOT NULL OR fence_epoch<$5 OR (prepared_until IS NOT NULL AND prepared_until<=clock_timestamp()))
  AND next_check_at<=$6 AND (witnessed_at IS NULL OR witnessed_at<$7)
  ORDER BY next_check_at,object_key LIMIT $8
  FOR UPDATE SKIP LOCKED
 )
 UPDATE pc_native_direct_uploads d SET retired=true FROM eligible
 WHERE d.source_id=$1 AND d.project_id=$2 AND d.object_key=eligible.object_key
-RETURNING d.object_key,d.state,d.witnessed_at`, scope.Key.SourceID, scope.Key.ProjectID,
+RETURNING d.object_key,d.state,d.witnessed_at,d.attempt_id,d.object_prefix`, scope.Key.SourceID, scope.Key.ProjectID,
 		scope.CatalogID, scope.StreamID, fence.Epoch, now, fileBefore, directUploadSweepSize+1)
 	if err != nil {
 		return nil, err
@@ -287,7 +327,7 @@ RETURNING d.object_key,d.state,d.witnessed_at`, scope.Key.SourceID, scope.Key.Pr
 	var candidates []directUploadCandidate
 	for rows.Next() {
 		var c directUploadCandidate
-		if err := rows.Scan(&c.key, &c.state, &c.witness); err != nil {
+		if err := rows.Scan(&c.key, &c.state, &c.witness, &c.attempt, &c.prefix); err != nil {
 			return nil, err
 		}
 		candidates = append(candidates, c)
@@ -344,6 +384,59 @@ func (r *postgresNativeRegistry) removeDirectUpload(ctx context.Context, scope H
 WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 AND object_key=$4 AND retired AND witnessed_at=$5`,
 		scope.Key.SourceID, scope.Key.ProjectID, scope.StreamID, key, witness)
 	return err
+}
+
+func (r *postgresNativeRegistry) discoverDirectUploadKeys(ctx context.Context, scope HostedProjectScope, prefix string, keys []string, next time.Time) error {
+	for _, key := range keys {
+		if !directUploadPrefixOwns(prefix, key) {
+			return ErrProjectWriteFenceStale
+		}
+	}
+	ctx, cancel := r.metadataContext(ctx)
+	defer cancel()
+	_, err := r.db.ExecContext(ctx, `WITH parent AS (
+ UPDATE pc_native_direct_uploads SET next_check_at=$5
+ WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 AND object_key=$4 AND retired AND object_prefix
+ RETURNING source_id,project_id,catalog_id,stream_id,fence_epoch,fence_nonce,attempt_id,job_id,job_attempt
+)
+INSERT INTO pc_native_direct_uploads(source_id,project_id,catalog_id,stream_id,fence_epoch,fence_nonce,attempt_id,
+ object_key,state,retired,job_id,job_attempt,next_check_at,witnessed_at)
+SELECT p.source_id,p.project_id,p.catalog_id,p.stream_id,p.fence_epoch,p.fence_nonce,p.attempt_id,
+ key,'started',true,p.job_id,p.job_attempt,clock_timestamp(),clock_timestamp()
+FROM parent p CROSS JOIN unnest($6::text[]) key
+ON CONFLICT DO NOTHING`, scope.Key.SourceID, scope.Key.ProjectID, scope.StreamID, prefix, next, keys)
+	return err
+}
+
+func (s *DuckLakeObjectStore) directUploadPrefixKeys(ctx context.Context, prefix string) ([]string, error) {
+	owns := func(key string) bool { return directUploadPrefixOwns(prefix, key) }
+	versions, err := s3client.InventoryObjectVersions(ctx, s.client, s.Config.Bucket, prefix, owns)
+	if err != nil {
+		return nil, analyticalS3Error(ctx)
+	}
+	// Some unversioned stores only expose current objects in ListObjectsV2.
+	seen := make(map[string]bool)
+	for _, object := range versions {
+		seen[object.Key] = true
+	}
+	pager := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{Bucket: aws.String(s.Config.Bucket), Prefix: aws.String(prefix)})
+	for pager.HasMorePages() {
+		page, err := pager.NextPage(ctx)
+		if err != nil {
+			return nil, analyticalS3Error(ctx)
+		}
+		for _, object := range page.Contents {
+			key := aws.ToString(object.Key)
+			if owns(key) {
+				seen[key] = true
+			}
+		}
+	}
+	keys := make([]string, 0, len(seen))
+	for key := range seen {
+		keys = append(keys, key)
+	}
+	return keys, nil
 }
 
 func (s *DuckLakeObjectStore) directUploadAppeared(ctx context.Context, key string) (bool, error) {

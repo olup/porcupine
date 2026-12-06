@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -122,6 +123,73 @@ func TestHostedFlushConcurrencyConfiguration(t *testing.T) {
 		config := porcupine.Config{Profile: profile, HostedFlushConcurrency: 6}
 		if err := porcupine.ValidateConfig(config); err == nil || !strings.Contains(err.Error(), "acceptance.flush_concurrency requires the hosted profile") {
 			t.Fatal("flush concurrency was accepted outside the hosted profile", profile, err)
+		}
+	}
+}
+
+func TestHostedAdaptiveFlushConfiguration(t *testing.T) {
+	t.Parallel()
+	durable := strings.Replace(hostedConfigurationJSON, `"mode":"buffered"`, `"mode":"durable"`, 1)
+	durable = strings.TrimSuffix(durable, "}") + `,"storage":{"journal":"local.sqlite"}}`
+	for _, tc := range []struct {
+		name, body     string
+		enabled, valid bool
+	}{
+		{"default", durable, false, true},
+		{"durable", strings.Replace(durable, `"mode":"durable"`, `"mode":"durable","adaptive_flush":true`, 1), true, true},
+		{"direct", strings.Replace(durable, `"mode":"durable"`, `"mode":"durable","adaptive_flush":true,"live_writer":"direct"`, 1), true, true},
+		{"duckdb", strings.Replace(durable, `"mode":"durable"`, `"mode":"durable","adaptive_flush":true,"live_writer":"duckdb"`, 1), true, false},
+		{"buffered", strings.Replace(hostedConfigurationJSON, `"mode":"buffered"`, `"mode":"buffered","adaptive_flush":true`, 1), true, false},
+		{"buffered disabled", strings.Replace(hostedConfigurationJSON, `"mode":"buffered"`, `"mode":"buffered","adaptive_flush":false`, 1), false, true},
+		{"standalone", `{"profile":"standalone","acceptance":{"adaptive_flush":true}}`, true, false},
+		{"implicit standalone", `{"acceptance":{"adaptive_flush":true}}`, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, err := readSettings(strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, c, err := s.serviceConfig()
+			if err != nil || c.HostedAdaptiveFlush != tc.enabled {
+				t.Fatalf("adaptive flush = %v, want %v: %v", c.HostedAdaptiveFlush, tc.enabled, err)
+			}
+			err = porcupine.ValidateConfig(c)
+			if (err == nil) != tc.valid || !tc.valid && !strings.Contains(err.Error(), "acceptance.adaptive_flush") {
+				t.Fatalf("unexpected validation: %v", err)
+			}
+		})
+	}
+}
+
+func TestHostedAdaptiveFlushEnvironment(t *testing.T) {
+	t.Parallel()
+	const key = "PORCUPINE_ACCEPTANCE_ADAPTIVE_FLUSH"
+	// Exercise an actual environment override in an isolated test process;
+	// t.Setenv cannot be used in a parallel test.
+	if raw, child := os.LookupEnv("TEST_ADAPTIVE_FLUSH_ENVIRONMENT"); child {
+		if err := validateEnvironment(); err != nil {
+			t.Fatal(err)
+		}
+		s, err := readSettings(strings.NewReader(`{"acceptance":{"adaptive_flush":true}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, c, err := s.serviceConfig()
+		if raw == "invalid" {
+			if err == nil || !strings.Contains(err.Error(), key) {
+				t.Fatalf("invalid adaptive flush environment accepted: %v", err)
+			}
+		} else if err != nil || c.HostedAdaptiveFlush != (raw == "true") {
+			t.Fatalf("adaptive flush environment did not override file: %v, %v", c.HostedAdaptiveFlush, err)
+		}
+		return
+	}
+	for _, raw := range []string{"true", "false", "invalid"} {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestHostedAdaptiveFlushEnvironment$")
+		cmd.Env = append(os.Environ(), "TEST_ADAPTIVE_FLUSH_ENVIRONMENT="+raw, key+"="+raw)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("environment %q: %v\n%s", raw, err, output)
 		}
 	}
 }

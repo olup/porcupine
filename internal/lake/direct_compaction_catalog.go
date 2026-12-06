@@ -10,7 +10,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
+
+// The native writer also uses merge_adjacent and the bookkeeping author.
+// Only our direct file merge writes this retained commit message. Unmarked
+// (including older direct) compactions are not delta-rebase candidates.
+const directCompactionCommitMessage = "porcupine-direct-merge-adjacent-v1"
 
 type directCompactionInput struct {
 	directFile
@@ -21,8 +27,9 @@ type directCompactionInput struct {
 }
 
 type directCompactionReplacement struct {
-	inputs []directCompactionInput
-	output directFile
+	tier    int
+	inputs  []directCompactionInput
+	outputs []directFile
 }
 
 type directCompactionInstall struct {
@@ -35,10 +42,27 @@ type directCompactionInstall struct {
 
 func (c *directCatalog) loadCompactionInputs(ctx context.Context, unit hostedCompactionUnit) (_ []directCompactionInput, err error) {
 	table := c.tables[unit.table]
-	if table == nil || len(unit.fileIDs) < 2 {
+	if table == nil || len(unit.fileIDs) == 0 || (unit.table != "current_events" && len(unit.fileIDs) < 2) {
 		return nil, directUnsupported(directFallbackLayout, "unrecognized DuckLake compaction unit")
 	}
-	rows, err := c.query(ctx, c.sql(`
+	rows, err := c.query(ctx, c.sql(directCompactionInputsSQL), c.snapshot.id, table.id, unit.fileIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			err = closeErr
+		}
+	}()
+	return c.decodeCompactionInputs(unit, func(fields []any) (bool, error) {
+		if !rows.Next() {
+			return false, rows.Err()
+		}
+		return true, rows.Scan(fields...)
+	})
+}
+
+const directCompactionInputsSQL = `
 SELECT d.data_file_id,d.path,d.path_is_relative,d.record_count,d.file_size_bytes,d.footer_size,d.row_group_count,
        d.begin_snapshot,d.row_id_start,d.partial_max,d.partition_id,d.file_format,d.encryption_key,d.mapping_id,d.file_order,
        coalesce(p.partition_values,'[]'::jsonb)::text,
@@ -53,26 +77,28 @@ LEFT JOIN LATERAL (
  WHERE table_id=d.table_id AND data_file_id=d.data_file_id
 ) p ON true
 WHERE d.table_id=$2 AND d.data_file_id=ANY($3::bigint[]) AND d.begin_snapshot<=$1 AND d.end_snapshot IS NULL
-ORDER BY d.data_file_id`), c.snapshot.id, table.id, unit.fileIDs)
-	if err != nil {
-		return nil, err
+ORDER BY d.data_file_id`
+
+func (c *directCatalog) decodeCompactionInputs(unit hostedCompactionUnit, next func([]any) (bool, error)) ([]directCompactionInput, error) {
+	table := c.tables[unit.table]
+	if table == nil || len(unit.fileIDs) == 0 || (unit.table != "current_events" && len(unit.fileIDs) < 2) {
+		return nil, directUnsupported(directFallbackLayout, "unrecognized DuckLake compaction unit")
 	}
-	defer func() {
-		if closeErr := rows.Close(); closeErr != nil {
-			err = closeErr
-		}
-	}()
 	inputs := make([]directCompactionInput, 0, len(unit.fileIDs))
 	var size int64
-	for rows.Next() {
+	for {
 		f := directCompactionInput{directFile: directFile{table: table}}
 		var footer, groups, mapping, fileOrder sql.NullInt64
 		var format, rawPartition string
 		var key sql.NullString
 		var hasDeletes, sorted bool
-		if err := rows.Scan(&f.id, &f.path, &f.pathRelative, &f.rows, &f.size, &footer, &groups, &f.begin,
-			&f.rowIDStart, &f.partialMax, &f.partitionID, &format, &key, &mapping, &fileOrder, &rawPartition, &hasDeletes, &sorted); err != nil {
+		ok, err := next([]any{&f.id, &f.path, &f.pathRelative, &f.rows, &f.size, &footer, &groups, &f.begin,
+			&f.rowIDStart, &f.partialMax, &f.partitionID, &format, &key, &mapping, &fileOrder, &rawPartition, &hasDeletes, &sorted})
+		if err != nil {
 			return nil, err
+		}
+		if !ok {
+			break
 		}
 		if hasDeletes {
 			return nil, errDirectSnapshotConflict
@@ -105,9 +131,6 @@ ORDER BY d.data_file_id`), c.snapshot.id, table.id, unit.fileIDs)
 		}
 		size += f.size
 		inputs = append(inputs, f)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
 	}
 	if len(inputs) != len(unit.fileIDs) || unit.bytes > 0 && size != unit.bytes {
 		return nil, errDirectSnapshotConflict
@@ -177,14 +200,17 @@ func (s *DuckLakeStore) validateDirectCompactionInstall(ctx context.Context, tx 
 	objectKeys := make([]string, 0, len(units))
 	tables := make(map[int64]bool)
 	retired := make(map[int64]string)
+	outputURIs := make(map[string]bool)
+	inputURIs := make(map[string]bool)
 	for _, unit := range units {
-		f := unit.output
-		if len(unit.inputs) < 2 || f.table == nil || c.tables[f.table.name] == nil ||
-			f.table.id != c.tables[f.table.name].id || f.rows <= 0 || f.size <= 0 || f.footer <= 0 || f.groups <= 0 ||
-			len(f.stats) != len(f.table.columns) || f.rowIDStart.Valid || !f.partialMax.Valid {
-			return directCompactionInstall{}, errors.New("invalid direct compaction output")
+		if len(unit.inputs) == 0 || len(unit.outputs) == 0 {
+			return directCompactionInstall{}, errors.New("empty direct compaction replacement")
 		}
-		plan := hostedCompactionUnit{table: f.table.name, fileIDs: make([]int64, 0, len(unit.inputs))}
+		table := unit.inputs[0].table
+		if table == nil || c.tables[table.name] == nil || table.id != c.tables[table.name].id {
+			return directCompactionInstall{}, errors.New("invalid direct compaction table")
+		}
+		plan := hostedCompactionUnit{table: table.name, fileIDs: make([]int64, 0, len(unit.inputs))}
 		for _, input := range unit.inputs {
 			plan.fileIDs = append(plan.fileIDs, input.id)
 		}
@@ -198,31 +224,77 @@ func (s *DuckLakeStore) validateDirectCompactionInstall(ctx context.Context, tx 
 			if !input.matches(unit.inputs[i]) {
 				return directCompactionInstall{}, errDirectSnapshotConflict
 			}
-			if _, duplicate := retired[input.id]; duplicate || input.rows > math.MaxInt64-count || input.uri == f.uri {
+			if _, duplicate := retired[input.id]; duplicate || input.rows > math.MaxInt64-count || outputURIs[input.uri] {
 				return directCompactionInstall{}, errors.New("invalid direct compaction input set")
 			}
 			retired[input.id] = strings.TrimPrefix(input.uri, c.dataPath)
+			inputURIs[input.uri] = true
 			count += input.rows
 			begin, end = min(begin, input.begin), max(end, input.schemaSnapshot)
 		}
-		if count != f.rows || begin != f.begin || end != f.partialMax.Int64 || !slices.Equal(f.partitions, current[0].partitions) {
-			return directCompactionInstall{}, errors.New("direct compaction output does not match its inputs")
+		var written int64
+		for _, f := range unit.outputs {
+			if f.table != table || f.rows <= 0 || f.size <= 0 || f.footer <= 0 || f.groups <= 0 ||
+				len(f.stats) != len(table.columns) || f.rowIDStart.Valid || !f.partialMax.Valid ||
+				f.rows > count-written || begin != f.begin || end != f.partialMax.Int64 ||
+				!slices.Equal(f.partitions, current[0].partitions) || !validDirectCompactionPeriod(f, unit.tier) {
+				return directCompactionInstall{}, errors.New("direct compaction output does not match its inputs")
+			}
+			written += f.rows
+			uri, err := c.objectURI(c.tables[table.name].path, f.path, true)
+			if err != nil || uri != f.uri || f.path == "" || inputURIs[uri] || outputURIs[uri] {
+				return directCompactionInstall{}, errors.New("invalid direct compaction output path")
+			}
+			key, err := s.directUploadKey(scope, uri)
+			if err != nil {
+				return directCompactionInstall{}, err
+			}
+			outputURIs[uri] = true
+			tables[table.id] = true
+			outputs, objectKeys = append(outputs, f), append(objectKeys, key)
 		}
-		uri, err := c.objectURI(c.tables[f.table.name].path, f.path, true)
-		if err != nil || uri != f.uri || f.path == "" {
-			return directCompactionInstall{}, errors.New("invalid direct compaction output path")
+		if written != count {
+			return directCompactionInstall{}, errors.New("direct compaction output row count does not match its inputs")
 		}
-		key, err := s.directUploadKey(scope, uri)
-		if err != nil {
-			return directCompactionInstall{}, err
-		}
-		tables[f.table.id] = true
-		outputs, objectKeys = append(outputs, f), append(objectKeys, key)
 	}
 	return directCompactionInstall{catalog: c, outputs: outputs, objectKeys: objectKeys, tables: tables, retired: retired}, nil
 }
 
+// Only the event writer assigns time periods. Check its exact time bounds
+// again before registering any output, independently of the planner.
+func validDirectCompactionPeriod(f directFile, tier int) bool {
+	if f.table.name != "current_events" {
+		return true
+	}
+	if tier < 1 || tier > 4 || directCompactionPeriodTier(f.path) != tier {
+		return false
+	}
+	index := slices.IndexFunc(f.table.columns, func(col directColumn) bool { return col.name == "event_time" })
+	if index < 0 || index >= len(f.stats) {
+		return false
+	}
+	stat := f.stats[index]
+	if stat.nulls != 0 || !stat.hasNumber || stat.minNumber > stat.maxNumber {
+		return false
+	}
+	minTime := time.UnixMicro(int64(stat.minNumber ^ directSignBit)).UTC()
+	maxTime := time.UnixMicro(int64(stat.maxNumber ^ directSignBit)).UTC()
+	return directCompactionPeriod(minTime, tier).Equal(directCompactionPeriod(maxTime, tier)) &&
+		len(f.partitions) == 2 && f.partitions[0] == strconv.Itoa(minTime.Year()) && f.partitions[1] == strconv.Itoa(int(minTime.Month()))
+}
+
 func (s *DuckLakeStore) writeDirectCompaction(ctx context.Context, install directCompactionInstall, stream hostedStreamState, fence ProjectWriteFence, attemptID string) (queryOwnedDelta, error) {
+	delta, err := writeDirectCompactionMetadata(ctx, install, stream, fence)
+	if err != nil {
+		return queryOwnedDelta{}, err
+	}
+	if err := s.finishDirectCompactionUploads(ctx, install.catalog.tx, stream.Scope, fence, attemptID, install.objectKeys); err != nil {
+		return queryOwnedDelta{}, err
+	}
+	return delta, nil
+}
+
+func writeDirectCompactionMetadata(ctx context.Context, install directCompactionInstall, stream hostedStreamState, fence ProjectWriteFence) (queryOwnedDelta, error) {
 	c := install.catalog
 	// Recheck the head after reading the inputs. Another writer must claim
 	// that same head before changing any of the validated metadata.
@@ -237,9 +309,6 @@ func (s *DuckLakeStore) writeDirectCompaction(ctx context.Context, install direc
 		return queryOwnedDelta{}, err
 	}
 	if err := c.registerCompactionOutputs(ctx, install.outputs); err != nil {
-		return queryOwnedDelta{}, err
-	}
-	if err := s.finishDirectCompactionUploads(ctx, c.tx, stream.Scope, fence, attemptID, install.objectKeys); err != nil {
 		return queryOwnedDelta{}, err
 	}
 	return queryOwnedDelta{scope: stream.Scope, before: c.snapshot, after: next, writes: install.outputs, retired: install.retired}, nil
@@ -263,11 +332,25 @@ WHERE `+readyHostedStream+` AND h.state='open' AND h.generation=$7 AND h.fence_e
 	if err != nil {
 		return err
 	}
-	_, err = c.exec(ctx, c.sql(`
-INSERT INTO meta.ducklake_snapshot_changes(snapshot_id,changes_made,author,commit_extra_info)
-VALUES($1,$2,'porcupine-bookkeeping-v1',$3)`), c.snapshot.id+1, strings.Join(directChanges("merge_adjacent:", tables), ","), change)
+	_, err = c.exec(ctx, c.sql(hostedCompactionSnapshotChangeSQL), c.snapshot.id+1, strings.Join(directChanges("merge_adjacent:", tables), ","), change)
 	return err
 }
+
+const directCompactionRetireSQL = `
+WITH retired AS (
+ DELETE FROM meta.ducklake_data_file d USING jsonb_to_recordset($1::jsonb) AS f(id bigint,path text)
+ WHERE d.data_file_id=f.id AND d.end_snapshot IS NULL
+ AND NOT EXISTS (SELECT 1 FROM meta.ducklake_delete_file df WHERE df.data_file_id=d.data_file_id)
+ RETURNING d.data_file_id,f.path
+), columns AS (
+ DELETE FROM meta.ducklake_file_column_stats WHERE data_file_id IN (SELECT data_file_id FROM retired)
+), partitions AS (
+ DELETE FROM meta.ducklake_file_partition_value WHERE data_file_id IN (SELECT data_file_id FROM retired)
+), variants AS (
+ DELETE FROM meta.ducklake_file_variant_stats WHERE data_file_id IN (SELECT data_file_id FROM retired)
+)
+INSERT INTO meta.ducklake_files_scheduled_for_deletion(data_file_id,path,path_is_relative,schedule_start)
+SELECT data_file_id,path,true,statement_timestamp() FROM retired`
 
 func (c *directCatalog) retireCompactionInputs(ctx context.Context, paths map[int64]string) error {
 	type input struct {
@@ -285,21 +368,7 @@ func (c *directCatalog) retireCompactionInputs(ctx context.Context, paths map[in
 	// Like native merge_adjacent, the replacement covers the input files'
 	// original snapshots. Old objects remain available through cleanup grace
 	// for readers that already opened a transaction on the old layout.
-	result, err := c.exec(ctx, c.sql(`
-WITH retired AS (
- DELETE FROM meta.ducklake_data_file d USING jsonb_to_recordset($1::jsonb) AS f(id bigint,path text)
- WHERE d.data_file_id=f.id AND d.end_snapshot IS NULL
- AND NOT EXISTS (SELECT 1 FROM meta.ducklake_delete_file df WHERE df.data_file_id=d.data_file_id)
- RETURNING d.data_file_id,f.path
-), columns AS (
- DELETE FROM meta.ducklake_file_column_stats WHERE data_file_id IN (SELECT data_file_id FROM retired)
-), partitions AS (
- DELETE FROM meta.ducklake_file_partition_value WHERE data_file_id IN (SELECT data_file_id FROM retired)
-), variants AS (
- DELETE FROM meta.ducklake_file_variant_stats WHERE data_file_id IN (SELECT data_file_id FROM retired)
-)
-INSERT INTO meta.ducklake_files_scheduled_for_deletion(data_file_id,path,path_is_relative,schedule_start)
-SELECT data_file_id,path,true,statement_timestamp() FROM retired`), string(encoded))
+	result, err := c.exec(ctx, c.sql(directCompactionRetireSQL), string(encoded))
 	if err != nil {
 		return err
 	}
@@ -310,21 +379,29 @@ SELECT data_file_id,path,true,statement_timestamp() FROM retired`), string(encod
 	return err
 }
 
-func (c *directCatalog) registerCompactionOutputs(ctx context.Context, outputs []directFile) error {
-	data, err := encodeDirectFiles(c.snapshot.nextFileID, outputs)
-	if err != nil {
-		return err
-	}
-	_, err = c.exec(ctx, c.sql(`
+const directCompactionRegisterSQL = `
 WITH files AS (
- SELECT * FROM jsonb_to_recordset($1::jsonb) AS f(`+directFileMetadataColumns+`,begin_snapshot bigint,row_id_start bigint,partial_max bigint)
+ SELECT * FROM jsonb_to_recordset($1::jsonb) AS f(` + directFileMetadataColumns + `,begin_snapshot bigint,row_id_start bigint,partial_max bigint)
 ), registered AS (
  INSERT INTO meta.ducklake_data_file(data_file_id,table_id,begin_snapshot,path,path_is_relative,file_format,
    record_count,file_size_bytes,footer_size,row_id_start,partition_id,row_group_count,partial_max)
  SELECT data_file_id,table_id,begin_snapshot,path,true,'parquet',record_count,file_size_bytes,footer_size,
    row_id_start,partition_id,row_group_count,partial_max FROM files
  RETURNING data_file_id,table_id
-)`+directFilePartitionCTE+directWriteFileStatsSQL), string(data))
+)` + directFilePartitionCTE + directWriteFileStatsSQL
+
+const directCompactionTableStatsSQL = `
+UPDATE meta.ducklake_table_stats t SET file_size_bytes=(
+ SELECT coalesce(sum(d.file_size_bytes),0) FROM meta.ducklake_data_file d
+ WHERE d.table_id=t.table_id AND d.end_snapshot IS NULL
+) WHERE t.table_id=ANY($1::bigint[])`
+
+func (c *directCatalog) registerCompactionOutputs(ctx context.Context, outputs []directFile) error {
+	data, err := encodeDirectFiles(c.snapshot.nextFileID, outputs)
+	if err != nil {
+		return err
+	}
+	_, err = c.exec(ctx, c.sql(directCompactionRegisterSQL), string(data))
 	if err != nil {
 		return err
 	}
@@ -336,11 +413,7 @@ WITH files AS (
 	for id := range tables {
 		ids = append(ids, id)
 	}
-	result, err := c.exec(ctx, c.sql(`
-UPDATE meta.ducklake_table_stats t SET file_size_bytes=(
- SELECT coalesce(sum(d.file_size_bytes),0) FROM meta.ducklake_data_file d
- WHERE d.table_id=t.table_id AND d.end_snapshot IS NULL
-) WHERE t.table_id=ANY($1::bigint[])`), ids)
+	result, err := c.exec(ctx, c.sql(directCompactionTableStatsSQL), ids)
 	if err != nil {
 		return err
 	}

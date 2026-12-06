@@ -25,6 +25,9 @@ const (
 const DefaultHostedLiveWriter = HostedLiveWriterDirect
 
 func validateDeploymentProfile(c Config) error {
+	if c.HostedAdaptiveFlush && (c.Profile != ProfileHosted || c.AcceptanceMode != AcceptanceModeDurable || c.HostedLiveWriter == HostedLiveWriterDuckDB) {
+		return errors.New("acceptance.adaptive_flush requires hosted durable acceptance and the direct writer")
+	}
 	switch c.Profile {
 	case "", ProfileStandalone:
 		if c.HostedFlushInterval != 0 {
@@ -58,7 +61,7 @@ func validateDeploymentProfile(c Config) error {
 				return errors.New("a hosted storage.journal requires acceptance.mode durable")
 			}
 		case AcceptanceModeDurable:
-			if strings.TrimSpace(c.DBPath) == "" || c.DBPath == ":memory:" {
+			if c.Roles.Has(RoleCapture) && (strings.TrimSpace(c.DBPath) == "" || c.DBPath == ":memory:") {
 				return errors.New("hosted durable acceptance requires a persistent storage.journal path")
 			}
 		default:
