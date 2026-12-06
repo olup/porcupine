@@ -1,6 +1,6 @@
 # Host Porcupine
 
-Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.38.1). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
+Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.39.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
 
 <a id="choose-a-storage-mode"></a>
 
@@ -70,7 +70,9 @@ For binaries with the newer-schema diagnostic, the startup error names the schem
 
 ### Upgrade from v0.38.0
 
-v0.38.1 applies no migrations. The control schemas, native registry, worker journals, analytical layouts, and public SQL contract are unchanged. Restart standalone instances on the new image, and drain and restart the hosted fleet as for v0.38.0. To return to v0.38.0, restart on the previous image with the same storage.
+v0.39.0 applies control migration 46, which adds a trigger so feature flag changes invalidate the workers' flag caches. The native registry, worker journals, analytical layouts, and public SQL contract are unchanged. Stop the hosted fleet, take a recovery point, and start v0.39.0 on the same storage and journal volumes. Older binaries refuse the newer control schema, so returning to v0.38.0 needs a restore of the pre-upgrade PostgreSQL recovery point.
+
+Hosted flag evaluation no longer queries PostgreSQL on warm requests; flag changes, key revocation and project deletion propagate through the same notifications and staleness bound as capture.
 
 A server that finds a schema newer than it supports now stops with one message naming the schema, the stored and supported versions, its own version, and the recovery action. Analytical S3 reads time out when no bytes arrive for `ducklake.s3.request_timeout_seconds` instead of bounding the whole transfer, so large compacted files can download completely on a slow link. [S3 settings](reference/ducklake-s3.md)
 

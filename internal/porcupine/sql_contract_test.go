@@ -13,7 +13,7 @@ import (
 
 const (
 	currentSQLContract  = "testdata/sql_contract.json"
-	releasedSQLContract = "testdata/sql_contract_v0.38.1.json"
+	releasedSQLContract = "testdata/sql_contract_v0.39.0.json"
 )
 
 var updateSQLContract = flag.Bool("update-sql-contract", false, "regenerate the current SQL contract from schema discovery")
