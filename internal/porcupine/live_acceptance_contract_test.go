@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/olup/porcupine/internal/acceptance"
+	identityapi "github.com/olup/porcupine/internal/identity"
 )
 
 func TestLiveAcceptanceNativeAndVendorContractsByMode(t *testing.T) {
@@ -151,7 +152,7 @@ func TestLivePreparationIdentityNoopAndMalformedBatch(t *testing.T) {
 		t.Fatal("malformed outer batch partially committed")
 	}
 	batch, err := prepareLiveBatch("p", "", eventBatch{{UUID: "no-op", Event: "$identify", DistinctID: "person", Properties: map[string]any{"$set": nil}}}, time.Now(), nil)
-	if err != nil || batch.Events[0].Identity.Operation != identityControlIgnored || batch.Events[0].Event.DistinctID != "" || string(batch.Events[0].Event.Properties) != `{}` {
+	if err != nil || batch.Events[0].Identity.Operation != identityapi.Ignored || batch.Events[0].Event.DistinctID != "" || string(batch.Events[0].Event.Properties) != `{}` {
 		t.Fatal("pending invalid control was not parsed as a canonical no-op", batch, err)
 	}
 }

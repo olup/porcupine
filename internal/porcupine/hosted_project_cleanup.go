@@ -29,8 +29,6 @@ CREATE TABLE hosted_project_cleanup_objects (
 );
 `
 
-var errHostedRecoveryFloor = lakeapi.ErrHostedCleanupGuard
-
 // HostedRecoveryFloor supplies the earliest restore point still supported by the
 // deployment, including secondary backups and any other recovery procedures.
 // Zero or an error means the floor could not be verified. A deployment using
