@@ -69,7 +69,7 @@ An instance administrator can inspect the queue with `porcupine get-job-backlog`
 
 The hosted profile derives a memory budget from the worker's Linux memory cgroup. The budget uses 2 GiB when the process has no visible finite limit. `ducklake.memory_mb` and `ducklake.max_open_projects` remain upper bounds. The budget can reduce both effective limits. Hosted live admission also caps `queue.max_bytes` at one-eighth of the worker limit. The worker also sets a Go runtime soft limit and honors a lower `GOMEMLIMIT`. [Worker memory budget](shared-deployment.md#worker-memory-budget)
 
-For hosted direct uploads, `ducklake.s3.request_timeout_seconds` or `PORCUPINE_DUCKLAKE_S3_REQUEST_TIMEOUT_SECONDS` bounds each PUT after it gets an upload slot. The preset is 5 seconds. The flush deadline can end the request sooner. [Analytical S3 timeouts](ducklake-s3.md)
+`ducklake.s3.request_timeout_seconds` or `PORCUPINE_DUCKLAKE_S3_REQUEST_TIMEOUT_SECONDS` limits how long analytical Parquet reads from S3 can wait for progress. The preset is 5 seconds. For hosted direct uploads, the setting still bounds the total duration of each PUT after it gets an upload slot. Query, job, and flush deadlines remain independent. [Analytical S3 timeouts](ducklake-s3.md)
 
 ## Hosted compaction
 

@@ -22,7 +22,7 @@ The deployment operator chooses storage. Project credentials and agents cannot c
 | `PORCUPINE_DUCKLAKE_S3_ACCESS_KEY_ID` | Optional explicit access key. Set with the matching secret. |
 | `PORCUPINE_DUCKLAKE_S3_SECRET_ACCESS_KEY` | Explicit secret access key. Keep outside Git and client configuration. |
 | `PORCUPINE_DUCKLAKE_S3_SESSION_TOKEN` | Optional token accompanying explicit temporary credentials. |
-| `PORCUPINE_DUCKLAKE_S3_REQUEST_TIMEOUT_SECONDS` | Timeout for one native object-storage HTTP request or hosted direct PUT. Defaults to `5`; range 1 through 30 seconds. |
+| `PORCUPINE_DUCKLAKE_S3_REQUEST_TIMEOUT_SECONDS` | Timeout for response headers and idle body reads for Go analytical Parquet reads, native HTTP connection and low-speed transfers, or the total duration of a hosted direct PUT. Defaults to `5`; range 1 through 30 seconds. |
 | `PORCUPINE_DUCKLAKE_S3_CA_CERT_FILE` | Optional readable CA bundle inside the server's filesystem for a private HTTPS service. |
 
 Prefixes are relative paths with ordinary letters, digits, dots, underscores and hyphens in their segments. Parent-directory segments, empty segments and arbitrary URLs are rejected. The configured storage identity is pinned in the local registry. Changing its bucket, prefix, endpoint or AWS partition requires an explicit migration procedure. Correcting the signing region within the same AWS partition, rotating credentials or changing request timeouts does not change the storage identity.
@@ -41,7 +41,11 @@ DuckLake's normal maintenance operates on remote files too. The [snapshot and ob
 
 Object versions, backups and copies already delivered elsewhere follow their own retention rules. Removing a current S3 object does not promise erasure of previous versions. This option writes data files to S3 directly; it is not an age-based SSD-to-S3 tiering policy.
 
-Native HTTP retries are disabled so an unavailable object service does not extend a request through repeated retries. A native HTTP request already in flight cannot always be interrupted immediately by SQL cancellation. It can extend the SQL deadline by up to the configured object-request timeout. Agents can discover that bound as `limits.object_storage_request_timeout_seconds` in `get-event-schema`.
+Go analytical Parquet reads apply the timeout separately to response headers and to waiting for more body bytes. A whole-object or range read can take longer than this interval if bytes keep arriving. Query and job deadlines still cancel Go downloads, and the SDK limits retry attempts to three per request. The transport also retains its 5-second connection and TLS handshake timeouts and its 15-second response-header timeout.
+
+The hosted worker-owned reader also ties whole-file staging and range reads to the query context. Its local HTTPFS connection allows up to 61 seconds of low-speed waiting for a cache fill, with the query deadline and upstream S3 progress timeout enforced separately. The legacy DuckLake cache-backed fallback retains the configured native low-speed timeout on its local connection; it can time out while a cold cache fill is still in progress.
+
+For native direct S3 reads, DuckDB HTTPFS uses the setting for connection and low-speed timeouts, with native HTTP retries disabled. The curl low-speed guard checks average transfer speed against 1 KiB/s rather than measuring the exact time since the last byte. Native HTTP calls already in flight cannot always be interrupted immediately by SQL cancellation. The setting is an I/O allowance, not a hard upper bound on native execution duration. Agents can discover it as `limits.object_storage_request_timeout_seconds` in `get-event-schema`.
 
 Hosted direct Parquet uploads use the same request timeout for each PUT, starting when it gets an upload slot. The flush or compaction deadline can end the request sooner. A PUT canceled during transmission still requires ledger reconciliation because the object may have reached storage.
 

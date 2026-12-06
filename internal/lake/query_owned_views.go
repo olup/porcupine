@@ -80,7 +80,7 @@ func (p analyticalProject) bindQueryOwnedViewsForEvent(ctx context.Context, conn
 	if useRanges {
 		HostedQueryPhase(ctx, "query_owned_range", p.engineID)
 		var err error
-		paths, releaseObjects, err = s.queryParquet.bindOwnedRanges(p.query.ownedDataPath, m.head.scope, objects)
+		paths, releaseObjects, err = s.queryParquet.bindOwnedRanges(ctx, p.query.ownedDataPath, m.head.scope, objects)
 		if err != nil {
 			return nil, err
 		}
