@@ -126,6 +126,10 @@ func (s *Service) metricGauges() []observability.Gauge {
 	add("queue_capacity_bytes", float64(byteCapacity))
 	if s.hosted != nil {
 		gauges = s.metrics.appendHostedJobGauges(gauges)
+		for project, count := range s.lake.PersonOverrideEntries() {
+			gauges = append(gauges, observability.Gauge{Name: "porcupine_person_override_entries", Value: float64(count),
+				Labels: []observability.Label{{Name: "project_id", Value: project}}})
+		}
 	}
 	return s.queries.AppendGauges(gauges)
 }
