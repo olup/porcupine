@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	lakeapi "github.com/olup/porcupine/internal/lake"
 	"github.com/olup/porcupine/internal/observability"
 	"github.com/olup/porcupine/internal/query"
 )
@@ -38,12 +39,17 @@ func TestJobBacklogMetricSamples(t *testing.T) {
 	t.Parallel()
 	at := time.Unix(1800000000, 0)
 	s := &operationalMetrics{Registry: observability.NewRegistry("hosted")}
-	s.jobs.Store(&hostedJobBacklogSample{at: at, kinds: describeJobBacklog([]hostedJobBacklog{
-		{Kind: hostedJobCompact, Pending: 3, Running: 2, ConfiguredSlots: 4, OldestPendingAt: at.Add(-75 * time.Second)},
+	scaling := JobScalingConfig{SlotsPerRunner: 2, MaxRunners: 16, PostgresStatementsPerSecond: 20}
+	s.jobs.Store(&hostedJobBacklogSample{at: at, scaling: scaling, kinds: describeJobBacklog([]hostedJobBacklog{
+		{Kind: hostedJobCompact, Pending: 3, Running: 2, ConfiguredSlots: 4, OldestPendingAt: at.Add(-75 * time.Second), ArrivalsPerMinute: 120, CompletionsPerMinute: 60, MeanDurationSeconds: 2},
 		{Kind: hostedJobImport},
 		{Kind: hostedJobExport, ConfiguredSlots: 2},
-	}, at)})
-	s.activeFiles.Store(&hostedActiveFileSample{at: at, counts: map[string]int64{"project-a": 22, "project-b": 0}})
+	}, at, scaling)})
+	files := describeFileInventory(map[string]lakeapi.HostedFileInventory{
+		"project-a": {ActiveFiles: 22, DebtFiles: 6, DebtBytes: 800},
+		"project-b": {ActiveFiles: 2, DebtFiles: 1, DebtBytes: 100},
+	}, at)
+	s.activeFiles.Store(&files)
 	scrape := func() string {
 		var out strings.Builder
 		s.Write(&out, s.appendHostedJobGauges(nil))
@@ -56,22 +62,35 @@ func TestJobBacklogMetricSamples(t *testing.T) {
 		`porcupine_jobs_configured_slots{profile="hosted",kind="import"} 0`,
 		`porcupine_jobs_pending{profile="hosted",kind="compact"} 3`,
 		`porcupine_jobs_running{profile="hosted",kind="compact"} 2`,
+		`porcupine_jobs_arrivals_per_minute{profile="hosted",kind="compact"} 120`,
+		`porcupine_jobs_completions_per_minute{profile="hosted",kind="compact"} 60`,
+		`porcupine_jobs_mean_unit_duration_seconds{profile="hosted",kind="compact"} 2`,
+		`porcupine_jobs_recommended_runners{profile="hosted",kind="compact"} 3`,
+		`porcupine_jobs_recommended_runners{profile="hosted",kind="import"} 0`,
+		`porcupine_jobs_postgres_runner_cap{profile="hosted",kind="compact"} 10`,
+		`porcupine_jobs_runner_cap_reason{profile="hosted",kind="compact",reason="none"} 1`,
+		`porcupine_jobs_compaction_debt_files{profile="hosted",project_id="project-a"} 6`,
+		`porcupine_jobs_compaction_debt_files{profile="hosted",project_id="project-b"} 1`,
+		`porcupine_jobs_compaction_debt_files{profile="hosted",scope="total"} 7`,
+		`porcupine_jobs_compaction_debt_bytes{profile="hosted",scope="total"} 900`,
 		`porcupine_jobs_oldest_pending_seconds{profile="hosted",kind="compact"} 75`,
 		`porcupine_jobs_pending{profile="hosted",kind="import"} 0`,
 		`porcupine_jobs_oldest_pending_seconds{profile="hosted",kind="import"} 0`,
 		`porcupine_jobs_active_files{profile="hosted",project_id="project-a"} 22`,
-		`porcupine_jobs_active_files{profile="hosted",project_id="project-b"} 0`,
+		`porcupine_jobs_active_files{profile="hosted",project_id="project-b"} 2`,
 		`porcupine_jobs_sample_timestamp_seconds{profile="hosted"} 1.8e+09`,
 		`porcupine_jobs_active_files_sample_timestamp_seconds{profile="hosted"} 1.8e+09`,
 	} {
 		requireMetric(t, metrics, expected)
 	}
-	s.activeFiles.Store(&hostedActiveFileSample{at: at.Add(time.Minute), counts: map[string]int64{"project-a": 10}})
+	files = describeFileInventory(map[string]lakeapi.HostedFileInventory{"project-a": {ActiveFiles: 10}}, at.Add(time.Minute))
+	s.activeFiles.Store(&files)
 	metrics = scrape()
 	if strings.Contains(metrics, "project-b") {
 		t.Fatal("deleted project's active-file series was retained")
 	}
 	requireMetric(t, metrics, `porcupine_jobs_active_files{profile="hosted",project_id="project-a"} 10`)
+	requireMetric(t, metrics, `porcupine_jobs_compaction_debt_bytes{profile="hosted",scope="total"} 0`)
 }
 
 func TestSharedPostgresHostedJobBacklogWorkerRoles(t *testing.T) {

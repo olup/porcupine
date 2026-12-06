@@ -75,7 +75,7 @@ porcupine get-job-backlog
 The report contains:
 
 - `kinds`: instance-wide pending and running counts for each job kind, the
-  age of the oldest pending unit, and `configured_slots` summed across
+  age of the oldest pending unit, five-minute arrival/completion rates, mean successful unit duration, capped and uncapped runner recommendations, and `configured_slots` summed across
   unexpired worker incarnations. Configured slots may be paused or occupied.
   Older workers that do not advertise per-kind slots contribute zero. Pending includes expired running leases
   and delayed retries. Compaction (`compact`) and asynchronous exports and scheduled SQL-to-S3
@@ -83,6 +83,11 @@ The report contains:
 - `active_files`: active data-file counts by project ID across all ready,
   non-deleted catalogs, including catalogs not opened by the reporting worker.
   Retired files and delete files are excluded.
+- `compaction_debt` and `compaction_debt_total`: files and bytes below the
+  current direct compaction target, by ready project and summed across projects.
+- `scaling`: slots per runner, maximum fleet size and PostgreSQL budget used
+  to calculate recommendations. Each kind includes its PostgreSQL runner cap
+  and a cap reason when constrained.
 - `workers`: worker incarnation IDs, configured roles and UTC lease expiry
   for unexpired incarnations. The lease does not prove process liveness.
 

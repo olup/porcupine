@@ -232,6 +232,7 @@ EXECUTE FUNCTION invalidate_hosted_capture();`
 // 45: period-aware compaction claims.
 // 46: invalidate hosted flag snapshots in the shared worker authority cache.
 // 47: advertise independently configured background job capacities.
+// 48: indexed arrival and completion windows for job backlog sampling.
 var sharedControlSteps = []string{
 	controlSchema + sharedControlSchema,
 	tenantDeletionSchema,
@@ -298,6 +299,8 @@ DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION invalidate_hosted_ca
 	`ALTER TABLE hosted_worker_incarnations
  ADD COLUMN compact_slots INTEGER NOT NULL DEFAULT 0 CHECK(compact_slots BETWEEN 0 AND 16),
  ADD COLUMN export_slots INTEGER NOT NULL DEFAULT 0 CHECK(export_slots BETWEEN 0 AND 16)`,
+	`CREATE INDEX hosted_jobs_arrival_window ON hosted_jobs(created_at) INCLUDE (kind);
+CREATE INDEX hosted_jobs_completion_window ON hosted_jobs(finished_at) WHERE state='done';`,
 }
 
 // sqliteMetadataHas reports whether metadata holds key, and value when one is given.

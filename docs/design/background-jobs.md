@@ -427,7 +427,7 @@ The queue contract (unit kinds, lease semantics, commit rules, backlog metrics) 
 
 ## Autoscaling signals
 
-This section proposes autoscaling signals and policies for the future role-based architecture. The role-specific metric contract and autoscaling controls are not part of the released service. Porcupine would publish load per role, while an external orchestrator (Kubernetes with KEDA, Porcupine's commercial control plane, or a script) would add or remove capacity. Each rule would have an operator-set minimum, maximum, cooldown between changes, and cost ceiling.
+Hosted job autoscaling signals are implemented through the operator backlog API and private metrics. Porcupine publishes queue load and recommends a total runner count; the external orchestrator (Kubernetes with KEDA, a control plane or a script) owns the scaling decision, minimum, cooldown and cost ceiling. Capture and query scaling policies below remain proposals.
 
 | Role | Scale out when | Scale in when | Notes |
 | --- | --- | --- | --- |
@@ -437,13 +437,13 @@ This section proposes autoscaling signals and policies for the future role-based
 | Import | Pending source bytes and estimated completion time above the job's target | No running import: zero | Period units run in parallel, so one large import can use several runners. |
 | Export | Pending exports and the age of the oldest against their promised delivery | Zero | Never takes interactive query slots. |
 
-**Compaction debt** is the main signal for compaction: per project, the files and bytes still below their target level. The runner count follows Little's law: needed runners ≈ arriving units per minute × mean unit duration ÷ units a runner processes concurrently. Porcupine would publish the debt, the arrival and completion rates, and a recommended runner count per job kind through metrics and the operator API.
+**Compaction debt** is the main signal for compaction: per project, the files and bytes still below their target level. The runner count follows Little's law: needed runners ≈ arriving units per minute × mean unit duration ÷ units a runner processes concurrently. Porcupine publishes the debt, five-minute unit arrival and completion rates, mean unit duration and a recommended runner count per job kind through metrics and the operator API. A one-minute pending drain term accounts for queued work. Only compaction currently uses this queue. The scheduler admits at most one active unit per project, so monitor file debt separately from unit arrivals.
 
-**PostgreSQL does not scale out.** The recommendation is capped so that the added runners and trains stay within the PostgreSQL budget above; adding runners must never overload the catalog.
+**PostgreSQL does not scale out.** The recommendation is capped by a configurable fleet maximum and the operator-assigned residual PostgreSQL statement budget for jobs, modeled at two statements per direct unit. Reserve capacity for trains and queries when setting the budget, and leave headroom for renewals and retries. This recommendation is not a runtime rate limit.
 
 **Priority when everything is busy**: capture, then interactive queries, then imports and exports, then compaction, as long as compaction debt stays below the threshold that degrades queries.
 
-Phase 1 proposes pending units per kind, the age of the oldest unit, and active files per project. Later work would add debt in bytes, arrival and completion rates, and the recommended count. The planned K3s experiment would test KEDA scaling compaction runners on these signals.
+Phase 1 implemented pending units per kind, age of the oldest unit and active files per project. The autoscaling signals extend the existing metadata reads without adding a PostgreSQL exchange on requests or unit transitions. See [the metric contract](../reference/observability.md#hosted-background-jobs) and [runner configuration](../reference/configuration.md#hosted-background-job-roles). The K3s experiment tests KEDA on these signals.
 
 ## PostgreSQL budget
 

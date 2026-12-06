@@ -205,20 +205,7 @@ func hostedCompactionInventoryError(err error) error {
 // several underestimated catalog relations: PostgreSQL can otherwise choose
 // a nested loop that scans per-file partition and column statistics repeatedly.
 const hostedCompactionPlanSQL = `
-WITH active AS MATERIALIZED (
- SELECT t.table_name,d.table_id,d.data_file_id,d.begin_snapshot,d.partial_max,d.file_size_bytes,d.record_count,d.partition_id,
-   right(d.path,18)='-compact-2.parquet' AS final,
-   CASE WHEN right(d.path,18)='-compact-1.parquet' OR d.partial_max IS NOT NULL THEN 2 ELSE 1 END AS tier,
-   $4::bigint AS live_rows,$13::bigint AS sweep_rows
- FROM meta.ducklake_table t
- JOIN meta.ducklake_data_file d USING(table_id)
- WHERE t.end_snapshot IS NULL AND t.table_name='heads'
-   AND d.end_snapshot IS NULL AND d.file_size_bytes BETWEEN 1 AND $1
-   AND d.record_count BETWEEN 1 AND $4::bigint/2
-   AND d.file_format='parquet' AND d.encryption_key IS NULL AND d.mapping_id IS NULL
-   AND ($8 OR right(d.path,18)<>'-compact-2.parquet')
-   AND NOT EXISTS(SELECT 1 FROM meta.ducklake_delete_file x WHERE x.table_id=d.table_id AND x.data_file_id=d.data_file_id)
-), inputs AS (
+WITH ` + hostedCompactionHeadsInventorySQL + `, inputs AS (
  SELECT d.*,s.snapshot_time,
    $8 AND (s.snapshot_time IS NULL OR s.snapshot_time <= $9) AS old
  FROM active d
@@ -258,7 +245,85 @@ WITH active AS MATERIALIZED (
  SELECT min(raw_oldest) FILTER (WHERE cardinality(files)>=2 AND raw_oldest>$6) + ($14::timestamptz-$6::timestamptz) AS pair_time,
    min(raw_oldest) FILTER (WHERE cardinality(files)=1) + ($14::timestamptz-$6::timestamptz) AS singleton_time
  FROM groups
-), event_tables AS MATERIALIZED (
+), ` + hostedCompactionEventInventorySQL + `, event_ranked AS (
+ SELECT *,
+   count(*) FILTER (WHERE level=target) OVER period AS final_count,
+   max(input_snapshot) FILTER (WHERE level=target) OVER period AS final_snapshot,
+   count(*) FILTER (WHERE bounded AND level<target) OVER period AS pending_count,
+   sum(file_size_bytes) FILTER (WHERE bounded AND level<target) OVER period AS pending_bytes,
+   sum(file_size_bytes) OVER period AS period_bytes
+ FROM event_groups
+ WINDOW period AS (PARTITION BY partition_id,month_start,target,period_start)
+), event_ordered AS (
+ SELECT *,
+   row_number() OVER candidates AS rank,
+   sum(file_size_bytes) OVER candidates AS bytes_so_far,
+   sum(record_count) OVER candidates AS rows_so_far
+ FROM event_ranked
+ WHERE bounded
+ WINDOW candidates AS (PARTITION BY partition_id,month_start,target,period_start
+   ORDER BY level<target DESC,input_snapshot DESC,data_file_id)
+), event_units AS (
+ SELECT target,period_start,min(begin_snapshot) AS oldest,max(final_count) AS finals,
+   max(pending_count) AS pending,max(pending_bytes) AS pending_bytes,max(period_bytes) AS period_bytes,
+   min(promotion_due) AS promotion_due,
+   array_agg(data_file_id ORDER BY rank) FILTER (WHERE fits) AS files,
+   sum(file_size_bytes) FILTER (WHERE fits)::bigint AS bytes,
+   count(*) FILTER (WHERE fits AND level<target) AS selected_pending,
+   count(*) FILTER (WHERE fits AND level<target AND (level>0 OR legacy OR input_snapshot<=final_snapshot)) AS selected_legacy,
+   min(written_at) FILTER (WHERE level<target) AS raw_oldest,
+   bool_or(NOT fits) AS exceeded
+ FROM (
+   SELECT *,rank<=$5 AND bytes_so_far<=$2 AND rows_so_far<=$3 AS fits
+   FROM event_ordered WHERE rank<=$5+1
+ ) bounded_groups
+ GROUP BY partition_id,month_start,target,period_start
+), event_ready AS (
+ SELECT 'current_events' AS table_name,target AS tier,to_json(files) AS file_ids,bytes,oldest
+ FROM event_units
+ WHERE
+   selected_pending>0 AND (
+    (target=1 AND (
+      (finals=0 AND pending>=2 AND (cardinality(files)>=$5 OR exceeded OR raw_oldest<=$12))
+      OR (finals>0 AND (selected_legacy>0 OR pending>=$7 OR pending_bytes>=$15))))
+    OR (target>=2 AND (target=4 OR period_bytes>=$15)
+      AND (finals=0 OR selected_legacy>0 OR pending>=$7 OR pending_bytes>=$15)))
+ ORDER BY oldest,tier,files[1] LIMIT 1
+), event_waiting AS (
+ SELECT min(least(
+    CASE WHEN target=1 AND finals=0 AND pending>=2 AND raw_oldest>$12
+      THEN raw_oldest+($14::timestamptz-$12::timestamptz) END,
+    CASE WHEN promotion_due>$14 THEN promotion_due END)) AS pair_time,
+   min(raw_oldest+($14::timestamptz-$12::timestamptz)) FILTER
+     (WHERE target=1 AND finals=0 AND pending=1) AS singleton_time
+ FROM event_units
+), ready AS (
+ SELECT * FROM (SELECT * FROM event_ready UNION ALL SELECT * FROM heads_ready) candidates
+ ORDER BY oldest,table_name LIMIT 1
+), waiting AS (
+ SELECT least(h.pair_time,e.pair_time) AS pair_time,least(h.singleton_time,e.singleton_time) AS singleton_time
+ FROM heads_waiting h CROSS JOIN event_waiting e
+)
+SELECT coalesce(table_name,''),coalesce(tier,0),file_ids,coalesce(bytes,0),pair_time,singleton_time
+FROM waiting LEFT JOIN ready ON true`
+
+// Share the input eligibility and period target inventory with hosted file sampling.
+const hostedCompactionHeadsInventorySQL = `active AS MATERIALIZED (
+ SELECT t.table_name,d.table_id,d.data_file_id,d.begin_snapshot,d.partial_max,d.file_size_bytes,d.record_count,d.partition_id,
+   right(d.path,18)='-compact-2.parquet' AS final,
+   CASE WHEN right(d.path,18)='-compact-1.parquet' OR d.partial_max IS NOT NULL THEN 2 ELSE 1 END AS tier,
+   $4::bigint AS live_rows,$13::bigint AS sweep_rows
+ FROM meta.ducklake_table t
+ JOIN meta.ducklake_data_file d USING(table_id)
+ WHERE t.end_snapshot IS NULL AND t.table_name='heads'
+   AND d.end_snapshot IS NULL AND d.file_size_bytes BETWEEN 1 AND $1
+   AND d.record_count BETWEEN 1 AND $4::bigint/2
+   AND d.file_format='parquet' AND d.encryption_key IS NULL AND d.mapping_id IS NULL
+   AND ($8 OR right(d.path,18)<>'-compact-2.parquet')
+   AND NOT EXISTS(SELECT 1 FROM meta.ducklake_delete_file x WHERE x.table_id=d.table_id AND x.data_file_id=d.data_file_id)
+)`
+
+const hostedCompactionEventInventorySQL = `event_tables AS MATERIALIZED (
  SELECT table_id FROM meta.ducklake_table
  WHERE end_snapshot IS NULL AND table_name='current_events'
 ), event_active AS MATERIALIZED (
@@ -347,64 +412,4 @@ WITH active AS MATERIALIZED (
       AT TIME ZONE 'UTC' AS promotion_due,
    file_size_bytes<=$2 AND record_count<=$3 AS bounded
  FROM event_targets
-), event_ranked AS (
- SELECT *,
-   count(*) FILTER (WHERE level=target) OVER period AS final_count,
-   max(input_snapshot) FILTER (WHERE level=target) OVER period AS final_snapshot,
-   count(*) FILTER (WHERE bounded AND level<target) OVER period AS pending_count,
-   sum(file_size_bytes) FILTER (WHERE bounded AND level<target) OVER period AS pending_bytes,
-   sum(file_size_bytes) OVER period AS period_bytes
- FROM event_groups
- WINDOW period AS (PARTITION BY partition_id,month_start,target,period_start)
-), event_ordered AS (
- SELECT *,
-   row_number() OVER candidates AS rank,
-   sum(file_size_bytes) OVER candidates AS bytes_so_far,
-   sum(record_count) OVER candidates AS rows_so_far
- FROM event_ranked
- WHERE bounded
- WINDOW candidates AS (PARTITION BY partition_id,month_start,target,period_start
-   ORDER BY level<target DESC,input_snapshot DESC,data_file_id)
-), event_units AS (
- SELECT target,period_start,min(begin_snapshot) AS oldest,max(final_count) AS finals,
-   max(pending_count) AS pending,max(pending_bytes) AS pending_bytes,max(period_bytes) AS period_bytes,
-   min(promotion_due) AS promotion_due,
-   array_agg(data_file_id ORDER BY rank) FILTER (WHERE fits) AS files,
-   sum(file_size_bytes) FILTER (WHERE fits)::bigint AS bytes,
-   count(*) FILTER (WHERE fits AND level<target) AS selected_pending,
-   count(*) FILTER (WHERE fits AND level<target AND (level>0 OR legacy OR input_snapshot<=final_snapshot)) AS selected_legacy,
-   min(written_at) FILTER (WHERE level<target) AS raw_oldest,
-   bool_or(NOT fits) AS exceeded
- FROM (
-   SELECT *,rank<=$5 AND bytes_so_far<=$2 AND rows_so_far<=$3 AS fits
-   FROM event_ordered WHERE rank<=$5+1
- ) bounded_groups
- GROUP BY partition_id,month_start,target,period_start
-), event_ready AS (
- SELECT 'current_events' AS table_name,target AS tier,to_json(files) AS file_ids,bytes,oldest
- FROM event_units
- WHERE
-   selected_pending>0 AND (
-    (target=1 AND (
-      (finals=0 AND pending>=2 AND (cardinality(files)>=$5 OR exceeded OR raw_oldest<=$12))
-      OR (finals>0 AND (selected_legacy>0 OR pending>=$7 OR pending_bytes>=$15))))
-    OR (target>=2 AND (target=4 OR period_bytes>=$15)
-      AND (finals=0 OR selected_legacy>0 OR pending>=$7 OR pending_bytes>=$15)))
- ORDER BY oldest,tier,files[1] LIMIT 1
-), event_waiting AS (
- SELECT min(least(
-    CASE WHEN target=1 AND finals=0 AND pending>=2 AND raw_oldest>$12
-      THEN raw_oldest+($14::timestamptz-$12::timestamptz) END,
-    CASE WHEN promotion_due>$14 THEN promotion_due END)) AS pair_time,
-   min(raw_oldest+($14::timestamptz-$12::timestamptz)) FILTER
-     (WHERE target=1 AND finals=0 AND pending=1) AS singleton_time
- FROM event_units
-), ready AS (
- SELECT * FROM (SELECT * FROM event_ready UNION ALL SELECT * FROM heads_ready) candidates
- ORDER BY oldest,table_name LIMIT 1
-), waiting AS (
- SELECT least(h.pair_time,e.pair_time) AS pair_time,least(h.singleton_time,e.singleton_time) AS singleton_time
- FROM heads_waiting h CROSS JOIN event_waiting e
-)
-SELECT coalesce(table_name,''),coalesce(tier,0),file_ids,coalesce(bytes,0),pair_time,singleton_time
-FROM waiting LEFT JOIN ready ON true`
+)`

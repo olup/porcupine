@@ -272,7 +272,7 @@ the number of quarantined projects on this worker.
 ## Hosted background jobs
 
 Hosted workers with metrics enabled sample the shared job queue and active
-catalog file counts every minute.
+catalog file counts and compaction debt every minute. Rates use a rolling five-minute window.
 
 | Metric | Meaning |
 | --- | --- |
@@ -280,6 +280,18 @@ catalog file counts every minute.
 | `porcupine_jobs_pending{kind}` | Units waiting to run or retry, including expired running leases. |
 | `porcupine_jobs_running{kind}` | Units with unexpired running leases. |
 | `porcupine_jobs_oldest_pending_seconds{kind}` | Age of the oldest pending unit when sampled, or zero when none are pending. |
+| `porcupine_jobs_arrivals_per_minute{kind}` | Units enqueued per minute over the last five minutes. |
+| `porcupine_jobs_completions_per_minute{kind}` | Units retired per minute, including obsolete units, over the last five minutes. |
+| `porcupine_jobs_mean_unit_duration_seconds{kind}` | Mean successful final attempt duration in the same window; zero when unknown. |
+| `porcupine_jobs_recommended_runners{kind}` | Recommended total runner count after limits. |
+| `porcupine_jobs_uncapped_runners{kind}` | Estimated total runner demand before limits. |
+| `porcupine_jobs_postgres_runner_cap{kind}` | Maximum runners supported by the remaining PostgreSQL budget for this kind. |
+| `porcupine_jobs_runner_cap_reason{kind,reason}` | Value 1 for the current reason: `none`, `max_runners` or `postgres_budget`. |
+| `porcupine_jobs_slots_per_runner` | Configured parallel units per runner. |
+| `porcupine_jobs_max_recommended_runners` | Configured fleet-wide recommendation limit. |
+| `porcupine_jobs_postgres_statements_per_second_budget` | Configured residual PostgreSQL budget for all job kinds. |
+| `porcupine_jobs_compaction_debt_files{project_id}` and `{scope="total"}` | Active files below their direct compaction target, per project and across projects. |
+| `porcupine_jobs_compaction_debt_bytes{project_id}` and `{scope="total"}` | On-disk bytes of the same files. |
 | `porcupine_jobs_active_files{project_id}` | Active data-file count for each ready project catalog in the shared analytical source. Retired files and delete files are excluded. |
 | `porcupine_jobs_sample_timestamp_seconds` | Unix timestamp of the last successful job queue sample, or zero before the first successful sample. |
 | `porcupine_jobs_active_files_sample_timestamp_seconds` | Unix timestamp of the last successful file-count sample, or zero before the first successful sample. |
@@ -290,6 +302,33 @@ of summing. A failed metadata read leaves the previous sample and its timestamp
 unchanged. When a catalog is deleted, its project series disappears on the
 next successful sample. The active-files metric includes project IDs; keep
 the metrics listener and storage accessible only to deployment operators.
+
+The recommendation estimates concurrent unit demand with Little's law:
+`ceil((arrivals_per_minute + pending) * mean_unit_duration_seconds / 60 / slots_per_runner)`.
+The pending term targets a one-minute drain of already queued units. The estimate
+also preserves slots for currently running units, recommends at least one
+runner for nonempty queues when the caps allow it, and returns zero for empty
+queues. Until successful durations exist, it recommends enough runners for
+active slots or one bootstrap runner, using a nominal one-second duration to
+calculate the budget cap.
+
+The PostgreSQL cap assumes two statements per successful direct unit:
+`floor(remaining_statements_per_second * mean_duration_seconds / (2 * slots_per_runner))`.
+It allocates both limits across kinds in priority order: import, export,
+backfill, cleanup, compact. The configured budget must leave room for capture
+trains, queries, idle claims, renewals, retries and native fallback. The cap is
+not a database throttle or a guarantee of measured saturation. Only compaction
+currently executes through the hosted queue; the other kinds report zero
+until units exist.
+
+Compaction debt is distinct from active file count. It tracks direct-planner
+eligible event files below their current UTC period target, and eligible
+non-final unpartitioned heads inputs. It includes inputs waiting for age or
+batching thresholds, not only queued units. Native fallback, encrypted catalogs,
+final-level rewrites, retired files and delete files are not counted as debt.
+The scheduler admits at most one compaction unit per project at a time, so
+unit arrival rate may understate unplanned work. Track debt trend alongside
+runner recommendations before deciding capacity.
 
 Use [the operator job backlog](instance-status.md#hosted-job-backlog)
 for fresh counts and the leased worker role inventory.
