@@ -182,13 +182,6 @@ func (s *DuckLakeObjectStore) configureNamed(ctx context.Context, db *sql.DB, pr
 	return caFile, nil
 }
 
-func PinDuckLakeStorage(ctx context.Context, db *sql.DB, root string, remote *DuckLakeS3Config) error {
-	if _, err := db.ExecContext(ctx, sqliteCreateTable+sqliteStorageDDL); err != nil {
-		return err
-	}
-	return pinDuckLakeStorage(ctx, db, root, remote)
-}
-
 func pinDuckLakeStorage(ctx context.Context, db *sql.DB, root string, remote *DuckLakeS3Config) error {
 	mode := "local\x00" + root
 	if remote != nil {
