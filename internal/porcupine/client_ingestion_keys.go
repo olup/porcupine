@@ -123,7 +123,7 @@ WHERE token_hash=$1 AND kind='client_ingestion' AND revoked_at IS NULL`, hash(ra
 	if err != nil || json.Unmarshal([]byte(projects), &a.Projects) != nil {
 		return auth.Principal{}, auth.ErrUnavailable
 	}
-	if len(a.Projects) != 1 || a.Projects[0] == "" || a.Projects[0] == "*" {
+	if !auth.SingleExplicitProject(a.Projects) {
 		return auth.Principal{}, errors.New("invalid client ingestion key scope")
 	}
 	a.Permissions = []string{"events:write"}

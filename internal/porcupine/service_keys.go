@@ -170,12 +170,8 @@ func constrainServiceKeyActor(ctx context.Context, query oauthQueryer, a auth.Pr
 	if !slices.Equal(parent.GrantTypes, []string{"client_credentials"}) || !slices.Equal(a.TenantIDs, parent.TenantIDs) {
 		return auth.Principal{}, errors.New("service key parent authority unavailable")
 	}
-	for _, project := range a.Projects {
-		for _, permission := range a.Permissions {
-			if !auth.Authorize(parent.Principal, permission, project) {
-				return auth.Principal{}, errors.New("service key exceeds current parent grants")
-			}
-		}
+	if !parent.AllowsProjectGrants(a.Permissions, a.Projects) {
+		return auth.Principal{}, errors.New("service key exceeds current parent grants")
 	}
 	a.ServiceKey = true
 	return a, nil
