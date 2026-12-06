@@ -102,12 +102,6 @@ func HasLocalReceiptArgs(project, uuid string) []any {
 	return []any{project, uuid, project, uuid, project, uuid, project, uuid}
 }
 
-func HasLocalReceipt(ctx context.Context, tx *sql.Tx, project, uuid string) (bool, error) {
-	var found bool
-	err := tx.QueryRowContext(ctx, HasLocalReceiptSQL, HasLocalReceiptArgs(project, uuid)...).Scan(&found)
-	return found, err
-}
-
 func LocalReceiptEventID(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, project, uuid string) (int64, error) {

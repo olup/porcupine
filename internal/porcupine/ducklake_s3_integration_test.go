@@ -282,37 +282,6 @@ func TestDuckLakeS3HTTPJourneyRestartAndProjectDeletion(t *testing.T) {
 	}
 }
 
-func containsS3Key(keys []string, wanted string) bool {
-	for _, key := range keys {
-		if key == wanted {
-			return true
-		}
-	}
-	return false
-}
-
-type pausedS3HTTPClient struct {
-	underlying interface {
-		Do(*http.Request) (*http.Response, error)
-	}
-	prefix  string
-	entered chan struct{}
-	resume  chan struct{}
-	once    sync.Once
-}
-
-func (c *pausedS3HTTPClient) Do(request *http.Request) (*http.Response, error) {
-	if request.Method == "GET" && request.URL.Query().Get("prefix") == c.prefix {
-		c.once.Do(func() { close(c.entered) })
-		select {
-		case <-c.resume:
-		case <-request.Context().Done():
-			return nil, request.Context().Err()
-		}
-	}
-	return c.underlying.Do(request)
-}
-
 func TestDuckLakeS3CanceledObjectReadRecovers(t *testing.T) {
 	// This native I/O wall-clock bound runs without competing object-store
 	// tests. The rest of the S3 suite can still execute in parallel.

@@ -2,10 +2,7 @@ package lake
 
 import (
 	"context"
-	"database/sql/driver"
 	"errors"
-	"fmt"
-	"strings"
 	"testing"
 	"time"
 )
@@ -49,25 +46,4 @@ func TestDuckLakeOpeningReservationsDoNotHoldGlobalMutex(t *testing.T) {
 	pending.err = errors.New("injected opening failure")
 	close(pending.done)
 	store.Mu.Unlock()
-}
-
-type secretErrorDriver struct{ reached *bool }
-
-func (d secretErrorDriver) Open(string) (driver.Conn, error) {
-	return &secretErrorConnection{reached: d.reached}, nil
-}
-
-type secretErrorConnection struct{ reached *bool }
-
-func (c *secretErrorConnection) Prepare(string) (driver.Stmt, error) {
-	return nil, errors.ErrUnsupported
-}
-func (c *secretErrorConnection) Close() error              { return nil }
-func (c *secretErrorConnection) Begin() (driver.Tx, error) { return nil, errors.ErrUnsupported }
-func (c *secretErrorConnection) ExecContext(_ context.Context, statement string, _ []driver.NamedValue) (driver.Result, error) {
-	if strings.HasPrefix(statement, "CREATE SECRET") {
-		*c.reached = true
-		return nil, fmt.Errorf("native bind failure containing private statement: %s", statement)
-	}
-	return driver.RowsAffected(0), nil
 }
