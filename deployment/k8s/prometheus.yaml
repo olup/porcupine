@@ -1,0 +1,96 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: porcupine-prometheus
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 10s
+      scrape_timeout: 5s
+      evaluation_interval: 10s
+    scrape_configs:
+      - job_name: porcupine
+        static_configs:
+          # Single worker experiment. Scrape each worker separately for multi-worker fleets.
+          - targets: ['porcupine-metrics:9091']
+        metric_relabel_configs:
+          - source_labels: [__name__]
+            regex: 'porcupine_jobs_.*'
+            action: keep
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: porcupine-prometheus
+spec:
+  selector:
+    app.kubernetes.io/name: porcupine-prometheus
+  ports:
+    - name: http
+      port: 9090
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: porcupine-prometheus
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: porcupine-prometheus
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: porcupine-prometheus
+    spec:
+      nodeSelector:
+        porcupine-role: generator
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: prometheus
+          image: quay.io/prometheus/prometheus:v3.16.0@sha256:9332054523223e2ddc18d8101799d54a4a8d823b030c53216f063a6c117773cd
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=24h
+          ports:
+            - name: http
+              containerPort: 9090
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus
+              readOnly: true
+            - name: data
+              mountPath: /prometheus
+      volumes:
+        - name: config
+          configMap:
+            name: porcupine-prometheus
+        - name: data
+          emptyDir:
+            sizeLimit: 512Mi
