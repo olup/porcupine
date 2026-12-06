@@ -50,8 +50,8 @@ func (s *DuckLakeStore) reserveClosedCompactionMemoryLocked(pressure bool) (sort
 		// do not apply hosted foreground-engine admission to a zero budget.
 		sortBytes = directClosedCompactionSortDefaultBytes
 	} else {
-		sortBytes = min(directClosedCompactionSortMaxBytes, (limit*3/8)>>20<<20)
-		if sortBytes < directClosedCompactionSortDefaultBytes {
+		sortBytes = closedCompactionSortBytes(limit)
+		if sortBytes == 0 {
 			return 0, nil, ErrHostedEngineMemory
 		}
 		// Subtract the prospective foreground engine charge from the shared
@@ -68,6 +68,15 @@ func (s *DuckLakeStore) reserveClosedCompactionMemoryLocked(pressure bool) (sort
 		s.privateCompactionBytes -= charge
 		s.Mu.Unlock()
 	}), nil
+}
+
+// A smaller job process can use the minimum sorter only when both its
+// native engine and overhead fit the actual native allocation share.
+func closedCompactionSortBytes(engineBytes int64) int64 {
+	if engineBytes < directClosedCompactionSortDefaultBytes+hostedEngineOverhead {
+		return 0
+	}
+	return max(directClosedCompactionSortDefaultBytes, min(directClosedCompactionSortMaxBytes, (engineBytes*3/8)>>20<<20))
 }
 
 func (s *DuckLakeStore) reserveHostedEngineLocked(existing *ProjectLake, preferRecentQueries bool) error {

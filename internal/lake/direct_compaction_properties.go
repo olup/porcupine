@@ -71,11 +71,14 @@ func directCompactionFilename(name string) (int, []string) {
 		if !ok {
 			continue
 		}
-		if rest, closed := strings.CutPrefix(marker, "-closed-v1"); closed {
-			if tier == 1 {
-				return 0, nil
+		for _, closedMarker := range []string{directClosedCompactionSortMarker, directClosedCompactionSmallMarker} {
+			if rest, closed := strings.CutPrefix(marker, closedMarker); closed {
+				if tier == 1 {
+					return 0, nil
+				}
+				marker = rest
+				break
 			}
-			marker = rest
 		}
 		if marker == "" {
 			return tier, nil

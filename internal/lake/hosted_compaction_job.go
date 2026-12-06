@@ -417,12 +417,15 @@ WHERE source_id=$1 AND project_id=$2 AND stream_id=$3 AND catalog_id=$4
 	return stats, nil
 }
 
-// A closed singleton that exceeds a hard preparation budget cannot be
-// reduced further. Complete only its queue entry and schedule a normal
-// sweep; the catalog and reserved prefix remain untouched.
-func (s *DuckLakeStore) deferClosedCompactionJob(ctx context.Context, job HostedCompactionJob, claim hostedGroupedCompactionClaim, unit hostedCompactionUnit,
+// A closed singleton exceeding its hard preparation budget, or a closed
+// group with no fitting prefix at claim, must not retry forever on this runner.
+// Complete only its queue entry and schedule a sweep; the catalog and any
+// reserved prefix remain untouched.
+func (s *DuckLakeStore) deferClosedCompactionJob(ctx context.Context, job HostedCompactionJob, claim hostedGroupedCompactionClaim, unit hostedCompactionUnit, reason string,
 	assert func(context.Context, *sql.Tx) error, finish func(context.Context, *sql.Tx, string, bool) error) (stats DuckLakeMaintenanceStats, err error) {
-	if !unit.isClosedEventCompaction() || len(unit.fileIDs) != 1 || claim.ProjectID != job.ProjectID ||
+	if !unit.isClosedEventCompaction() || len(unit.fileIDs) == 0 ||
+		(reason != "runner_budget" && (reason != "input_budget" || len(unit.fileIDs) != 1)) ||
+		claim.ProjectID != job.ProjectID ||
 		claim.ID != fmt.Sprintf("%s:%d", job.ID, job.Attempt) ||
 		claim.catalogID != SharedNativeCatalogID(s.Config.SharedSourceID, job.ProjectID) {
 		return stats, ErrProjectWriteFenceStale
@@ -444,7 +447,7 @@ func (s *DuckLakeStore) deferClosedCompactionJob(ctx context.Context, job Hosted
 		Deferred bool    `json:"deferred"`
 		Reason   string  `json:"reason"`
 		Files    []int64 `json:"input_file_ids"`
-	}{true, "input_budget", unit.fileIDs})
+	}{true, reason, unit.fileIDs})
 	if err != nil {
 		return stats, err
 	}

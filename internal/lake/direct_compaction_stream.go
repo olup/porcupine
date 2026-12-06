@@ -168,14 +168,19 @@ func (w *directCompactionStream) finish() (directFile, error) {
 }
 
 type directCompactionDiskSink struct {
-	file    *os.File
-	size    int64
-	scratch *directImportScratch
-	err     error
+	file     *os.File
+	size     int64
+	scratch  *directImportScratch
+	err      error
+	maxBytes int64 // zero retains the full closed-output limit
 }
 
 func (b *directCompactionDiskSink) reserve(n int) error {
-	if n > directClosedCompactionFileLimit {
+	limit := int64(directClosedCompactionFileLimit)
+	if b.maxBytes > 0 {
+		limit = min(limit, b.maxBytes)
+	}
+	if int64(n) > limit {
 		return directCompactionInputBudget("compaction output exceeds the closed event file limit")
 	}
 	return nil
@@ -216,6 +221,13 @@ func (b *directCompactionDiskSink) sizeAndFooter() (int64, int64, error) {
 	return b.size, int64(binary.LittleEndian.Uint32(trailer[:4])), nil
 }
 
+func (c *directCatalog) closedCompactionMarker() string {
+	if c.compactionFileTarget > 0 && c.compactionFileTarget < directClosedCompactionFileTarget {
+		return directClosedCompactionSmallMarker
+	}
+	return directClosedCompactionSortMarker
+}
+
 func (c *directCatalog) nameCompactionOutput(f directFile, table *directTable, partitions []string, tier int, keys []string, begin, lastSnapshot int64, attempt string) (directFile, error) {
 	f, err := c.nameStagedParquet(f, table, partitions, false)
 	if err != nil {
@@ -223,7 +235,7 @@ func (c *directCatalog) nameCompactionOutput(f directFile, table *directTable, p
 	}
 	marker := ""
 	if tier >= 2 {
-		marker = directClosedCompactionSortMarker
+		marker = c.closedCompactionMarker()
 	}
 	f.path = strings.TrimSuffix(f.path, ".parquet") + marker + directTypedPropertySuffix(keys) + fmt.Sprintf("-period-%d.parquet", tier)
 	if attempt != "" {

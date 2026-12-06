@@ -34,6 +34,7 @@ const (
 	directClosedCompactionFooterLimit            = 16 << 20
 	directClosedCompactionFootersLimit           = 32 << 20
 	directClosedCompactionSortMarker             = "-closed-v1"
+	directClosedCompactionSmallMarker            = "-closed-small-v1"
 )
 
 type directClosedSort struct {
@@ -604,13 +605,17 @@ func (c *directCatalog) stageClosedCompaction(ctx context.Context, inputs []dire
 		if err != nil {
 			return nil, err
 		}
-		keys = c.fitDirectPropertyKeys(table, partitions, directClosedCompactionSortMarker+fmt.Sprintf("-period-%d.parquet", tier), keys, attempt)
+		keys = c.fitDirectPropertyKeys(table, partitions, c.closedCompactionMarker()+fmt.Sprintf("-period-%d.parquet", tier), keys, attempt)
 	}
-	out, err := c.writeClosedCompaction(ctx, sorter, table, partitions, columns, keys, materializer, tier, begin, lastSnapshot, rows, directClosedCompactionFileTarget, &fingerprint, attempt)
+	target := c.compactionFileTarget
+	if target == 0 {
+		target = directClosedCompactionFileTarget
+	}
+	out, err := c.writeClosedCompaction(ctx, sorter, table, partitions, columns, keys, materializer, tier, begin, lastSnapshot, rows, target, &fingerprint, attempt)
 	if errors.Is(err, errDirectPropertyMalformedJSON) && len(keys) > 0 {
 		// Malformed stored JSON retains its original query-time behavior.
 		// No partial shadow file is published or named in the output.
-		return c.writeClosedCompaction(ctx, sorter, table, partitions, columns, nil, nil, tier, begin, lastSnapshot, rows, directClosedCompactionFileTarget, &fingerprint, attempt)
+		return c.writeClosedCompaction(ctx, sorter, table, partitions, columns, nil, nil, tier, begin, lastSnapshot, rows, target, &fingerprint, attempt)
 	}
 	return out, err
 }
@@ -722,6 +727,11 @@ func (c *directCatalog) writeClosedCompaction(ctx context.Context, sorter *direc
 			return err
 		}
 		sink := &directCompactionDiskSink{file: f, scratch: c.importScratch}
+		if c.compactionFileTarget > 0 {
+			// A small output must still be claimable by a child at the
+			// next tier even if the encoded rows expanded unexpectedly.
+			sink.maxBytes = c.compactionFileTarget * 2
+		}
 		sinks = append(sinks, sink)
 		stream, err := openDirectCompactionStream(outputColumns, sink, c.compactionGroupRows())
 		if err != nil {
@@ -749,6 +759,10 @@ func (c *directCatalog) writeClosedCompaction(ctx context.Context, sorter *direc
 		active = nil
 		return nil
 	}
+	batchLimit := int64(directCompactionBatchBytes)
+	if c.compactionFileTarget > 0 {
+		batchLimit = min(batchLimit, c.compactionFileTarget/2)
+	}
 	var batch [][]any
 	var batchBytes int64
 	flush := func() error {
@@ -758,7 +772,7 @@ func (c *directCatalog) writeClosedCompaction(ctx context.Context, sorter *direc
 		if err := c.checkClosedCompactionPressure(); err != nil {
 			return err
 		}
-		err := m.materializeBatches(ctx, batch, sorter.properties, keys, directCompactionBatchBytes, func(rows [][]any) error {
+		err := m.materializeBatches(ctx, batch, sorter.properties, keys, batchLimit, func(rows [][]any) error {
 			if err := c.checkClosedCompactionPressure(); err != nil {
 				return err
 			}
@@ -827,7 +841,7 @@ func (c *directCatalog) writeClosedCompaction(ctx context.Context, sorter *direc
 		}
 		fields := append(row.Values, directCompactionPeriod(at, 2))
 		n := directParquetRowBytes(fields)
-		if len(batch) > 0 && batchBytes+n > directCompactionBatchBytes {
+		if len(batch) > 0 && batchBytes+n > batchLimit {
 			if err := flush(); err != nil {
 				return err
 			}
