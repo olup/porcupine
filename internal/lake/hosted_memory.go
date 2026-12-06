@@ -40,18 +40,28 @@ func (s *DuckLakeStore) reserveClosedCompactionMemory(ctx context.Context) (sort
 }
 
 func (s *DuckLakeStore) reserveClosedCompactionMemoryLocked(pressure bool) (sortBytes int64, release func(), err error) {
+	if pressure || s.closed || s.privateCompactionBytes != 0 {
+		return 0, nil, ErrHostedEngineMemory
+	}
 	limit := s.memoryBudget.EngineBytes()
-	sortBytes = min(directClosedCompactionSortMaxBytes, (limit*3/8)>>20<<20)
-	if pressure || s.closed || s.privateCompactionBytes != 0 || sortBytes < directClosedCompactionSortDefaultBytes {
-		return 0, nil, ErrHostedEngineMemory
+	if !s.Config.Hosted && limit == 0 {
+		// Shared native stores outside the hosted profile never allocate a
+		// worker memory budget. Keep their sort bounded and isolated, but
+		// do not apply hosted foreground-engine admission to a zero budget.
+		sortBytes = directClosedCompactionSortDefaultBytes
+	} else {
+		sortBytes = min(directClosedCompactionSortMaxBytes, (limit*3/8)>>20<<20)
+		if sortBytes < directClosedCompactionSortDefaultBytes {
+			return 0, nil, ErrHostedEngineMemory
+		}
+		// Subtract the prospective foreground engine charge from the shared
+		// admission calculation; reserve this smaller, private engine instead.
+		used, active := s.hostedEngineReservationLocked(nil)
+		if used-active > limit-sortBytes-hostedEngineOverhead {
+			return 0, nil, ErrHostedEngineMemory
+		}
 	}
-	// Subtract the prospective foreground engine charge from the shared
-	// admission calculation; reserve this smaller, private engine instead.
-	used, active := s.hostedEngineReservationLocked(nil)
 	charge := sortBytes + hostedEngineOverhead
-	if used-active > limit-charge {
-		return 0, nil, ErrHostedEngineMemory
-	}
 	s.privateCompactionBytes += charge
 	return sortBytes, sync.OnceFunc(func() {
 		_ = s.Mu.Lock(context.Background())

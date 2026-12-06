@@ -279,3 +279,40 @@ func TestClosedCompactionWorkspaceReservation(t *testing.T) {
 		t.Fatalf("released workspace still prevents admission: %d", store.privateCompactionBytes)
 	}
 }
+
+func TestClosedCompactionSharedStoreWithoutHostedBudget(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	idle := &ProjectLake{idleMemoryBytes: 128 << 20}
+	store := &DuckLakeStore{
+		Config:   DuckLakeConfig{PostgresURL: "postgresql://fixture", MemoryLimitMB: 128},
+		Projects: map[string]*ProjectLake{"idle": idle},
+	}
+	got, release, err := store.reserveClosedCompactionMemory(ctx)
+	if err != nil {
+		t.Fatal("non-hosted shared compaction requires a bounded sort workspace:", err)
+	}
+	defer release()
+	charge := int64(directClosedCompactionSortDefaultBytes + hostedEngineOverhead)
+	if got != directClosedCompactionSortDefaultBytes || store.privateCompactionBytes != charge ||
+		store.Projects["idle"] != idle {
+		t.Fatalf("non-hosted workspace got=%d charge=%d idle=%v", got, store.privateCompactionBytes, store.Projects["idle"])
+	}
+	if _, _, err := store.reserveClosedCompactionMemory(ctx); !errors.Is(err, ErrHostedEngineMemory) {
+		t.Fatalf("second shared compaction bypassed workspace isolation: %v", err)
+	}
+	if err := store.Close(); err == nil {
+		t.Fatal("store closed during shared compaction")
+	}
+	release()
+	release()
+	if store.privateCompactionBytes != 0 {
+		t.Fatalf("shared workspace leaked reservation: %d", store.privateCompactionBytes)
+	}
+
+	// Hosted workers must never bypass their budget using this fallback.
+	store.Config.Hosted = true
+	if _, _, err := store.reserveClosedCompactionMemory(ctx); !errors.Is(err, ErrHostedEngineMemory) {
+		t.Fatalf("hosted zero budget admitted compaction: %v", err)
+	}
+}
