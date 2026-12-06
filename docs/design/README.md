@@ -12,6 +12,7 @@ Start with the [product guides](../README.md) to use Porcupine. Measurements app
 - [Export design](export-design.md)
 - [Background jobs: compaction by period, imports and exports](background-jobs.md) (proposed)
 - [Lossless Parquet layout for hosted events](parquet-layout.md) (proposed)
+- [Long-window queries: one year and all time on small workers](long-window-queries.md) (proposed)
 
 ## Experiments and measurements
 
