@@ -10,6 +10,34 @@ import (
 	lakeapi "github.com/olup/porcupine/internal/lake"
 )
 
+func TestWebhookAssemblyArtifactLimit(t *testing.T) {
+	t.Parallel()
+	const overhead int64 = 512 << 10
+	inputs := []PipelineAssemblyInput{
+		{
+			Fragment: PipelineFragment{Members: []PipelineMember{{Bytes: 100}, {Bytes: 500}, {Bytes: 200}}},
+			Eligible: []int{0, 2},
+		},
+		{
+			Fragment: PipelineFragment{Members: []PipelineMember{{Bytes: 400}}},
+			Eligible: []int{0},
+		},
+		{
+			Fragment: PipelineFragment{Members: []PipelineMember{{Bytes: 1000}}},
+		},
+	}
+	if got := WebhookAssemblyArtifactLimit(nil); got != overhead {
+		t.Fatalf("empty reservation = %d, want %d", got, overhead)
+	}
+	if got, want := WebhookAssemblyArtifactLimit(inputs), overhead+700+3*1024; got != want {
+		t.Fatalf("eligible reservation = %d, want %d", got, want)
+	}
+	inputs[0].Fragment.Members[0].Bytes = lakeapi.MaxImmutableEffectObjectBytes
+	if got, want := WebhookAssemblyArtifactLimit(inputs), overhead+lakeapi.MaxImmutableEffectObjectBytes; got != want {
+		t.Fatalf("capped reservation = %d, want %d", got, want)
+	}
+}
+
 func TestHostedWebhookAssemblyMemberDecodeBound(t *testing.T) {
 	t.Parallel()
 	input := strings.NewReader(`[{},` + strings.Repeat(`0,`, 1<<20) + `0]`)

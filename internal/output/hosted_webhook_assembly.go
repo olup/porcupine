@@ -171,6 +171,18 @@ func validateHostedAssemblyClaim(claim frozenWebhookAssemblyClaim) error {
 	return nil
 }
 
+// WebhookAssemblyArtifactLimit computes the artifact reservation for a new
+// assembly from its eligible members, including body and manifest overhead.
+func WebhookAssemblyArtifactLimit(inputs []PipelineAssemblyInput) int64 {
+	var upperBound int64
+	for _, input := range inputs {
+		for _, i := range input.Eligible {
+			upperBound += input.Fragment.Members[i].Bytes + 1024
+		}
+	}
+	return (512 << 10) + min(lakeapi.MaxImmutableEffectObjectBytes, upperBound)
+}
+
 // StageWebhookAssembly stages and verifies the body and manifest for a frozen
 // assembly. The caller owns the claim, project session and publication.
 func StageWebhookAssembly(ctx context.Context, objects *lakeapi.DuckLakeObjectStore, scope lakeapi.HostedProjectScope, a PipelineAssembly) (PipelineAssemblyResult, error) {
