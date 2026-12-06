@@ -369,8 +369,24 @@ FROM hosted_mutation_intents WHERE project_id=$1 AND key_hash=$2 AND state='abor
 	if err := a.service.beginControlProjectDeletion(ctx, project); err != nil {
 		t.Fatal(err)
 	}
-	if err := fb.sealDeletedProject(ctx, scope.Key); err != nil {
-		t.Fatal("seal did not settle an accepted mutation", err)
+	// Background compaction may still own an activity ticket when deletion
+	// closes admission. Sealing must wait for that legitimate drain, then
+	// settle the accepted mutation; it must not bypass the activity fence.
+	sealCtx, cancelSeal := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelSeal()
+	for {
+		err := fb.sealDeletedProject(sealCtx, scope.Key)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, errHostedProjectBusy) {
+			t.Fatal("seal did not settle an accepted mutation", err)
+		}
+		select {
+		case <-sealCtx.Done():
+			t.Fatal("project activity did not drain before sealing", sealCtx.Err())
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
 	settled, err := hostedMutationBy(ctx, a.service.control, scope, defaultTenantID, "mutation_id", ready.Body.MutationID)
 	if err != nil || settled.state != "applied" {
