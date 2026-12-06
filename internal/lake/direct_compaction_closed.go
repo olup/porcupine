@@ -1,6 +1,7 @@
 package lake
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"database/sql"
@@ -373,7 +374,12 @@ func newClosedCompactionReader(source *os.File, committedFooter int64) (reader *
 	}
 	// The default reader eagerly allocates entire compressed column
 	// chunks. Scratch reads can use a SectionReader and page buffers.
-	props := parquet.NewReaderProperties(&directCompactionAllocator{limit: directClosedCompactionArrowLimit})
+	// Arrow v18.5.1 decodes from its original page buffer after copying
+	// into a bytes.Buffer. A short source read can cause Buffer.ReadFrom
+	// to grow by bytes.MinRead before reading the page tail, leaving stale
+	// bytes in the original backing array. Reserve that spare capacity
+	// without changing the requested length; charge the full capacity.
+	props := parquet.NewReaderProperties(&directCompactionAllocator{limit: directClosedCompactionArrowLimit, padding: bytes.MinRead})
 	props.BufferedStreamEnabled = true
 	defer func() {
 		if cause := recover(); cause != nil {
@@ -695,10 +701,7 @@ func (c *directCatalog) writeClosedCompaction(ctx context.Context, sorter *direc
 	}()
 	defer func() {
 		if cause := recover(); cause != nil {
-			if cause != errDirectCompactionArrowBudget {
-				panic(cause)
-			}
-			err = errDirectCompactionArrowBudget
+			err = recoverDirectCompactionRead(cause)
 			results = nil
 		}
 	}()

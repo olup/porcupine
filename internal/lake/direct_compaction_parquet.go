@@ -18,6 +18,7 @@ import (
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/apache/arrow-go/v18/parquet/file"
+	"github.com/golang/snappy"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -402,10 +403,7 @@ func visitCompactionParquet(ctx context.Context, reader *file.Reader, input dire
 	}
 	defer func() {
 		if cause := recover(); cause != nil {
-			if cause != errDirectCompactionArrowBudget {
-				panic(cause)
-			}
-			err = errDirectCompactionArrowBudget
+			err = recoverDirectCompactionRead(cause)
 		}
 	}()
 	rowIDIndex, snapshotIndex := len(columns)-2, len(columns)-1
@@ -529,6 +527,22 @@ func validateCompactionParquet(reader *file.Reader, input directCompactionInput,
 	return nil
 }
 
+var errDirectCompactionSnappyDecode = directUnsupported(directFallbackParquet, "compaction Snappy page decode failed")
+
+// Arrow v18's Snappy codec panics on errors returned by snappy.Decode.
+// Preserve the selected inputs on these exact decoder sentinels; unrelated
+// panics remain programmer errors, not an unsupported-data classification.
+func recoverDirectCompactionRead(cause any) error {
+	switch cause {
+	case errDirectCompactionArrowBudget:
+		return errDirectCompactionArrowBudget
+	case snappy.ErrCorrupt, snappy.ErrTooLarge:
+		return errDirectCompactionSnappyDecode
+	default:
+		panic(cause)
+	}
+}
+
 var errDirectCompactionArrowBudget = directCompactionInputBudget("compaction Arrow buffers exceed the input limit")
 
 // Arrow's allocator interface cannot return an error. Catch the budget
@@ -536,18 +550,20 @@ var errDirectCompactionArrowBudget = directCompactionInputBudget("compaction Arr
 type directCompactionAllocator struct {
 	memory.GoAllocator
 	allocated, limit int
+	padding          int
 }
 
 func (a *directCompactionAllocator) Allocate(size int) []byte {
-	if size > a.limit-a.allocated {
+	if size < 0 || size > a.limit-a.allocated-a.padding {
 		panic(errDirectCompactionArrowBudget)
 	}
-	a.allocated += size
-	return a.GoAllocator.Allocate(size)
+	allocated := size + a.padding
+	a.allocated += allocated
+	return a.GoAllocator.Allocate(allocated)[:size]
 }
 
 func (a *directCompactionAllocator) Reallocate(size int, data []byte) []byte {
-	if size <= cap(data) {
+	if size >= 0 && size <= cap(data)-a.padding {
 		return data[:size]
 	}
 	resized := a.Allocate(size)
