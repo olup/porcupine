@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
-	"net"
 	"net/url"
 	"slices"
 	"strings"
@@ -26,11 +25,8 @@ func ValidOAuthRedirect(raw string) bool {
 	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" || u.RawFragment != "" || u.Opaque != "" {
 		return false
 	}
-	if u.Scheme != "https" {
-		ip := net.ParseIP(u.Hostname())
-		if u.Scheme != "http" || !(u.Hostname() == "localhost" || ip != nil && ip.IsLoopback()) {
-			return false
-		}
+	if !httpsOrLoopbackHTTP(u) {
+		return false
 	}
 	query, err := url.ParseQuery(u.RawQuery)
 	if err != nil {

@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -90,9 +89,7 @@ func NormalizeExternalConfig(c ExternalConfig) (ExternalConfig, error) {
 		if e != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 			return c, errors.New("invalid external authentication URL")
 		}
-		ip := net.ParseIP(u.Hostname())
-		loopback := u.Hostname() == "localhost" || ip != nil && ip.IsLoopback()
-		if u.Scheme != "https" && !(u.Scheme == "http" && loopback) {
+		if !httpsOrLoopbackHTTP(u) {
 			return c, errors.New("external authentication URLs require HTTPS (HTTP is allowed on loopback only)")
 		}
 	}
