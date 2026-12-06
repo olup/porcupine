@@ -10,7 +10,7 @@ import (
 
 	"github.com/olup/porcupine/internal/output"
 
-	"github.com/olup/porcupine/internal/exportstore"
+	"github.com/olup/porcupine/internal/s3client"
 )
 
 func TestRestoreArtifactHoldsPreventFalseTenantCompletionWithoutSourceCalls(t *testing.T) {
@@ -32,7 +32,7 @@ func TestRestoreArtifactHoldsPreventFalseTenantCompletionWithoutSourceCalls(t *t
 	if err := s.control.QueryRow(`SELECT value FROM metadata WHERE key='oauth_bootstrap_id'`).Scan(&actor); err != nil {
 		t.Fatal(err)
 	}
-	storage := exportstore.NamespaceOwnershipID(exportstore.Config{Endpoint: source.URL, Region: "us-east-1", Bucket: "source-bucket", Prefix: "private"})
+	storage := s3client.NamespaceOwnershipID(source.URL, "us-east-1", "source-bucket", "private")
 	for _, project := range []string{pa, pb} {
 		config := tenantTestBody(t, output.S3PipelineSpec{SQL: "SELECT private_payload FROM events", Destination: output.S3PipelineDestination{Endpoint: source.URL, Region: "us-east-1", Bucket: "source-bucket", Prefix: "private"}})
 		for _, statement := range []struct {

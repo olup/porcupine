@@ -16,6 +16,7 @@ import (
 
 	"github.com/olup/porcupine/internal/exportstore"
 	"github.com/olup/porcupine/internal/output"
+	"github.com/olup/porcupine/internal/s3client"
 )
 
 func TestDuckLakeS3SharedPostgresHostedExportJobRoles(t *testing.T) {
@@ -232,10 +233,11 @@ FROM export_jobs WHERE id=$1 AND project_id=$2`, id, p2).Scan(&checkpoints, &cle
 	if err := capture.control.QueryRowContext(ctx, `SELECT count(*) FROM managed_artifact_ownership WHERE kind='export'`).Scan(&inventoryCount); err != nil || inventoryCount != 1 {
 		t.Fatalf("unexpected retired export inventory: count=%d err=%v", inventoryCount, err)
 	}
+	exportConfig := query.exports.Config().S3
 	var tenant, project, storage, object, upload string
 	if err := capture.control.QueryRowContext(ctx, `SELECT tenant_id,project_id,storage_id,object_key,upload_id FROM managed_artifact_ownership WHERE kind='export'`).
 		Scan(&tenant, &project, &storage, &object, &upload); err != nil || tenant != defaultTenantID || project != p2 ||
-		storage != exportstore.NamespaceOwnershipID(query.exports.Config().S3) || !strings.HasPrefix(object, midRevokedJob+"/") || upload == "" {
+		storage != s3client.NamespaceOwnershipID(exportConfig.Endpoint, exportConfig.Region, exportConfig.Bucket, exportConfig.Prefix) || !strings.HasPrefix(object, midRevokedJob+"/") || upload == "" {
 		t.Fatalf("revoked object lacks exact durable ownership: tenant=%s project=%s object=%q err=%v", tenant, project, object, err)
 	}
 	retiredPath := "/export-jobs/private/" + object

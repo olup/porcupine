@@ -6,16 +6,13 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/olup/porcupine/internal/exportstore"
 	"github.com/olup/porcupine/internal/s3client"
 )
 
 var errHostedEffectOwnership = errors.New("invalid hosted effect artifact ownership")
 
 func (s *DuckLakeObjectStore) HostedEffectStorageID() string {
-	return exportstore.NamespaceOwnershipID(exportstore.Config{
-		Bucket: s.Config.Bucket, Prefix: s.Namespace, Endpoint: s.Config.Endpoint, Region: s.Config.Region,
-	})
+	return s3client.NamespaceOwnershipID(s.Config.Endpoint, s.Config.Region, s.Config.Bucket, s.Namespace)
 }
 
 // InventoryHostedEffectArtifacts lists only a verified immutable key or a

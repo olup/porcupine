@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 
-	"github.com/olup/porcupine/internal/exportstore"
+	"github.com/olup/porcupine/internal/s3client"
 )
 
 // PipelineRestoreArtifacts enumerates opaque source ownership before reset.
@@ -28,7 +28,7 @@ func PipelineRestoreArtifacts(ctx context.Context, journal *sql.DB) ([]RestoreAr
 		var spec S3PipelineSpec
 		if json.Unmarshal([]byte(config), &spec) == nil && spec.Destination.Bucket != "" {
 			d := spec.Destination
-			a.Storage = exportstore.NamespaceOwnershipID(exportstore.Config{Endpoint: d.Endpoint, Region: d.Region, Bucket: d.Bucket, Prefix: d.Prefix})
+			a.Storage = s3client.NamespaceOwnershipID(d.Endpoint, d.Region, d.Bucket, d.Prefix)
 		}
 		artifacts = append(artifacts, a)
 	}
