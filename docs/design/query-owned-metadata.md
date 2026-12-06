@@ -63,6 +63,54 @@ Each participant is authenticated and authorized separately, receives its own us
 
 The worker limits the completed cache by entries and estimated bytes, charging the result data, metadata and storage overhead. It evicts least-recently-used entries when it needs space. The count of in-flight keys and participants is separately bounded, including cache hits, cache-only execution, and requests waiting for execution capacity. See [operator settings](../reference/configuration.md#hosted-query-result-reuse) for defaults and overrides.
 
+## Exact person buckets
+
+The owned reader recognizes a fixed set of additive person-count, daily
+volume/people, ordered funnel and retention SQL templates. Each executes on
+one leased connection and immutable manifest, with disjoint resolved-person
+buckets when needed. A native out-of-memory error can split a failed bucket
+into two disjoint remainder classes, up to 128 buckets, without using any
+partial result from the failed attempt.
+
+The person-count and retention plans start with one bucket. They reduce
+raw actors to distinct IDs or activity masks before joining the scoped identity
+links. Retention merges masks with bitwise OR for all aliases of each resolved
+person, takes the earliest observed period as the cohort, and counts set bits
+per cohort. Sparse 64-period blocks keep the state proportional to observed
+activity even for all-time queries. A short enough bounded query uses one mask
+per person.
+
+The funnel plans resolve identities once per matching event, group compact
+step masks into timestamp-ordered lists per person, and score each list in a
+single pass. The scorer starts at the first entry event, handles equal-time
+steps together, and never restarts the inclusive conversion window. The owned
+reader budgets initial buckets from file row counts and configured DuckDB
+memory, allowing fewer buckets for this narrower state than the original
+full-event plan. The daily volume template retains the original plan and
+16,000 physical event rows per MiB estimate. These estimates do not guarantee
+memory use: identifier lengths, alias count and skew still matter.
+
+Bucket membership always uses `hash(person_id) % N = i` after resolving
+`COALESCE(identity_links.identified_id, distinct_id)`. Counts ignore NULL and
+empty resolved identifiers except for the daily volume event count. The owned
+raw views enforce the same pinned snapshot, deletes, project scope and hidden
+identity-event filtering as the public projection. Go merges the partial
+counts and enforces the existing result limits and shared execution deadline.
+
+The optimization is limited to exact whole-query templates. Template matching
+accepts whitespace changes and leading recipe comments, not arbitrary semantic
+variants or case changes. The recognized funnel recipes do not define
+exclusions or breakdowns. Such queries and all other arbitrary SQL keep the
+existing execution path, as does the DuckLake fallback. No public function,
+API, on-disk encoding or pre-aggregated data is introduced.
+
+The physical layout does not currently supply resolved-person hash statistics,
+so bucket retries can scan overlapping files again. The narrower state reduces
+blocking work but does not guarantee a latency improvement. A future
+compaction layout with stable, versioned bucket columns could prune row
+groups, provided identity merges cannot exclude matching aliases. No such
+physical pruning is used here.
+
 ## Failure semantics and rollout
 
 - A missing or corrupt object fails the query. The range reader checks the upstream response length and range against the requested bytes. A cache miss can download an object already named in the manifest. It cannot change the manifest or silently skip a file. An old cached manifest may race with object cleanup. The retirement grace must cover the maximum manifest age and the maximum remaining query lifetime.

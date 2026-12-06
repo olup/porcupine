@@ -107,7 +107,6 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 	}
 	var columns []AnalyticsResultColumn
 	var types []duckdb.TypeInfo
-	columnAliases := ""
 	if correction {
 		// The trusted projection fixes these types even when parameter-driven
 		// overloads leave DuckDB's prepared statement metadata unresolved.
@@ -116,14 +115,62 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 			{Name: "revision", Type: "VARCHAR"},
 			{Name: "new_properties", Type: "JSON"},
 		}
-		// Apply output names outside the selector so WHERE only sees event columns.
-		columnAliases = "(uuid,revision,new_properties)"
 	} else {
 		HostedQueryPhase(ctx, "bind_result_columns", p.engineID)
 		columns, types, err = duckLakeResultColumns(ctx, conn, prefix, canonical, args)
 		if err != nil {
 			return AnalyticsResult{}, DuckLakeQueryError(ctx, err)
 		}
+	}
+	if p.manifest != nil && selection == nil && limits.InternalParameter == "" && statement.NeedsPerson() {
+		if template, ok := identifyPersonBucketTemplate(rawSQL); ok {
+			window := personBucketWindow(template, limits.TimeRange, parameters)
+			buckets := personBucketInitialCount(template, p.manifest, window, p.sharedStore.Config.MemoryLimitMB)
+			if template.name != "daily-volume" || buckets > 1 {
+				result, err := executePersonBuckets(ctx, conn, p.engineID, "temp.main.events", canonical, args, columns, types, limits, template, buckets)
+				if err != nil {
+					return AnalyticsResult{}, err
+				}
+				result.Statistics.Elapsed = time.Since(start).Seconds()
+				return result, nil
+			}
+		}
+	}
+	if rewritten != "" {
+		canonical = rewritten
+	}
+	result, err := executeAnalyticsRows(ctx, conn, p.engineID, prefix, canonical, args, columns, types, limits, maxRows, correction)
+	if err != nil {
+		return AnalyticsResult{}, DuckLakeQueryError(ctx, err)
+	}
+	result.Statistics.Elapsed = time.Since(start).Seconds()
+	return result, nil
+}
+
+func personBucketInitialCount(template personBucketTemplate, manifest *queryOwnedManifest, window *QueryTimeRange, memoryMB int) int {
+	base := personBucketCount(manifest, window, memoryMB)
+	switch template.name {
+	case "daily-volume":
+		return base
+	case "heavy-distinct", "retention", "heavy-retention", "heavy-retention-profile":
+		// These plans aggregate raw actors before joining identity links. Start
+		// with one scan; split on a native resource error if cardinality is high.
+		return 1
+	case "ordered-funnel", "round7-funnel-three-original", "round7-funnel-four-original", "round7-funnel-four", "heavy-funnel", "heavy-funnel-profile":
+		// The funnel buffers only rows matching a step, with a timestamp and
+		// compact mask. Use fewer initial buckets than the full-event plan;
+		// the adaptive split still handles unusually dense step activity.
+		return (base + 2) / 3
+	default:
+		return base
+	}
+}
+
+func executeAnalyticsRows(ctx context.Context, conn *sql.Conn, engineID uint64, prefix, canonical string, args []any, columns []AnalyticsResultColumn, types []duckdb.TypeInfo, limits QueryExecutionLimits, maxRows int, correction bool) (AnalyticsResult, error) {
+	selection := limits.EventSelection
+	columnAliases := ""
+	if correction {
+		columnAliases = "(uuid,revision,new_properties)"
 	}
 	alias := "_pc_result"
 	for suffix := 0; ; suffix++ {
@@ -145,19 +192,16 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 	if bytes > limits.MaxResultBytes {
 		return AnalyticsResult{}, apierr.Detailed(429, "result_byte_limit", "analytics result byte limit reached", "Select fewer columns or use create-event-export for a larger result.", "")
 	}
-	if rewritten != "" {
-		canonical = rewritten
-	}
-	HostedQueryPhase(ctx, "native_execute", p.engineID)
+	HostedQueryPhase(ctx, "native_execute", engineID)
 	rows, err := conn.QueryContext(ctx, prefix+"SELECT CAST(to_json("+alias+") AS VARCHAR) FROM ("+canonical+") AS "+alias+columnAliases+" LIMIT "+strconv.Itoa(maxRows+1), args...)
 	if err != nil {
-		return AnalyticsResult{}, DuckLakeQueryError(ctx, err)
+		return AnalyticsResult{}, err
 	}
 	defer func() {
-		HostedQueryPhase(ctx, "native_rows_close", p.engineID)
+		HostedQueryPhase(ctx, "native_rows_close", engineID)
 		_ = rows.Close()
 	}()
-	HostedQueryPhase(ctx, "native_result_read", p.engineID)
+	HostedQueryPhase(ctx, "native_result_read", engineID)
 	for rows.Next() {
 		if selection != nil && len(result.Data) >= selection.MaxMatches {
 			if correction {
@@ -170,7 +214,7 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 		}
 		var raw string
 		if err := rows.Scan(&raw); err != nil {
-			return AnalyticsResult{}, DuckLakeQueryError(ctx, err)
+			return AnalyticsResult{}, err
 		}
 		if len(raw) > limits.MaxResultBytes-bytes {
 			return AnalyticsResult{}, apierr.Detailed(429, "result_byte_limit", "analytics result byte limit reached", "Select fewer columns or use create-event-export for a larger result.", "")
@@ -207,10 +251,9 @@ func queryProject(ctx context.Context, lease analyticalProjectLease, project, ra
 		result.Data = append(result.Data, row)
 	}
 	if err := rows.Err(); err != nil {
-		return AnalyticsResult{}, DuckLakeQueryError(ctx, err)
+		return AnalyticsResult{}, err
 	}
 	result.Rows = uint64(len(result.Data))
-	result.Statistics.Elapsed = time.Since(start).Seconds()
 	return result, nil
 }
 
