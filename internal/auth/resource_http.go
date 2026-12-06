@@ -2,8 +2,6 @@ package auth
 
 import "net/http"
 
-const ProtectedResourceMetadataPath = "/.well-known/oauth-protected-resource"
-
 func SetResourceChallenge(headers http.Header, metadataURL string, interactive, invalid bool) {
 	challenge := `Bearer realm="porcupine"`
 	if metadataURL != "" {

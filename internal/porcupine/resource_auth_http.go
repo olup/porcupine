@@ -52,7 +52,7 @@ func (s *Service) authChallenge(w http.ResponseWriter, resource string, invalid 
 		if resource == s.resources.mcpResource {
 			suffix = "/mcp"
 		}
-		metadataURL = s.resources.publicURL + auth.ProtectedResourceMetadataPath + suffix
+		metadataURL = s.resources.publicURL + "/.well-known/oauth-protected-resource" + suffix
 	}
 	auth.SetResourceChallenge(w.Header(), metadataURL, s.interactiveOAuthEnabled() && s.interactiveResourceAllowed(resource), invalid)
 }
@@ -66,7 +66,7 @@ func (s *Service) registerResourceMetadata(m *http.ServeMux) {
 		issuer = s.resources.external.Config().Issuer
 	}
 	for _, entry := range []struct{ suffix, resource string }{{"/api/v1", s.resources.apiResource}, {"/mcp", s.resources.mcpResource}} {
-		m.HandleFunc("GET "+auth.ProtectedResourceMetadataPath+entry.suffix, func(w http.ResponseWriter, r *http.Request) {
+		m.HandleFunc("GET /.well-known/oauth-protected-resource"+entry.suffix, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
 			write(w, 200, auth.ProtectedResourceMetadata(entry.resource, issuer, s.interactiveOAuthEnabled() && s.interactiveResourceAllowed(entry.resource)))
 		})
