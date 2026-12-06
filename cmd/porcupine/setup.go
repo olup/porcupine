@@ -187,7 +187,7 @@ func run(args []string, input io.Reader, output io.Writer) error {
 	}
 	var child *childJobs
 	if config.Profile == porcupine.ProfileHosted && config.Roles.Has(porcupine.RoleJobs) {
-		child = &childJobs{configPath: path, explicitConfig: explicit, memoryMB: jobMemoryMB}
+		child = &childJobs{configPath: path, explicitConfig: explicit, memoryMB: jobMemoryMB, kinds: config.JobKinds}
 		config.Roles &^= porcupine.RoleJobs
 	}
 	return serve(config, addr, metricsAddr, child)

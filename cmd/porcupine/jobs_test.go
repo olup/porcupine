@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -27,6 +30,9 @@ func TestJobCommandOptions(t *testing.T) {
 		{[]string{"job", "run", "--kinds="}, "jobs", "", false, false},
 		{[]string{"serve", "--roles="}, "", "", false, false},
 		{[]string{"serve", "--until-idle"}, "", "", false, false},
+		{[]string{"_job-child", "--memory-mb", "192", "--kinds", "export"}, "jobs", "export", false, true},
+		{[]string{"_job-child", "--memory-mb", "192", "--kinds="}, "jobs", "", false, false},
+		{[]string{"_job-child", "--memory-mb", "191"}, "jobs", "", false, false},
 		{[]string{"job", "run", "garbage"}, "jobs", "", false, false},
 		{[]string{"nonsense"}, "", "", false, false},
 	} {
@@ -138,4 +144,173 @@ func TestJobProcessShutdownGrace(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestColocatedJobChildSplit(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		kinds       []string
+		budget      int
+		wantKinds   []string
+		wantBudgets []int
+	}{
+		{nil, 512, []string{"compact", "export"}, []int{192, 320}},
+		{[]string{"export", "compact"}, 384, []string{"compact", "export"}, []int{192, 192}},
+		{nil, 383, []string{"mixed"}, []int{383}},
+		{[]string{"compact"}, 512, []string{"compact"}, []int{512}},
+		{[]string{"export"}, 192, []string{"export"}, []int{192}},
+		{nil, 32768, []string{"compact", "export"}, []int{12288, 20480}},
+	} {
+		children := (childJobs{memoryMB: test.budget, kinds: test.kinds, configPath: "explicit.json", explicitConfig: true}).split()
+		var kinds []string
+		var budgets []int
+		for _, child := range children {
+			kinds = append(kinds, child.kind())
+			budgets = append(budgets, child.memoryMB)
+			if child.configPath != "explicit.json" || !child.explicitConfig {
+				t.Fatal("child lost explicit configuration")
+			}
+		}
+		if !reflect.DeepEqual(kinds, test.wantKinds) || !reflect.DeepEqual(budgets, test.wantBudgets) {
+			t.Fatalf("kinds=%v budget=%d: split %v %v", test.kinds, test.budget, kinds, budgets)
+		}
+	}
+	if jobNice([]string{"export"}) <= jobNice([]string{"compact"}) {
+		t.Fatal("export must have lower CPU priority than compaction")
+	}
+}
+
+func TestColocatedExportDutyCycle(t *testing.T) {
+	t.Parallel()
+	var duty exportDutyCycle
+	for range 20 {
+		if duty.pause(false) {
+			t.Fatal("quiet export was paused")
+		}
+	}
+	// Every fixed-size pressure period grants at least one full run quantum,
+	// including the severe-pressure period long enough to renew job leases.
+	for _, period := range []int{4, 4, 4, 10, 10, 10, 10} {
+		for i := 0; i < period; i++ {
+			if paused := duty.pause(true); paused != (i != 0) {
+				t.Fatalf("period=%d tick=%d paused=%v", period, i, paused)
+			}
+		}
+	}
+	running := 0
+	for range exportRecovery {
+		if !duty.pause(false) {
+			running++
+		}
+	}
+	if running != 8 {
+		t.Fatalf("clear recovery must be paced: %d run quanta", running)
+	}
+	for range 20 {
+		if duty.pause(false) {
+			t.Fatal("export did not recover full speed")
+		}
+	}
+	if duty.pause(true) || !duty.pause(true) {
+		t.Fatal("new pressure did not restart moderate pacing")
+	}
+}
+
+type childControlPipe struct {
+	bytes.Buffer
+	closed bool
+}
+
+func (p *childControlPipe) Close() error {
+	p.closed = true
+	return nil
+}
+
+func TestColocatedChildControlPressureAndShutdown(t *testing.T) {
+	t.Parallel()
+	for _, throttle := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			result := make(chan error, 1)
+			pipe := &childControlPipe{}
+			var paused bool
+			var stoppedAt time.Time
+			var stops, continues int
+			var pressured = true
+			signal := func(sig os.Signal) error {
+				switch sig {
+				case syscall.SIGSTOP:
+					if paused || !throttle {
+						t.Error("unexpected process suspension")
+					}
+					paused = true
+					stoppedAt = time.Now()
+					stops++
+				case syscall.SIGCONT:
+					if !paused || time.Since(stoppedAt) > exportJobQuantum {
+						t.Error("unbounded suspension")
+					}
+					paused = false
+					continues++
+				case os.Interrupt:
+					if paused || !pipe.closed {
+						t.Error("shutdown did not resume child and close pipe before interrupt")
+					}
+					done <- nil
+				default:
+					t.Errorf("unexpected signal %s", sig)
+					done <- errors.New("unexpected signal")
+				}
+				return nil
+			}
+			go func() {
+				result <- controlJobChild(ctx, pipe, done, func() bool {
+					if paused {
+						t.Error("child remained suspended across pressure read")
+					}
+					return pressured
+				}, throttle, signal)
+			}()
+			time.Sleep(2500*time.Millisecond + time.Millisecond)
+			synctest.Wait()
+			if !bytes.Equal(pipe.Bytes(), []byte{1}) {
+				t.Fatalf("pressure gate: %v", pipe.Bytes())
+			}
+			if throttle && stops == 0 {
+				t.Fatal("sustained pressure never paced export")
+			}
+			pressured = false
+			time.Sleep(251 * time.Millisecond)
+			synctest.Wait()
+			if !bytes.Equal(pipe.Bytes(), []byte{1, 0}) {
+				t.Fatalf("claim gate did not clear immediately: %v", pipe.Bytes())
+			}
+			time.Sleep(4 * time.Second)
+			synctest.Wait()
+			if paused || stops != continues {
+				t.Fatal("quiet child remained suspended")
+			}
+			quietStops := stops
+			time.Sleep(time.Second)
+			synctest.Wait()
+			if stops != quietStops {
+				t.Fatal("clear pressure did not restore full speed")
+			}
+			pressured = true
+			time.Sleep(202 * time.Millisecond)
+			synctest.Wait()
+			if throttle && !paused {
+				t.Fatal("test must cancel a suspended export")
+			}
+			cancel()
+			if err := <-result; err != nil {
+				t.Fatal(err)
+			}
+			if paused || stops != continues {
+				t.Fatal("shutdown left a suspended child")
+			}
+		})
+	}
 }

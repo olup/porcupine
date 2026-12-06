@@ -57,6 +57,44 @@ func TestHostedInteractiveQueryConfig(t *testing.T) {
 	}
 }
 
+func TestDuckLakeS3SharedPostgresHostedJobSchedulerOwnership(t *testing.T) {
+	t.Parallel()
+	skipInShort(t)
+	fixture := nativeS3Fixture(t)
+	dsn := sharedPostgresDSN(t)
+	for _, tc := range []struct {
+		name    string
+		roles   RoleSet
+		childMB int
+		kinds   []string
+		want    bool
+	}{
+		{name: "serving parent", roles: RoleCapture | RoleQuery, want: true},
+		{name: "dedicated runner", roles: RoleJobs, want: true},
+		{name: "colocated export child", roles: RoleJobs, childMB: 320, kinds: []string{"export"}},
+		{name: "colocated compact child", roles: RoleJobs, childMB: 192, kinds: []string{"compact"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := hostedJourneyConfig(t, dsn, fixture)
+			config.Roles = tc.roles
+			config.JobKinds = tc.kinds
+			config.DuckLake.HostedJobMemoryMB = tc.childMB
+			s, err := Open(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := s.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			if got := s.hosted.jobScheduler != nil; got != tc.want {
+				t.Fatalf("scheduler started = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestDuckLakeS3SharedPostgresHostedProfileProcesses(t *testing.T) {
 	t.Parallel()
 	skipInShort(t)

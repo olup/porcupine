@@ -8,9 +8,12 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/olup/porcupine/internal/porcupine"
@@ -45,6 +48,7 @@ func parseJobCommand(args []string) (jobCommand, error) {
 	case "_job-child":
 		flags = flag.NewFlagSet("job child", flag.ContinueOnError)
 		flags.IntVar(&options.childMemoryMB, "memory-mb", 0, "child memory budget")
+		flags.StringVar(&options.kinds, "kinds", "", "child job kinds")
 		options.roles = "jobs"
 	default:
 		return options, errors.New("usage: porcupine [--config FILE] [serve [--roles ROLES]|job run|--version|init|config check|config install|restore-native-backup]")
@@ -151,7 +155,7 @@ func runJobService(ctx context.Context, config porcupine.Config, untilIdle bool,
 }
 
 func childJobRunner(ctx context.Context, config porcupine.Config, memoryMB int) error {
-	if err := lowerJobPriority(); err != nil {
+	if err := lowerJobPriority(jobNice(config.JobKinds)); err != nil {
 		return &serverFailure{stage: "job_priority", err: err}
 	}
 	// A private inherited pipe conveys admission pressure and provides a parent
@@ -187,6 +191,37 @@ type childJobs struct {
 	configPath     string
 	explicitConfig bool
 	memoryMB       int
+	kinds          []string
+}
+
+func jobNice(kinds []string) int {
+	if len(kinds) == 1 && kinds[0] == "export" {
+		return 19
+	}
+	return 10
+}
+
+func (j childJobs) kind() string {
+	if len(j.kinds) == 1 {
+		return j.kinds[0]
+	}
+	return "mixed"
+}
+
+func (j childJobs) split() []childJobs {
+	if len(j.kinds) == 0 {
+		j.kinds = []string{"compact", "export"}
+	}
+	// Each child needs at least 192 MiB for its own native and Go runtime.
+	// Preserve the original shared runner for smaller configured budgets.
+	if len(j.kinds) == 1 || j.memoryMB < 384 {
+		return []childJobs{j}
+	}
+	compact, export := j, j
+	compact.kinds, export.kinds = []string{"compact"}, []string{"export"}
+	compact.memoryMB = max(192, j.memoryMB*3/8)
+	export.memoryMB = j.memoryMB - compact.memoryMB
+	return []childJobs{compact, export}
 }
 
 func (j childJobs) supervise(ctx context.Context, pressure func() bool) {
@@ -195,10 +230,24 @@ func (j childJobs) supervise(ctx context.Context, pressure func() bool) {
 		slog.Warn("cannot resolve jobs executable")
 		return
 	}
-	j.superviseExecutable(ctx, executable, pressure)
+	specs := j.split()
+	if len(specs) == 1 && specs[0].kind() == "mixed" {
+		slog.Warn("colocated jobs share a process below the split memory floor", "memory_mb", j.memoryMB)
+	}
+	var children sync.WaitGroup
+	for _, child := range specs {
+		children.Go(func() { child.superviseExecutable(ctx, executable, pressure) })
+	}
+	children.Wait()
 }
 
 func (j childJobs) superviseExecutable(ctx context.Context, executable string, pressure func() bool) {
+	// Linux parent-death signals follow the thread that spawned the child.
+	// Keep that OS thread alive until its (potentially stopped) child exits.
+	if j.kind() == "export" && jobCanSuspend {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+	}
 	backoff := time.Second
 	for ctx.Err() == nil {
 		started := time.Now()
@@ -207,7 +256,7 @@ func (j childJobs) superviseExecutable(ctx context.Context, executable string, p
 			return
 		}
 		if err != nil {
-			slog.Warn("colocated jobs exited; retrying", "retry_seconds", backoff.Seconds())
+			slog.Warn("colocated jobs exited; retrying", "kind", j.kind(), "retry_seconds", backoff.Seconds())
 		}
 		if time.Since(started) > time.Minute {
 			backoff = time.Second
@@ -233,28 +282,31 @@ func (j childJobs) run(ctx context.Context, executable string, pressure func() b
 		return err
 	}
 	defer os.RemoveAll(scratch)
-	cgroup, cleanup := prepareJobCgroup(j.memoryMB)
+	cgroup, cleanup := prepareJobCgroup(j.kind(), j.memoryMB)
 	defer cleanup()
 	args := []string{"_job-child", "--memory-mb", strconv.Itoa(j.memoryMB)}
+	if len(j.kinds) > 0 {
+		args = append(args, "--kinds", strings.Join(j.kinds, ","))
+	}
 	if j.explicitConfig {
 		args = append(args, "--config", j.configPath)
 	}
-	newCommand := func() *exec.Cmd {
+	newCommand := func(group *os.File) *exec.Cmd {
 		command := exec.Command(executable, args...)
 		command.ExtraFiles = []*os.File{reader}
 		command.Env = append(os.Environ(), "TMPDIR="+scratch)
 		command.Stdout, command.Stderr = os.Stdout, os.Stderr
+		attachJobResources(command, group, j.kind() == "export")
 		return command
 	}
-	command := newCommand()
-	attachJobCgroup(command, cgroup)
+	command := newCommand(cgroup)
 	if err := command.Start(); err != nil {
 		if cgroup == nil {
 			return err
 		}
 		// Some container seccomp profiles reject clone3 despite delegation.
 		// The child's RSS watchdog still applies on that platform.
-		command = newCommand()
+		command = newCommand(nil)
 		if err := command.Start(); err != nil {
 			return err
 		}
@@ -262,36 +314,106 @@ func (j childJobs) run(ctx context.Context, executable string, pressure func() b
 	reader.Close()
 	done := make(chan error, 1)
 	go func() { done <- command.Wait() }()
-	tick := time.NewTicker(250 * time.Millisecond)
-	defer tick.Stop()
+	return controlJobChild(ctx, writer, done, func() bool {
+		return pressure() || cpuPressure()
+	}, j.kind() == "export" && jobCanSuspend, command.Process.Signal)
+}
+
+const (
+	exportJobQuantum   = 100 * time.Millisecond
+	exportModerate     = 4  // 25% run
+	exportSevere       = 10 // 10% run
+	exportPressureRamp = 12 // 1.2s of pressure before severe pacing
+	exportRecovery     = 30 // 3s of clear samples before full speed
+)
+
+type exportDutyCycle struct {
+	pressureTicks, clearTicks, phase int
+}
+
+func (d *exportDutyCycle) pause(pressured bool) bool {
+	if pressured {
+		d.pressureTicks = min(d.pressureTicks+1, exportPressureRamp+1)
+		d.clearTicks = 0
+	} else {
+		if d.pressureTicks == 0 {
+			return false
+		}
+		d.clearTicks++
+		if d.clearTicks > exportRecovery {
+			*d = exportDutyCycle{}
+			return false
+		}
+	}
+	// During recovery, leave a clear window for the compactor's claim
+	// poll before restoring export speed. The admission pipe still
+	// transmits the current pressure sample without this hysteresis.
+	period := exportModerate
+	if pressured && d.pressureTicks > exportPressureRamp {
+		period = exportSevere
+	}
+	d.phase %= period
+	pause := d.phase != 0
+	d.phase = (d.phase + 1) % period
+	return pause
+}
+
+func controlJobChild(ctx context.Context, writer io.WriteCloser, done <-chan error, pressure func() bool, throttle bool, signal func(os.Signal) error) error {
+	quantum := 250 * time.Millisecond
+	if throttle {
+		quantum = exportJobQuantum
+	}
 	last := byte(255)
+	var duty exportDutyCycle
+	terminate := func(err error) error {
+		_ = signal(syscall.SIGKILL)
+		<-done
+		return err
+	}
 	for {
+		pressured := pressure()
 		state := byte(0)
-		if pressure() || cpuPressure() {
+		if pressured {
 			state = 1
 		}
 		if state != last {
 			if _, err := writer.Write([]byte{state}); err != nil {
-				_ = command.Process.Kill()
-				<-done
-				return err
+				return terminate(err)
 			}
 			last = state
 		}
+		stopped := throttle && duty.pause(pressured)
+		if stopped {
+			if err := signal(syscall.SIGSTOP); err != nil {
+				return terminate(err)
+			}
+		}
+		timer := time.NewTimer(quantum)
 		select {
 		case err := <-done:
+			timer.Stop()
 			return err
 		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		// Resume before sampling pressure or shutting down; no blocking
+		// pipe write or storage call can extend a deliberate suspension.
+		if stopped {
+			if err := signal(syscall.SIGCONT); err != nil {
+				return terminate(err)
+			}
+		}
+		if ctx.Err() != nil {
 			_ = writer.Close()
-			_ = command.Process.Signal(os.Interrupt)
+			_ = signal(os.Interrupt)
 			select {
 			case err := <-done:
 				return err
 			case <-time.After(7 * time.Second):
-				_ = command.Process.Kill()
+				_ = signal(syscall.SIGKILL)
 				return <-done
 			}
-		case <-tick.C:
 		}
 	}
 }

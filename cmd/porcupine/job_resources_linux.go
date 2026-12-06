@@ -9,7 +9,9 @@ import (
 	"syscall"
 )
 
-func lowerJobThreadPriority() error {
+const jobCanSuspend = true
+
+func lowerJobThreadPriority(nice int) error {
 	// Linux nice is per-thread. Existing runtime threads need adjusting too.
 	entries, err := os.ReadDir("/proc/self/task")
 	if err != nil {
@@ -20,7 +22,7 @@ func lowerJobThreadPriority() error {
 		if err != nil {
 			continue
 		}
-		if err := syscall.Setpriority(syscall.PRIO_PROCESS, tid, 10); err != nil && err != syscall.ESRCH {
+		if err := syscall.Setpriority(syscall.PRIO_PROCESS, tid, nice); err != nil && err != syscall.ESRCH {
 			return err
 		}
 	}
@@ -73,13 +75,13 @@ func jobCgroupPath() string {
 
 // Use an already delegated cgroup v2 subtree when available. Creating or
 // enabling controllers in the parent's group would alter capture's limits.
-func prepareJobCgroup(memoryMB int) (*os.File, func()) {
+func prepareJobCgroup(kind string, memoryMB int) (*os.File, func()) {
 	parent := jobCgroupPath()
 	noop := func() {}
 	if parent == "" {
 		return nil, noop
 	}
-	group := filepath.Join(parent, "porcupine-jobs-"+strconv.Itoa(os.Getpid()))
+	group := filepath.Join(parent, "porcupine-jobs-"+strconv.Itoa(os.Getpid())+"-"+kind)
 	if err := os.Mkdir(group, 0755); err != nil {
 		return nil, noop
 	}
@@ -88,7 +90,11 @@ func prepareJobCgroup(memoryMB int) (*os.File, func()) {
 		cleanup()
 		return nil, noop
 	}
-	_ = os.WriteFile(filepath.Join(group, "cpu.weight"), []byte("10"), 0)
+	weight := "10"
+	if kind == "export" {
+		weight = "1"
+	}
+	_ = os.WriteFile(filepath.Join(group, "cpu.weight"), []byte(weight), 0)
 	dir, err := os.Open(group)
 	if err != nil {
 		cleanup()
@@ -97,9 +103,15 @@ func prepareJobCgroup(memoryMB int) (*os.File, func()) {
 	return dir, func() { dir.Close(); cleanup() }
 }
 
-func attachJobCgroup(command *exec.Cmd, group *os.File) {
-	if group == nil {
-		return
+func attachJobResources(command *exec.Cmd, group *os.File, export bool) {
+	attributes := &syscall.SysProcAttr{}
+	if group != nil {
+		attributes.UseCgroupFD, attributes.CgroupFD = true, int(group.Fd())
 	}
-	command.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(group.Fd())}
+	if export {
+		// A stopped export cannot observe EOF on the supervisor pipe.
+		// The kernel must terminate it if the spawning thread dies.
+		attributes.Pdeathsig = syscall.SIGKILL
+	}
+	command.SysProcAttr = attributes
 }

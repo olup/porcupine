@@ -8,11 +8,11 @@ import (
 	"syscall"
 )
 
-func lowerJobPriority() error {
-	if err := syscall.Setpriority(syscall.PRIO_PROCESS, 0, 10); err != nil {
+func lowerJobPriority(nice int) error {
+	if err := syscall.Setpriority(syscall.PRIO_PROCESS, 0, nice); err != nil {
 		return err
 	}
-	return lowerJobThreadPriority()
+	return lowerJobThreadPriority(nice)
 }
 
 func exitJobMemoryLimit() {

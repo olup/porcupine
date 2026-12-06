@@ -225,7 +225,10 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	// A jobs-only runner shares the project authority and native catalog, not
 	// the worker's live acceptance journal, recovery loops, or HTTP workload.
 	if c.Roles == RoleJobs {
-		h.jobScheduler = s.startHostedJobScheduler()
+		// The serving parent already plans work for its colocated children.
+		if lakeConfig.HostedJobMemoryMB == 0 {
+			h.jobScheduler = s.startHostedJobScheduler()
+		}
 		return s, nil
 	}
 	buffer.Clock, buffer.ClassifyFlushError = s.clock, hostedFlushError

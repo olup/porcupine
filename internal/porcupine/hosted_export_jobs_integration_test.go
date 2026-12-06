@@ -16,6 +16,7 @@ import (
 
 	"github.com/olup/porcupine/internal/exportstore"
 	"github.com/olup/porcupine/internal/output"
+	queryapi "github.com/olup/porcupine/internal/query"
 )
 
 func TestDuckLakeS3SharedPostgresHostedExportJobRoles(t *testing.T) {
@@ -30,6 +31,12 @@ func TestDuckLakeS3SharedPostgresHostedExportJobRoles(t *testing.T) {
 	config := func(roles RoleSet) Config {
 		cfg := hostedJourneyConfig(t, dsn, fixture)
 		cfg.Roles = roles
+		cfg.InteractiveQueries = &queryapi.InteractiveQueryConfig{MaxConcurrent: 2, TimeoutMS: 10000}
+		// Read committed capture without depending on asynchronous manifest
+		// polling; retained owned-reader parity is covered by the lake suite.
+		if roles == RoleQuery {
+			cfg.DuckLake.QueryOwnedMetadata = new(false)
+		}
 		cfg.Exports = &output.ExportConfig{
 			S3: exportstore.Config{Bucket: "export-jobs", Prefix: "private", Region: "us-east-1",
 				Endpoint: remote.URL, AccessKeyID: "key", SecretAccessKey: "secret", UsePathStyle: true},
@@ -38,6 +45,9 @@ func TestDuckLakeS3SharedPostgresHostedExportJobRoles(t *testing.T) {
 		return cfg
 	}
 	capture, captureHTTP, _ := hostedCleanupWorker(t, config(RoleCapture))
+	if _, err := capture.control.ExecContext(ctx, `UPDATE tenants SET hot_query_max_concurrent=1 WHERE id=$1`, defaultTenantID); err != nil {
+		t.Fatal(err)
+	}
 	query, queryHTTP, _ := hostedCleanupWorker(t, config(RoleQuery))
 	p1, _ := sharedJourneyProject(t, captureHTTP.URL, defaultTenantID, "export one")
 	p2, _ := sharedJourneyProject(t, captureHTTP.URL, defaultTenantID, "export two")
@@ -143,15 +153,25 @@ VALUES ('interrupted-export-runner','jobs',clock_timestamp()+interval '1 minute'
 	// Revoke this creator after its data object has reached S3, but before
 	// the publication transaction authorizes the manifest/usage. The HTTP
 	// fixture invokes the hook synchronously before acknowledging completion.
-	var midRevokedObserved atomic.Bool
+	var midRevokedObserved, pausedObserved atomic.Bool
+	runnerCtx, stopRunner := context.WithCancel(ctx)
+	paused, resume := make(chan struct{}), make(chan struct{})
 	destination.mu.Lock()
 	destination.onComplete = func() {
 		destination.mu.Lock()
-		found := false
+		found, first := false, false
 		for key := range destination.objects {
 			found = found || strings.Contains(key, "/"+midRevokedJob+"/")
+			first = first || strings.Contains(key, "/"+success1+"/")
 		}
 		destination.mu.Unlock()
+		if first && pausedObserved.CompareAndSwap(false, true) {
+			close(paused)
+			select {
+			case <-resume:
+			case <-runnerCtx.Done():
+			}
+		}
 		if !found || !midRevokedObserved.CompareAndSwap(false, true) {
 			return
 		}
@@ -162,8 +182,47 @@ VALUES ('interrupted-export-runner','jobs',clock_timestamp()+interval '1 minute'
 		}
 	}
 	destination.mu.Unlock()
-	if err := jobs.RunHostedJobs(ctx, []string{"export"}, 1, 1, true, nil); err != nil {
-		t.Fatal(err)
+	done := make(chan struct{})
+	var runErr error
+	go func() {
+		defer close(done)
+		runErr = jobs.RunHostedJobs(runnerCtx, []string{"export"}, 1, 1, true, nil)
+	}()
+	defer func() {
+		stopRunner()
+		<-done
+	}()
+	select {
+	case <-paused:
+	case <-done:
+		t.Fatalf("export runner returned before upload: %v", runErr)
+	case <-time.After(30 * time.Second):
+		t.Fatal("export did not reach its pause point")
+	}
+
+	// The attempt is still active, but must not occupy the tenant's sole
+	// interactive slot or prevent another project from committing capture.
+	assertDomain(p1, success1, output.ExportRunning, -1)
+	sharedJourneyHTTP(t, queryHTTP.URL, "GET", base(p1)+"/"+success1+"/files", reader1, nil, nil, 409)
+	hostedCleanupWrite(t, capture, p2, "during-export")
+	assertInteractiveCount := func(project, token, want string) {
+		t.Helper()
+		result := sharedJourneyQuery(t, queryHTTP.URL, project, token, "SELECT count(*) AS total FROM events", 200)
+		rows := result["result"].(map[string]any)["data"].([]any)
+		if len(rows) != 1 || rows[0].(map[string]any)["total"] != want {
+			t.Fatalf("interactive count during paused export for %s: %v, want %s", project, rows, want)
+		}
+	}
+	assertInteractiveCount(p1, reader1, "2")
+	assertInteractiveCount(p2, reader2, "2")
+	close(resume)
+	select {
+	case <-done:
+		if runErr != nil {
+			t.Fatal(runErr)
+		}
+	case <-time.After(time.Minute):
+		t.Fatal("export runner did not finish after resume")
 	}
 	one := assertDomain(p1, success1, output.ExportSucceeded, 1)
 	two := assertDomain(p2, success2, output.ExportSucceeded, 1)

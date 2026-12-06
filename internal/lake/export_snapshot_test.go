@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -213,7 +214,7 @@ func TestDuckLakeS3SharedPostgresRetainedExportOwnedSnapshot(t *testing.T) {
 		result ExportStreamResult
 		rows   [][]json.RawMessage
 	}
-	read := func(store *DuckLakeStore, project string, pipeline, person, wantOwned bool) output {
+	read := func(store *DuckLakeStore, project string, pipeline, person, wantOwned bool, onFirstRow func() error) output {
 		t.Helper()
 		var out output
 		var trace queryOwnedRound7Trace
@@ -230,6 +231,9 @@ func TestDuckLakeS3SharedPostgresRetainedExportOwnedSnapshot(t *testing.T) {
 			Columns: func([]AnalyticsResultColumn) error { return nil },
 			Row: func(row []json.RawMessage) error {
 				out.rows = append(out.rows, row)
+				if len(out.rows) == 1 && onFirstRow != nil {
+					return onFirstRow()
+				}
 				return nil
 			},
 		}
@@ -267,20 +271,20 @@ func TestDuckLakeS3SharedPostgresRetainedExportOwnedSnapshot(t *testing.T) {
 	}
 	compare := func(project string, pipeline, person, wantOwned bool, expected output) {
 		t.Helper()
-		if got := read(owned, project, pipeline, person, wantOwned); !reflect.DeepEqual(got, expected) {
+		if got := read(owned, project, pipeline, person, wantOwned, nil); !reflect.DeepEqual(got, expected) {
 			t.Fatalf("owned export differs from retained DuckLake, project=%s pipeline=%t person=%t", project, pipeline, person)
 		}
 	}
 	for _, project := range projects {
 		for _, pipeline := range []bool{false, true} {
 			for _, person := range []bool{false, true} {
-				compare(project, pipeline, person, true, read(baseline, project, pipeline, person, false))
+				compare(project, pipeline, person, true, read(baseline, project, pipeline, person, false, nil))
 			}
 		}
 	}
 
 	selected := projects[0]
-	expected := read(baseline, selected, true, true, false)
+	expected := read(baseline, selected, true, true, false, nil)
 	// Force a connection-local view creation failure before any callback.
 	// The retained DuckLake fallback must still emit the admitted data once.
 	p, release, err := (&HostedReader{store: owned}).leaseQueryOwnedManifest(ctx, owned.queryOwned.get(selected))
@@ -327,16 +331,48 @@ func TestDuckLakeS3SharedPostgresRetainedExportOwnedSnapshot(t *testing.T) {
 	}
 	compare(selected, true, true, true, expected)
 
-	// A newer committed head must not substitute its events or identity
-	// projection for the admitted version, even before a poll refreshes it.
-	writeQueryOwnedRound7(t, ctx, writer, selected, "DELETE FROM lake.current_events WHERE id=1")
-	writeQueryOwnedRound7(t, ctx, writer, selected, "UPDATE lake.identity_profiles SET traits='{}'")
+	// Hold the stream at its first row, as a throttled export consumer
+	// would. Separate colocated runtimes must still make analytical commits
+	// and serve current interactive reads. The export must resume its
+	// admitted events and identity projection, not the new committed head.
+	advance := func() error {
+		p, release, err := writer.LeaseProject(ctx, selected)
+		if err != nil {
+			return err
+		}
+		defer release()
+		if _, err = p.DB.ExecContext(ctx, "DELETE FROM lake.current_events WHERE id=1"); err != nil {
+			return err
+		}
+		if _, err = p.DB.ExecContext(ctx, "UPDATE lake.identity_profiles SET traits='{}'"); err != nil {
+			return err
+		}
+		for _, project := range projects {
+			want := `"118"`
+			if project == selected {
+				want = `"117"`
+			}
+			result, err := baseline.Query(ctx, project,
+				"SELECT count(*) AS total FROM events", nil, DefaultQueryExecutionLimits())
+			if err != nil {
+				return err
+			}
+			if len(result.Data) != 1 || string(result.Data[0]["total"]) != want {
+				return fmt.Errorf("interactive count during paused export for %s: %v, want %s", project, result.Data, want)
+			}
+		}
+		return nil
+	}
+	if got := read(owned, selected, true, true, true, advance); !reflect.DeepEqual(got, expected) {
+		t.Fatal("resumed export differs from the admitted snapshot")
+	}
+	// A retry must also retain that snapshot, even before polling refreshes.
 	compare(selected, true, true, false, expected)
 	if err := owned.refreshQueryOwnedMetadata(ctx); err != nil {
 		t.Fatal(err)
 	}
 	compare(selected, true, true, false, expected)
-	compare(projects[1], true, true, true, read(baseline, projects[1], true, true, false))
+	compare(projects[1], true, true, true, read(baseline, projects[1], true, true, false, nil))
 
 	// A different catalog's snapshot may never authorize a read of this project.
 	_, err = owned.ExportAtSnapshot(ctx, selected, "SELECT uuid FROM events", nil, snapshots[projects[1]], 1024, ExportStreamCallbacks{
