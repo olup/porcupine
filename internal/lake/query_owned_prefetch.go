@@ -144,6 +144,8 @@ func (p *queryOwnedPrefetch) run(ctx context.Context,
 
 // The notice is only a hint. Read back the compacted files from the live
 // catalog at that commit, not an object path supplied by the notification.
+// Compaction preserves historical row visibility in begin_snapshot; the new
+// files are identified by the consecutive snapshot allocator bounds instead.
 // A superseded compaction needs no warming. The read returns before S3 work.
 func (s *DuckLakeStore) queryPrefetchObjects(ctx context.Context, notice queryOwnedCompactionNotice) ([]queryOwnedObject, error) {
 	scope := notice.scope
@@ -158,11 +160,13 @@ func (s *DuckLakeStore) queryPrefetchObjects(ctx context.Context, notice queryOw
 	rows, err := s.SharedCatalog.QueryContext(bounded, c.sql(`
 SELECT d.path,d.path_is_relative,d.file_size_bytes,d.encryption_key,
        t.path,t.path_is_relative,s.path,s.path_is_relative
-FROM meta.ducklake_data_file d
-JOIN meta.ducklake_snapshot_changes ch ON ch.snapshot_id=d.begin_snapshot
+FROM meta.ducklake_snapshot snap
+JOIN meta.ducklake_snapshot prior ON prior.snapshot_id=snap.snapshot_id-1
+JOIN meta.ducklake_data_file d ON d.data_file_id>=prior.next_file_id AND d.data_file_id<snap.next_file_id
+JOIN meta.ducklake_snapshot_changes ch ON ch.snapshot_id=snap.snapshot_id
 JOIN meta.ducklake_table t ON t.table_id=d.table_id AND t.end_snapshot IS NULL
 JOIN meta.ducklake_schema s ON s.schema_id=t.schema_id AND s.end_snapshot IS NULL
-WHERE d.begin_snapshot=$5 AND d.end_snapshot IS NULL AND d.file_format='parquet'
+WHERE snap.snapshot_id=$5 AND d.end_snapshot IS NULL AND d.file_format='parquet'
   AND ch.author='porcupine-bookkeeping-v1' AND ch.commit_message='`+directCompactionCommitMessage+`'
   AND s.schema_name='main' AND t.table_name IN ('current_events','identity_links','identity_profiles')
   AND EXISTS (

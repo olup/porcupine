@@ -148,6 +148,18 @@ func TestDuckLakeS3SharedPostgresPreferredWorkerPrefetch(t *testing.T) {
 		assertCompactionTestSuccess(t, writer.compactHostedGroup(ctx, coordinator, nil, []hostedCompactionPlan{plan})[0], 3)
 	}
 	snapshot := compactionTestSnapshot(t, writer, selected)
+	// Merge-adjacent output preserves the earliest input begin_snapshot.
+	// Its physical creation is reflected by the snapshot file-ID allocation.
+	var begin, fileID, priorNext, next int64
+	err = writer.SharedCatalog.QueryRowContext(ctx, compactionTestSQL(selected, `
+SELECT d.begin_snapshot,d.data_file_id,prior.next_file_id,snap.next_file_id
+FROM meta.ducklake_snapshot snap
+JOIN meta.ducklake_snapshot prior ON prior.snapshot_id=snap.snapshot_id-1
+JOIN meta.ducklake_data_file d ON d.data_file_id>=prior.next_file_id AND d.data_file_id<snap.next_file_id
+WHERE snap.snapshot_id=$1 AND d.end_snapshot IS NULL`), snapshot).Scan(&begin, &fileID, &priorNext, &next)
+	if err != nil || begin >= snapshot || fileID < priorNext || fileID >= next {
+		t.Fatalf("compaction output must preserve historical visibility and allocate a new file ID: begin=%d snap=%d id=%d interval=[%d,%d), err=%v", begin, snapshot, fileID, priorNext, next, err)
+	}
 	notice := queryOwnedCompactionNotice{scope: selected, snapshot: snapshot}
 	objs, err := store.queryPrefetchObjects(ctx, notice)
 	if err != nil || len(objs) != 1 {
