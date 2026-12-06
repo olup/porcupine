@@ -182,13 +182,17 @@ func (s *DuckLakeStore) PrepareImportChunk(ctx context.Context, input ImportChun
 		return nil, err
 	}
 	p.catalog.tx = nil
-	p.files, err = p.catalog.stageDirectEventsLayout(ctx, accepted, true)
-	if err != nil {
-		return nil, err
+	if input.Key.PolicyVersion == 2 {
+		err = s.prepareImportPeriodUpload(ctx, p, append(identityFiles, fileHead), accepted)
+	} else {
+		p.files, err = p.catalog.stageDirectEventsLayout(ctx, accepted, true)
+		if err == nil {
+			p.files = append(p.files, identityFiles...)
+			p.files = append(p.files, fileHead)
+			err = s.prepareImportUpload(ctx, p)
+		}
 	}
-	p.files = append(p.files, identityFiles...)
-	p.files = append(p.files, fileHead)
-	if err = s.prepareImportUpload(ctx, p); err != nil {
+	if err != nil {
 		return nil, err
 	}
 	return p, nil

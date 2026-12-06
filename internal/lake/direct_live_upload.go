@@ -34,6 +34,7 @@ type directGroupUpload struct {
 	files       []directFile
 	results     []directGroupPUTResult
 	putCtx      context.Context
+	putSlots    chan struct{}
 	cancelPUT   context.CancelFunc
 	recordError func(error)
 	err         error
@@ -204,22 +205,7 @@ func (s *DuckLakeStore) runDirectGroupPUTs(uploads []*directGroupUpload) {
 		workers.Go(func() {
 			for job := range queue {
 				upload, i := job.upload, job.index
-				result := &upload.results[i]
-				select {
-				case s.directPUTSlots <- struct{}{}:
-				case <-upload.putCtx.Done():
-					result.err = context.Cause(upload.putCtx)
-					result.transient = errors.Is(result.err, context.DeadlineExceeded)
-					continue
-				}
-				if upload.putTimings != nil {
-					upload.putTimings[i].started = time.Now()
-				}
-				*result = upload.put(i)
-				if upload.putTimings != nil {
-					upload.putTimings[i].ended = time.Now()
-				}
-				<-s.directPUTSlots
+				upload.results[i] = upload.putWithSlots(i, s.directPUTSlots)
 			}
 		})
 	}
@@ -234,6 +220,35 @@ func (s *DuckLakeStore) runDirectGroupPUTs(uploads []*directGroupUpload) {
 	}
 	close(queue)
 	workers.Wait()
+}
+
+func (u *directGroupUpload) putWithSlots(i int, shared chan struct{}) directGroupPUTResult {
+	canceled := func() directGroupPUTResult {
+		err := context.Cause(u.putCtx)
+		return directGroupPUTResult{err: err, transient: errors.Is(err, context.DeadlineExceeded)}
+	}
+	if u.putSlots != nil {
+		select {
+		case u.putSlots <- struct{}{}:
+		case <-u.putCtx.Done():
+			return canceled()
+		}
+		defer func() { <-u.putSlots }()
+	}
+	select {
+	case shared <- struct{}{}:
+	case <-u.putCtx.Done():
+		return canceled()
+	}
+	defer func() { <-shared }()
+	if u.putTimings != nil {
+		u.putTimings[i].started = time.Now()
+	}
+	result := u.put(i)
+	if u.putTimings != nil {
+		u.putTimings[i].ended = time.Now()
+	}
+	return result
 }
 
 func directSingleS3Attempt(options *s3.Options) { options.Retryer = aws.NopRetryer{} }

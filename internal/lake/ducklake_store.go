@@ -44,6 +44,7 @@ type DuckLakeStore struct {
 	privateEngines   int
 	directBuffers    *semaphore.Weighted
 	directPUTSlots   chan struct{}
+	importPUTSlots   chan struct{}
 	queryParquet     *hostedQueryParquetCache
 	queryImages      *hostedQueryImages
 	queryOwned       *queryOwnedMetadata
@@ -137,6 +138,7 @@ func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
 	s := &DuckLakeStore{Root: root, Config: config, owner: owner, Projects: make(map[string]*ProjectLake), opening: make(map[string]*projectOpening)}
 	s.memoryBudget = budget
 	s.directPUTSlots = make(chan struct{}, directGroupUploadWorkers)
+	s.importPUTSlots = make(chan struct{}, preparedImportPUTWorkers)
 	if config.Hosted {
 		s.directBuffers = semaphore.NewWeighted(budget.FlushBytes())
 	} else if config.S3 != nil && config.MaxOpenProjects > DuckLakeCacheBudgetEngines {
