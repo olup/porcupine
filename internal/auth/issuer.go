@@ -13,11 +13,8 @@ func NormalizeIssuer(raw string, interactive bool) (string, error) {
 	if err != nil || u == nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Path != "" && u.Path != "/" || u.RawPath != "" {
 		return "", errors.New("invalid OAuth issuer")
 	}
-	if u.Scheme != "https" {
-		ip := net.ParseIP(u.Hostname())
-		if u.Scheme != "http" || !(u.Hostname() == "localhost" || ip != nil && ip.IsLoopback()) {
-			return "", errors.New("OAuth issuer requires HTTPS except on loopback")
-		}
+	if !httpsOrLoopbackHTTP(u) {
+		return "", errors.New("OAuth issuer requires HTTPS except on loopback")
 	}
 	raw = strings.TrimSuffix(raw, "/")
 	if interactive {
