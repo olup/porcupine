@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/olup/porcupine/internal/buildinfo"
 )
 
 // Version 1 is the registry layout written before numbered migrations existed.
@@ -222,7 +224,7 @@ func migrateNativeRegistry(ctx context.Context, db *sql.DB) error {
 			return errors.New("invalid native registry schema version")
 		}
 		if version > len(nativeRegistrySteps) {
-			return fmt.Errorf("native registry schema version %d is newer than supported version %d", version, len(nativeRegistrySteps))
+			return buildinfo.SchemaTooNew("PostgreSQL native registry", version, len(nativeRegistrySteps))
 		}
 	} else if err := validateUnversionedNativeRegistry(ctx, tx); err != nil {
 		return err

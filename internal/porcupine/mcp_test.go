@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/olup/porcupine/internal/buildinfo"
 )
 
 type mcpTestBearer struct{ key string }
@@ -89,7 +90,7 @@ func TestMCPRealClientDiscoveryAndLifecycle(t *testing.T) {
 			defer host.Close()
 			ctx, session := mcpTestSession(t, host.URL, adminToken, version)
 			info := session.InitializeResult().ServerInfo
-			if info.Name != "porcupine" || info.Title != "Porcupine" || info.Version != Version {
+			if info.Name != "porcupine" || info.Title != "Porcupine" || info.Version != buildinfo.Version {
 				t.Fatalf("unexpected MCP implementation: %+v", info)
 			}
 			assertMCPIcons(t, info.Icons)

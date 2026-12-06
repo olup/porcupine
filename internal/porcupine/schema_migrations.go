@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/olup/porcupine/internal/buildinfo"
 	"github.com/olup/porcupine/internal/catalog"
 	"github.com/olup/porcupine/internal/featureflags"
 	lakeapi "github.com/olup/porcupine/internal/lake"
@@ -302,7 +303,7 @@ func sqliteMetadataHas(ctx context.Context, tx *sql.Tx, key, value string) (bool
 }
 
 func schemaTooNew(store string, version, latest int) error {
-	return fmt.Errorf("%s database schema version %d is newer than this server supports (%d); run a newer release", store, version, latest)
+	return buildinfo.SchemaTooNew(store+" database", version, latest)
 }
 
 // migrateSQLite brings one SQLite database to the latest version in a single
@@ -317,6 +318,10 @@ func migrateSQLite(ctx context.Context, db *sql.DB, store schemaStore) error {
 	if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 		return err
 	}
+	latest := len(store.steps)
+	if version > latest {
+		return schemaTooNew(store.name, version, latest)
+	}
 	if store.name == journalSchema.name {
 		for _, key := range []string{"shared_worker_id", "shared_control_source_id", "shared_worker_volume_id"} {
 			found, err := sqliteMetadataHas(ctx, tx, key, "")
@@ -327,10 +332,6 @@ func migrateSQLite(ctx context.Context, db *sql.DB, store schemaStore) error {
 				return errors.New("this SQLite journal belongs to an unsupported owner-routed deployment")
 			}
 		}
-	}
-	latest := len(store.steps)
-	if version > latest {
-		return schemaTooNew(store.name, version, latest)
 	}
 	if version == latest {
 		return nil

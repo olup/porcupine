@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/olup/porcupine/internal/buildinfo"
 	"github.com/olup/porcupine/internal/porcupine"
 )
 
@@ -25,13 +27,26 @@ var defaultListenAddress = "127.0.0.1:8080"
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
 	if err := run(os.Args[1:], os.Stdin, os.Stdout); err != nil {
-		var failure *serverFailure
-		if errors.As(err, &failure) {
-			slog.Error("Porcupine server failed", "stage", failure.stage, "reason", serverFailureReason(failure.err))
-		} else {
-			fmt.Fprintln(os.Stderr, err)
-		}
+		reportFailure(slog.Default(), os.Stderr, err)
 		os.Exit(1)
+	}
+}
+
+func reportFailure(logger *slog.Logger, stderr io.Writer, err error) {
+	var failure *serverFailure
+	var newer *buildinfo.NewerSchemaError
+	if errors.As(err, &failure) {
+		// A schema refusal has safe, operator-actionable details. Never
+		// print its wrappers, which may contain paths or connection details.
+		if errors.As(err, &newer) {
+			logger.Error("Porcupine server failed", "stage", failure.stage, "reason", "schema_too_new", "detail", newer.Error())
+		} else {
+			logger.Error("Porcupine server failed", "stage", failure.stage, "reason", serverFailureReason(failure.err))
+		}
+	} else if errors.As(err, &newer) {
+		fmt.Fprintln(stderr, newer.Error())
+	} else {
+		fmt.Fprintln(stderr, err)
 	}
 }
 

@@ -18,13 +18,14 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/olup/porcupine/internal/buildinfo"
 	"github.com/olup/porcupine/internal/porcupine"
 	"github.com/olup/porcupine/internal/workermemory"
 )
 
 func run(args []string, input io.Reader, output io.Writer) error {
 	if len(args) == 1 && args[0] == "--version" {
-		_, err := fmt.Fprintln(output, porcupine.Version)
+		_, err := fmt.Fprintln(output, buildinfo.Version)
 		return err
 	}
 	path, explicit := os.LookupEnv("PORCUPINE_CONFIG")

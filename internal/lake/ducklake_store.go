@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/olup/porcupine/internal/apierr"
+	"github.com/olup/porcupine/internal/buildinfo"
 	"github.com/olup/porcupine/internal/event"
 	"github.com/olup/porcupine/internal/syncx"
 	"github.com/olup/porcupine/internal/workermemory"
@@ -550,6 +551,10 @@ func (s *DuckLakeStore) openProjectEngine(ctx context.Context, project string, i
 	fail := func(err error) (*ProjectLake, error) {
 		db.Close()
 		if s.Remote != nil {
+			var newerSchema *buildinfo.NewerSchemaError
+			if errors.As(err, &newerSchema) {
+				return nil, newerSchema
+			}
 			var configurationError *analyticalS3ConfigurationError
 			if errors.As(err, &configurationError) {
 				return nil, configurationError
