@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/olup/porcupine/internal/syncx"
 )
 
 var columns = []string{"live_events", "import_events", "query_count", "query_micros", "export_bytes", "pipeline_bytes", "webhook_success"}
@@ -21,6 +23,7 @@ type Recorder struct {
 	Clock      func() time.Time
 	mu         sync.Mutex
 	observe    sync.Mutex
+	flush      syncx.ContextMutex
 	active     map[string]*Execution
 	batchLimit int
 }
@@ -288,6 +291,29 @@ AND id IN (SELECT id FROM usage_executions WHERE closed=0 AND lost=0 AND last_ob
 	return result.RowsAffected()
 }
 
+// Synchronize observes executions and publishes cumulative totals before
+// acknowledging their revisions in the journal. It serializes concurrent
+// observations through this publication and acknowledgement sequence.
+func (r *Recorder) Synchronize(ctx context.Context, store *Store) error {
+	if err := r.flush.Lock(ctx); err != nil {
+		return err
+	}
+	defer r.flush.Unlock()
+	if err := r.Observe(ctx); err != nil {
+		return err
+	}
+	totals, err := r.Pending(ctx)
+	if err != nil {
+		return err
+	}
+	if len(totals) == 0 {
+		return nil
+	}
+	if err = store.PublishSourceTotals(ctx, totals); err != nil {
+		return err
+	}
+	return r.Acknowledge(ctx, totals)
+}
 func (r *Recorder) Pending(ctx context.Context) ([]SourceTotals, error) {
 	rows, err := r.DB.QueryContext(ctx, `SELECT source_id,tenant_id,project_id,day_start,revision,`+strings.Join(columns, ",")+`,unresolved_queries,last_observed_at FROM usage_rollups WHERE revision>published_revision ORDER BY day_start,tenant_id,project_id LIMIT 1000`)
 	if err != nil {

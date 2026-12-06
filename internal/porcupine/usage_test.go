@@ -92,11 +92,11 @@ func TestUsageQueryNativeLifecycleCountsFailuresAndOperations(t *testing.T) {
 	fake := &usageFailingLake{s: s, t: t}
 	s.standaloneReader = fake
 	request(t, s, "POST", "/api/v1/projects/"+id+"/query", adminToken, `{"sql":"SELECT count(*) FROM events"}`, 400)
-	if e := s.usage.synchronize(t.Context()); e != nil {
+	if e := s.usage.recorder.Synchronize(t.Context(), s.usage.store); e != nil {
 		t.Fatal(e)
 	}
 	request(t, s, "GET", "/api/v1/projects/"+id+"/catalog", adminToken, "", 400)
-	if e := s.usage.synchronize(t.Context()); e != nil {
+	if e := s.usage.recorder.Synchronize(t.Context(), s.usage.store); e != nil {
 		t.Fatal(e)
 	}
 	request(t, s, "GET", profileRequestPath(id, "message"), adminToken, "", 400)
