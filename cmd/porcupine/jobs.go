@@ -94,6 +94,27 @@ func (s settings) jobConfig() (porcupine.RoleSet, []string, int, int, int, error
 	return roles, kinds, concurrency, exportConcurrency, memoryMB, nil
 }
 
+func (s settings) jobAutoscalingConfig() (maximum, budget int, err error) {
+	maximum, budget = porcupine.DefaultJobMaxRecommendedRunners, porcupine.DefaultJobPostgresStatementsPerSecond
+	for _, setting := range []struct {
+		name   string
+		target *int
+		limit  int
+	}{
+		{"PORCUPINE_JOB_MAX_RECOMMENDED_RUNNERS", &maximum, 10000},
+		{"PORCUPINE_JOB_POSTGRES_STATEMENTS_PER_SECOND", &budget, 1000000},
+	} {
+		if raw := s.get(setting.name); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 1 || n > setting.limit {
+				return 0, 0, errors.New(setting.name + " must be between 1 and " + strconv.Itoa(setting.limit))
+			}
+			*setting.target = n
+		}
+	}
+	return maximum, budget, nil
+}
+
 func parseJobKinds(raw string) []string {
 	if raw == "" {
 		return nil

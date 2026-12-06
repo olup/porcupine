@@ -58,6 +58,8 @@ When serving roles and jobs share a server, the server starts a separate process
 | `jobs.kinds` | `PORCUPINE_JOB_KINDS` | `compact,export` |
 | `jobs.concurrency` | `PORCUPINE_JOB_CONCURRENCY` | `1` (1–16 compaction slots per runner) |
 | `jobs.export_concurrency` | `PORCUPINE_JOB_EXPORT_CONCURRENCY` | `1` (1–16 export slots per runner) |
+| `jobs.max_recommended_runners` | `PORCUPINE_JOB_MAX_RECOMMENDED_RUNNERS` | `16` (1–10,000) |
+| `jobs.postgres_statements_per_second` | `PORCUPINE_JOB_POSTGRES_STATEMENTS_PER_SECOND` | `20` (1–1,000,000) |
 | `jobs.memory_mb` | `PORCUPINE_JOB_MEMORY_MB` | Derived from the worker's memory budget (192–512 MiB; accepted range 192–32768 MiB) |
 
 The JSON `roles` and `jobs.kinds` fields are arrays of strings. Environment variables use comma-separated lists. The memory setting bounds the colocated child, not the dedicated runner. Set the dedicated process's container or cgroup memory limit separately. The runner reserves separate compaction and export slots. Exports and scheduled SQL-to-S3 windows share the export slots; neither may borrow compaction slots, even when idle. With both kinds selected, the default is two slots in total (one of each). Previously, `jobs.concurrency` counted shared slots; it now counts compaction slots only. Each selected kind receives its own configured limit, and unselected kinds receive zero slots. This prevents queue-slot starvation, not contention for CPU, memory, storage or PostgreSQL. Increase concurrency only after measuring resource use and completed units.
@@ -66,7 +68,9 @@ Jobs-only runners use independent engines and Parquet caches, with the cache cap
 
 Standalone mode continues to run its existing in-process maintenance. Split roles and the job runner require the hosted profile. A hosted process without the capture role does not need a live journal. Keep the original durable journal attached to each capture worker on restart. Changing role placement does not change the acknowledgment mode.
 
-An instance administrator can inspect the queue with `porcupine get-job-backlog` (the `GET /api/v1/jobs/backlog` operator operation). The response includes configured slots and pending and running units by kind, the age of the oldest pending unit, and the active file count per project. The response also lists live worker incarnations and their roles. [Private metrics](observability.md#hosted-background-jobs) expose queue and file counts sampled once per minute. Their sample timestamps indicate staleness.
+Set the recommendation limits and each kind’s concurrency consistently on reporting workers and the runners for that kind. Recommendations assume independently sized per-kind runner pools; account for existing colocated slots before adding runners. The PostgreSQL budget is the **fleet-wide residual** statements per second available for job units after reserving capacity for trains, interactive queries and other work. Choose it based on measured PostgreSQL capacity; it is an estimate for scaling, not an execution rate limit.
+
+An instance administrator can inspect the queue with `porcupine get-job-backlog` (the `GET /api/v1/jobs/backlog` operator operation). The response includes configured slots and pending and running units by kind, the age of the oldest pending unit, and the active file counts and compaction debt by project, rolling rates, mean duration, and recommended runner counts. The response also lists live worker incarnations and their roles. [Private metrics](observability.md#hosted-background-jobs) expose queue and file counts sampled once per minute. Their sample timestamps indicate staleness.
 
 ## Hosted worker memory
 

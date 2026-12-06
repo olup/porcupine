@@ -17,8 +17,7 @@ import (
 type operationalMetrics struct {
 	*observability.Registry
 	journal      atomic.Pointer[journalQueueSample]
-	jobs         atomic.Pointer[hostedJobBacklogSample]
-	activeFiles  atomic.Pointer[hostedActiveFileSample]
+	hostedJobs   *hostedJobSampling
 	stopSampling context.CancelFunc
 	samplingDone chan struct{}
 }

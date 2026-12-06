@@ -42,18 +42,20 @@ import (
 )
 
 type Config struct {
-	Roles                RoleSet
-	JobKinds             []string
-	JobConcurrency       int
-	JobExportConcurrency int
-	ImportSource         *ImportSourceConfig
-	Profile              DeploymentProfile
-	DBPath               string
-	ControlDBPath        string
-	BootstrapToken       string
-	QueueMaxEvents       int
-	QueueMaxBytes        int64
-	AcceptanceMode       AcceptanceMode
+	Roles                          RoleSet
+	JobKinds                       []string
+	JobExportConcurrency           int
+	JobConcurrency                 int
+	JobMaxRecommendedRunners       int
+	JobPostgresStatementsPerSecond int
+	ImportSource                   *ImportSourceConfig
+	Profile                        DeploymentProfile
+	DBPath                         string
+	ControlDBPath                  string
+	BootstrapToken                 string
+	QueueMaxEvents                 int
+	QueueMaxBytes                  int64
+	AcceptanceMode                 AcceptanceMode
 
 	// Standalone live admission limits. Zero leaves that dimension global-only.
 	QueueProjectMaxEvents int
