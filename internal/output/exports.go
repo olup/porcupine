@@ -213,6 +213,9 @@ func (s *ExportJobs) submitExportTx(ctx context.Context, tx *sql.Tx, admission e
 			_, err = tx.ExecContext(ctx, `INSERT INTO export_external_authority(job_id,tenant_id,issuer,expires_at_ms) VALUES($1,$2,$3,$4)`, job.ID, tenant, actor.External.Issuer(), actor.External.Expires().UnixMilli())
 		}
 	}
+	if err == nil && s.retained != nil && s.enqueueHostedJob != nil {
+		err = s.enqueueHostedJob(ctx, tx, job.ProjectID, exportUnitKey(job.ID), job.ID)
+	}
 	if err != nil {
 		return ExportJob{}, apierr.New(503, "export storage unavailable")
 	}
@@ -304,12 +307,14 @@ func (s *ExportJobs) Cancel(ctx context.Context, project, id string, caller auth
 	}
 	if s.Enabled() {
 		s.activeMu.Lock()
-		cancel := s.activeCancel
-		if s.activeJob != job.ID {
-			cancel = nil
+		var cancels []context.CancelFunc
+		for _, attempt := range s.active {
+			if attempt.jobID == job.ID {
+				cancels = append(cancels, attempt.cancel)
+			}
 		}
 		s.activeMu.Unlock()
-		if cancel != nil {
+		for _, cancel := range cancels {
 			cancel()
 		}
 	}

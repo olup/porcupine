@@ -216,6 +216,16 @@ func TestSharedHostedJobBacklogAndStateConstraints(t *testing.T) {
 WHERE id=(SELECT id FROM hosted_jobs WHERE state='running' LIMIT 1)`); err != nil {
 		t.Fatal(err)
 	}
+	// An expired runner contributes no capacity. A serving parent and a
+	// pre-capacity worker register zero; a child contributes its own slots.
+	if _, err := q.control.ExecContext(ctx, `UPDATE hosted_worker_incarnations SET compact_slots=3,export_slots=1 WHERE incarnation_id='a';
+UPDATE hosted_worker_incarnations SET export_slots=2 WHERE incarnation_id='b';
+INSERT INTO hosted_worker_incarnations(incarnation_id,roles,expires_at,reclaim_after,compact_slots,export_slots)
+VALUES ('expired','jobs',clock_timestamp()-interval '1 minute',clock_timestamp()+interval '2 minutes',10,10),
+ ('parent','capture,query',clock_timestamp()+interval '1 minute',clock_timestamp()+interval '2 minutes',0,0),
+ ('legacy','jobs',clock_timestamp()+interval '1 minute',clock_timestamp()+interval '2 minutes',0,0)`); err != nil {
+		t.Fatal(err)
+	}
 	backlog, err := q.backlog(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -225,11 +235,13 @@ WHERE id=(SELECT id FROM hosted_jobs WHERE state='running' LIMIT 1)`); err != ni
 	}
 	for _, item := range backlog {
 		if item.Kind == hostedJobCompact {
-			if item.Pending != 2 || item.Running != 1 || item.OldestPendingAt.IsZero() {
+			if item.ConfiguredSlots != 3 || item.Pending != 2 || item.Running != 1 || item.OldestPendingAt.IsZero() {
 				t.Fatalf("unexpected compact backlog: %+v", item)
 			}
 		} else if item.Pending != 0 || item.Running != 0 || !item.OldestPendingAt.IsZero() {
 			t.Fatalf("unexpected unused kind backlog: %+v", item)
+		} else if item.Kind == hostedJobExport && item.ConfiguredSlots != 3 || item.Kind != hostedJobExport && item.ConfiguredSlots != 0 {
+			t.Fatalf("unexpected unused kind capacity: %+v", item)
 		}
 	}
 	for _, stmt := range []string{
@@ -245,7 +257,7 @@ WHERE id=(SELECT id FROM hosted_jobs WHERE state='running' LIMIT 1)`); err != ni
 	}
 	var role string
 	if err := q.control.QueryRowContext(ctx, `INSERT INTO hosted_worker_incarnations(incarnation_id,expires_at,reclaim_after)
-VALUES('legacy',clock_timestamp()+interval '1 hour',clock_timestamp()+interval '2 hours') RETURNING roles`).Scan(&role); err != nil || role != "capture,query,jobs" {
+VALUES('legacy-default',clock_timestamp()+interval '1 hour',clock_timestamp()+interval '2 hours') RETURNING roles`).Scan(&role); err != nil || role != "capture,query,jobs" {
 		t.Fatalf("legacy worker role default: %s %v", role, err)
 	}
 	var missing sql.NullString
@@ -275,8 +287,9 @@ VALUES('before-upgrade',clock_timestamp()+interval '1 hour',clock_timestamp()+in
 		t.Fatal(err)
 	}
 	var role string
-	if err := upgraded.QueryRowContext(ctx, `SELECT roles FROM hosted_worker_incarnations WHERE incarnation_id='before-upgrade'`).Scan(&role); role != "capture,query,jobs" || err != nil {
-		t.Fatalf("migration did not preserve incarnation: %s %v", role, err)
+	var compactSlots, exportSlots int
+	if err := upgraded.QueryRowContext(ctx, `SELECT roles,compact_slots,export_slots FROM hosted_worker_incarnations WHERE incarnation_id='before-upgrade'`).Scan(&role, &compactSlots, &exportSlots); role != "capture,query,jobs" || compactSlots != 0 || exportSlots != 0 || err != nil {
+		t.Fatalf("migration did not preserve incarnation: %s %d %d %v", role, compactSlots, exportSlots, err)
 	}
 	shape := func(db *sql.DB) string {
 		t.Helper()
@@ -285,7 +298,7 @@ VALUES('before-upgrade',clock_timestamp()+interval '1 hour',clock_timestamp()+in
  SELECT table_name||':'||column_name||':'||data_type||':'||is_nullable||':'||coalesce(column_default,'') AS def
  FROM information_schema.columns WHERE table_schema=current_schema() AND table_name IN ('hosted_jobs','hosted_worker_incarnations')
  UNION ALL
- SELECT conname||':'||pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='hosted_jobs'::regclass
+ SELECT conname||':'||pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid IN ('hosted_jobs'::regclass,'hosted_worker_incarnations'::regclass)
  UNION ALL
  SELECT indexdef FROM pg_indexes WHERE schemaname=current_schema() AND tablename='hosted_jobs'
  UNION ALL

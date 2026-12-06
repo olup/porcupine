@@ -33,6 +33,7 @@ func TestDuckLakeResourceDefaultsByProfile(t *testing.T) {
 	for _, config := range []DuckLakeConfig{
 		{MemoryLimitMB: 63}, {Hosted: true, MemoryLimitMB: 32769}, {Threads: 5}, {Hosted: true, Threads: -1},
 		{MaxOpenProjects: MaxDuckLakeOpenProjects + 1}, {Hosted: true, MaxOpenProjects: -1},
+		{HostedJobMemoryMB: 512}, {Hosted: true, HostedJobMemoryMB: 191}, {Hosted: true, HostedJobMemoryMB: 32769},
 	} {
 		if err := config.ApplyResourceDefaults(); err == nil {
 			t.Fatalf("out-of-range resources accepted: %+v", config)

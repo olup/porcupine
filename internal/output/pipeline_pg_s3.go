@@ -54,6 +54,7 @@ type hostedScheduledWork struct {
 	previousSecret                                  []byte
 	snapshot                                        lakeapi.ExportSnapshot
 	reservedBytes                                   int64
+	assertJob                                       func(context.Context, *sql.Tx) error
 }
 
 func (w *hostedScheduledWork) binding() PipelineBinding {
@@ -71,6 +72,10 @@ type hostedScheduledCandidate struct {
 }
 
 func (s *PipelineJobs) hostedScheduledCandidates(ctx context.Context) ([]hostedScheduledCandidate, error) {
+	return s.selectHostedScheduledCandidates(ctx, "")
+}
+
+func (s *PipelineJobs) selectHostedScheduledCandidates(ctx context.Context, filter string) ([]hostedScheduledCandidate, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT q.project_id,q.pipeline_id,q.cursor_ms,COALESCE(r.id,'')
 FROM hosted_s3_pipeline_state q
@@ -79,7 +84,7 @@ LEFT JOIN hosted_s3_pipeline_runs r ON (r.project_id,r.pipeline_id,r.window_star
 WHERE d.state='active' AND q.cursor_ms+q.interval_ms <= $1 AND
  (r.id IS NULL OR (r.state='queued' AND r.next_attempt<=clock_timestamp()) OR (r.state='running' AND r.lease_until<=clock_timestamp()))
 AND NOT EXISTS(SELECT 1 FROM project_deletions WHERE project_id=q.project_id)
-AND NOT EXISTS(SELECT 1 FROM tenant_deletions WHERE tenant_id=d.tenant_id)
+AND NOT EXISTS(SELECT 1 FROM tenant_deletions WHERE tenant_id=d.tenant_id)`+filter+`
 ORDER BY q.last_attempt,q.project_id,q.pipeline_id LIMIT 32`, s.clock().UnixMilli())
 	if err != nil {
 		return nil, err
@@ -96,13 +101,18 @@ ORDER BY q.last_attempt,q.project_id,q.pipeline_id LIMIT 32`, s.clock().UnixMill
 	return out, rows.Err()
 }
 
-func (s *PipelineJobs) claimHostedScheduled(ctx context.Context, c hostedScheduledCandidate) (*hostedScheduledWork, error) {
-	w := &hostedScheduledWork{}
+func (s *PipelineJobs) claimHostedScheduled(ctx context.Context, c hostedScheduledCandidate, assertJob func(context.Context, *sql.Tx) error) (*hostedScheduledWork, error) {
+	w := &hostedScheduledWork{assertJob: assertJob}
 	w.pipeline.ID, w.pipeline.ProjectID = c.pipeline, c.project
 	w.start, w.id = c.start, c.run
 	w.claimID = eventapi.NewID()
 	didClaim, registered := false, false
 	mutate := func(ctx context.Context, tx *sql.Tx) error {
+		if w.assertJob != nil {
+			if err := w.assertJob(ctx, tx); err != nil {
+				return err
+			}
+		}
 		var config string
 		err := tx.QueryRowContext(ctx, `
 SELECT d.tenant_id,d.incarnation,d.destination_revision,d.creator_id,c.config,c.secret,q.cursor_ms+q.interval_ms
@@ -213,7 +223,7 @@ func (s *PipelineJobs) runHostedScheduled(ctx context.Context) (bool, error) {
 	}
 	var claimErrors error
 	for _, c := range candidates {
-		w, err := s.claimHostedScheduled(ctx, c)
+		w, err := s.claimHostedScheduled(ctx, c, nil)
 		if err != nil {
 			claimErrors = errors.Join(claimErrors, err)
 		}

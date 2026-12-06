@@ -74,10 +74,12 @@ porcupine get-job-backlog
 
 The report contains:
 
-- `kinds`: instance-wide pending and running counts for each job kind, and
-  the age of the oldest pending unit. Pending includes expired running leases
-  and delayed retries. Only compaction (`compact`) currently runs on the
-  hosted jobs queue; other kinds are reserved for later phases.
+- `kinds`: instance-wide pending and running counts for each job kind, the
+  age of the oldest pending unit, and `configured_slots` summed across
+  unexpired worker incarnations. Configured slots may be paused or occupied.
+  Older workers that do not advertise per-kind slots contribute zero. Pending includes expired running leases
+  and delayed retries. Compaction (`compact`) and asynchronous exports and scheduled SQL-to-S3
+  windows (`export`) run on the hosted jobs queue. Other kinds are reserved.
 - `active_files`: active data-file counts by project ID across all ready,
   non-deleted catalogs, including catalogs not opened by the reporting worker.
   Retired files and delete files are excluded.

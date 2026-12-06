@@ -94,7 +94,14 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		return nil, err
 	}
 	lakeConfig.Hosted = true
-	if !c.Roles.Has(RoleQuery) {
+	if c.Roles == RoleJobs && lakeConfig.QueryParquetCacheMB != lakeapi.DisableDuckLakeQueryParquetCache {
+		// The runner's separate range cache must fit its own engine budget.
+		// File cache pages count against the same cgroup as capture when colocated.
+		lakeConfig.QueryParquetCacheMB = min(
+			cmp.Or(lakeConfig.QueryParquetCacheMB, lakeapi.DefaultHostedDuckLakeQueryParquetCacheMB),
+			cmp.Or(lakeConfig.MemoryLimitMB, lakeapi.DefaultHostedDuckLakeMemoryMB))
+	}
+	if !c.Roles.Has(RoleQuery) && !c.Roles.Has(RoleJobs) {
 		owned := false
 		lakeConfig.QueryOwnedMetadata = &owned
 		lakeConfig.QueryParquetCacheMB = lakeapi.DisableDuckLakeQueryParquetCache
@@ -131,7 +138,14 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	if err := s.initializeUsage(ctx, c.Usage); err != nil {
 		return nil, err
 	}
-	h.incarnation, err = startHostedIncarnation(ctx, control, defaultHostedIncarnationTiming, c.Roles)
+	var slots hostedJobSlots
+	if c.Roles.Has(RoleJobs) {
+		slots, err = planHostedJobSlots(c.JobKinds, c.JobConcurrency, c.JobExportConcurrency)
+		if err != nil {
+			return nil, err
+		}
+	}
+	h.incarnation, err = startHostedIncarnation(ctx, control, defaultHostedIncarnationTiming, c.Roles, slots)
 	if err != nil {
 		return nil, err
 	}
@@ -268,12 +282,9 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 	s.startHostedRecovery(lakeConfig.MaintenanceInterval)
 	h.maintenance = s.startHostedMaintenance(max(lakeConfig.MaintenanceInterval, buffer.FlushInterval))
 	s.startUsage()
+	s.pipelines.StartWebhookOnly()
 	if c.Roles.Has(RoleQuery) {
-		s.pipelines.Start()
-		s.exports.Start()
 		s.startCatalogRefresh()
-	} else {
-		s.pipelines.StartWebhookOnly()
 	}
 	h.jobScheduler = s.startHostedJobScheduler()
 	if c.Roles.Has(RoleJobs) {
@@ -281,7 +292,7 @@ func openHostedProfile(c Config, buffer acceptance.BufferConfig) (_ *Service, er
 		h.jobWorker = &hostedMaintenance{stop: stop, done: make(chan struct{})}
 		go func() {
 			defer close(h.jobWorker.done)
-			if err := s.RunHostedJobs(ctx, c.JobKinds, c.JobConcurrency, false, s.JobsShouldPause); err != nil && ctx.Err() == nil {
+			if err := s.RunHostedJobs(ctx, c.JobKinds, c.JobConcurrency, c.JobExportConcurrency, false, s.JobsShouldPause); err != nil && ctx.Err() == nil {
 				slog.Warn("hosted jobs runner stopped")
 			}
 		}()

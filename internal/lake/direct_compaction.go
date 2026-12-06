@@ -22,7 +22,14 @@ func (s *DuckLakeStore) directCompactionMemory() (workers int, inputBytes int64)
 	if !s.Config.Hosted {
 		return directCompactionPrepareWorkers, maxDirectParquetFileBytes
 	}
-	workspaceBytes := s.memoryBudget.GoBytes() - s.memoryBudget.QueueBytes() - s.memoryBudget.FlushBytes()
+	reservedGo := s.memoryBudget.QueueBytes()
+	if s.Config.HostedJobMemoryMB > 0 {
+		// A colocated jobs-only process has no live queue. Leave Go
+		// headroom for the SQL output stream and control runtime, not for
+		// a capture queue which this process never opens.
+		reservedGo = s.memoryBudget.GoBytes() / 4
+	}
+	workspaceBytes := s.memoryBudget.GoBytes() - reservedGo - s.memoryBudget.FlushBytes()
 	workers = min(directCompactionPrepareWorkers, max(1, int(workspaceBytes/(3*maxDirectParquetFileBytes))))
 	inputBytes = min(maxDirectParquetFileBytes, workspaceBytes/(3*int64(workers)))
 	return workers, inputBytes

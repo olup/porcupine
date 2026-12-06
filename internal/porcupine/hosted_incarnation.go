@@ -39,6 +39,7 @@ const hostedWriteTimeout = 30 * time.Second
 type hostedIncarnation struct {
 	control  *sql.DB
 	roles    RoleSet
+	jobSlots hostedJobSlots
 	timing   hostedIncarnationTiming
 	mu       sync.Mutex
 	id       string
@@ -49,11 +50,11 @@ type hostedIncarnation struct {
 	done     chan struct{}
 }
 
-func startHostedIncarnation(ctx context.Context, control *sql.DB, timing hostedIncarnationTiming, roles RoleSet) (*hostedIncarnation, error) {
+func startHostedIncarnation(ctx context.Context, control *sql.DB, timing hostedIncarnationTiming, roles RoleSet, jobSlots hostedJobSlots) (*hostedIncarnation, error) {
 	if control == nil || timing.renew <= 0 || timing.lease <= timing.renew || timing.grace <= 0 {
 		return nil, errors.New("hosted worker lease requires control storage and a renewal shorter than its lease")
 	}
-	i := &hostedIncarnation{control: control, timing: timing, roles: roles}
+	i := &hostedIncarnation{control: control, timing: timing, roles: roles, jobSlots: jobSlots}
 	if err := i.grant(ctx); err != nil {
 		return nil, err
 	}
@@ -72,9 +73,9 @@ func (i *hostedIncarnation) grant(ctx context.Context) error {
 	id := eventapi.NewID()
 	// Start the local lease before sending the statement, conservatively.
 	sent := time.Now()
-	if _, err := i.control.ExecContext(ctx, `INSERT INTO hosted_worker_incarnations(incarnation_id,expires_at,reclaim_after,roles)
-VALUES($1,clock_timestamp()+$2::bigint*interval '1 millisecond',clock_timestamp()+$3::bigint*interval '1 millisecond',$4)`,
-		id, i.timing.lease.Milliseconds(), (i.timing.lease + i.timing.grace).Milliseconds(), i.roles.String()); err != nil {
+	if _, err := i.control.ExecContext(ctx, `INSERT INTO hosted_worker_incarnations(incarnation_id,expires_at,reclaim_after,roles,compact_slots,export_slots)
+VALUES($1,clock_timestamp()+$2::bigint*interval '1 millisecond',clock_timestamp()+$3::bigint*interval '1 millisecond',$4,$5,$6)`,
+		id, i.timing.lease.Milliseconds(), (i.timing.lease + i.timing.grace).Milliseconds(), i.roles.String(), i.jobSlots[hostedJobCompact], i.jobSlots[hostedJobExport]); err != nil {
 		return err
 	}
 	i.mu.Lock()

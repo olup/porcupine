@@ -276,6 +276,7 @@ catalog file counts every minute.
 
 | Metric | Meaning |
 | --- | --- |
+| `porcupine_jobs_configured_slots{kind}` | Reserved slots configured across unexpired worker incarnations; may be paused or occupied. Older workers advertise zero. |
 | `porcupine_jobs_pending{kind}` | Units waiting to run or retry, including expired running leases. |
 | `porcupine_jobs_running{kind}` | Units with unexpired running leases. |
 | `porcupine_jobs_oldest_pending_seconds{kind}` | Age of the oldest pending unit when sampled, or zero when none are pending. |

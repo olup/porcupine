@@ -32,6 +32,46 @@ func TestHostedQueryEngineEvictionPrefersOneTimeQueries(t *testing.T) {
 	}
 }
 
+func TestColocatedJobBudgetBoundsEnginesBuffersAndCache(t *testing.T) {
+	t.Parallel()
+	store, err := NewDuckLake(DuckLakeConfig{
+		Hosted: true, Directory: t.TempDir(), HostedJobMemoryMB: 512,
+		MemoryLimitMB: 170, QueryParquetCacheMB: 2048,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	wantBudget := workermemory.Detect().Capped(512 << 20)
+	if store.memoryBudget.EngineBytes() != wantBudget.EngineBytes() || store.Config.QueryParquetCacheMB != int(wantBudget.EngineBytes()/4>>20) {
+		t.Fatalf("unexpected child limits: engine=%d cache=%d", store.memoryBudget.EngineBytes(), store.Config.QueryParquetCacheMB)
+	}
+	if !store.directBuffers.TryAcquire(wantBudget.FlushBytes()) || store.directBuffers.TryAcquire(1) {
+		t.Fatal("direct staging did not honor child budget")
+	}
+	store.directBuffers.Release(wantBudget.FlushBytes())
+	workers, input := store.directCompactionMemory()
+	workspace := wantBudget.GoBytes() - wantBudget.GoBytes()/4 - wantBudget.FlushBytes()
+	if workers != 1 || input != workspace/3 {
+		t.Fatalf("direct compaction budget workers=%d input=%d", workers, input)
+	}
+	// A retained export's engine reservation cannot be ignored by a second
+	// native open in the same child. Direct Parquet jobs do not need one.
+	if err := store.Mu.Lock(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Mu.Unlock()
+	store.privateEngines = 1
+	used, active := store.hostedEngineReservationLocked(nil)
+	if used != 2*active || used <= wantBudget.EngineBytes() {
+		t.Fatalf("overlapping native reservation used=%d active=%d limit=%d", used, active, wantBudget.EngineBytes())
+	}
+	if err := store.reserveHostedEngineLocked(nil, true); !errors.Is(err, ErrHostedEngineMemory) {
+		t.Fatalf("overcommit admission returned %v", err)
+	}
+	store.privateEngines = 0
+}
+
 func TestHostedMemoryEvictsIdleAndProtectsLeasedEngines(t *testing.T) {
 	t.Parallel()
 	store, err := NewDuckLake(DuckLakeConfig{Hosted: true, Directory: t.TempDir(), MemoryLimitMB: 256})

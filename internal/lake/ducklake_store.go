@@ -102,12 +102,18 @@ func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
 	}
 	var budget workermemory.Budget
 	if config.Hosted {
-		budget = workermemory.Detect()
+		budget = workermemory.Detect().Capped(int64(config.HostedJobMemoryMB) << 20)
 		maxEngineMB := int((budget.EngineBytes() - hostedEngineOverhead) >> 20)
 		if maxEngineMB < 64 {
 			return nil, errors.New("hosted worker memory limit cannot accommodate a DuckDB engine")
 		}
 		config.MemoryLimitMB = min(config.MemoryLimitMB, maxEngineMB)
+		if config.HostedJobMemoryMB > 0 && config.QueryParquetCacheMB > 0 {
+			// File cache pages can be charged to the parent cgroup even though
+			// the child has its own RSS watchdog. Leave headroom for Go and
+			// native allocations instead of counting only DuckDB's memory.
+			config.QueryParquetCacheMB = min(config.QueryParquetCacheMB, config.MemoryLimitMB, int(budget.EngineBytes()/4>>20))
+		}
 	}
 	root, err := filepath.Abs(config.Directory)
 	if err != nil {

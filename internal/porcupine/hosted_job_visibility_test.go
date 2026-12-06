@@ -39,8 +39,9 @@ func TestJobBacklogMetricSamples(t *testing.T) {
 	at := time.Unix(1800000000, 0)
 	s := &operationalMetrics{Registry: observability.NewRegistry("hosted")}
 	s.jobs.Store(&hostedJobBacklogSample{at: at, kinds: describeJobBacklog([]hostedJobBacklog{
-		{Kind: hostedJobCompact, Pending: 3, Running: 2, OldestPendingAt: at.Add(-75 * time.Second)},
+		{Kind: hostedJobCompact, Pending: 3, Running: 2, ConfiguredSlots: 4, OldestPendingAt: at.Add(-75 * time.Second)},
 		{Kind: hostedJobImport},
+		{Kind: hostedJobExport, ConfiguredSlots: 2},
 	}, at)})
 	s.activeFiles.Store(&hostedActiveFileSample{at: at, counts: map[string]int64{"project-a": 22, "project-b": 0}})
 	scrape := func() string {
@@ -50,6 +51,9 @@ func TestJobBacklogMetricSamples(t *testing.T) {
 	}
 	metrics := scrape()
 	for _, expected := range []string{
+		`porcupine_jobs_configured_slots{profile="hosted",kind="compact"} 4`,
+		`porcupine_jobs_configured_slots{profile="hosted",kind="export"} 2`,
+		`porcupine_jobs_configured_slots{profile="hosted",kind="import"} 0`,
 		`porcupine_jobs_pending{profile="hosted",kind="compact"} 3`,
 		`porcupine_jobs_running{profile="hosted",kind="compact"} 2`,
 		`porcupine_jobs_oldest_pending_seconds{profile="hosted",kind="compact"} 75`,

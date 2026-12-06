@@ -16,6 +16,9 @@ type Budget struct {
 	limit   int64
 	group   string
 	current string
+	// A colocated jobs process may have a smaller allocation even when it
+	// cannot create a separate cgroup. Pressure still measures the actual group.
+	allocationLimit int64
 }
 
 func Detect() Budget {
@@ -61,16 +64,32 @@ func readBytes(root fs.FS, name string) int64 {
 	return bytes
 }
 
-func (b Budget) EngineBytes() int64 { return b.limit / 2 }
+// Capped bounds allocations within a smaller process budget, without
+// interpreting the whole parent cgroup's usage as that process's usage.
+func (b Budget) Capped(limit int64) Budget {
+	if limit > 0 && limit < b.bytes() {
+		b.allocationLimit = limit
+	}
+	return b
+}
+
+func (b Budget) bytes() int64 {
+	if b.allocationLimit != 0 {
+		return b.allocationLimit
+	}
+	return b.limit
+}
+
+func (b Budget) EngineBytes() int64 { return b.bytes() / 2 }
 
 // GoBytes is the soft Go runtime limit, including the direct Parquet buffers.
-func (b Budget) GoBytes() int64 { return b.limit * 3 / 10 }
+func (b Budget) GoBytes() int64 { return b.bytes() * 3 / 10 }
 
 // FlushBytes bounds the portion of the Go budget held in staged direct Parquet.
-func (b Budget) FlushBytes() int64 { return b.limit / 16 }
+func (b Budget) FlushBytes() int64 { return b.bytes() / 16 }
 
 // QueueBytes bounds new live admission within the Go share.
-func (b Budget) QueueBytes() int64 { return b.limit / 8 }
+func (b Budget) QueueBytes() int64 { return b.bytes() / 8 }
 
 // UnderPressure accounts for resident usage the engine and Go budgets cannot
 // see. Inactive file pages can be reclaimed by the kernel on demand.

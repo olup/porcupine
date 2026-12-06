@@ -185,27 +185,73 @@ SELECT id FROM hosted_s3_pipeline_runs WHERE project_id=$1 AND pipeline_id=$2 AN
 const hostedScheduledRetirementPresence = `SELECT EXISTS(SELECT 1 FROM hosted_s3_pipeline_runs
 WHERE state='canceled' AND attempt_id<>'')`
 
-func (s *PipelineJobs) cleanHostedScheduledRetirement(ctx context.Context) (bool, error) {
-	var w hostedScheduledWork
-	var config string
-	err := s.db.QueryRowContext(ctx, `
-SELECT r.id,r.project_id,r.pipeline_id,c.tenant_id,c.config
+const hostedScheduledRetirementFrom = `
 FROM hosted_s3_pipeline_runs r JOIN hosted_pipeline_configs c ON (c.project_id,c.id)=(r.project_id,r.pipeline_id)
 WHERE r.state='canceled' AND r.attempt_id<>'' AND r.next_attempt<=clock_timestamp()
 AND NOT EXISTS(SELECT 1 FROM project_deletions WHERE project_id=r.project_id)
-AND NOT EXISTS(SELECT 1 FROM tenant_deletions WHERE tenant_id=c.tenant_id)
-ORDER BY r.next_attempt,r.id LIMIT 1`).Scan(&w.id, &w.pipeline.ProjectID, &w.pipeline.ID, &w.tenant, &config)
+AND NOT EXISTS(SELECT 1 FROM tenant_deletions WHERE tenant_id=c.tenant_id)`
+
+const hostedScheduledRetirementSelect = `SELECT r.id,r.project_id,r.pipeline_id,c.tenant_id,c.config` + hostedScheduledRetirementFrom
+
+func scanHostedScheduledRetirement(row rowScanner, w *hostedScheduledWork) error {
+	var config string
+	err := row.Scan(&w.id, &w.pipeline.ProjectID, &w.pipeline.ID, &w.tenant, &config)
+	w.pipeline.Config = json.RawMessage(config)
+	return err
+}
+
+func (s *PipelineJobs) hostedScheduledRetirementCandidates(ctx context.Context) ([]hostedScheduledCandidate, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT r.project_id,r.id`+hostedScheduledRetirementFrom+`
+AND NOT EXISTS(SELECT 1 FROM hosted_jobs j WHERE j.project_id=r.project_id AND j.kind='export'
+AND j.unit_key='`+hostedPipelineCleanupJobPrefix+`'||r.id AND j.state<>'done')
+ORDER BY r.next_attempt,r.id LIMIT 32`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var candidates []hostedScheduledCandidate
+	for rows.Next() {
+		var c hostedScheduledCandidate
+		if err = rows.Scan(&c.project, &c.run); err != nil {
+			return nil, err
+		}
+		candidates = append(candidates, c)
+	}
+	return candidates, rows.Err()
+}
+
+func (s *PipelineJobs) runHostedScheduledRetirementJob(ctx context.Context, project, id string, assertJob func(context.Context, *sql.Tx) error) (bool, error) {
+	var w hostedScheduledWork
+	w.assertJob = assertJob
+	err := scanHostedScheduledRetirement(s.db.QueryRowContext(ctx, hostedScheduledRetirementSelect+` AND r.project_id=$1 AND r.id=$2`, project, id), &w)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		// A deferred retry still owns its exact artifact inventory.
+		var pending bool
+		err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM hosted_s3_pipeline_runs
+WHERE project_id=$1 AND id=$2 AND state='canceled' AND attempt_id<>'')`, project, id).Scan(&pending)
+		return !pending, err
 	}
 	if err != nil {
 		return false, err
 	}
-	w.pipeline.Config = json.RawMessage(config)
+	return s.cleanHostedScheduledRetirementWork(ctx, w)
+}
+
+func (s *PipelineJobs) cleanHostedScheduledRetirementWork(ctx context.Context, w hostedScheduledWork) (bool, error) {
 	// Defer a failing destination without delaying a different retiring
 	// destination. The project session serializes cleanup and finalization.
-	result, err := s.db.ExecContext(ctx, `UPDATE hosted_s3_pipeline_runs SET next_attempt=clock_timestamp()+interval '1 minute'
-WHERE id=$1 AND state='canceled' AND attempt_id<>'' AND next_attempt<=clock_timestamp()`, w.id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if w.assertJob != nil {
+		if err = w.assertJob(ctx, tx); err != nil {
+			return false, err
+		}
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE hosted_s3_pipeline_runs SET next_attempt=clock_timestamp()+interval '1 minute'
+WHERE project_id=$1 AND id=$2 AND state='canceled' AND attempt_id<>'' AND next_attempt<=clock_timestamp()`, w.pipeline.ProjectID, w.id)
 	if err != nil {
 		return false, err
 	}
@@ -213,9 +259,17 @@ WHERE id=$1 AND state='canceled' AND attempt_id<>'' AND next_attempt<=clock_time
 	if err != nil || n != 1 {
 		return false, err
 	}
+	if err = tx.Commit(); err != nil {
+		return false, err
+	}
 	cleanup, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	err = s.pg.transaction(cleanup, w.pipeline.ProjectID, func(ctx context.Context, tx *sql.Tx) error {
+		if w.assertJob != nil {
+			if err := w.assertJob(ctx, tx); err != nil {
+				return err
+			}
+		}
 		if err := s.pg.effects.lockCapacity(ctx, tx, w.binding(), false); err != nil {
 			return err
 		}

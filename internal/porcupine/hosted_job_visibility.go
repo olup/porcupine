@@ -12,7 +12,8 @@ import (
 const hostedJobSampleInterval = time.Minute
 
 type JobKindBacklog struct {
-	Kind                 string  `json:"kind" doc:"Background job kind. Only compact is currently executed by the jobs role."`
+	Kind                 string  `json:"kind" doc:"Background job kind. The jobs role executes compact and export units."`
+	ConfiguredSlots      int64   `json:"configured_slots" doc:"Configured dedicated slots advertised by unexpired worker incarnations. Excludes older workers that did not advertise per-kind capacity; may be paused or busy."`
 	Pending              int64   `json:"pending" doc:"Pending units, including expired running leases and units waiting for retry."`
 	Running              int64   `json:"running" doc:"Units with an unexpired running lease."`
 	OldestPendingSeconds float64 `json:"oldest_pending_seconds" doc:"Age of the oldest pending unit in seconds, or zero for an empty backlog."`
@@ -36,7 +37,7 @@ type JobBacklogOutput struct{ Body JobBacklog }
 func describeJobBacklog(backlog []hostedJobBacklog, at time.Time) []JobKindBacklog {
 	kinds := make([]JobKindBacklog, 0, len(backlog))
 	for _, kind := range backlog {
-		result := JobKindBacklog{Kind: string(kind.Kind), Pending: kind.Pending, Running: kind.Running}
+		result := JobKindBacklog{Kind: string(kind.Kind), ConfiguredSlots: kind.ConfiguredSlots, Pending: kind.Pending, Running: kind.Running}
 		if !kind.OldestPendingAt.IsZero() {
 			result.OldestPendingSeconds = max(0, at.Sub(kind.OldestPendingAt).Seconds())
 		}
@@ -162,6 +163,7 @@ func (m *operationalMetrics) appendHostedJobGauges(gauges []observability.Gauge)
 		for _, kind := range sample.kinds {
 			label := []observability.Label{{Name: "kind", Value: kind.Kind}}
 			gauges = append(gauges,
+				observability.Gauge{Name: "porcupine_jobs_configured_slots", Value: float64(kind.ConfiguredSlots), Labels: label},
 				observability.Gauge{Name: "porcupine_jobs_pending", Value: float64(kind.Pending), Labels: label},
 				observability.Gauge{Name: "porcupine_jobs_running", Value: float64(kind.Running), Labels: label},
 				observability.Gauge{Name: "porcupine_jobs_oldest_pending_seconds", Value: kind.OldestPendingSeconds, Labels: label})

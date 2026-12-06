@@ -33,12 +33,11 @@ type HostedPipelineDependencies struct {
 }
 
 type hostedPipelineRuntime struct {
-	effects       *PGPipelineEffects
-	scheduled     HostedScheduledDependencies
-	transaction   func(context.Context, string, func(context.Context, *sql.Tx) error) error
-	step          func(context.Context) (bool, error)
-	client        *http.Client
-	retiredS3Wake chan struct{}
+	effects     *PGPipelineEffects
+	scheduled   HostedScheduledDependencies
+	transaction func(context.Context, string, func(context.Context, *sql.Tx) error) error
+	step        func(context.Context) (bool, error)
+	client      *http.Client
 }
 
 func NewHostedPipelines(d HostedPipelineDependencies, config *PipelineConfig) (*PipelineJobs, error) {
@@ -52,7 +51,7 @@ func NewHostedPipelines(d HostedPipelineDependencies, config *PipelineConfig) (*
 	}
 	p.pg = &hostedPipelineRuntime{
 		effects: d.Effects, scheduled: d.Scheduled, transaction: d.ProjectTransaction,
-		client: d.WebhookClient, retiredS3Wake: make(chan struct{}, 1),
+		client: d.WebhookClient,
 	}
 	return p, nil
 }
@@ -341,9 +340,6 @@ func (s *PipelineJobs) changeHostedPipeline(ctx context.Context, project, id, st
 		return nil, pipelineHostedError(err)
 	}
 	s.Wake()
-	if p.Kind == "s3" && replacement != nil {
-		signalPipelineWorker(s.pg.retiredS3Wake)
-	}
 	public, err := publicPipeline(p)
 	return &public, err
 }

@@ -238,11 +238,9 @@ func (s *PipelineJobs) Wake() {
 
 const pipelinePollInterval = time.Second
 
-func (s *PipelineJobs) Start() { s.start(true) }
+func (s *PipelineJobs) StartWebhookOnly() { s.Start() }
 
-func (s *PipelineJobs) StartWebhookOnly() { s.start(false) }
-
-func (s *PipelineJobs) start(queryWork bool) {
+func (s *PipelineJobs) Start() {
 	rt := s
 	if !s.Enabled() {
 		return
@@ -281,12 +279,9 @@ func (s *PipelineJobs) start(queryWork bool) {
 		})
 	}
 	if s.pg != nil {
+		// Hosted S3 work and artifact cleanup use the shared export job queue.
 		if s.pg.step != nil {
 			start("webhook", rt.webhookWake, s.hostedWebhookPoll())
-		}
-		if queryWork && s.pg.scheduled.ready() {
-			start("s3", rt.s3Wake, s.hostedPipelinePoll(hostedScheduledPresence, s.RunS3))
-			start("retired-s3", s.pg.retiredS3Wake, s.hostedPipelinePoll(hostedScheduledRetirementPresence, s.cleanHostedScheduledRetirement))
 		}
 		return
 	}

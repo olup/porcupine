@@ -27,7 +27,7 @@ func (w *exportSink) writeRow(values []json.RawMessage) error {
 	if err := w.outputSink.writeRow(values); err != nil {
 		return err
 	}
-	if w.rows%1000 == 0 || time.Since(w.lastProgress) >= time.Second {
+	if (w.s.retained == nil && w.rows%1000 == 0) || time.Since(w.lastProgress) >= time.Second {
 		return w.recordProgress()
 	}
 	return nil
