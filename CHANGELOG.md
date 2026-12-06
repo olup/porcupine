@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+## 0.37.0
+
+- The hosted import runner for supported unencrypted direct-writer layouts prepares sorted, ZSTD-compressed monthly Parquet files before taking the project write fence. An upload ledger tracks the prepared objects, and the final commit validates the pinned logical state and installs the files with the durable import cursor and proof. Global exact deduplication and historical identity effects still follow source order. Physical month files commit together; they are not independently committable import units. A conflicting logical write retries from the durable cursor. Other layouts retain the existing writer. [PR #266](https://github.com/olup/porcupine/pull/266) · [Import guide](docs/imports.md#resume-after-interruption)
+- New hosted jobs freeze a larger bounded range policy, with a maximum of 100,000 rows, 64 MiB decoded input, and 64 UTC event months. Identity state, retained state, and proof size can reduce the range further. For these jobs, the direct writer stages Parquet files on disposable local scratch storage. A compact versioned proof retains exact original row outcomes within the existing 8 MiB evidence limit. Existing jobs keep their original policy and accepted progress; standalone imports retain the durable journal policy. The public upload protocol and SQL contract are unchanged.
+- Hosted startup applies PostgreSQL native registry migration 16 for prepared upload attempts. The control schemas, standalone schemas, and worker journal format are unchanged. Stop the fleet and take a complete recovery point before upgrading; older binaries refuse the newer registry. [Upgrade from v0.36.0](docs/hosting.md#upgrade-from-v0360)
+
+The shared PostgreSQL/S3 integration suite passed an 8,199-row mixed-period import parity and recovery test, along with native, PostHog, and Segment coverage, live capture overlap, and two-project isolation with deletion during preparation. This is separate evidence from the incomplete benchmark below.
+
+- Hosted compaction writes UTC period-bounded files sorted by event and time, compressed with ZSTD, with exact `VARCHAR` columns for each project's frequent property keys and a per-row UTC day. The worker-owned query path reads `properties->>'key'` from those columns when a file has them and falls back to the JSON otherwise; results are unchanged and the public SQL contract is identical. Settings: `ducklake.typed_property_min_share` (default 1%) and `ducklake.typed_property_max_columns` (default 50; 0 disables new typed columns). On a 100-million-event year on the OVH bench, compaction rewrote every row in 153 minutes, storage fell from 22.19 to 11.38 GB, and the reference daily trend went from 10.2 s cold / 0.47 s warm to 2.94 / 0.34 s over 7 days and from a failed cold run / 27.0 s warm to 188.7 / 14.0 s over a year. Typed coverage of that query's property was still partial in this release. [PR #261](https://github.com/olup/porcupine/pull/261) · [Configuration](docs/reference/configuration.md)
+
+### OVH benchmark measurements
+
+One run per configuration on the same two-vCPU, 2 GiB worker with separate PostgreSQL and S3. Each run restored the same 106.9-million-event seed across 103 projects and uploaded the same 30-million-row historical source through the product CLI. All three imports were cancelled at the one-hour post-seal checkpoint, before completing the source. A five-minute measurement of live capture offered 1,000 events/s to 100 other projects during each import.
+
+The first two builds, `3f6ca22` and `c83570f`, used a v0.33.1 base; the larger-range build `1909325` used a v0.35.0 base. No new matched control was measured. The final rebase of the import patch was not benchmarked again, so these measurements are not a direct v0.36.0 to v0.37.0 comparison.
+
+| Metric | Earlier main | Pass 1, prepared files | Pass 2, larger ranges |
+| --- | ---: | ---: | ---: |
+| Rows accepted in one sealed hour | 2,008,192 | 1,881,920 | 11,200,000 |
+| Observed accepted events/s after seal | 558 | 523 | 3,110 |
+| Observed accepted events/s including upload | 417 | 356 | 2,112 |
+| PostgreSQL statements per million accepted, sealed interval (approx.) | 62,934 | 91,371 | 14,194 |
+| Import project advisory lock occupied, 1 Hz samples | 99.89% | 32.38% | 36.82% |
+| Capture acknowledged by cutoff | 99.923% | 99.801% | 99.911% |
+| Worker cgroup peak | 882 MiB | 795 MiB | 1,838 MiB |
+
+Pass 1 reduced measured lock occupancy but slowed acceptance. Pass 2 accepted events at 5.58 times the earlier main rate after seal and reduced PostgreSQL statements per million accepted rows, including concurrent capture and background activity. Its final ten-minute rate fell to 1,330 accepted events/s. It missed both the 10× review threshold and the 50,000 events/s target. Capture exceeded 99.9% in pass 2 but was slightly below earlier main. Lock samples estimate occupancy, not individual lock durations. No arm completed the source, and none establishes completion time, same-project capture isolation, or full-source identity parity. [Benchmark details](docs/design/background-jobs.md#imports-as-jobs)
+
 ## 0.36.0
 
 - Hosted workers with query-owned metadata listen for PostgreSQL notifications of committed DuckLake catalog changes, settings, and project lifecycle changes. They refresh affected tracked manifests and reconcile tracked catalog heads after reconnecting and periodically to recover missed notifications. Projects without tracked manifests hydrate on query demand rather than on write activity. Notifications are hints, not a replacement for verified catalog state. The flush interval is not a visibility guarantee. [PR #273](https://github.com/olup/porcupine/pull/273) · [Hosted query caches](docs/reference/shared-deployment.md#hosted-query-caches)

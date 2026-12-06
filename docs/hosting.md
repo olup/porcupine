@@ -1,6 +1,6 @@
 # Host Porcupine
 
-Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.36.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
+Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.37.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
 
 <a id="choose-a-storage-mode"></a>
 
@@ -63,6 +63,23 @@ Review [persistent storage and memory settings](reference/hosting-options.md#per
 ## Upgrade
 
 Follow the steps for your installed version.
+
+### Upgrade from v0.36.0
+
+Hosted startup applies PostgreSQL native registry migration 16. It extends the upload ledger to track prepared import files before the worker takes the project write fence. For new hosted jobs on supported unencrypted direct-writer layouts, the importer prepares larger contiguous source ranges as sorted monthly Parquet files on disposable local scratch storage. It retains a versioned compact proof of the original row outcomes and commits all physical outputs of a range together. Allow space for up to 1 GiB of staged Parquet per preparation under the private DuckLake scratch directory, in addition to existing cache and spill requirements. [Import processing and recovery](imports.md#resume-after-interruption)
+
+The control schemas, standalone SQLite schemas, worker journal format, and public SQL contract are unchanged. Restart standalone instances on the new image. Existing hosted jobs keep their original processing policy, registered source blocks, manifest, and durable cursor. They do not need to be reuploaded or resubmitted. New hosted jobs use the larger bounded range policy.
+
+Compaction now writes period-bounded, typed-property files as it rewrites existing data; older files stay readable and are rewritten gradually. Set `ducklake.typed_property_max_columns: 0` to stop adding typed columns.
+
+Use a fleet-wide stop and restart rather than a rolling upgrade. Older binaries refuse registry schema 16.
+
+1. Pause producers and other mutations. Stop submitting new imports. Wait for expected events to become queryable, then remove every worker from ingress and drain it. Verify delivery and resolve any drain or recovery errors before continuing. Record the IDs and progress of unfinished imports; do not cancel them merely to upgrade. [Drain a worker](reference/shared-deployment.md#drain-a-worker)
+2. Stop all v0.36.0 workers. Take a complete pre-upgrade recovery point covering PostgreSQL control and DuckLake metadata, the referenced S3 objects (including import sources), and persistent worker journals. Keep the v0.36.0 image and private configuration. [Hosted recovery](reference/shared-deployment.md#recovery-and-retention)
+3. Run `porcupine config check` with the new image. Start v0.37.0 using the existing storage and each durable worker's original journal volume. Wait for readiness and confirm that `SELECT version FROM pc_native_registry_version WHERE id=1;` returns 16 in the analytical metadata database.
+4. Verify ingestion, SQL visibility on every worker, and progress of resumed imports before restoring normal traffic. Uncommitted preparation can be rebuilt from the immutable source and durable cursor. Existing authority and source retention limits still apply. [Verify delivery](reference/instance-status.md#verify-delivery-before-routing-traffic)
+
+To return to v0.36.0, pause producers and other mutations, drain and stop the new fleet, and preserve the newer recovery state for reconciliation. Restore the complete pre-upgrade recovery point, including PostgreSQL and its referenced S3 objects. Restore matching worker journal copies; a PostgreSQL restore does not roll back local journals. Do not try to downgrade the registry in place. Reconcile events, mutations, imports, credential changes, deletions, and jobs since the recovery point before resuming traffic. Accepted import ranges and other writes committed after that point are not restored automatically. [Restore PostgreSQL and S3 together](reference/shared-deployment.md#restore-postgresql-and-s3-together)
 
 ### Upgrade from v0.35.0
 
