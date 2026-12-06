@@ -2,11 +2,12 @@
 
 ## Unreleased
 
-## 0.38.1
+## 0.39.0
 
+- Hosted feature flag evaluation (browser `pc_ci_` keys and server keys) resolves project, authority and flag definitions from the worker's capture authority cache, with no PostgreSQL statement on a warm evaluation. Control migration 46 adds a trigger so flag changes invalidate worker caches through the existing notifications; revocation and project deletion keep the same staleness bound as capture. On the OVH bench with flag evaluations alongside capture, PostgreSQL fell from 496.5 to 4.58 statements/s and flag latency p50/p95 from 5.45/236 ms to 2.61/108 ms. [PR #283](https://github.com/olup/porcupine/pull/283)
 - A server that finds a control, native registry or standalone schema newer than it supports stops at startup with one message naming the schema, the stored and supported versions, the binary version, and the action: restore the pre-upgrade recovery point or run the newer version. It writes nothing in that case. [PR #280](https://github.com/olup/porcupine/pull/280)
 - Analytical S3 reads time out on missing progress instead of total duration: `ducklake.s3.request_timeout_seconds` now bounds response headers and idle body reads, so large whole-file or range reads keep going while bytes arrive and stalled transfers still fail fast. Query and job deadlines still cancel transfers. [PR #282](https://github.com/olup/porcupine/pull/282) · [S3 settings](docs/reference/ducklake-s3.md)
-- No migrations. The public SQL contract is unchanged. [Upgrade from v0.38.0](docs/hosting.md#upgrade-from-v0380)
+- Control migration 46 (flag cache invalidation trigger). The public SQL contract is unchanged. Stop the hosted fleet to upgrade; older binaries refuse the newer control schema. [Upgrade from v0.38.0](docs/hosting.md#upgrade-from-v0380)
 
 ## 0.38.0
 

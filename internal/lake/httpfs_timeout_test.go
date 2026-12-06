@@ -12,8 +12,10 @@ import (
 	"time"
 )
 
-func TestQueryOwnedHTTPFSLeaseCancellation(t *testing.T) {
+func TestDuckLakeS3HTTPFSQueryOwnedLeaseCancellation(t *testing.T) {
 	t.Parallel()
+	// HTTPFS is installed only by the native S3 suite fixture.
+	_ = nativeS3Fixture(t)
 	cache, fixture := hostedQueryParquetFixture(t, t.TempDir(), 8<<20)
 	const project, object = "native-cancel", "main/read.parquet"
 	source := cache.remote.sourceID
@@ -81,8 +83,10 @@ func TestQueryOwnedHTTPFSLeaseCancellation(t *testing.T) {
 	}
 }
 
-func TestHTTPFSReadTimeoutTracksTransferSpeed(t *testing.T) {
+func TestDuckLakeS3HTTPFSReadTimeoutTracksTransferSpeed(t *testing.T) {
 	t.Parallel()
+	// HTTPFS is installed only by the native S3 suite fixture.
+	_ = nativeS3Fixture(t)
 	skipInShort(t)
 	const chunkSize = 8 << 10
 	content := bytes.Repeat([]byte("p"), 4*chunkSize)
