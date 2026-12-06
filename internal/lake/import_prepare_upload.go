@@ -39,8 +39,8 @@ func (s *DuckLakeStore) prepareImportUpload(ctx context.Context, p *PreparedImpo
 	attempt := preparedImportUpload{attempt: event.NewID(), keys: make([]string, len(files))}
 	seen := make(map[string]bool, len(files))
 	for i, f := range files {
-		if len(f.data) == 0 || f.size != int64(len(f.data)) {
-			return errors.New("invalid prepared import object")
+		if err := f.validateStagedObject(); err != nil {
+			return err
 		}
 		key, err := s.directUploadKey(scope, f.uri)
 		if err != nil {

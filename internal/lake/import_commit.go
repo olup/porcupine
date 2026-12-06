@@ -22,6 +22,28 @@ func importInputFingerprint(input ImportChunkInput) (string, error) {
 	// excluded from logical identity. The original outcome retains actual pins.
 	input.Previous.Parser.VersionID = ""
 	input.Parser.VersionID = ""
+	if input.Key.PolicyVersion == 2 {
+		// Each JSON value is newline-delimited. Keep the exact logical input
+		// binding without allocating a second full source span in memory.
+		h := sha256.New()
+		encoder := json.NewEncoder(h)
+		candidates := input.Candidates
+		input.Candidates = nil
+		if err := encoder.Encode(struct {
+			Version int
+			Input   ImportChunkInput
+		}{2, input}); err != nil {
+			return "", err
+		}
+		for _, candidate := range candidates {
+			candidate.Row.Event.ID = 0
+			candidate.Row.Event.ReceivedAt = ""
+			if err := encoder.Encode(candidate); err != nil {
+				return "", err
+			}
+		}
+		return fmt.Sprintf("%x", h.Sum(nil)), nil
+	}
 	input.Candidates = append([]ImportCandidate(nil), input.Candidates...)
 	for i := range input.Candidates {
 		input.Candidates[i].Row.Event.ID = 0
@@ -38,13 +60,17 @@ func importInputFingerprint(input ImportChunkInput) (string, error) {
 }
 func validateImportInput(fence ProjectWriteFence, input ImportChunkInput, ids EventIDReservation) (string, error) {
 	k := input.Key
+	if k.PolicyVersion != 0 && k.PolicyVersion != 2 {
+		return "", errors.New("unsupported import policy version")
+	}
+	bounds := importBounds(k.PolicyVersion)
 	if !validProjectWriteFence(fence) || k.Scope.Key != fence.Key || k.Scope.StreamID != fence.StreamID || k.Scope.CatalogID != SharedNativeCatalogID(fence.Key.SourceID, fence.Key.ProjectID) {
 		return "", ErrProjectWriteFenceStale
 	}
 	if k.JobID == "" || len(k.JobID) > 200 || k.FileID == "" || len(k.FileID) > 200 || input.TenantID == "" || input.SourceID == "" || len(input.SourceID) > 200 {
 		return "", errors.New("invalid native import identity")
 	}
-	if k.Start < 0 || k.ExpectedEnd < k.Start || k.ExpectedEnd-k.Start > MaxNativeImportBatchBytes || !((k.Phase == "bytes" || k.Phase == "final-bytes") && k.ExpectedEnd > k.Start || k.Phase == "finalize" && k.ExpectedEnd == k.Start) {
+	if k.Start < 0 || k.ExpectedEnd < k.Start || k.ExpectedEnd-k.Start > bounds.bytes || !((k.Phase == "bytes" || k.Phase == "final-bytes") && k.ExpectedEnd > k.Start || k.Phase == "finalize" && k.ExpectedEnd == k.Start) {
 		return "", errors.New("invalid native import range or phase")
 	}
 	if !(input.Format == "native" || input.Format == "segment" || input.Format == "posthog") || !validNativeHash(input.ManifestSHA256) || !validNativeHash(input.InputSHA256) || !validImportParserRef(input.Parser) {
@@ -53,7 +79,7 @@ func validateImportInput(fence ProjectWriteFence, input ImportChunkInput, ids Ev
 	if input.Previous.Generation < 0 || input.Previous.Generation == math.MaxInt64 || input.Previous.Offset != k.Start || input.Previous.Completed || input.Previous.LineNumber < 0 || input.LineNumber == math.MaxInt64 || input.LineNumber < input.Previous.LineNumber || !validImportCounts(input.Previous.Counts) || len(input.Previous.Samples) > importer.MaxSamples {
 		return "", errors.New("invalid native import predecessor")
 	}
-	if len(input.Candidates) > MaxNativeImportBatchRows || len(input.Samples) > importer.MaxSamples || input.Parsed.Rows != input.Parsed.Invalid+int64(len(input.Candidates)) || input.Parsed.Rows > MaxNativeImportBatchRows || input.Parsed.Invalid != int64(len(input.Failures)) || input.Parsed.Accepted != 0 || input.Parsed.Duplicates != 0 || input.Parsed.Ignored != 0 || input.Parsed.Unresolved != 0 {
+	if len(input.Candidates) > bounds.rows || len(input.Samples) > importer.MaxSamples || input.Parsed.Rows != input.Parsed.Invalid+int64(len(input.Candidates)) || input.Parsed.Rows > int64(bounds.rows) || input.Parsed.Invalid != int64(len(input.Failures)) || input.Parsed.Accepted != 0 || input.Parsed.Duplicates != 0 || input.Parsed.Ignored != 0 || input.Parsed.Unresolved != 0 {
 		return "", errors.New("invalid native import parsed counts")
 	}
 	if k.Phase == "finalize" && input.InputSHA256 != nativeDigest(nil) {
@@ -75,19 +101,26 @@ func validateImportInput(fence ProjectWriteFence, input ImportChunkInput, ids Ev
 		lastFailure = failure.Position
 	}
 	last := int64(0)
+	proofBudget := len(input.Failures) * importer.NativeImportProofRowBudget("")
 	for _, c := range input.Candidates {
 		e := c.Row.Event
 		if positions[c.Position] || c.Position <= last || c.Position <= input.Previous.LineNumber || c.Position > input.LineNumber+1 || !(c.InvalidReason == "" || c.InvalidReason == "invalid_metadata" || c.InvalidReason == "invalid_row") || c.Row.Kind != "events" && c.Row.Kind != "persons" || c.Row.Kind == "persons" && input.Format != "posthog" || e.ID != 0 || e.ProjectID != k.Scope.Key.ProjectID || !ValidStoredEventUUID(e.UUID) || e.SourceID != input.SourceID || e.Delivered || e.IdentitySnapshot != "" {
 			return "", errors.New("invalid native import candidate")
 		}
 		last = c.Position
+		if k.PolicyVersion == 2 {
+			proofBudget += importer.NativeImportProofRowBudget(e.UUID)
+		}
+	}
+	if k.PolicyVersion == 2 && proofBudget > importer.MaxNativeImportProofRowBudget {
+		return "", ErrImportBatchCapacity
 	}
 	for _, sample := range input.Samples {
 		if sample.FileID != k.FileID || sample.RowNumber <= input.Previous.LineNumber || sample.RowNumber > input.LineNumber+1 || !(sample.Reason == "invalid_row" || sample.Reason == "row_too_large" || sample.Reason == "invalid_metadata") {
 			return "", errors.New("invalid import parser sample")
 		}
 	}
-	if _, _, err := historicalBatchInputs(input.Candidates); err != nil {
+	if _, _, err := historicalBatchInputsBounded(input.Candidates, bounds); err != nil {
 		return "", err
 	}
 	return importInputFingerprint(input)
@@ -108,16 +141,20 @@ func addImportCounts(a, b importer.ImportCounts) (importer.ImportCounts, error) 
 	return importer.ImportCounts{Rows: av[0], Accepted: av[1], Duplicates: av[2], Ignored: av[3], Unresolved: av[4], Invalid: av[5]}, nil
 }
 func validateImportOutcome(o ImportChunkOutcome) error {
+	if o.Key.PolicyVersion != 0 && o.Key.PolicyVersion != 2 {
+		return errors.New("unsupported original import policy version")
+	}
+	bounds := importBounds(o.Key.PolicyVersion)
 	if o.Key.JobID == "" || len(o.Key.JobID) > 200 || o.Key.FileID == "" || len(o.Key.FileID) > 200 || !validNativeHash(o.ManifestSHA256) || !validNativeHash(o.InputSHA256) || o.SourceID == "" || o.AccountedAt.IsZero() {
 		return errors.New("invalid original native import identity")
 	}
-	if o.Key.Start < 0 || o.Previous.Offset != o.Key.Start || o.Key.ExpectedEnd < o.Key.Start || o.Key.ExpectedEnd-o.Key.Start > MaxNativeImportBatchBytes || !((o.Key.Phase == "bytes" || o.Key.Phase == "final-bytes") && o.Key.ExpectedEnd > o.Key.Start || o.Key.Phase == "finalize" && o.Key.ExpectedEnd == o.Key.Start && o.InputSHA256 == nativeDigest(nil)) {
+	if o.Key.Start < 0 || o.Previous.Offset != o.Key.Start || o.Key.ExpectedEnd < o.Key.Start || o.Key.ExpectedEnd-o.Key.Start > bounds.bytes || !((o.Key.Phase == "bytes" || o.Key.Phase == "final-bytes") && o.Key.ExpectedEnd > o.Key.Start || o.Key.Phase == "finalize" && o.Key.ExpectedEnd == o.Key.Start && o.InputSHA256 == nativeDigest(nil)) {
 		return errors.New("invalid original native import range")
 	}
 	if o.Previous.Generation < 0 || o.Previous.Generation == math.MaxInt64 || o.Previous.Completed || o.Next.Generation != o.Previous.Generation+1 || o.Next.Offset != o.Key.ExpectedEnd || o.Previous.LineNumber < 0 || o.Next.LineNumber == math.MaxInt64 || o.Next.LineNumber < o.Previous.LineNumber || o.Next.Completed != (o.Key.Phase != "bytes") || !validImportParserRef(o.Next.Parser) || (o.Previous.Generation > 0 && !validImportParserRef(o.Previous.Parser)) {
 		return errors.New("invalid original native import checkpoint")
 	}
-	if len(o.Rows) > MaxNativeImportBatchRows || int64(len(o.Rows)) != o.Delta.Rows || len(o.Samples) > importer.MaxSamples || len(o.Next.Samples) > importer.MaxSamples || !validImportCounts(o.Previous.Counts) || !validImportCounts(o.Delta) || !validImportCounts(o.Next.Counts) {
+	if len(o.Rows) > bounds.rows || int64(len(o.Rows)) != o.Delta.Rows || len(o.Samples) > importer.MaxSamples || len(o.Next.Samples) > importer.MaxSamples || !validImportCounts(o.Previous.Counts) || !validImportCounts(o.Delta) || !validImportCounts(o.Next.Counts) {
 		return errors.New("invalid original native import counts")
 	}
 	expected, err := addImportCounts(o.Previous.Counts, o.Delta)
@@ -265,7 +302,8 @@ func prepareHistoricalImport(ctx context.Context, tx *sql.Tx, input ImportChunkI
 			return ImportChunkOutcome{}, nil, nil, 0, err
 		}
 	}
-	stateIDs, retained, err := historicalBatchInputs(input.Candidates)
+	bounds := importBounds(input.Key.PolicyVersion)
+	stateIDs, retained, err := historicalBatchInputsBounded(input.Candidates, bounds)
 	if err != nil {
 		return ImportChunkOutcome{}, nil, nil, 0, err
 	}
@@ -275,11 +313,11 @@ func prepareHistoricalImport(ctx context.Context, tx *sql.Tx, input ImportChunkI
 			eligible = append(eligible, c)
 		}
 	}
-	stateIDs, _, err = historicalBatchInputs(eligible)
+	stateIDs, _, err = historicalBatchInputsBounded(eligible, bounds)
 	if err != nil {
 		return ImportChunkOutcome{}, nil, nil, 0, err
 	}
-	identities, err := loadHistoricalBatchStateRetained(ctx, tx, stateIDs, retained)
+	identities, err := loadHistoricalBatchStateRetained(ctx, tx, stateIDs, retained, bounds)
 	if err != nil {
 		return ImportChunkOutcome{}, nil, nil, 0, err
 	}

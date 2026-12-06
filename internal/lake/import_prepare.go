@@ -160,6 +160,11 @@ func (s *DuckLakeStore) PrepareImportChunk(ctx context.Context, input ImportChun
 		return nil, err
 	}
 
+	if input.Key.PolicyVersion == 2 {
+		if err := p.catalog.enableImportScratch(s.Root); err != nil {
+			return nil, err
+		}
+	}
 	deletions := make(directDeletions)
 	identityFiles, err := identities.stageHistoricalImport(ctx, p.catalog, deletions)
 	if err != nil {
@@ -235,30 +240,38 @@ SELECT nextval(sequence) FROM checked CROSS JOIN generate_series(1::bigint,$2) O
 func (s *historicalBatchState) stageHistoricalImport(ctx context.Context, c *directCatalog, deletes directDeletions) ([]directFile, error) {
 	var files []directFile
 	for _, change := range []struct {
-		table   string
-		key     string
-		dirty   map[string]bool
-		row     func(string) []any
-		replace bool
+		table    string
+		key      string
+		dirty    map[string]bool
+		row      func(string) []any
+		existing map[string]bool
 	}{
 		{"identity_profiles", "identified_id", s.profiles, func(id string) []any {
 			v := s.values[id]
 			return []any{id, v.ProfileVersion, string(v.Profile.Traits), v.Profile.Identified}
-		}, true},
+		}, s.existingProfiles},
 		{"identity_links", "anonymous_id", s.links, func(id string) []any {
 			v := s.values[id].Link
 			return []any{id, v.Target, v.Version}
-		}, false},
+		}, nil},
 		{"import_person_state", "distinct_id", s.persons, func(id string) []any {
 			v := s.values[id].Person
 			return []any{id, v.PersonID, v.PersonVersion, v.MappingVersion, v.ProfileVersion, v.Deleted, v.SourceID}
-		}, true},
+		}, s.existingPersons},
 	} {
 		if len(change.dirty) == 0 {
 			continue
 		}
-		if change.replace {
-			if err := c.readMatching(ctx, change.table, change.key, change.dirty, func(row directReadRow) error {
+		if len(change.existing) > 0 {
+			// The pinned identity overlay already established whether a row
+			// exists. New identities have no physical delete targets.
+			matches := make(map[string]bool)
+			for id := range change.dirty {
+				if change.existing[id] {
+					matches[id] = true
+				}
+			}
+			if err := c.readMatching(ctx, change.table, change.key, matches, func(row directReadRow) error {
 				deletes.add(row)
 				return nil
 			}); err != nil {

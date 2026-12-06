@@ -90,7 +90,7 @@ func TestDuckLakeS3SharedPostgresHostedImportFormatParity(t *testing.T) {
 	const source = "checkout"
 	writer := sourceKey(t, a.service, project, source, "imports:write", "events:write", "events:read")
 	otherWriter := sourceKey(t, b.service, other, source, "imports:write", "events:write", "events:read")
-	policy := importer.DefaultBatchPolicy()
+	policy := importer.HostedBatchPolicy()
 	policy.MaxRows = 2
 	a.service.imports.batchPolicyOverride = &policy
 	b.service.imports.batchPolicyOverride = &policy

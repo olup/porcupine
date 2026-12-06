@@ -83,25 +83,27 @@ func (m *importManager) openHostedImportParser(ctx context.Context, p importProj
 	return errors.New("import parser file missing")
 }
 
+const importChunkPreparationTimeout = 2 * time.Minute
+
 var errImportNeedsInitialization = errors.New("import project needs native initialization")
 
 // Existing projects normally take the fence only after preparation. A fresh
 // project needs a separate bootstrap cut; a recovery-only call must still
 // settle existing proofs even if there is no new source work.
 func (m *importManager) runHostedImportQuantum(ctx context.Context, project string) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, importChunkCommitTimeout)
-	defer cancel()
 	f := m.hosted
 	key := lakeapi.ProjectWriteKey{SourceID: f.native.Config.SharedSourceID, ProjectID: project}
 	more, err := m.prepareHostedImportQuantum(ctx, key, false)
 	if !errors.Is(err, errImportNeedsInitialization) && (more || err != nil) {
 		return more, err
 	}
-	session, err := f.coordinator.TryAcquire(ctx, key)
+	fenceCtx, cancel := context.WithTimeout(ctx, importChunkCommitTimeout)
+	defer cancel()
+	session, err := f.coordinator.TryAcquire(fenceCtx, key)
 	if err != nil {
 		return true, err
 	}
-	err = f.runActiveHostedProject(ctx, session, project, func(ctx context.Context) error {
+	err = f.runActiveHostedProject(fenceCtx, session, project, func(ctx context.Context) error {
 		var tenant string
 		if err := m.db.QueryRowContext(ctx, `SELECT tenant_id FROM projects WHERE id=$1`, project).Scan(&tenant); err != nil {
 			return err
@@ -111,13 +113,18 @@ func (m *importManager) runHostedImportQuantum(ctx context.Context, project stri
 	if err = errors.Join(err, session.Release()); err != nil {
 		return true, err
 	}
+	cancel()
 	return m.prepareHostedImportQuantum(ctx, key, false)
 }
 
 // Keep an activity ticket during source reads and analytical preparation so
 // deletion drains this attempt, without blocking capture on the write fence.
-func (m *importManager) prepareHostedImportQuantum(ctx context.Context, key lakeapi.ProjectWriteKey, recovery bool) (more bool, err error) {
-	ctx, cancel := context.WithTimeout(ctx, importChunkCommitTimeout)
+func (m *importManager) prepareHostedImportQuantum(parent context.Context, key lakeapi.ProjectWriteKey, recovery bool) (more bool, err error) {
+	f := m.hosted
+	activityCtx, cancelActivity := context.WithCancel(parent)
+	stopActivity := f.incarnation.cancelOnLoss(cancelActivity)
+	defer stopActivity()
+	ctx, cancel := context.WithTimeout(activityCtx, importChunkPreparationTimeout)
 	defer cancel()
 	if err := m.quantum.Lock(ctx); err != nil {
 		return true, err
@@ -127,7 +134,6 @@ func (m *importManager) prepareHostedImportQuantum(ctx context.Context, key lake
 	if err != nil || !found {
 		return false, err
 	}
-	f := m.hosted
 	var generation int64
 	if recovery {
 		// A sweep candidate may have been selected before another worker
@@ -141,10 +147,8 @@ FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p
 			return false, nil
 		}
 	}
-	ctx, stop := f.incarnation.writeContext(ctx)
-	defer stop()
 	ticket := eventapi.NewID()
-	defer func() { err = errors.Join(err, f.finishProjectActivity(ctx, key.ProjectID, ticket)) }()
+	defer func() { err = errors.Join(err, f.finishProjectActivity(activityCtx, key.ProjectID, ticket)) }()
 	if err := f.beginNativeActivity(ctx, key, ticket); err != nil {
 		return true, err
 	}
@@ -161,15 +165,38 @@ FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p
 	reason := "source"
 	prepErr := m.openHostedImportParser(ctx, p, &job)
 	if prepErr == nil {
-		var batch importer.Batch
-		batch, prepErr = m.buildImportBatch(ctx, job)
-		if prepErr == nil {
+		prepare := func(plan storedImportJob) error {
+			reason = "source"
+			batch, err := m.buildImportBatch(ctx, plan)
+			if err != nil {
+				return err
+			}
 			reason = "storage"
-			input, prepErr = m.prepareHostedBatch(ctx, p, job, batch)
+			input, err = m.prepareHostedBatch(ctx, p, plan, batch)
+			if err != nil {
+				return err
+			}
+			prepared, err = f.native.PrepareImportChunk(ctx, input)
+			return err
 		}
-	}
-	if prepErr == nil {
-		prepared, prepErr = f.native.PrepareImportChunk(ctx, input)
+		prepErr = prepare(job)
+		if job.Policy.Version == 2 && (errors.Is(prepErr, lakeapi.ErrDirectLiveUnsupported) || errors.Is(prepErr, lakeapi.ErrImportBatchCapacity)) {
+			// A v2 job may accept a smaller source-order prefix when direct
+			// preparation is unavailable or the actual historical state is
+			// too large. This rule belongs to v2; v1 cuts never change.
+			if prepared != nil {
+				prepared.Release()
+				prepared = nil
+			}
+			reduced := job
+			bound := importer.DefaultBatchPolicy()
+			reduced.Policy.MaxDecodedBytes = min(reduced.Policy.MaxDecodedBytes, bound.MaxDecodedBytes)
+			reduced.Policy.MaxRows = min(reduced.Policy.MaxRows, bound.MaxRows)
+			reduced.Policy.MaxIdentityRows = min(reduced.Policy.MaxIdentityRows, bound.MaxIdentityRows)
+			reduced.Policy.MaxIdentityIDs = min(reduced.Policy.MaxIdentityIDs, bound.MaxIdentityIDs)
+			reduced.Policy.MaxRetainedBytes = min(reduced.Policy.MaxRetainedBytes, bound.MaxRetainedBytes)
+			prepErr = prepare(reduced)
+		}
 		if prepared != nil {
 			defer prepared.Release()
 			if f.metrics != nil {
@@ -181,6 +208,12 @@ FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p
 			}
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return true, err
+	}
+	cancel()
+	ctx, cancelFence := context.WithTimeout(activityCtx, importChunkCommitTimeout)
+	defer cancelFence()
 	// An intervening write may have invalidated preparation before upload.
 	// There is nothing to install or publish under the fence in this attempt.
 	if errors.Is(prepErr, lakeapi.ErrImportPreparationStale) {
@@ -256,6 +289,9 @@ func (m *importManager) prepareHostedBatch(ctx context.Context, p importProject,
 		}
 	}
 	key := lakeapi.ImportChunkKey{Scope: p.scope, JobID: job.ID, FileID: job.Progress.FileID, Start: job.Progress.DecodedOffset, ExpectedEnd: job.Progress.DecodedOffset + batch.ConsumedBytes, Phase: phase}
+	if job.Policy.Version == 2 {
+		key.PolicyVersion = 2
+	}
 	parser := hostedImportParser{Version: 1, Generation: job.Progress.Generation + 1, Offset: key.ExpectedEnd, LineNumber: batch.State.LineNumber, Tail: batch.State.Tail, Discarding: batch.State.Discarding}
 	if batch.Final {
 		parser.Tail = nil

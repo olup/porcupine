@@ -43,6 +43,11 @@ func scanSourceJob(row interface{ Scan(...any) error }) (storedImportJob, error)
 			}
 		}
 	}
+	if j.SourceScope.Generation != "" {
+		if err := importer.ValidateBatchPolicy(j.Policy); err != nil {
+			return j, err
+		}
+	}
 	return j, nil
 }
 

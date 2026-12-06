@@ -78,6 +78,7 @@ type directCatalog struct {
 	snapshot             directSnapshot
 	tables               map[string]*directTable
 	stagedCapacity       int64
+	importScratch        *directImportScratch
 	bufferBudget         *semaphore.Weighted
 	stageLimit           int64
 	compactionInputBytes int64
@@ -122,6 +123,7 @@ type directFile struct {
 	partitions     []string
 	stats          []directColumnStats
 	data           []byte
+	scratchPath    string
 	rowIDStart     sql.NullInt64
 	partialMax     sql.NullInt64
 }

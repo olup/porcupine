@@ -130,6 +130,10 @@ func NewDuckLake(config DuckLakeConfig) (*DuckLakeStore, error) {
 		owner.Close()
 		return nil, errors.New("DuckLake directory already has a writer")
 	}
+	if err := resetImportScratch(root); err != nil {
+		owner.Close()
+		return nil, err
+	}
 	s := &DuckLakeStore{Root: root, Config: config, owner: owner, Projects: make(map[string]*ProjectLake), opening: make(map[string]*projectOpening)}
 	s.memoryBudget = budget
 	s.directPUTSlots = make(chan struct{}, directGroupUploadWorkers)

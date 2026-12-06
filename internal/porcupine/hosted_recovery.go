@@ -130,13 +130,21 @@ func (s *Service) startHostedRecovery(interval time.Duration) {
 				after = ""
 				projects, err = hostedRecoveryProjects(work, s.control, after)
 			}
+			cancel()
+			// Let an individual import finish its longer preparation, but
+			// do not let a large candidate list monopolize the recovery sweep.
+			sweepUntil := time.Now().Add(hostedWriteTimeout)
 			for _, project := range projects {
+				if ctx.Err() != nil || time.Now().After(sweepUntil) {
+					break
+				}
 				after = project
-				err := h.flusher.recoverProject(work, lakeapi.ProjectWriteKey{SourceID: h.native.Config.SharedSourceID, ProjectID: project})
-				if err != nil && !errors.Is(err, lakeapi.ErrProjectWriteBusy) && work.Err() == nil {
+				err := h.flusher.recoverProject(ctx, lakeapi.ProjectWriteKey{SourceID: h.native.Config.SharedSourceID, ProjectID: project})
+				if err != nil && !errors.Is(err, lakeapi.ErrProjectWriteBusy) && ctx.Err() == nil {
 					slog.Warn("hosted project reconciliation pending", "project_id", project)
 				}
 			}
+			work, cancel = h.incarnation.writeContext(ctx)
 			if s.imports != nil {
 				if err := s.imports.cleanupImportSources(work); err != nil && work.Err() == nil {
 					slog.Warn("import source cleanup pending", "store_changed", errors.Is(err, errImportSourceStoreChanged))
@@ -165,7 +173,9 @@ func (f *hostedLiveFlusher) recoverProject(ctx context.Context, key lakeapi.Proj
 			return err
 		}
 	}
-	session, err := f.coordinator.TryAcquire(ctx, key)
+	fenceCtx, cancel := f.incarnation.writeContext(ctx)
+	defer cancel()
+	session, err := f.coordinator.TryAcquire(fenceCtx, key)
 	if err != nil {
 		return err
 	}
@@ -173,7 +183,7 @@ func (f *hostedLiveFlusher) recoverProject(ctx context.Context, key lakeapi.Proj
 	var generation int64
 	var tenant string
 	// A candidate selected before another worker's failed attempt may now be deferred.
-	if err := f.publisher.control.QueryRowContext(ctx, `SELECT p.tenant_id,coalesce(r.generation,0)
+	if err := f.publisher.control.QueryRowContext(fenceCtx, `SELECT p.tenant_id,coalesce(r.generation,0)
 FROM projects p LEFT JOIN hosted_recovery_pending r ON r.project_id=p.id WHERE p.id=$1
 AND (r.retry_at IS NULL OR r.retry_at<=clock_timestamp())
 AND (r.project_id IS NOT NULL OR EXISTS(SELECT 1 FROM pipeline_effect_reservations WHERE project_id=$1)
@@ -183,12 +193,13 @@ OR EXISTS(SELECT 1 FROM import_uploads WHERE project_id=$1 AND state IN ('queued
 		}
 		return err
 	}
-	if err = f.recoverProjectHeld(ctx, session, key, tenant, generation); err != nil {
+	if err = f.recoverProjectHeld(fenceCtx, session, key, tenant, generation); err != nil {
 		return err
 	}
 	if err := session.Release(); err != nil {
 		return err
 	}
+	cancel()
 	if initializeImport {
 		more, err := f.imports.prepareHostedImportQuantum(ctx, key, true)
 		if more && err == nil {

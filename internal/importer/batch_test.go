@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 const batchEvent = `{"uuid":"fixture","event":"view","distinct_id":"visitor","timestamp":"2024-01-02T03:04:05Z","properties":{}}`
@@ -226,5 +227,88 @@ func TestBuildBatchMatchesHistoricalParser(t *testing.T) {
 		if !reflect.DeepEqual(old, batch.Chunk) || !batch.Final {
 			t.Fatal("historical parser semantics changed")
 		}
+	}
+}
+
+func TestHostedBatchPolicyVersionAndLargerPrefix(t *testing.T) {
+	t.Parallel()
+	old, hosted := DefaultBatchPolicy(), HostedBatchPolicy()
+	if old.Version != 1 || hosted.Version != 2 || hosted.MaxRows != 100000 {
+		t.Fatal(old, hosted)
+	}
+	for _, policy := range []BatchPolicy{old, hosted} {
+		if err := ValidateBatchPolicy(policy); err != nil {
+			t.Fatal(err)
+		}
+	}
+	invalid := hosted
+	invalid.Version = 1
+	if ValidateBatchPolicy(invalid) == nil {
+		t.Fatal("v1 must not accept v2 bounds")
+	}
+	invalid = hosted
+	invalid.MaxDecodedBytes++
+	if ValidateBatchPolicy(invalid) == nil {
+		t.Fatal("v2 bounds must be enforced")
+	}
+	const rows = 10000
+	line := strings.Replace(batchEvent, "fixture", "01234567-89ab-cdef-0123-456789abcdef", 1) + "\n"
+	data := []byte(strings.Repeat(line, rows))
+	state := ChunkState{Kind: "events", Format: "posthog"}
+	oldBatch, err := BuildBatchForSource(t.Context(), bytes.NewReader(data), state, int64(len(data)), old, "posthog")
+	if err != nil || len(oldBatch.Rows) != 8192 || oldBatch.Final {
+		t.Fatalf("v1 frozen cut changed: rows=%d final=%v error=%v", len(oldBatch.Rows), oldBatch.Final, err)
+	}
+	newBatch, err := BuildBatchForSource(t.Context(), bytes.NewReader(data), state, int64(len(data)), hosted, "posthog")
+	if err != nil || len(newBatch.Rows) != rows || !newBatch.Final || newBatch.InputSHA256 != sourceDigest(data) {
+		t.Fatalf("v2 larger span: rows=%d final=%v error=%v", len(newBatch.Rows), newBatch.Final, err)
+	}
+}
+
+func TestHostedNativeProofBudgetAndMonthBound(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		id   string
+		want int
+	}{
+		{"", 22},
+		{"01234567-89ab-cdef-0123-456789abcdef", 38},
+		{"01234567-89AB-cdef-0123-456789abcdef", 58},
+		{"porcupine-ingest-v1:" + strings.Repeat("f", 128), 86},
+		{PostHogPersonUUIDPrefix + strings.Repeat("a", 128), 86},
+		{PostHogPersonUUIDPrefix + strings.Repeat("A", 128), 22 + len(PostHogPersonUUIDPrefix) + 128},
+	} {
+		if got := NativeImportProofRowBudget(test.id); got != test.want {
+			t.Fatalf("proof budget=%d want=%d for %q", got, test.want, test.id)
+		}
+	}
+	var data strings.Builder
+	line := batchEvent + "\n"
+	for i := 0; i < 65; i++ {
+		at := time.Date(2024, 1+time.Month(i), 2, 3, 4, 5, 0, time.UTC)
+		data.WriteString(strings.Replace(line, "2024-01-02T03:04:05Z", at.Format(time.RFC3339), 1))
+	}
+	// Restart from the exact next range, ensuring the 65th month is not
+	// discarded or reordered and the first prefix digest excludes it.
+	batches := collectBatches(t, []byte(data.String()), HostedBatchPolicy())
+	if len(batches) != 2 || len(batches[0].Rows) != 64 || len(batches[1].Rows) != 1 || batches[1].Positions[0] != 65 {
+		t.Fatalf("unexpected month-bound cuts: %d", len(batches))
+	}
+}
+
+func TestHostedProofBudgetStopsAtSourcePrefix(t *testing.T) {
+	t.Parallel()
+	id := strings.Repeat("x", 128)
+	row := strings.Replace(batchEvent, "fixture", id, 1) + "\n"
+	capacity := MaxNativeImportProofRowBudget / NativeImportProofRowBudget(id)
+	data := []byte(strings.Repeat(row, capacity+1))
+	state := ChunkState{Kind: "events", Format: "posthog"}
+	batch, err := BuildBatchForSource(t.Context(), bytes.NewReader(data), state, int64(len(data)), HostedBatchPolicy(), "posthog")
+	if err != nil || len(batch.Rows) != capacity || batch.Final || batch.ConsumedBytes != int64(capacity*len(row)) || batch.InputSHA256 != sourceDigest(data[:batch.ConsumedBytes]) {
+		t.Fatalf("proof cut: rows=%d final=%v offset=%d error=%v", len(batch.Rows), batch.Final, batch.ConsumedBytes, err)
+	}
+	second, err := BuildBatchForSource(t.Context(), bytes.NewReader(data[batch.ConsumedBytes:]), batch.State, int64(len(data))-batch.ConsumedBytes, HostedBatchPolicy(), "posthog")
+	if err != nil || len(second.Rows) != 1 || !second.Final || second.Positions[0] != int64(capacity+1) {
+		t.Fatalf("resume proof cut: rows=%d final=%v error=%v", len(second.Rows), second.Final, err)
 	}
 }
