@@ -1,6 +1,6 @@
 # Host Porcupine
 
-Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.38.0). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
+Start a new instance with the [quickstart](../README.md#quickstart) and install the CLI from the [current release](https://github.com/olup/porcupine/releases/tag/v0.38.1). If you already run Porcupine, check the [upgrade steps](#upgrade) first and match the CLI to your server.
 
 <a id="choose-a-storage-mode"></a>
 
@@ -67,6 +67,12 @@ Follow the steps for your installed version.
 ### Newer-schema refusal during rollback
 
 For binaries with the newer-schema diagnostic, the startup error names the schema, the stored and supported schema versions, and the running binary version. It ends with "this database was upgraded by a newer Porcupine; restore the pre-upgrade recovery point or run the newer version". The refused schema is not modified. Older, already published binaries may only log a generic startup failure. Follow the rollback steps for your version below rather than trying to downgrade the schema in place.
+
+### Upgrade from v0.38.0
+
+v0.38.1 applies no migrations. The control schemas, native registry, worker journals, analytical layouts, and public SQL contract are unchanged. Restart standalone instances on the new image, and drain and restart the hosted fleet as for v0.38.0. To return to v0.38.0, restart on the previous image with the same storage.
+
+A server that finds a schema newer than it supports now stops with one message naming the schema, the stored and supported versions, its own version, and the recovery action. Analytical S3 reads time out when no bytes arrive for `ducklake.s3.request_timeout_seconds` instead of bounding the whole transfer, so large compacted files can download completely on a slow link. [S3 settings](reference/ducklake-s3.md)
 
 ### Upgrade from v0.37.0
 
